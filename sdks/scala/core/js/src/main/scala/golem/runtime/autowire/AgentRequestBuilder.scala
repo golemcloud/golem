@@ -82,6 +82,7 @@ private[golem] object AgentRequestBuilder {
       }.toJSArray,
       new js.Array[JsAgentDependency](),
       mode,
+      true,
       encodeSnapshotting(metadata.snapshotting),
       metadata.config.map { c =>
         JsAgentConfigDeclaration(

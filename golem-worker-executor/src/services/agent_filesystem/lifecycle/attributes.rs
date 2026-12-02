@@ -18,7 +18,7 @@ use crate::filesystem::errors::OperationContext;
 /// What a change of the times of an object with the modification time `before_modified` counts,
 /// when `origin` asks for it. A snapshot keeps no access time, so only a change of the modification
 /// time changes the tree. A given time is a chosen time when a call of the agent asks for it, and a
-/// replayed time when it is a time that a stat recorded, put back live or in a replay.
+/// replayed time when it is a time that a stat recorded, put back in a replay.
 pub(super) fn set_times_change(
     before_modified: Option<std::time::SystemTime>,
     requested: TimeChange,
@@ -63,10 +63,10 @@ pub(crate) fn set_attributes<Adapter: SandboxFilesystemAdapter>(
     }))
 }
 
-/// Puts back the times that a stat recorded on an open or path target, live or in a replay.
+/// Puts back the times that a stat recorded on an open or path target, in a replay.
 ///
 /// Replay adapters call this with a reconstruction handle after replaying the matching metadata
-/// operation. A live stat calls it too, and then the times already match, so nothing changes. Path targets obey `Follow`; `Keep` leaves a timestamp unchanged. Generation and
+/// operation. A live stat does not call it: it runs beside the file effects of other invocations. Path targets obey `Follow`; `Keep` leaves a timestamp unchanged. Generation and
 /// admission errors are immediate, while restoration or invalidation errors are deferred.
 pub(crate) fn restore_times<Adapter: SandboxFilesystemAdapter>(
     generation_handle: &FilesystemGenerationHandle<Adapter>,

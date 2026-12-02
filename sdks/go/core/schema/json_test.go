@@ -38,6 +38,131 @@ func roundTrip(t *testing.T, root SchemaType, in string) string {
 	return string(out)
 }
 
+func TestNativeJSONDepth(t *testing.T) {
+	r := NewRef(SchemaGraph{Root: typ(JsonType{})})
+	for _, depth := range []int{126, 127, 128, 200} {
+		for _, empty := range []bool{false, true} {
+			text := `"quoted \\\" [{}] \\ brackets"`
+			start := 0
+			if empty {
+				text, start = "[]", 1
+			}
+			for i := start; i < depth; i++ {
+				if i%2 == 0 {
+					text = "[" + text + "]"
+				} else {
+					text = `{"child":` + text + "}"
+				}
+			}
+			raw := JsonValue{Value: text}
+			_, packErr := r.PackJSONBytes([]byte(text))
+			_, renderErr := r.UnpackJSONBytes(raw)
+			for _, err := range []error{packErr, renderErr, r.Validate(raw)} {
+				if depth <= 127 && err != nil {
+					t.Fatalf("depth %d rejected: %v", depth, err)
+				}
+				if depth > 127 && (err == nil || !strings.Contains(err.Error(), "maximum depth of 127")) {
+					t.Fatalf("depth %d: expected depth error, got %v", depth, err)
+				}
+			}
+			wire, err := MarshalWireValue(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := UnmarshalWireValue(wire)
+			if err != nil || !reflect.DeepEqual(got, raw) {
+				t.Fatalf("raw text changed: %v", err)
+			}
+		}
+	}
+	jsonType := typ(JsonType{})
+	recordType := typ(RecordType{Fields: []NamedField{{Name: "payload", Body: jsonType}}})
+	for _, depth := range []int{127, 128} {
+		leaf := `{"x":` + strings.Repeat("[", depth-1) + "0" + strings.Repeat("]", depth-1) + `,"x":0}`
+		for _, c := range []struct {
+			name string
+			root SchemaType
+			text string
+		}{
+			{"root", jsonType, leaf},
+			{"record", recordType, `{"payload":` + leaf + `}`},
+			{"list", typ(ListType{Element: jsonType}), `[` + leaf + `]`},
+			{"option", typ(OptionType{Inner: jsonType}), leaf},
+			{"result", typ(ResultType{Ok: &jsonType}), `{"ok":` + leaf + `}`},
+			{"map", typ(MapType{Key: typ(StringType{}), Value: jsonType}), `[["key",` + leaf + `]]`},
+			{"union", typ(UnionType{Branches: []UnionBranch{{Tag: "json", Body: recordType, Discriminator: FieldAbsentRule{FieldName: "kind"}}}}), `{"payload":` + leaf + `}`},
+		} {
+			got, err := NewRef(SchemaGraph{Root: c.root}).PackJSONBytes([]byte(c.text))
+			if depth == 127 {
+				if err != nil {
+					t.Fatalf("%s: valid leaf rejected with its schema envelope: %v", c.name, err)
+				}
+				if err := NewRef(SchemaGraph{Root: c.root}).Validate(got); err != nil {
+					t.Fatalf("%s: invalid packed value: %v", c.name, err)
+				}
+			} else if err == nil {
+				t.Fatalf("%s: duplicate member concealed an over-depth leaf", c.name)
+			}
+		}
+	}
+}
+
+func TestNativeJSONProjection(t *testing.T) {
+	root := typ(JsonType{})
+	for _, in := range []string{`{"b":[1,null,{"x":"y"}],"a":1.5}`, `[null,false]`, `"text"`, `3.5`, `true`, `null`, `18446744073709551615`, `"\ud83d\ude00"`, `{"\ud83d\ude00":"\\ud800"}`} {
+		out := roundTrip(t, root, in)
+		var want, got any
+		if err := json.Unmarshal([]byte(in), &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(want, got) {
+			t.Fatalf("%s projected as %s", in, out)
+		}
+		if in == `18446744073709551615` && out != in {
+			t.Fatalf("integer text changed: %s", out)
+		}
+	}
+	r := NewRef(SchemaGraph{Root: root})
+	for _, text := range []string{"", "{", "null trailing", "1e400", `"\ud800"`, `{"key":"\udfff"}`, `{"\ud800":true}`} {
+		v := JsonValue{Value: text}
+		if _, err := r.PackJSONBytes([]byte(text)); err == nil {
+			t.Errorf("packed %q", text)
+		}
+		if err := r.Validate(v); err == nil {
+			t.Errorf("accepted %q", text)
+		}
+		if _, err := r.UnpackJSONBytes(v); err == nil {
+			t.Errorf("rendered %q", text)
+		}
+		wire, err := MarshalWireValue(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := UnmarshalWireValue(wire)
+		if err != nil || got != v {
+			t.Fatalf("transport lost raw text: %v, %v", got, err)
+		}
+	}
+	if err := r.Validate(StringValue{Value: `{}`}); err == nil {
+		t.Fatal("accepted old string node")
+	}
+	record := typ(RecordType{Fields: []NamedField{{Name: "payload", Body: root}}})
+	if got := roundTrip(t, record, `{"payload":{"x":[false,null]}}`); got != `{"payload":{"x":[false,null]}}` {
+		t.Fatal(got)
+	}
+	optional := NewRef(SchemaGraph{Root: typ(OptionType{Inner: root})})
+	if got, err := optional.PackJSONBytes([]byte("null")); err != nil || !reflect.DeepEqual(got, OptionValue{}) {
+		t.Fatalf("optional null: %v, %v", got, err)
+	}
+	projected, err := optional.ToJSONSchemaBytes(false)
+	if err != nil || !strings.Contains(string(projected), `"anyOf"`) {
+		t.Fatalf("optional schema: %s, %v", projected, err)
+	}
+}
+
 func mustReject(t *testing.T, root SchemaType, in, wantMsg string) {
 	t.Helper()
 	_, err := NewRef(SchemaGraph{Root: root}).PackJSONBytes([]byte(in))
@@ -368,7 +493,7 @@ func TestFieldDefaultIsCheckedAgainstItsField(t *testing.T) {
 
 // The tag is not in canonical JSON. Two branches with the same payload type
 // must still select by discriminator, rather than picking the first body.
-func TestUnionSelectsByDiscriminator(t *testing.T) {
+func TestUnionRetainsSelectedTag(t *testing.T) {
 	root := typ(UnionType{Branches: []UnionBranch{
 		{Tag: "selected", Body: typ(StringType{}), Discriminator: PrefixRule{Value: "selected:"}},
 		{Tag: "other", Body: typ(StringType{}), Discriminator: PrefixRule{Value: "other:"}},
@@ -388,7 +513,34 @@ func TestUnionSelectsByDiscriminator(t *testing.T) {
 		}
 	}
 	mustReject(t, root, `"neither:value"`, "matches no declared union branch")
+}
+
+// Union selection follows its discriminator, even when another body fits.
+func TestUnionSelectsByDiscriminator(t *testing.T) {
+	root := typ(UnionType{Branches: []UnionBranch{
+		{Tag: "count", Body: typ(StringType{}), Discriminator: RegexRule{Pattern: `^\d+$`}},
+		{Tag: "label", Body: typ(StringType{}), Discriminator: PrefixRule{Value: "label:"}},
+	}})
+	if got := roundTrip(t, root, `"7"`); got != `"7"` {
+		t.Errorf("a count union value round-tripped to %s", got)
+	}
+	if got := roundTrip(t, root, `"label:seven"`); got != `"label:seven"` {
+		t.Errorf("a string union value round-tripped to %s", got)
+	}
+	mustReject(t, root, `7`, "matches no declared union branch")
+	mustReject(t, root, `"seven"`, "matches no declared union branch")
 	mustReject(t, root, `true`, "matches no declared union branch")
+	kind := "mail"
+	root = typ(UnionType{Branches: []UnionBranch{
+		{Tag: "mail", Body: typ(RecordType{Fields: []NamedField{
+			{Name: "kind", Body: typ(StringType{})},
+			{Name: "address", Body: typ(StringType{})},
+		}}), Discriminator: FieldEqualsRule{FieldName: "kind", Literal: &kind}},
+	}})
+	if got := roundTrip(t, root, `{"kind":"mail","address":"ops"}`); got != `{"address":"ops","kind":"mail"}` {
+		t.Errorf("an object union value round-tripped to %s", got)
+	}
+	mustReject(t, root, `{"kind":"queue","address":"ops"}`, "matches no declared union branch")
 }
 
 func TestUnionUsesRawJSONDiscriminators(t *testing.T) {

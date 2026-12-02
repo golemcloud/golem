@@ -3,8 +3,8 @@ use super::*;
 mod completed_history {
     use super::*;
     use anyhow::Context as _;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use pretty_assertions::assert_eq;
     use test_r::test;
@@ -342,8 +342,8 @@ mod post_export {
 
     use super::*;
     use anyhow::Context as _;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use golem_worker_executor::services::oplog::CommitLevel;
     use golem_worker_executor::worker::Worker;
@@ -559,7 +559,7 @@ mod post_export {
         assert!(
             !stopped
                 .values()
-                .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+                .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
         );
         assert_eq!(stopped.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
         assert_eq!(

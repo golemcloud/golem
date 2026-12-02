@@ -177,6 +177,8 @@ async fn fixture(
     ] {
         environment.set_agent_secret(AgentSecret {
             id: AgentSecretId::new(),
+            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            destinations: vec![],
             environment_id,
             path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
             revision: AgentSecretRevision::INITIAL,
@@ -693,7 +695,7 @@ async fn assert_entity_cleanup(fixture: &Fixture) {
             "entity invocations leaked after result settlement: {active:#?}"
         );
         assert!(
-            active.lane.holder.is_none() && active.lane.active_invocation_count == 0,
+            active.lane.active_invocation_count == 0,
             "owner lane remained occupied after result settlement: {active:#?}"
         );
     }

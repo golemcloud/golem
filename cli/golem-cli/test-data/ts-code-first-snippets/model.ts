@@ -1,9 +1,9 @@
 import { z } from 'zod';
 import { s } from '@golemcloud/golem-ts-sdk';
+import type { StandardSchemaV1 } from '@golemcloud/golem-ts-sdk/schema';
 
-// Every shared TS type from the decorator fixture, re-expressed as an exported
-// zod (Standard Schema) schema. Where the surrounding code also needs the TS
-// type, an `export type X = z.infer<typeof X>` alias accompanies the schema.
+// Shared schemas use Zod for ordinary values and Golem markers for explicit sums.
+// The accompanying type aliases describe their native guest values.
 
 export const SimpleInterfaceType = z.object({
   n: z.number(),
@@ -17,9 +17,14 @@ export const ObjectType = z.object({
 });
 export type ObjectType = z.infer<typeof ObjectType>;
 
-// number | string | boolean | ObjectType
-export const UnionType = z.union([z.number(), z.string(), z.boolean(), ObjectType]);
-export type UnionType = z.infer<typeof UnionType>;
+// Explicit cases retain their identity even when payload shapes overlap.
+export const UnionType = s.variant({
+  number: z.number(),
+  text: z.string(),
+  boolean: z.boolean(),
+  object: ObjectType,
+});
+export type UnionType = StandardSchemaV1.InferOutput<typeof UnionType>;
 
 export const ListType = z.array(z.string());
 export type ListType = z.infer<typeof ListType>;
@@ -49,7 +54,7 @@ export type NumberType = z.infer<typeof NumberType>;
 export const PromiseType = z.string();
 export type PromiseType = z.infer<typeof PromiseType>;
 
-export const ObjectComplexType = z.object({
+export const ObjectComplexType = s.record({
   a: z.string(),
   b: z.number(),
   c: z.boolean(),
@@ -62,48 +67,46 @@ export const ObjectComplexType = z.object({
   j: MapType,
   k: SimpleInterfaceType,
 });
-export type ObjectComplexType = z.infer<typeof ObjectComplexType>;
+export type ObjectComplexType = StandardSchemaV1.InferOutput<typeof ObjectComplexType>;
 
-// number | string | boolean | ObjectComplexType | UnionType | TupleType
-//   | TupleComplexType | SimpleInterfaceType | MapType | ListType | ListComplexType
-export const UnionComplexType = z.union([
-  z.number(),
-  z.string(),
-  z.boolean(),
-  ObjectComplexType,
-  UnionType,
-  TupleType,
-  TupleComplexType,
-  SimpleInterfaceType,
-  MapType,
-  ListType,
-  ListComplexType,
-]);
-export type UnionComplexType = z.infer<typeof UnionComplexType>;
+export const UnionComplexType = s.variant({
+  number: z.number(),
+  text: z.string(),
+  boolean: z.boolean(),
+  complex: ObjectComplexType,
+  union: UnionType,
+  tuple: TupleType,
+  complexTuple: TupleComplexType,
+  simple: SimpleInterfaceType,
+  map: MapType,
+  list: ListType,
+  objects: ListComplexType,
+});
+export type UnionComplexType = StandardSchemaV1.InferOutput<typeof UnionComplexType>;
 
 // A tagged (discriminated) union keyed on `tag`. Cases `i`/`j` carry no payload.
-export const TaggedUnion = z.discriminatedUnion('tag', [
-  z.object({ tag: z.literal('a'), val: z.string() }),
-  z.object({ tag: z.literal('b'), val: z.number() }),
-  z.object({ tag: z.literal('c'), val: z.boolean() }),
-  z.object({ tag: z.literal('d'), val: UnionType }),
-  z.object({ tag: z.literal('e'), val: ObjectType }),
-  z.object({ tag: z.literal('f'), val: ListType }),
-  z.object({ tag: z.literal('g'), val: TupleType }),
-  z.object({ tag: z.literal('h'), val: SimpleInterfaceType }),
-  z.object({ tag: z.literal('i') }),
-  z.object({ tag: z.literal('j') }),
-]);
-export type TaggedUnion = z.infer<typeof TaggedUnion>;
+export const TaggedUnion = s.variant({
+  a: z.string(),
+  b: z.number(),
+  c: z.boolean(),
+  d: UnionType,
+  e: ObjectType,
+  f: ListType,
+  g: TupleType,
+  h: SimpleInterfaceType,
+  i: undefined,
+  j: undefined,
+});
+export type TaggedUnion = StandardSchemaV1.InferOutput<typeof TaggedUnion>;
 
-// 'lit1' | 'lit2' | 'lit3' | boolean
-export const UnionWithLiterals = z.union([
-  z.literal('lit1'),
-  z.literal('lit2'),
-  z.literal('lit3'),
-  z.boolean(),
-]);
-export type UnionWithLiterals = z.infer<typeof UnionWithLiterals>;
+// Literal-valued payloads remain distinct from payloadless Enum cases.
+export const UnionWithLiterals = s.variant({
+  lit1: z.literal('lit1'),
+  lit2: z.literal('lit2'),
+  lit3: z.literal('lit3'),
+  boolean: z.boolean(),
+});
+export type UnionWithLiterals = StandardSchemaV1.InferOutput<typeof UnionWithLiterals>;
 
 // "foo" | "bar" | "baz" — a pure string-literal union → zod enum.
 export const UnionWithOnlyLiterals = z.enum(['foo', 'bar', 'baz']);
@@ -115,17 +118,21 @@ export const ObjectWithUnionWithUndefined1 = z.object({
 });
 export type ObjectWithUnionWithUndefined1 = z.infer<typeof ObjectWithUnionWithUndefined1>;
 
-// { a: string | number | undefined }
-export const ObjectWithUnionWithUndefined2 = z.object({
-  a: z.union([z.string(), z.number()]).optional(),
+// An optional named string/number case.
+export const ObjectWithUnionWithUndefined2 = s.record({
+  a: s.option(s.variant({ text: z.string(), number: z.number() })),
 });
-export type ObjectWithUnionWithUndefined2 = z.infer<typeof ObjectWithUnionWithUndefined2>;
+export type ObjectWithUnionWithUndefined2 = StandardSchemaV1.InferOutput<
+  typeof ObjectWithUnionWithUndefined2
+>;
 
-// { a?: string | number | undefined }
-export const ObjectWithUnionWithUndefined3 = z.object({
-  a: z.union([z.string(), z.number()]).optional(),
+// A second optional named string/number case for the optional-parameter fixture.
+export const ObjectWithUnionWithUndefined3 = s.record({
+  a: s.option(s.variant({ text: z.string(), number: z.number() })),
 });
-export type ObjectWithUnionWithUndefined3 = z.infer<typeof ObjectWithUnionWithUndefined3>;
+export type ObjectWithUnionWithUndefined3 = StandardSchemaV1.InferOutput<
+  typeof ObjectWithUnionWithUndefined3
+>;
 
 // { a?: string | undefined }
 export const ObjectWithUnionWithUndefined4 = z.object({
@@ -167,7 +174,7 @@ export const Tree: z.ZodType<Tree> = z.lazy(() =>
   z.object({ label: z.string(), children: z.array(Tree) }),
 );
 
-export const InterfaceType = z.object({
+export const InterfaceType = s.record({
   numberProp: z.number(),
   stringProp: z.string(),
   booleanProp: z.boolean(),
@@ -200,6 +207,6 @@ export const InterfaceType = z.object({
     b: z.number(),
     c: z.boolean(),
   }),
-  unionPropInlined: z.union([z.string(), z.number()]),
+  unionPropInlined: s.variant({ text: z.string(), number: z.number() }),
 });
-export type InterfaceType = z.infer<typeof InterfaceType>;
+export type InterfaceType = StandardSchemaV1.InferOutput<typeof InterfaceType>;

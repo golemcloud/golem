@@ -1,6 +1,7 @@
 package golem
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -38,6 +39,54 @@ var _ = DefineUnion[corpusDeliveryUnion](
 type corpusEnum uint8
 
 var _ = DefineEnum[corpusEnum]("disabled", "enabled")
+
+type corpusNode struct {
+	DisplayName string
+	Next        *corpusNode
+}
+
+type corpusUnitVariant interface{ unitVariantCorpus() }
+type corpusUnitDisabled struct{}
+type corpusUnitEnabled struct{}
+
+func (corpusUnitDisabled) unitVariantCorpus() {}
+func (corpusUnitEnabled) unitVariantCorpus()  {}
+
+var _ = DefineVariant[corpusUnitVariant](Case[corpusUnitDisabled]("disabled"), Case[corpusUnitEnabled]("enabled"))
+
+type corpusPayload interface{ payloadCorpus() }
+type corpusNone struct{}
+type corpusScalar struct{ Value int32 }
+type corpusValueRecord struct{ Value int32 }
+type corpusEmptyRecord struct{ Value struct{} }
+type corpusEmptyTuple struct{ Value Unit }
+type corpusSingleTuple struct{ Value Tuple1[int32] }
+type corpusPair struct{ Value Tuple2[int32, string] }
+type corpusOther struct{ Value int32 }
+
+func (corpusNone) payloadCorpus()        {}
+func (corpusScalar) payloadCorpus()      {}
+func (corpusValueRecord) payloadCorpus() {}
+func (corpusEmptyRecord) payloadCorpus() {}
+func (corpusEmptyTuple) payloadCorpus()  {}
+func (corpusSingleTuple) payloadCorpus() {}
+func (corpusPair) payloadCorpus()        {}
+func (corpusOther) payloadCorpus()       {}
+
+var _ = DefineVariant[corpusPayload](Case[corpusNone]("none"), WrappedCase[corpusScalar]("scalar"),
+	Case[corpusValueRecord]("record"), WrappedCase[corpusEmptyRecord]("emptyRecord"),
+	WrappedCase[corpusEmptyTuple]("emptyTuple"), WrappedCase[corpusSingleTuple]("tuple"),
+	WrappedCase[corpusPair]("pair"), WrappedCase[corpusOther]("other"))
+
+type corpusNestedUnion interface{ nestedUnionCorpus() }
+type corpusNestedMail struct {
+	Kind     string
+	Delivery corpusDelivery
+}
+
+func (corpusNestedMail) nestedUnionCorpus() {}
+
+var _ = DefineUnion[corpusNestedUnion](Branch[corpusNestedMail]("mail", ByFieldEquals("kind", "mail")))
 
 type corpusFlags struct{ Read, Write, Execute bool }
 
@@ -229,7 +278,19 @@ func checkTypeCorpus[T any](t *testing.T, corpus typeCorpus, name string, values
 				if err != nil {
 					t.Fatal(err)
 				}
-				assertConfigJSON(t, canonical, row.JSON)
+				var actual, expected any
+				decode := func(raw []byte, target *any) {
+					decoder := json.NewDecoder(bytes.NewReader(raw))
+					decoder.UseNumber()
+					if err := decoder.Decode(target); err != nil {
+						t.Fatal(err)
+					}
+				}
+				decode(canonical, &actual)
+				decode(row.JSON, &expected)
+				if !reflect.DeepEqual(actual, expected) {
+					t.Errorf("canonical JSON = %s, want %s", canonical, row.JSON)
+				}
 				packed, err := ref.PackJSONBytes(row.JSON)
 				if err != nil {
 					t.Fatal(err)
@@ -296,6 +357,14 @@ func TestNativeSchemaTypeCorpus(t *testing.T) {
 		"union/mail": corpusMailUnion{"mail", "ops@example.test"}, "union/queue": corpusQueueUnion{"queue", "jobs"},
 	}, covered)
 	checkTypeCorpus(t, corpus, "enum", map[string]corpusEnum{"enum/second": 1}, covered)
+	checkTypeCorpus(t, corpus, "unit-variant", map[string]corpusUnitVariant{"unit-variant/second": corpusUnitEnabled{}}, covered)
+	checkTypeCorpus(t, corpus, "payload-variant", map[string]corpusPayload{
+		"payload-variant/none": corpusNone{}, "payload-variant/scalar": corpusScalar{3},
+		"payload-variant/record": corpusValueRecord{5}, "payload-variant/empty-record": corpusEmptyRecord{},
+		"payload-variant/empty-tuple": corpusEmptyTuple{}, "payload-variant/tuple": corpusSingleTuple{Tuple1[int32]{A: 7}},
+		"payload-variant/pair": corpusPair{Tuple2[int32, string]{A: -2, B: "retained"}}, "payload-variant/other": corpusOther{3},
+	}, covered)
+	checkTypeCorpus(t, corpus, "nested-union", map[string]corpusNestedUnion{"nested-union/variant": corpusNestedMail{"mail", corpusRetry{13}}}, covered)
 	checkTypeCorpus(t, corpus, "flags", map[string]corpusFlags{"flags/asymmetric": {true, false, true}}, covered)
 	checkTypeCorpus(t, corpus, "tuple", map[string]Tuple2[Option[uint32], string]{"tuple/absent-first-slot": {A: None[uint32](), B: "retained"}}, covered)
 	checkTypeCorpus(t, corpus, "list", map[string][]Option[corpusDelivery]{
@@ -305,7 +374,7 @@ func TestNativeSchemaTypeCorpus(t *testing.T) {
 	checkTypeCorpus(t, corpus, "fixed-list", map[string][2]uint8{"fixed-list/positions": {3, 11}}, covered)
 	checkTypeCorpus(t, corpus, "map", map[string]map[string]uint32{"map/entry": {"jobs": 7}}, covered)
 	checkTypeCorpus(t, corpus, "result", map[string]Result[string, uint32]{"result/ok": Ok[string, uint32]("ready"), "result/err": Err[string, uint32](7)}, covered)
-	checkTypeCorpus(t, corpus, "recursive", map[string]staticNode{"recursive/finite": {"outer", &staticNode{"inner", nil}}}, covered)
+	checkTypeCorpus(t, corpus, "recursive", map[string]corpusNode{"recursive/finite": {"outer", &corpusNode{"inner", nil}}}, covered)
 	checkTypeCorpus(t, corpus, "prefix-union", map[string]corpusPrefix{"union/prefix-mail": corpusPrefixMail{"mail:ops"}, "union/prefix-queue": corpusPrefixQueue{"queue:jobs"}}, covered)
 	checkTypeCorpus(t, corpus, "suffix-union", map[string]corpusSuffix{"union/suffix": corpusSuffixQueue{"jobs.queue"}}, covered)
 	checkTypeCorpus(t, corpus, "contains-union", map[string]corpusContains{"union/contains": corpusContainsCache{"app:cache:primary"}}, covered)

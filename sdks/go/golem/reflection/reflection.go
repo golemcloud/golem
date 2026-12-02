@@ -117,6 +117,9 @@ func (r AgentType) Mode() golem.Mode {
 	return golem.Durable
 }
 
+// Serial reports whether the agent type runs one invocation at a time.
+func (r AgentType) Serial() bool { return r.wit.Serial }
+
 // Schema returns the snapshot's type graph. Its root is a placeholder: the
 // meaningful roots are the constructor's and the methods' inputs and outputs.
 func (r AgentType) Schema() core.Ref {

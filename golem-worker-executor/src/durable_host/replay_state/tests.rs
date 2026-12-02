@@ -4,6 +4,7 @@ use crate::services::oplog::{CommitLevel, OplogAddReceipt, OrderedOplogStart, Pe
 use crate::services::worker_fork::ForkCallOwner;
 use crate::services::worker_fork::publication::write_guest_result;
 use async_trait::async_trait;
+use golem_common::model::InterruptKind;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::card::{
@@ -27,7 +28,6 @@ use golem_common::model::oplog::{
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, ForkResult, Timestamp};
 use golem_common::schema::IntoTypedSchemaValue;
-use golem_service_base::error::worker_executor::InterruptKind;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use test_r::test;
@@ -235,6 +235,7 @@ async fn test_replay_state(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         horizon,
         None,
+        ReplayOverlap::SERIAL,
     )
     .await
 }
@@ -287,7 +288,6 @@ fn start_now() -> OplogEntry {
         function_name: HostFunctionName::MonotonicClockNow,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             HostRequestNoInput {},
         )))),
@@ -332,7 +332,6 @@ fn rejected_tool_reconstruction_start(parent_start_index: OplogIndex) -> OplogEn
         function_name: HostFunctionName::GolemToolInvocationRejected,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(request))),
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
@@ -489,7 +488,6 @@ fn custom_start_with_request(
         function_name: HostFunctionName::Custom(name.to_string()),
         invocation_id: Some(test_invocation_id(invocation_id)),
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(request))),
         durable_function_type: DurableFunctionType::ReadRemote,
         span_started: None,
@@ -1124,6 +1122,7 @@ fn remove_retry_policy() -> OplogEntry {
         timestamp: Timestamp::now_utc(),
         entity_parent_start_index: None,
         name: "replay-policy".to_string(),
+        invocation_id: None,
     }
 }
 
@@ -1132,6 +1131,7 @@ fn anchored_remove_retry_policy(parent_start_index: u64) -> OplogEntry {
         timestamp: Timestamp::now_utc(),
         entity_parent_start_index: Some(OplogIndex::from_u64(parent_start_index)),
         name: "replay-policy".to_string(),
+        invocation_id: None,
     }
 }
 
@@ -1169,7 +1169,6 @@ fn fork_start() -> OplogEntry {
         function_name: HostFunctionName::GolemApiFork,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             HostRequestNoInput {},
         )))),
@@ -1564,6 +1563,39 @@ async fn refused_or_typed_loss_repair_keeps_a_completed_write_sibling() {
             );
         }
     }
+}
+
+/// A replay state over `entries` for an agent whose invocations may overlap.
+async fn overlapping_replay_state_over(entries: Vec<OplogEntry>) -> ReplayState {
+    replay_state_with_overlap_over(
+        entries,
+        ReplayOverlap::new(InvocationOverlap::Overlapping, BTreeMap::new()),
+    )
+    .await
+}
+
+/// A replay state over `entries` for an agent whose invocations overlap as `overlap` says.
+async fn replay_state_with_overlap_over(
+    entries: Vec<OplogEntry>,
+    overlap: ReplayOverlap,
+) -> ReplayState {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in entries {
+        oplog.add(entry).await.unwrap();
+    }
+    let horizon = oplog.current_oplog_index().await;
+    ReplayState::new_for_owner(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        horizon,
+        None,
+        overlap,
+    )
+    .await
+    .expect("failed to build replay state")
 }
 
 async fn replay_state_and_oplog_over(
@@ -2304,6 +2336,7 @@ async fn owner_failure_wins_when_reconstruction_barrier_is_already_empty() {
         owner_operations.clone(),
         horizon,
         None,
+        ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -2341,6 +2374,7 @@ async fn owner_lifecycle_change_during_reconstruction_remains_an_interrupt() {
         owner_operations.clone(),
         horizon,
         None,
+        ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -2394,6 +2428,7 @@ async fn owner_restart_interrupts_claim_and_delivery_behind_an_unconsumed_marker
             owner.clone(),
             horizon,
             None,
+            ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -2481,6 +2516,7 @@ async fn owner_lifecycle_interrupts_scope_resolution_without_crossing_delivery()
                 owner.clone(),
                 horizon,
                 None,
+                ReplayOverlap::SERIAL,
             )
             .await
             .unwrap();
@@ -2549,6 +2585,7 @@ async fn cancelled_owner_failure_unregister_keeps_historical_fence() {
         owner.clone(),
         horizon,
         None,
+        ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -2970,7 +3007,13 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
         );
         assert_eq!(
             *replay.cursor.stream_observations.lock().unwrap(),
-            std::collections::BTreeMap::from([(OplogIndex::from_u64(13), None)])
+            std::collections::BTreeMap::from([(
+                OplogIndex::from_u64(13),
+                StreamObservationOwner {
+                    parent: None,
+                    invocation: None,
+                }
+            )])
         );
         let attachments = replay.cursor.tool_attachment_reconstruction.lock().unwrap();
         assert!(attachments.accepted.is_empty());
@@ -3670,7 +3713,6 @@ async fn dropped_scan_ahead_claim_leaves_no_residue_once_cursor_passes() {
             function_name: HostFunctionName::MonotonicClockNow,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -3877,7 +3919,6 @@ fn start_with_parent(parent_start_index: u64) -> OplogEntry {
         function_name: HostFunctionName::MonotonicClockNow,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             HostRequestNoInput {},
         )))),
@@ -3895,7 +3936,9 @@ fn invocation_finished_for(invocation_id: golem_common::model::InvocationId) -> 
     OplogEntry::AgentInvocationFinished {
         timestamp: Timestamp::now_utc(),
         invocation_id,
-        result: OplogPayload::Inline(Box::new(AgentInvocationResult::AgentInitialization)),
+        result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+            Box::new(AgentInvocationResult::AgentInitialization),
+        )),
         method_name: None,
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
@@ -4109,6 +4152,53 @@ async fn read_invocation_finished(
     rs.get_oplog_entry_agent_invocation_finished(&replayed_invocation_id())
         .await
         .map(|finished| finished.map(|(_, result)| result))
+}
+
+#[test]
+async fn invocation_result_replay_rejects_a_reference_to_another_invocation_or_kind() {
+    use golem_common::model::oplog::{FinishedResult, ReturnedValue};
+    for wrong_kind in [false, true] {
+        let source = if wrong_kind {
+            OplogEntry::suspend()
+        } else {
+            OplogEntry::agent_invocation_returned(
+                uuid::Uuid::from_u128(999).into(),
+                OplogPayload::Inline(Box::new(ReturnedValue {
+                    value: vec![],
+                    stream_bindings: vec![],
+                })),
+                None,
+                ComponentRevision::INITIAL,
+            )
+        };
+        let terminal = OplogEntry::agent_invocation_finished(
+            replayed_invocation_id(),
+            FinishedResult::Returned(OplogIndex::from_u64(3)),
+            None,
+            0,
+            ComponentRevision::INITIAL,
+            false,
+        );
+        let rs = replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            source,
+            terminal.clone(),
+        ])
+        .await;
+        let error = rs
+            .agent_invocation_finished((OplogIndex::from_u64(4), terminal))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(if wrong_kind {
+                "not AgentInvocationReturned"
+            } else {
+                "another invocation"
+            }),
+            "{error}"
+        );
+    }
 }
 
 fn test_invocation_wallet_pin() -> InvocationWalletPin {
@@ -4760,7 +4850,6 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             function_name: HostFunctionName::P3HttpClientConsumeBody,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -4774,7 +4863,6 @@ async fn invocation_boundary_tolerates_abandoned_consume_body_scope_shape() {
             function_name: HostFunctionName::P3HttpClientConsumeBodyChunk,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -5352,7 +5440,10 @@ fn consumer_observation_with_parent(
         StreamRegistrationInvocation, StreamSessionRecord, StreamTerminal,
     };
     let observation = if guest {
-        StreamConsumerObservation::Guest { parent_start_index }
+        StreamConsumerObservation::Guest {
+            parent_start_index,
+            invocation: None,
+        }
     } else {
         StreamConsumerObservation::Host
     };
@@ -5410,6 +5501,7 @@ fn attachment_terminal_observation(guest: bool, parent: Option<OplogIndex>) -> O
             observation: if guest {
                 StreamConsumerObservation::Guest {
                     parent_start_index: parent,
+                    invocation: None,
                 }
             } else {
                 StreamConsumerObservation::Host
@@ -6132,6 +6224,7 @@ async fn custom_subtree_guest_observation_does_not_block_resolution() {
             record.observation =
                 golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                     parent_start_index: Some(OplogIndex::from_u64(3)),
+                    invocation: None,
                 };
         }
         let mut entries = vec![
@@ -7736,8 +7829,7 @@ async fn claim_rechecks_retention_after_initial_miss_without_losing_its_gate_que
         .unwrap();
     let barrier = ReplayDeliveryBarrier::new(
         rs.clone(),
-        OplogIndex::from_u64(2),
-        OplogIndex::from_u64(6),
+        "CompletionDelivered at 6 for durable call Start at 2".to_string(),
         gate,
     );
     rs.cursor.finish_tx(tx);
@@ -8450,7 +8542,7 @@ async fn hints_behind_a_released_retained_start_are_published_at_live_invocation
         "exhaust_replay_prefix keeps retained Starts and their deferred hints"
     );
 
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(None)
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
@@ -9327,7 +9419,7 @@ async fn closed_retained_starts_are_released_at_live_invocation_end() {
     );
     assert!(rs.retains_unclaimed_start_charged_to(QuotaClass::Http));
 
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(None)
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
@@ -9379,7 +9471,7 @@ async fn unclosed_retained_starts_are_rejected_at_live_invocation_end() {
     assert!(rs.has_unclaimed_retained_starts());
 
     let err = rs
-        .release_retained_starts_at_live_invocation_end()
+        .release_retained_starts_at_live_invocation_end(None)
         .await
         .unwrap_err();
     assert!(
@@ -9427,7 +9519,7 @@ async fn retained_terminals_the_cursor_clamped_past_are_found_at_live_invocation
     assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(6));
     assert!(rs.has_unclaimed_retained_starts());
 
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(None)
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
@@ -10875,6 +10967,7 @@ fn remove_other_retry_policy() -> OplogEntry {
     OplogEntry::RemoveRetryPolicy {
         timestamp: Timestamp::now_utc(),
         entity_parent_start_index: None,
+        invocation_id: None,
         name: "other-policy".to_string(),
     }
 }
@@ -10900,7 +10993,6 @@ fn transaction_scope_start(parent: Option<u64>) -> OplogEntry {
         function_name: HostFunctionName::Custom("<scope:transaction>".to_string()),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -11095,7 +11187,6 @@ async fn rdbms_incomplete_stream_repair_reconstructs_typed_loss_at_original_star
             function_name: function.clone(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -11797,10 +11888,10 @@ enum Deletion {
     TerminalOnly,
 }
 
-/// Seam 1, deleted/jump regions: a randomized generator that records a run of contiguous
+/// Seam 1, deleted regions: a randomized generator that records a run of contiguous
 /// call pairs — each terminating in an `End` or a `Cancelled` — and then marks, per pair,
 /// either the whole pair, only its `Start`, or only its terminal as belonging to deleted
-/// oplog regions (as a `Jump`/revert cutting at an arbitrary point would leave behind).
+/// oplog regions. These deliberately include incomplete pairs to exercise cursor selection.
 /// Deleted entries must be skipped by the replay cursor entirely — never claimed, never
 /// read; orphan terminals (Start deleted, terminal kept) must be consumed transparently;
 /// kept `Start`s whose terminal was deleted must report `Incomplete`; and fully kept calls
@@ -11998,7 +12089,6 @@ fn batched_scope_start() -> OplogEntry {
         function_name: HostFunctionName::Custom("<scope:batched-write>".to_string()),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -12045,7 +12135,6 @@ fn batched_child_start(parent: u64) -> OplogEntry {
         function_name: HostFunctionName::MonotonicClockNow,
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             HostRequestNoInput {},
         )))),
@@ -12263,6 +12352,7 @@ async fn wallet_replay_fixture(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(target),
         Some(wallet.clone()),
+        ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -12683,7 +12773,6 @@ async fn custom_claim_rejects_invocation_id_collision() {
         function_name: scope_name.clone(),
         invocation_id: Some(test_invocation_id(7)),
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::ReadLocal,
         span_started: None,
@@ -12734,7 +12823,6 @@ async fn entity_owned_scope_claim_requires_the_recorded_parent() {
         function_name: HostFunctionName::Custom("<scope:batched-write>".to_string()),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -12788,7 +12876,6 @@ fn start_claim_requires_the_recorded_observational_owner() {
         function_name: scope_name.clone(),
         invocation_id: None,
         observational_owner: Some(owner),
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -12812,7 +12899,6 @@ fn start_claim_requires_the_recorded_observational_owner() {
         function_name: HostFunctionName::MonotonicClockNow,
         invocation_id: None,
         observational_owner: Some(owner),
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
             HostRequestNoInput {},
         )))),
@@ -12890,6 +12976,7 @@ fn entity_remove_retry_policy(entity: u64) -> OplogEntry {
     OplogEntry::RemoveRetryPolicy {
         timestamp: Timestamp::now_utc(),
         entity_parent_start_index: Some(OplogIndex::from_u64(entity)),
+        invocation_id: None,
         name: "replay-policy".to_string(),
     }
 }
@@ -12898,6 +12985,7 @@ fn entity_remove_other_retry_policy(entity: u64) -> OplogEntry {
     OplogEntry::RemoveRetryPolicy {
         timestamp: Timestamp::now_utc(),
         entity_parent_start_index: Some(OplogIndex::from_u64(entity)),
+        invocation_id: None,
         name: "other-policy".to_string(),
     }
 }
@@ -14031,6 +14119,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                 Duration::from_secs(1),
                 rs.get_oplog_entry_or_replay_end_with_admission(
                     Some(owner),
+                    None,
                     Some((
                         operation.clone(),
                         SerializableToolPositionalRequest::RemoveRetryPolicy,
@@ -14050,6 +14139,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                 replay
                     .get_oplog_entry_or_replay_end_with_admission(
                         Some(owner),
+                        None,
                         Some((
                             pending_operation,
                             SerializableToolPositionalRequest::RemoveRetryPolicy,
@@ -14078,6 +14168,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
                 let crate::durable_host::PositionalRead::Entry(index, entry) = rs
                     .get_oplog_entry_or_replay_end_with_admission(
                         Some(owner),
+                        None,
                         Some((
                             operation.clone(),
                             SerializableToolPositionalRequest::RemoveRetryPolicy,
@@ -14096,6 +14187,7 @@ async fn positional_admission_refusal_preserves_records_and_delivery_gates() {
             let error = rs
                 .get_oplog_entry_or_replay_end_with_admission(
                     Some(owner),
+                    None,
                     Some((
                         operation.clone(),
                         SerializableToolPositionalRequest::RemoveRetryPolicy,
@@ -14431,6 +14523,7 @@ async fn disposal_refusal_without_collection_preserves_recorded_calls() {
             "positional" => rs
                 .get_oplog_entry_or_replay_end_with_admission(
                     Some(OplogIndex::from_u64(2)),
+                    None,
                     Some((
                         operation.clone(),
                         SerializableToolPositionalRequest::RemoveRetryPolicy,
@@ -14702,7 +14795,6 @@ fn wait_for_start(duration_in_nanos: u64, invocation_id: Option<u64>) -> OplogEn
         function_name: HostFunctionName::P3MonotonicClockWaitFor,
         invocation_id: invocation_id.map(test_invocation_id),
         observational_owner: None,
-        driver: None,
         request: Some(OplogPayload::Inline(Box::new(
             HostRequestMonotonicClockDuration { duration_in_nanos }.into(),
         ))),
@@ -15105,7 +15197,6 @@ fn scope_claim_requires_the_recorded_invocation_id() {
         function_name: scope_name.clone(),
         invocation_id: invocation_id.map(test_invocation_id),
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -15297,6 +15388,20 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(8),
         Some(wallet.clone()),
+        ReplayOverlap::new(
+            InvocationOverlap::Serial,
+            [
+                (
+                    ComponentRevision::new(1).unwrap(),
+                    InvocationOverlap::Serial,
+                ),
+                (
+                    ComponentRevision::new(2).unwrap(),
+                    InvocationOverlap::Serial,
+                ),
+            ]
+            .into(),
+        ),
     )
     .await
     .unwrap();
@@ -15440,6 +15545,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(6),
         Some(wallet.clone()),
+        ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -15568,6 +15674,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             OplogIndex::from_u64(23),
             Some(wallet.clone()),
+            ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -15768,6 +15875,7 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             index,
             Some(replacement.clone()),
+            ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -16139,7 +16247,11 @@ async fn read_open_anchor_terminal(
 ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
+        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+            &invocation_id,
+            TerminalRead::AtReturn,
+            || (),
+        ),
     )
     .await
     .expect("the open-anchor terminal read must not hang")
@@ -16201,6 +16313,43 @@ async fn open_anchor_keeps_retained_starts_claimable_after_the_invocation_termin
 
 #[test]
 #[test_r::timeout("30s")]
+async fn replay_does_not_end_while_a_terminal_read_is_in_progress() {
+    // A terminal read consumes the terminal and the hints after it before its invocation
+    // receives the terminal. Until the read returns, the replay of the busy period must not end:
+    // the invocation would continue live with a terminal that replay already consumed, and
+    // record its settlement a second time.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let reading = rs.begin_terminal_read();
+    read_open_anchor_terminal(&rs, replayed_invocation_id())
+        .await
+        .unwrap()
+        .expect("the invocation terminal is recorded");
+    assert!(rs.at_replay_tail());
+
+    let mut head = Box::pin(rs.wait_for_agent_invocation_started_at_head());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), head.as_mut())
+            .await
+            .is_err(),
+        "the replay ended while a terminal read was in progress"
+    );
+    drop(reading);
+    let started_at_head = tokio::time::timeout(Duration::from_secs(2), head)
+        .await
+        .expect("the replay ends once the terminal read returned")
+        .unwrap();
+    assert!(!started_at_head);
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn ordinary_reader_waits_for_the_open_anchor_terminal_once_the_export_returned() {
     // After the export returned, background work replaying past an agent entry cannot consume
     // the terminal of its own open invocation: its positional read waits until the primary
@@ -16216,9 +16365,11 @@ async fn ordinary_reader_waits_for_the_open_anchor_terminal_once_the_export_retu
     .await;
     let anchor = start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
 
     let (index, _) = rs.get_oplog_entry(None).await.unwrap();
@@ -16454,9 +16605,8 @@ async fn closing_an_anchor_finds_a_settlement_skipped_with_the_terminal() {
 #[test]
 #[test_r::timeout("30s")]
 async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations() {
-    // A store task of invocation A resumes while B drives it and records a Start with A's
-    // invocation id and B as its driver; B's own call is recorded after it, and their terminals
-    // interleave.
+    // A store task of invocation A resumes while B runs and records a Start with A's
+    // invocation id; B's own call is recorded after it, and their terminals interleave.
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -16465,7 +16615,7 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
         end_for(3, 41),
         invocation_settled_for(replayed_invocation_id()),
         invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        driven_start(2, 1, 7),
+        anchored_start(2, 1),
         anchored_start(7, 0),
         end_for(9, 43),
         end_for(8, 42),
@@ -16492,7 +16642,7 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
     assert_eq!(anchor_b, OplogIndex::from_u64(7));
     let call_b = claim_anchored(&rs, 7, 0).await;
     assert_eq!(call_b.start_idx(), OplogIndex::from_u64(9));
-    let call_a = claim_driven(&rs, 2, 1, 7).await;
+    let call_a = claim_anchored(&rs, 2, 1).await;
     assert_eq!(call_a.start_idx(), OplogIndex::from_u64(8));
     assert!(matches!(
         rs.await_resolution(call_b).await.unwrap(),
@@ -16515,38 +16665,354 @@ async fn interleaved_starts_of_two_anchors_are_claimed_by_their_own_invocations(
     );
 }
 
-/// A `MonotonicClockNow` `Start` that a store task of the invocation anchored at `anchor`
-/// records as its call `ordinal` while the invocation started at `driver` drives it.
-fn driven_start(anchor: u64, ordinal: u64, driver: u64) -> OplogEntry {
-    let mut entry = anchored_start(anchor, ordinal);
-    let OplogEntry::Start {
-        driver: recorded, ..
-    } = &mut entry
+/// The entries of two invocations that overlap: B (anchored at 3) starts while A (anchored at
+/// 2) runs, and B ends and settles before A's terminal.
+fn overlapping_invocations_ending_out_of_order() -> Vec<OplogEntry> {
+    vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+        invocation_settled_for(other_invocation_id()),
+        invocation_finished(),
+        invocation_settled_for(replayed_invocation_id()),
+    ]
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn overlapping_invocations_read_their_own_terminals_and_settlements() {
+    let rs = overlapping_replay_state_over(overlapping_invocations_ending_out_of_order()).await;
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    assert_eq!(
+        (anchor_a, anchor_b),
+        (OplogIndex::from_u64(2), OplogIndex::from_u64(3))
+    );
+
+    let invocation_a = replayed_invocation_id();
+    let mut terminal_a = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_a,
+        TerminalRead::AtReturn,
+        || (),
+    ));
+    assert_pending(&mut terminal_a, "A's terminal read at B's terminal").await;
+    let (index, _) = read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .expect("B's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(4));
+
+    // A's terminal read passes B's settlement, which only B's close consumes.
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), terminal_a)
+        .await
+        .expect("A's terminal read must not hang")
+        .unwrap()
+        .expect("A's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(6));
+    assert!(matches!(entry, OplogEntry::AgentInvocationFinished { .. }));
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(5))
+    );
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &invocation_a)
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(7))
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_serial_agent_reading_another_invocations_terminal_is_a_divergence() {
+    // The same history replayed for a serial agent: the second invocation cannot have started
+    // while the first ran.
+    let rs = replay_state_over(overlapping_invocations_ending_out_of_order()).await;
+    start_open_invocation(&rs).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+            &replayed_invocation_id(),
+            TerminalRead::AtReturn,
+            || (),
+        ),
+    )
+    .await
+    .expect("the terminal read of a serial agent must not wait for another invocation");
+    assert!(
+        result.is_err(),
+        "a serial agent's terminal read must reject another invocation's start, got {result:?}"
+    );
+}
+
+/// `overlapping_invocations_ending_out_of_order`, after an update to revision 2.
+fn overlapping_invocations_after_an_update() -> Vec<OplogEntry> {
+    let mut entries = overlapping_invocations_ending_out_of_order();
+    entries.insert(
+        1,
+        OplogEntry::SuccessfulUpdate {
+            timestamp: Timestamp::now_utc(),
+            target_revision: ComponentRevision::new(2).unwrap(),
+            new_component_size: 100,
+            new_total_linear_memory_size: None,
+            new_active_plugins: Default::default(),
+            snapshot_assisted_details: None,
+            bootstrap: None,
+        },
+    );
+    entries
+}
+
+/// The overlap of an agent whose revision 1 has `before` and whose revision 2 has `after`.
+fn overlap_changing_in_an_update(
+    before: InvocationOverlap,
+    after: InvocationOverlap,
+) -> ReplayOverlap {
+    ReplayOverlap::new(before, [(ComponentRevision::new(2).unwrap(), after)].into())
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn invocations_overlap_after_an_update_that_makes_the_agent_type_not_serial() {
+    // Replay starts serial, and the history after the update was recorded with overlapping
+    // invocations: it replays in overlap mode.
+    let rs = replay_state_with_overlap_over(
+        overlapping_invocations_after_an_update(),
+        overlap_changing_in_an_update(InvocationOverlap::Serial, InvocationOverlap::Overlapping),
+    )
+    .await;
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    let invocation_a = replayed_invocation_id();
+    let mut terminal_a = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_a,
+        TerminalRead::AtReturn,
+        || (),
+    ));
+    assert_pending(&mut terminal_a, "A's terminal read at B's terminal").await;
+    let (index, _) = read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .expect("B's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(5));
+    let (index, _) = tokio::time::timeout(Duration::from_secs(2), terminal_a)
+        .await
+        .expect("A's terminal read must not hang")
+        .unwrap()
+        .expect("A's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(7));
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(6))
+    );
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_a, &invocation_a)
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(8))
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn invocations_after_an_update_that_makes_the_agent_type_serial_must_not_overlap() {
+    // Replay starts in overlap mode, but the update made the agent type serial: overlapping
+    // invocations after it are a divergence.
+    let rs = replay_state_with_overlap_over(
+        overlapping_invocations_after_an_update(),
+        overlap_changing_in_an_update(InvocationOverlap::Overlapping, InvocationOverlap::Serial),
+    )
+    .await;
+    start_open_invocation(&rs).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+            &replayed_invocation_id(),
+            TerminalRead::AtReturn,
+            || (),
+        ),
+    )
+    .await
+    .expect("the terminal read after the update must not wait for another invocation");
+    assert!(
+        result.is_err(),
+        "the terminal read after the update must reject another invocation's start, got {result:?}"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_guest_stream_read_of_another_overlapping_invocation_holds_the_settlement_walk() {
+    // B's guest read is recorded between A's terminal and A's settlement; it names B, so A's
+    // close waits for B to consume it instead of closing over it.
+    let mut read = consumer_observation(0, true, false);
+    set_observation_invocation(&mut read, 3);
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished(),
+        read,
+        invocation_settled_for(replayed_invocation_id()),
+    ])
+    .await;
+    let anchor_a = start_open_invocation(&rs).await;
+    start_open_invocation(&rs).await;
+    let invocation_a = replayed_invocation_id();
+    let (index, _) = read_open_anchor_terminal(&rs, invocation_a)
+        .await
+        .unwrap()
+        .expect("A's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(4));
+    let mut close_a = Box::pin(rs.close_invocation_anchor(anchor_a, &invocation_a));
+    assert_pending(&mut close_a, "A's close at B's guest read").await;
+}
+
+/// Records the invocation anchored at `anchor` as the reader of a guest consumer observation.
+fn set_observation_invocation(entry: &mut OplogEntry, anchor: u64) {
+    use golem_common::model::durable_stream::{StreamConsumerObservation, StreamSessionRecord};
+    let OplogEntry::StreamSession {
+        record: OplogPayload::Inline(record),
+        ..
+    } = entry
     else {
         unreachable!();
     };
-    *recorded = Some(OplogIndex::from_u64(driver));
-    entry
+    let (StreamSessionRecord::ConsumerItemValue(
+        golem_common::model::durable_stream::StreamConsumerItemValueRecord { observation, .. },
+    )
+    | StreamSessionRecord::ConsumerTerminal(
+        golem_common::model::durable_stream::StreamConsumerTerminalRecord { observation, .. },
+    )) = record.as_mut()
+    else {
+        unreachable!();
+    };
+    let StreamConsumerObservation::Guest { invocation, .. } = observation else {
+        unreachable!();
+    };
+    *invocation = Some(OplogIndex::from_u64(anchor));
 }
 
-fn driven_claim(anchor: u64, ordinal: u64, driver: u64) -> StartClaim {
-    anchored_claim(anchor, ordinal).with_driver(Some(OplogIndex::from_u64(driver)))
+/// A `RemoveRetryPolicy` that the guest call `ordinal` of the invocation anchored at `anchor`
+/// records in the primary Store.
+fn invocation_remove_retry_policy(anchor: u64, ordinal: u64) -> OplogEntry {
+    OplogEntry::RemoveRetryPolicy {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index: None,
+        invocation_id: Some(DurableInvocationId::new(
+            OplogIndex::from_u64(anchor),
+            ordinal,
+        )),
+        name: "replay-policy".to_string(),
+    }
 }
 
-async fn claim_driven(
+async fn positional_read_of(
     rs: &ReplayState,
-    anchor: u64,
-    ordinal: u64,
-    driver: u64,
-) -> ReplayCallHandle {
-    let ReplayStartClaimOutcome::Claimed { handle, .. } = rs
-        .claim_start_or_replay_end(driven_claim(anchor, ordinal, driver))
+    anchor: OplogIndex,
+) -> Result<crate::durable_host::PositionalRead, WorkerExecutorError> {
+    rs.get_oplog_entry_or_replay_end_with_admission(None, Some(anchor), None)
+        .await
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_retry_policy_change_of_another_overlapping_invocation_waits_for_it() {
+    // B's change is recorded before A's: A's read waits at it until B consumes it.
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_remove_retry_policy(3, 0),
+        invocation_remove_retry_policy(2, 0),
+    ])
+    .await;
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+
+    let mut read_a = Box::pin(positional_read_of(&rs, anchor_a));
+    assert_pending(&mut read_a, "A's read at B's retry-policy change").await;
+    let crate::durable_host::PositionalRead::Entry(index, _) =
+        positional_read_of(&rs, anchor_b).await.unwrap()
+    else {
+        panic!("B reads its own change");
+    };
+    assert_eq!(index, OplogIndex::from_u64(4));
+    let crate::durable_host::PositionalRead::Entry(index, _) =
+        tokio::time::timeout(Duration::from_secs(2), read_a)
+            .await
+            .expect("A's read must not hang once B consumed its change")
+            .unwrap()
+    else {
+        panic!("A reads its own change");
+    };
+    assert_eq!(index, OplogIndex::from_u64(5));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_retry_policy_change_of_an_exited_invocation_is_a_divergence() {
+    // B settled before its change: no open invocation can consume it, so A's read rejects it.
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        invocation_finished_for(other_invocation_id()),
+        invocation_settled_for(other_invocation_id()),
+        invocation_remove_retry_policy(3, 0),
+    ])
+    .await;
+    let anchor_a = start_open_invocation(&rs).await;
+    let anchor_b = start_open_invocation(&rs).await;
+    read_open_anchor_terminal(&rs, other_invocation_id())
         .await
         .unwrap()
-    else {
-        panic!("the driven Start {anchor}/{ordinal} must be claimed");
-    };
-    handle
+        .expect("B's terminal is recorded");
+    assert_eq!(
+        rs.close_invocation_anchor(anchor_b, &other_invocation_id())
+            .await
+            .unwrap(),
+        SettledAt::Recorded(OplogIndex::from_u64(5))
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), positional_read_of(&rs, anchor_a))
+        .await
+        .expect("A's read must not wait for an invocation that exited");
+    assert!(
+        matches!(
+            result,
+            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
+        ),
+        "A's read must reject B's change, got {result:?}"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_serial_agent_rejects_a_retry_policy_change_of_another_invocation() {
+    // A change recorded by a later guest call of another invocation, read by a serial agent's
+    // invocation: the readers never wait for it.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_remove_retry_policy(9, 0),
+    ])
+    .await;
+    let anchor = start_open_invocation(&rs).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), positional_read_of(&rs, anchor))
+        .await
+        .expect("a serial agent's read must not wait");
+    assert!(
+        matches!(
+            result,
+            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
+        ),
+        "the read must reject another invocation's change, got {result:?}"
+    );
 }
 
 /// [`assert_pending`] for a future whose output is not `Debug`.
@@ -16703,9 +17169,11 @@ async fn a_missing_background_start_waits_for_the_open_terminal_then_diverges() 
     .await;
     start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
     let (index, _) = rs.get_oplog_entry(None).await.unwrap();
     assert_eq!(index, OplogIndex::from_u64(3));
@@ -16749,9 +17217,11 @@ async fn a_background_start_after_the_open_terminal_resolves_once_the_terminal_i
     .await;
     let anchor = start_open_invocation(&rs).await;
     let invocation_id = replayed_invocation_id();
-    let mut terminal = Box::pin(
-        rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(&invocation_id, || ()),
-    );
+    let mut terminal = Box::pin(rs.get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+        &invocation_id,
+        TerminalRead::AtReturn,
+        || (),
+    ));
     assert_pending(&mut terminal, "the terminal read behind an agent entry").await;
     rs.get_oplog_entry(None).await.unwrap();
 
@@ -17033,14 +17503,16 @@ fn record_owner_resolves_ids_parents_observers_and_agent_level_records() {
     );
 }
 
+/// A `Start` recorded while a later invocation runs keeps the owner of its invocation id and
+/// its nearest body: the running invocation does not take it.
 #[test]
-fn record_owner_takes_the_driver_and_keeps_the_nearest_body() {
+fn record_owner_keeps_the_owner_of_the_id_while_another_invocation_runs() {
     let mut map = owner_map_of_one_invocation();
     map.commit_invocation_started(OplogIndex::from_u64(9), replayed_invocation_id());
-    let driven = with_parent(driven_start(4, 1, 9), 5);
+    let resumed = with_parent(anchored_start(4, 1), 5);
     assert_eq!(
-        map.record_owner(OplogIndex::from_u64(10), &driven, false),
-        Ok(invocation_owner(9, Some(4)))
+        map.record_owner(OplogIndex::from_u64(10), &resumed, false),
+        Ok(invocation_owner(2, Some(4)))
     );
 }
 
@@ -17074,13 +17546,6 @@ fn record_owner_reports_orphans() {
     );
     orphan(&map, 9, owned_start_now(11), "a later parent");
     orphan(&map, 9, owned_start_now(1), "an uncommitted parent");
-    orphan(
-        &map,
-        9,
-        driven_start(2, 3, 3),
-        "a driver that is no invocation",
-    );
-    orphan(&map, 9, driven_start(2, 3, 12), "a later driver");
     map.truncate_after(OplogIndex::from_u64(4));
     orphan(
         &map,
@@ -17148,10 +17613,10 @@ fn record_owner_refuses_a_never_committed_reference_beside_a_resolved_id() {
     assert_eq!(
         map.record_owner(
             OplogIndex::from_u64(14),
-            &with_driver(with_parent(anchored_start(2, 3), 3), 13),
+            &with_parent(anchored_start(2, 3), 3),
             true
         ),
-        Ok(invocation_owner(13, None)),
+        Ok(invocation_owner(2, None)),
         "a parent pruned at its invocation's close gives way to the id"
     );
     for (entry, what) in [
@@ -17176,21 +17641,10 @@ fn record_owner_refuses_a_never_committed_reference_beside_a_resolved_id() {
     }
 }
 
-fn with_driver(mut entry: OplogEntry, driver: u64) -> OplogEntry {
-    let OplogEntry::Start {
-        driver: recorded, ..
-    } = &mut entry
-    else {
-        unreachable!();
-    };
-    *recorded = Some(OplogIndex::from_u64(driver));
-    entry
-}
-
 /// Committing a `Start` whose invocation id, parent or observational owner is an orphan is a
-/// divergence, with or without a valid driver, and records no owner.
+/// divergence, and records no owner.
 #[test]
-fn commit_start_refuses_orphans_with_and_without_a_driver() {
+fn commit_start_refuses_orphans() {
     let mut map = owner_map_of_one_invocation();
     map.commit_invocation_started(OplogIndex::from_u64(9), replayed_invocation_id());
     let index = OplogIndex::from_u64(10);
@@ -17202,21 +17656,14 @@ fn commit_start_refuses_orphans_with_and_without_a_driver() {
             "an uncommitted observational owner",
         ),
     ] {
-        for driver in [None, Some(9)] {
-            let entry = match driver {
-                Some(driver) => with_driver(entry.clone(), driver),
-                None => entry.clone(),
-            };
-            assert!(
-                map.commit_start(index, &entry).is_err(),
-                "{what} with the driver {driver:?} is a divergence"
-            );
-            assert_eq!(map.owner(index), None, "{what} records no owner");
-        }
+        assert!(
+            map.commit_start(index, &entry).is_err(),
+            "{what} is a divergence"
+        );
+        assert_eq!(map.owner(index), None, "{what} records no owner");
     }
-    map.commit_start(index, &with_driver(owned_start_now(5), 9))
-        .unwrap();
-    assert_eq!(map.owner(index), Some(invocation_owner(9, Some(4))));
+    map.commit_start(index, &owned_start_now(5)).unwrap();
+    assert_eq!(map.owner(index), Some(invocation_owner(2, Some(4))));
 }
 
 #[test]
@@ -17240,12 +17687,13 @@ fn closed_set_handles_out_of_order_closes() {
 }
 
 /// X starts at 2, claims a send `Start` at 3 and settles at 6. B starts at 7, and a store task
-/// of X records a body-chunk `Start` at 8 under the send, numbered under X, with B as its
-/// `driver`. X's close prunes the send from the owner map, and the chunk still resolves to B
-/// through its driver; B's task claims it and B closes cleanly.
+/// of X records a body-chunk `Start` at 8 under the send, numbered under X. X's close prunes the
+/// send from the owner map, and the chunk still resolves to X through its invocation id: work of
+/// an invocation that closed replays while another runs. B's task claims it and B closes
+/// cleanly.
 #[test]
 #[test_r::timeout("30s")]
-async fn a_child_under_a_pruned_parent_resolves_through_its_driver() {
+async fn a_child_under_a_pruned_parent_resolves_through_its_invocation_id() {
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -17254,7 +17702,7 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_driver() {
         invocation_finished(),
         invocation_settled_for(replayed_invocation_id()),
         invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        with_parent(driven_start(2, 1, 7), 3),
+        with_parent(anchored_start(2, 1), 3),
         end_for(8, 42),
         invocation_finished_for(other_invocation_id()),
         invocation_settled_for(other_invocation_id()),
@@ -17282,8 +17730,7 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_driver() {
                 &DurableFunctionType::ReadLocal,
                 OplogIndex::from_u64(3),
             )
-            .with_invocation_id(Some(DurableInvocationId::new(OplogIndex::from_u64(2), 1)))
-            .with_driver(Some(anchor_b)),
+            .with_invocation_id(Some(DurableInvocationId::new(OplogIndex::from_u64(2), 1))),
         )
         .await
         .unwrap()
@@ -17304,13 +17751,13 @@ async fn a_child_under_a_pruned_parent_resolves_through_its_driver() {
     );
 }
 
-/// The history of [`a_child_under_a_pruned_parent_resolves_through_its_driver`], with a chunk
+/// The history of [`a_child_under_a_pruned_parent_resolves_through_its_invocation_id`], with a chunk
 /// `Start` that records the `End` at 4 as its parent. That entry lies inside the closed invocation,
-/// and the recorded prefix holds no `Start` there, so the parent is an orphan even beside a valid
-/// driver, and committing the chunk is a divergence.
+/// and the recorded prefix holds no `Start` there, so the parent is an orphan, and committing the
+/// chunk is a divergence.
 #[test]
 #[test_r::timeout("30s")]
-async fn a_driven_child_under_an_entry_that_is_no_start_is_a_divergence() {
+async fn a_child_under_an_entry_that_is_no_start_is_a_divergence() {
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -17319,7 +17766,7 @@ async fn a_driven_child_under_an_entry_that_is_no_start_is_a_divergence() {
         invocation_finished(),
         invocation_settled_for(replayed_invocation_id()),
         invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        with_parent(driven_start(2, 1, 7), 4),
+        with_parent(anchored_start(2, 1), 4),
         end_for(8, 42),
         invocation_finished_for(other_invocation_id()),
         invocation_settled_for(other_invocation_id()),
@@ -17336,7 +17783,7 @@ async fn a_driven_child_under_an_entry_that_is_no_start_is_a_divergence() {
         .await
         .unwrap();
 
-    let anchor_b = start_open_invocation(&rs).await;
+    start_open_invocation(&rs).await;
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         rs.claim_start_or_replay_end(
@@ -17345,8 +17792,7 @@ async fn a_driven_child_under_an_entry_that_is_no_start_is_a_divergence() {
                 &DurableFunctionType::ReadLocal,
                 OplogIndex::from_u64(4),
             )
-            .with_invocation_id(Some(DurableInvocationId::new(OplogIndex::from_u64(2), 1)))
-            .with_driver(Some(anchor_b)),
+            .with_invocation_id(Some(DurableInvocationId::new(OplogIndex::from_u64(2), 1))),
         ),
     )
     .await
@@ -17429,20 +17875,20 @@ async fn closed_invocations_leave_no_owners_in_the_owner_map() {
         rs.await_resolution(call).await.unwrap();
         read_invocation_finished(&rs).await.unwrap().unwrap();
     }
-    start_open_invocation(&rs).await;
+    let last_anchor = start_open_invocation(&rs).await;
     read_open_anchor_terminal(&rs, replayed_invocation_id())
         .await
         .unwrap()
         .unwrap();
     assert!(rs.has_unclaimed_retained_starts());
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(Some(last_anchor))
         .await
         .unwrap();
     let st = rs.cursor.state.lock().await;
     assert_eq!(st.owners.owner_count(), 0);
     assert_eq!(st.owners.identity_anchor_count(), INVOCATIONS);
     assert_eq!(st.owners.closed_invocation_count(), 2 * INVOCATIONS + 1);
-    assert!(!st.owners.has_open_invocation());
+    assert!(!st.owners.is_open(last_anchor));
     assert_eq!(st.starts.retained_len(), 0);
 }
 
@@ -17519,114 +17965,11 @@ async fn the_live_end_after_a_replay_tail_settlement_drops_the_released_owner() 
         SettledAt::ReplayTail
     );
     assert_eq!(rs.cursor.state.lock().await.owners.owner_count(), 1);
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(Some(anchor))
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
     assert_eq!(rs.cursor.state.lock().await.owners.owner_count(), 0);
-}
-
-/// The same history with a chunk `Start` that records no driver: it was recorded after its
-/// invocation closed, which no producer does, so committing it is a divergence.
-#[test]
-#[test_r::timeout("30s")]
-async fn a_driverless_start_of_a_closed_invocation_is_a_divergence() {
-    let rs = replay_state_over(vec![
-        OplogEntry::recovery_succeeded(),
-        unpinned_invocation_started(),
-        anchored_start(2, 0),
-        end_for(3, 41),
-        invocation_finished(),
-        invocation_settled_for(replayed_invocation_id()),
-        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        with_parent(anchored_start(2, 1), 3),
-        end_for(8, 42),
-        invocation_finished_for(other_invocation_id()),
-        invocation_settled_for(other_invocation_id()),
-    ])
-    .await;
-    let anchor_x = start_open_invocation(&rs).await;
-    let send = claim_anchored(&rs, 2, 0).await;
-    rs.await_resolution(send).await.unwrap();
-    read_open_anchor_terminal(&rs, replayed_invocation_id())
-        .await
-        .unwrap()
-        .unwrap();
-    rs.close_invocation_anchor(anchor_x, &replayed_invocation_id())
-        .await
-        .unwrap();
-
-    start_open_invocation(&rs).await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        rs.claim_start_or_replay_end(
-            StartClaim::owned(
-                &HostFunctionName::MonotonicClockNow,
-                &DurableFunctionType::ReadLocal,
-                OplogIndex::from_u64(3),
-            )
-            .with_invocation_id(Some(DurableInvocationId::new(OplogIndex::from_u64(2), 1))),
-        ),
-    )
-    .await
-    .expect("the claim must not hang");
-    match result {
-        Err(WorkerExecutorError::UnexpectedOplogEntry { divergence }) => assert!(
-            divergence.actual.to_string().contains("records no driver"),
-            "unexpected divergence: {divergence}"
-        ),
-        Err(other) => panic!("expected a divergence, got {other}"),
-        Ok(_) => panic!("expected a divergence, got a claim outcome"),
-    }
-}
-
-/// A claimed `Start` whose recorded driver differs from the invocation that drives the claiming
-/// call is a divergence, not a reason to look for another `Start`.
-#[test]
-#[test_r::timeout("30s")]
-async fn a_claim_driven_by_another_invocation_is_a_divergence() {
-    for (claim, what) in [
-        (anchored_claim(2, 0), "a claim that sets no driver"),
-        (
-            driven_claim(2, 0, 2),
-            "a claim driven by another invocation",
-        ),
-    ] {
-        let rs = replay_state_over(vec![
-            OplogEntry::recovery_succeeded(),
-            unpinned_invocation_started(),
-            invocation_finished(),
-            invocation_settled_for(replayed_invocation_id()),
-            invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-            driven_start(2, 0, 5),
-            end_for(6, 42),
-        ])
-        .await;
-        let anchor_x = start_open_invocation(&rs).await;
-        read_open_anchor_terminal(&rs, replayed_invocation_id())
-            .await
-            .unwrap()
-            .unwrap();
-        rs.close_invocation_anchor(anchor_x, &replayed_invocation_id())
-            .await
-            .unwrap();
-        start_open_invocation(&rs).await;
-        let Err(error) = rs.claim_start_or_replay_end(claim).await else {
-            panic!("{what} is a divergence");
-        };
-        let divergence = divergence_of(&error);
-        assert_eq!(divergence.oplog_index, OplogIndex::from_u64(6), "{what}");
-        assert_eq!(
-            divergence.mismatched,
-            vec![StartIdentityField::Driver],
-            "{what}"
-        );
-        assert_eq!(
-            host_call_of(&divergence.expected).driver,
-            Some(OplogIndex::from_u64(5)),
-            "{what}"
-        );
-    }
 }
 
 /// Claims the rejected tool invocation `Start` dispatched under `parent` and keeps its body
@@ -17912,10 +18255,11 @@ async fn closing_an_anchor_folds_a_closed_start_numbered_under_a_claimed_custom_
     );
 }
 
-/// A root `Start` with no invocation id has no producer while an invocation is open.
+/// A root `Start` with no invocation id inside an invocation is agent-level work: an unowned
+/// claim replays it.
 #[test]
 #[test_r::timeout("30s")]
-async fn an_idless_root_start_inside_an_invocation_is_a_divergence() {
+async fn an_idless_root_start_inside_an_invocation_is_agent_level_work() {
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -17930,13 +18274,13 @@ async fn an_idless_root_start_inside_an_invocation_is_a_divergence() {
             &DurableFunctionType::ReadLocal,
         ))
         .await;
-    assert!(
-        matches!(
-            result,
-            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
-        ),
-        "an idless root Start inside an invocation is a divergence"
-    );
+    match result.expect("an unowned claim replays the agent-level Start") {
+        ReplayStartClaimOutcome::Claimed { handle, .. } => {
+            assert_eq!(handle.start_idx(), OplogIndex::from_u64(3));
+            rs.await_resolution(handle).await.unwrap();
+        }
+        _ => panic!("the unowned claim must replay the agent-level Start"),
+    }
 }
 
 /// No producer appends an entity body record before its entity `Start`: such a record is an
@@ -18174,7 +18518,7 @@ async fn live_end_keeps_a_record_of_an_active_body() {
             .unwrap(),
         SettledAt::ReplayTail
     );
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(Some(anchor))
         .await
         .unwrap();
     assert!(
@@ -18253,7 +18597,7 @@ async fn live_end_rejects_an_unclaimed_fork() {
         SettledAt::ReplayTail
     );
     let error = rs
-        .release_retained_starts_at_live_invocation_end()
+        .release_retained_starts_at_live_invocation_end(Some(anchor))
         .await
         .expect_err("an unclaimed fork at the live end is a divergence");
     assert!(
@@ -18263,19 +18607,19 @@ async fn live_end_rejects_an_unclaimed_fork() {
 }
 
 /// A settled-path invocation A ends at 3, and B starts at 4. A store task of A records a `Start`
-/// with A's invocation id while B drives it. The `Start` is B's: B's guest claims it, or B's
-/// close folds it when it is closed, or reports it when it is not.
+/// with A's invocation id while B runs. The `Start` is A's, so B's close keeps it for A's task,
+/// whether a task claimed it or not, and whether it is closed or not: work of a closed
+/// invocation holds only idle, never another invocation's settlement.
 #[test]
 #[test_r::timeout("30s")]
-async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver_at_a_later_close()
-{
+async fn store_task_records_of_a_settled_path_invocation_stay_retained_at_a_later_close() {
     for (claimed, closed) in [(true, true), (false, true), (false, false)] {
         let mut entries = vec![
             OplogEntry::recovery_succeeded(),
             unpinned_invocation_started(),
             invocation_finished(),
             invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-            driven_start(2, 0, 4),
+            anchored_start(2, 0),
         ];
         if closed {
             entries.push(end_for(5, 42));
@@ -18291,7 +18635,7 @@ async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver
         read_invocation_finished(&rs).await.unwrap().unwrap();
         let anchor_b = start_open_invocation(&rs).await;
         if claimed {
-            let call = claim_driven(&rs, 2, 0, 4).await;
+            let call = claim_anchored(&rs, 2, 0).await;
             rs.await_resolution(call).await.unwrap();
         }
         read_open_anchor_terminal(&rs, other_invocation_id())
@@ -18301,37 +18645,31 @@ async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver
         let closed_b = rs
             .close_invocation_anchor(anchor_b, &other_invocation_id())
             .await;
-        if closed {
-            assert_eq!(
-                closed_b.unwrap(),
-                SettledAt::Recorded(OplogIndex::from_u64(settled)),
-                "claimed: {claimed}"
-            );
-            assert!(!rs.has_unclaimed_retained_starts(), "claimed: {claimed}");
-        } else {
-            assert!(
-                matches!(
-                    closed_b,
-                    Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
-                ),
-                "an unclosed unclaimed Start of B is a divergence at B's close"
-            );
-        }
+        assert_eq!(
+            closed_b.unwrap(),
+            SettledAt::Recorded(OplogIndex::from_u64(settled)),
+            "claimed: {claimed}, closed: {closed}"
+        );
+        assert_eq!(
+            rs.has_unclaimed_retained_starts(),
+            !claimed,
+            "B's close keeps A's unclaimed Start; claimed: {claimed}, closed: {closed}"
+        );
     }
 }
 
-/// The same store-task record when B reaches the replay tail: the live end releases it when it
-/// is closed and reports it when it is not.
+/// The same store-task record when B reaches the replay tail: the live end checks it against
+/// A, and releases it when it is closed and reports it when it is not.
 #[test]
 #[test_r::timeout("30s")]
-async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver_at_the_live_end() {
+async fn store_task_records_of_a_settled_path_invocation_are_checked_at_the_live_end() {
     for closed in [true, false] {
         let mut entries = vec![
             OplogEntry::recovery_succeeded(),
             unpinned_invocation_started(),
             invocation_finished(),
             invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-            driven_start(2, 0, 4),
+            anchored_start(2, 0),
         ];
         if closed {
             entries.push(end_for(5, 42));
@@ -18353,7 +18691,9 @@ async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver
             ReplayStartClaimOutcome::ReplayEnded
         ));
         assert!(rs.has_unclaimed_retained_starts());
-        let released = rs.release_retained_starts_at_live_invocation_end().await;
+        let released = rs
+            .release_retained_starts_at_live_invocation_end(Some(OplogIndex::from_u64(4)))
+            .await;
         if closed {
             released.unwrap();
             assert!(!rs.has_unclaimed_retained_starts());
@@ -18363,9 +18703,60 @@ async fn store_task_records_of_a_settled_path_invocation_are_own_of_their_driver
                     released,
                     Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
                 ),
-                "an unclosed unclaimed Start of B is a divergence at the live end"
+                "an unclosed unclaimed Start of A is a divergence at the live end"
             );
         }
+    }
+}
+
+/// Invocations A (started at 2) and B (started at 3) overlap, and each records a closed `Start`
+/// that A's later call retains. The live end of either releases its own `Start` and keeps the
+/// other's for its owner, whichever of them started last.
+#[test]
+#[test_r::timeout("30s")]
+async fn the_live_end_of_an_invocation_releases_only_its_own_retained_starts() {
+    for (ending, other) in [(2, 3), (3, 2)] {
+        let rs = replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+            anchored_start(2, 0),
+            end_for(4, 42),
+            anchored_start(3, 0),
+            end_for(6, 43),
+            anchored_start(2, 1),
+            end_for(8, 44),
+        ])
+        .await;
+        for invocation in ["A", "B"] {
+            rs.get_oplog_entry_agent_invocation_started()
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{invocation} starts"));
+        }
+        let call = claim_anchored(&rs, 2, 1).await;
+        rs.await_resolution(call).await.unwrap();
+        rs.release_retained_starts_at_live_invocation_end(Some(OplogIndex::from_u64(ending)))
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                rs.claim_start_or_replay_end(anchored_claim(ending, 0))
+                    .await
+                    .unwrap(),
+                ReplayStartClaimOutcome::Claimed { .. }
+            ),
+            "the Start of the ending invocation {ending} is released"
+        );
+        assert!(
+            matches!(
+                rs.claim_start_or_replay_end(anchored_claim(other, 0))
+                    .await
+                    .unwrap(),
+                ReplayStartClaimOutcome::Claimed { .. }
+            ),
+            "the Start of the open invocation {other} stays retained when {ending} ends"
+        );
     }
 }
 
@@ -18394,7 +18785,7 @@ async fn retained_set_is_empty_after_each_close_so_durable_calls_become_live() {
         SettledAt::ReplayTail
     );
     assert!(rs.has_unclaimed_retained_starts());
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(Some(anchor))
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
@@ -18547,29 +18938,29 @@ async fn cancelled_body_claim_of_unclosed_start_does_not_continue_live() {
             .unwrap(),
         ResolutionOutcome::Incomplete
     ));
-    rs.release_retained_starts_at_live_invocation_end()
+    rs.release_retained_starts_at_live_invocation_end(Some(OplogIndex::from_u64(2)))
         .await
         .unwrap();
     assert!(!rs.has_unclaimed_retained_starts());
 }
 
 /// X starts at 2 and claims its `Start` at 3; X closes at 5 and its close prunes 3 from the owner
-/// map. Y starts at 6. A `Start` at 7 records the committed `Start` at 3 as its parent, no
-/// invocation id, and Y as its `driver`. The parent is pruned, so it is no orphan, and the owner
-/// comes from the recorded driver. A parent that is not pruned stays an orphan.
+/// map. Y starts at 6. A `Start` at 7 records the committed `Start` at 3 as its parent and no
+/// invocation id. The parent is pruned, so it is no orphan, and the `Start` is agent-level work:
+/// its invocation closed. A parent that is not pruned stays an orphan.
 #[test]
-fn driven_child_of_a_pruned_parent_without_an_id_takes_its_driver() {
+fn a_child_of_a_pruned_parent_without_an_id_is_agent_level_work() {
     let mut map = owners::OwnerMap::default();
     map.commit_invocation_started(OplogIndex::from_u64(2), replayed_invocation_id());
     map.commit_start(OplogIndex::from_u64(3), &anchored_start(2, 0))
         .unwrap();
     map.close(OplogIndex::from_u64(2), OplogIndex::from_u64(5), |_| false);
     map.commit_invocation_started(OplogIndex::from_u64(6), replayed_invocation_id());
-    let child = with_driver(owned_start_now(3), 6);
+    let child = owned_start_now(3);
     assert_eq!(
         map.record_owner(OplogIndex::from_u64(7), &child, true),
-        Ok(invocation_owner(6, None)),
-        "a pruned parent is an earlier committed Start, so the recorded driver owns the Start"
+        Ok(owners::RecordOwner::AGENT_LEVEL),
+        "a pruned parent is an earlier committed Start of a closed invocation"
     );
     for (parent, what) in [
         (8, "a forward parent"),
@@ -18577,13 +18968,9 @@ fn driven_child_of_a_pruned_parent_without_an_id_takes_its_driver() {
         (4, "an entry inside the closed invocation that is no Start"),
     ] {
         assert!(
-            map.record_owner(
-                OplogIndex::from_u64(7),
-                &with_driver(owned_start_now(parent), 6),
-                false
-            )
-            .is_err(),
-            "{what} was never pruned, so it stays an orphan under a driver"
+            map.record_owner(OplogIndex::from_u64(7), &owned_start_now(parent), false)
+                .is_err(),
+            "{what} was never pruned, so it stays an orphan"
         );
     }
 }
@@ -18649,7 +19036,6 @@ fn transaction_scope_start_inside_custom_invocation(observer: Option<u64>) -> Op
         function_name: HostFunctionName::Custom("<scope:transaction>".to_string()),
         invocation_id: None,
         observational_owner: observer.map(OplogIndex::from_u64),
-        driver: None,
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: None,
@@ -18700,18 +19086,15 @@ async fn transaction_scope_observed_by_its_custom_invocation_replays() {
 }
 
 /// A `<scope:transaction>` `Start` inside a custom durable invocation that records no parent,
-/// invocation id, observational owner or driver has no owner while the invocation is open, and
-/// replay reports it as a divergence.
+/// invocation id or observational owner is agent-level work, not the custom invocation's: the
+/// invocation's close keeps it for that work, and the invocation's terminal replays.
 #[test]
 #[test_r::timeout("30s")]
-async fn transaction_scope_without_an_owner_inside_a_custom_invocation_is_a_divergence() {
+async fn transaction_scope_without_an_owner_inside_a_custom_invocation_is_agent_level_work() {
     let result = replay_custom_invocation_with_transaction(None).await;
     assert!(
-        matches!(
-            result,
-            Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
-        ),
-        "an unowned transaction scope is a divergence: {result:?}"
+        matches!(result, Ok(Some(_))),
+        "an unowned transaction scope is agent-level work: {result:?}"
     );
 }
 
@@ -18756,12 +19139,12 @@ async fn an_orphaned_retained_start_is_the_same_divergence_on_every_read() {
 /// [`a_body_record_after_its_recorded_cancellation_is_a_divergence`] with the invocation closing
 /// between the recorded `Cancelled` of the entity body and the body record: X starts at 2, its
 /// entity body at 3 is cancelled at 4, and X finishes at 5. Y starts at 6, and a `Start` at 7
-/// records the cancelled body at 3 as its parent with Y as its driver. The body record follows
+/// records the cancelled body at 3 as its parent. The body record follows
 /// the recorded cancellation of its body, which is corrupt history: the close keeps the body's
 /// entity anchor, so replay reports a divergence.
 #[test]
 #[test_r::timeout("30s")]
-async fn a_driven_body_record_after_its_cancellation_in_a_closed_invocation_is_a_divergence() {
+async fn a_body_record_after_its_cancellation_in_a_closed_invocation_is_a_divergence() {
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -18769,7 +19152,7 @@ async fn a_driven_body_record_after_its_cancellation_in_a_closed_invocation_is_a
         cancelled_for(3),
         invocation_finished(),
         invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        with_driver(owned_start_now(3), 6),
+        owned_start_now(3),
         end_for(7, 42),
         invocation_finished_for(other_invocation_id()),
     ])
@@ -18805,11 +19188,11 @@ async fn a_driven_body_record_after_its_cancellation_in_a_closed_invocation_is_a
 
 /// X starts at 2 and claims a custom root at 3, which ends at 4; X finishes at 5. Y starts at 6,
 /// and a `Start` at 7 is numbered under the custom root at 3 (its invocation id is anchored
-/// there) with Y as its driver. The close keeps the custom anchor, so the id resolves to the root
-/// and the driver owns the `Start`: the history replays.
+/// there). The close keeps the custom anchor, so the id resolves to the root, and X owns the
+/// `Start`: the history replays.
 #[test]
 #[test_r::timeout("30s")]
-async fn a_driven_call_numbered_under_a_custom_root_of_a_closed_invocation_replays() {
+async fn a_call_numbered_under_a_custom_root_of_a_closed_invocation_replays() {
     let rs = replay_state_over(vec![
         OplogEntry::recovery_succeeded(),
         unpinned_invocation_started(),
@@ -18817,7 +19200,7 @@ async fn a_driven_call_numbered_under_a_custom_root_of_a_closed_invocation_repla
         custom_end(3, 1),
         invocation_finished(),
         invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
-        with_driver(with_invocation_id(start_now(), 3, 1), 6),
+        with_invocation_id(start_now(), 3, 1),
         end_for(7, 42),
         invocation_finished_for(other_invocation_id()),
     ])
@@ -18847,6 +19230,154 @@ async fn a_driven_call_numbered_under_a_custom_root_of_a_closed_invocation_repla
     .expect("Y's terminal read must not hang");
     assert!(
         matches!(result, Ok(Some(_))),
-        "a driven call numbered under a closed custom root replays, got {result:?}"
+        "a call numbered under a closed custom root replays, got {result:?}"
     );
+}
+
+fn ordering_point(anchor: u64, point: u64) -> OplogEntry {
+    OplogEntry::FilesystemOrderingPoint {
+        timestamp: Timestamp::now_utc(),
+        anchor: OplogIndex::from_u64(anchor),
+        point,
+    }
+}
+
+async fn claim_completed_clock_read(rs: &ReplayState, expected_start: u64) {
+    let handle = rs
+        .claim_concurrent_start(
+            &HostFunctionName::MonotonicClockNow,
+            &DurableFunctionType::ReadLocal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle.start_idx(), OplogIndex::from_u64(expected_start));
+    assert!(matches!(
+        rs.await_resolution(handle).await.unwrap(),
+        Resolution::Completed { .. }
+    ));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn filesystem_ordering_points_replay_in_their_recorded_order() {
+    // A's point is recorded before B's, so B's operation waits while A's marker is at the head,
+    // and again while A's barrier holds the cursor at it; no positional reader passes either.
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        end_for(2, 1),
+        start_now(),
+        end_for(4, 2),
+        ordering_point(2, 0),
+        ordering_point(4, 0),
+        remove_retry_policy(),
+    ])
+    .await;
+    claim_completed_clock_read(&rs, 2).await;
+    claim_completed_clock_read(&rs, 4).await;
+
+    let mut b = Box::pin(rs.await_filesystem_ordering_point(OplogIndex::from_u64(4), 0));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut b)
+            .await
+            .is_err(),
+        "B's ordering point waits while A's marker is at the head"
+    );
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "a positional reader does not take a reserved ordering point"
+    );
+
+    let OrderingPointReplay::Recorded(a) = rs
+        .await_filesystem_ordering_point(OplogIndex::from_u64(2), 0)
+        .await
+        .unwrap()
+    else {
+        panic!("A's ordering point is recorded");
+    };
+    assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(6));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut b)
+            .await
+            .is_err(),
+        "B's ordering point waits until A's ordering point ends"
+    );
+    a.acknowledge();
+
+    let OrderingPointReplay::Recorded(b) = b.await.unwrap() else {
+        panic!("B's ordering point is recorded");
+    };
+    assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(7));
+    b.acknowledge();
+    let (index, entry) = positional.await.unwrap();
+    assert_eq!(index, OplogIndex::from_u64(8));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn a_filesystem_ordering_point_without_a_marker_continues_live_at_the_natural_tail() {
+    // The recorded run reached point 0 of the operation and stopped before point 1.
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        end_for(2, 1),
+        ordering_point(2, 0),
+    ])
+    .await;
+    claim_completed_clock_read(&rs, 2).await;
+
+    let mut next = Box::pin(rs.await_filesystem_ordering_point(OplogIndex::from_u64(2), 1));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut next)
+            .await
+            .is_err(),
+        "an unrecorded point waits for the recorded points before the tail"
+    );
+    let OrderingPointReplay::Recorded(first) = rs
+        .await_filesystem_ordering_point(OplogIndex::from_u64(2), 0)
+        .await
+        .unwrap()
+    else {
+        panic!("point 0 is recorded");
+    };
+    first.acknowledge();
+    assert!(matches!(next.await.unwrap(), OrderingPointReplay::Live));
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
+    // The operation at 2 lies in a deleted region; its surviving marker replays nothing and
+    // does not hold the positional entry after it.
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        start_now(),
+        ordering_point(2, 0),
+        remove_retry_policy(),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let rs = test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::from_regions([OplogRegion::from_range(2..=2)]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (index, entry) = rs.get_oplog_entry(None).await.unwrap();
+    assert_eq!(index, OplogIndex::from_u64(4));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
 }

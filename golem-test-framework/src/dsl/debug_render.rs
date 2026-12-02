@@ -58,9 +58,6 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             if let Some(parent) = params.parent_start_index {
                 let _ = writeln!(result, "{pad}parent start index: {parent}");
             }
-            if let Some(driver) = params.driver {
-                let _ = writeln!(result, "{pad}driver:            {driver}");
-            }
             if let Some(request) = &params.request {
                 let _ = writeln!(
                     result,
@@ -121,6 +118,12 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}start index:       {}", params.start_index);
         }
+        PublicOplogEntry::FilesystemOrderingPoint(params) => {
+            let _ = writeln!(result, "FILESYSTEM ORDERING POINT");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}anchor:            {}", params.anchor);
+            let _ = writeln!(result, "{pad}point:             {}", params.point);
+        }
         PublicOplogEntry::AgentInvocationStarted(params) => {
             let _ = writeln!(result, "AGENT INVOCATION STARTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -180,6 +183,12 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 let _ = writeln!(result, "{pad}scope card:        {scope_card_id}");
             }
         }
+        PublicOplogEntry::AgentInvocationReturned(params) => {
+            let _ = writeln!(result, "AGENT INVOCATION RETURNED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}result:            {:?}", params.result);
+        }
         PublicOplogEntry::AgentInvocationFinished(params) => {
             let _ = writeln!(result, "AGENT INVOCATION FINISHED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -223,12 +232,6 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
         PublicOplogEntry::RecoverySucceeded(params) => {
             let _ = writeln!(result, "RECOVERY SUCCEEDED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
-        }
-        PublicOplogEntry::Jump(params) => {
-            let _ = writeln!(result, "JUMP");
-            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
-            let _ = writeln!(result, "{pad}from:              {}", params.jump.start);
-            let _ = writeln!(result, "{pad}to:                {}", params.jump.end);
         }
         PublicOplogEntry::Interrupted(params) => {
             let _ = writeln!(result, "INTERRUPTED");

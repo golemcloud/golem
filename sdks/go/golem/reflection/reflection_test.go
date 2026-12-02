@@ -123,8 +123,8 @@ func TestAMalformedHostSchemaPanicsAtDiscovery(t *testing.T) {
 // it has none of the target's Go types.
 func TestSnapshotDescribesTheAgentType(t *testing.T) {
 	r := snapshotOf(t)
-	if r.Name() != "Greeter" || r.Description() != "Greets people" || r.Mode() != golem.Durable {
-		t.Errorf("snapshot is %q/%q/%v", r.Name(), r.Description(), r.Mode())
+	if r.Name() != "Greeter" || r.Description() != "Greets people" || r.Mode() != golem.Durable || !r.Serial() {
+		t.Errorf("snapshot is %q/%q/%v/serial=%v", r.Name(), r.Description(), r.Mode(), r.Serial())
 	}
 
 	ctor := r.Constructor().Input()
