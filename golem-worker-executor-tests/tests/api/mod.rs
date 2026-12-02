@@ -5114,6 +5114,9 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
                     PublicAgentInvocation::ProcessOplogEntries(process) => {
                         Some(process.invocation_id)
                     }
+                    PublicAgentInvocation::WebhookDelivery(delivery) => {
+                        Some(delivery.invocation_id)
+                    }
                     PublicAgentInvocation::SaveSnapshot(_)
                     | PublicAgentInvocation::LoadSnapshot(_)
                     | PublicAgentInvocation::ManualUpdate(_) => None,

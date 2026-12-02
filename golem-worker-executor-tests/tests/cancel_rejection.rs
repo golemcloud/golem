@@ -231,7 +231,7 @@ async fn late_rejection_after_cancel(
     // The durable host's rejection pair for the withdrawn invocation.
     let error = AgentError::InvalidRequest("Agent method 'gone' not found".to_string());
     worker
-        .add_to_oplog(OplogEntry::cancel_pending_invocation(key))
+        .add_to_oplog(OplogEntry::cancel_pending_invocation(key, None))
         .await?;
     worker
         .add_and_commit_oplog(OplogEntry::error(
@@ -594,7 +594,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         ))
         .await?;
     worker
-        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished))
+        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished, None))
         .await?;
 
     let listed = worker
@@ -774,7 +774,7 @@ async fn cancel_decides_before_reading_recent_results(
         .schedule_invocation(invocation(&rejected), due)
         .await?;
     worker
-        .add_to_oplog(OplogEntry::cancel_pending_invocation(rejected))
+        .add_to_oplog(OplogEntry::cancel_pending_invocation(rejected, None))
         .await?;
     worker
         .add_and_commit_oplog(OplogEntry::error(

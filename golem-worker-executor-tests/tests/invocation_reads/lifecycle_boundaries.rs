@@ -1201,7 +1201,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
 
     // The withdrawal of a key that only the Bloom filter may hold names no request.
     worker
-        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished))
+        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished, None))
         .await?;
     drop(worker);
 
