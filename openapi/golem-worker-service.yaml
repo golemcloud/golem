@@ -7693,6 +7693,12 @@ components:
       properties:
         variableName:
           type: string
+    PendingInvocationRemovalReason:
+      type: string
+      description: Why Golem removed a webhook delivery that had not buffered its request.
+      enum:
+      - age
+      - failed
     PendingUpdate:
       type: object
       title: PendingUpdate
@@ -7916,6 +7922,7 @@ components:
       - $ref: '#/components/schemas/PublicAgentInvocation_LoadSnapshotParameters'
       - $ref: '#/components/schemas/PublicAgentInvocation_ProcessOplogEntriesParameters'
       - $ref: '#/components/schemas/PublicAgentInvocation_ManualUpdateParameters'
+      - $ref: '#/components/schemas/PublicAgentInvocation_WebhookDeliveryParameters'
       discriminator:
         propertyName: type
         mapping:
@@ -7926,6 +7933,7 @@ components:
           LoadSnapshot: '#/components/schemas/PublicAgentInvocation_LoadSnapshotParameters'
           ProcessOplogEntries: '#/components/schemas/PublicAgentInvocation_ProcessOplogEntriesParameters'
           ManualUpdate: '#/components/schemas/PublicAgentInvocation_ManualUpdateParameters'
+          WebhookDelivery: '#/components/schemas/PublicAgentInvocation_WebhookDeliveryParameters'
     PublicAgentInvocationResult:
       type: object
       oneOf:
@@ -8102,6 +8110,18 @@ components:
             - SaveSnapshot
             example: SaveSnapshot
       - $ref: '#/components/schemas/SaveSnapshotParameters'
+    PublicAgentInvocation_WebhookDeliveryParameters:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - WebhookDelivery
+            example: WebhookDelivery
+      - $ref: '#/components/schemas/WebhookDeliveryParameters'
     PublicAgentPrincipal:
       type: object
       title: PublicAgentPrincipal
@@ -8456,6 +8476,11 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
       discriminator:
         propertyName: type
         mapping:
@@ -8520,6 +8545,11 @@ components:
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+          WebhookCreated: '#/components/schemas/PublicOplogEntry_r#WebhookCreatedParams'
+          PromiseCreated: '#/components/schemas/PublicOplogEntry_r#PromiseCreatedParams'
+          WebhookClosed: '#/components/schemas/PublicOplogEntry_r#WebhookClosedParams'
+          PromiseCompleted: '#/components/schemas/PublicOplogEntry_r#PromiseCompletedParams'
+          WebhookGate: '#/components/schemas/PublicOplogEntry_r#WebhookGateParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -9061,6 +9091,30 @@ components:
             - PreRollbackRemoteTransaction
             example: PreRollbackRemoteTransaction
       - $ref: '#/components/schemas/r#PreRollbackRemoteTransactionParams'
+    PublicOplogEntry_r#PromiseCompletedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - PromiseCompleted
+            example: PromiseCompleted
+      - $ref: '#/components/schemas/r#PromiseCompletedParams'
+    PublicOplogEntry_r#PromiseCreatedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - PromiseCreated
+            example: PromiseCreated
+      - $ref: '#/components/schemas/r#PromiseCreatedParams'
     PublicOplogEntry_r#RecoverySucceededParams:
       allOf:
       - type: object
@@ -9301,6 +9355,42 @@ components:
             - ToolAttachmentRead
             example: ToolAttachmentRead
       - $ref: '#/components/schemas/r#ToolAttachmentReadParams'
+    PublicOplogEntry_r#WebhookClosedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - WebhookClosed
+            example: WebhookClosed
+      - $ref: '#/components/schemas/r#WebhookClosedParams'
+    PublicOplogEntry_r#WebhookCreatedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - WebhookCreated
+            example: WebhookCreated
+      - $ref: '#/components/schemas/r#WebhookCreatedParams'
+    PublicOplogEntry_r#WebhookGateParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - WebhookGate
+            example: WebhookGate
+      - $ref: '#/components/schemas/r#WebhookGateParams'
     PublicOplogPageEntry:
       type: object
       description: |-
@@ -12617,6 +12707,98 @@ components:
         generation:
           type: integer
           format: uint64
+    WebhookDeliveryParameters:
+      type: object
+      title: WebhookDeliveryParameters
+      required:
+      - invocationId
+      - webhookNumber
+      - acceptedAt
+      - request
+      - caller
+      properties:
+        invocationId:
+          type: string
+          format: uuid
+        webhookNumber:
+          type: integer
+          format: uint64
+        acceptedAt:
+          type: string
+          format: date-time
+        request:
+          $ref: '#/components/schemas/WebhookRequest'
+        caller:
+          description: The provenance of the sender.
+          allOf:
+          - $ref: '#/components/schemas/PublicCaller'
+          - description: The provenance of the sender.
+    WebhookHeader:
+      type: object
+      title: WebhookHeader
+      description: |-
+        A header of a webhook request. A name can repeat; the value keeps the bytes the sender
+        sent.
+      required:
+      - name
+      - value
+      properties:
+        name:
+          type: string
+        value:
+          type: array
+          items:
+            type: integer
+            format: uint8
+    WebhookKind:
+      type: string
+      enum:
+      - one-shot
+      - multishot
+    WebhookOptions:
+      type: object
+      title: WebhookOptions
+      description: The options a webhook was created with.
+      required:
+      - methods
+      - maxBodyBytes
+      - bufferedCount
+      properties:
+        methods:
+          type: array
+          description: The HTTP methods the webhook accepts.
+          items:
+            type: string
+        maxBodyBytes:
+          type: integer
+          format: uint64
+          description: The largest body that the webhook's buffer holds.
+        bufferedCount:
+          type: integer
+          format: uint64
+          description: The number of requests that the webhook's buffer holds.
+    WebhookRequest:
+      type: object
+      title: WebhookRequest
+      description: |-
+        An accepted request to a webhook: the method, the headers in the order the sender sent
+        them, and the exact body bytes.
+      required:
+      - method
+      - headers
+      - body
+      properties:
+        method:
+          type: string
+        headers:
+          type: array
+          items:
+            $ref: '#/components/schemas/WebhookHeader'
+        body:
+          type: array
+          items:
+            type: integer
+            format: uint8
     WorkerErrorDetails:
       type: object
       title: WorkerErrorDetails
@@ -12797,6 +12979,8 @@ components:
         invocationId:
           type: string
           format: uuid
+        removalReason:
+          $ref: '#/components/schemas/PendingInvocationRemovalReason'
     r#CancelledParams:
       type: object
       title: r#CancelledParams
@@ -13459,6 +13643,45 @@ components:
         beginIndex:
           type: integer
           format: uint64
+    r#PromiseCompletedParams:
+      type: object
+      title: r#PromiseCompletedParams
+      required:
+      - timestamp
+      - number
+      - value
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        number:
+          type: integer
+          format: uint64
+        value:
+          $ref: '#/components/schemas/TypedSchemaValue'
+    r#PromiseCreatedParams:
+      type: object
+      title: r#PromiseCreatedParams
+      required:
+      - timestamp
+      - number
+      - schema
+      - creatingInvocationId
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        number:
+          type: integer
+          format: uint64
+        schema:
+          $ref: '#/components/schemas/SchemaGraph'
+        creatingInvocationId:
+          type: string
+          format: uuid
+        creationCardId:
+          type: string
+          format: uuid
     r#RecoverySucceededParams:
       type: object
       title: r#RecoverySucceededParams
@@ -13738,6 +13961,57 @@ components:
           items:
             type: integer
             format: uint8
+    r#WebhookClosedParams:
+      type: object
+      title: r#WebhookClosedParams
+      required:
+      - timestamp
+      - number
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        number:
+          type: integer
+          format: uint64
+    r#WebhookCreatedParams:
+      type: object
+      title: r#WebhookCreatedParams
+      required:
+      - timestamp
+      - number
+      - kind
+      - options
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        number:
+          type: integer
+          format: uint64
+        kind:
+          $ref: '#/components/schemas/WebhookKind'
+        options:
+          $ref: '#/components/schemas/WebhookOptions'
+        creationCardId:
+          type: string
+          format: uuid
+    r#WebhookGateParams:
+      type: object
+      title: r#WebhookGateParams
+      required:
+      - timestamp
+      - number
+      - open
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        number:
+          type: integer
+          format: uint64
+        open:
+          type: boolean
   securitySchemes:
     Cookie:
       type: apiKey
