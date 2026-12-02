@@ -15,26 +15,34 @@
 use crate::Tracing;
 use axum::routing::post;
 use axum::{Json, Router};
+use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::caller::{ClaimVisibility, PublicCaller};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicSpanOutcome,
 };
-use golem_common::model::{AgentStatus, IdempotencyKey};
+use golem_common::model::{
+    AgentStatus, IdempotencyKey, InterruptKind, OwnedAgentId, PromiseId, Timestamp,
+};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::debug_render::debug_render_oplog_entry;
-use pretty_assertions::assert_eq;
-
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, spin_until};
 use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, callers, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, callers,
 };
 use http::HeaderMap;
 use log::info;
+use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -53,6 +61,46 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// How often `invocation_context_test` checks whether the HTTP server received the contexts.
+const CONTEXTS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Starts `agent` with the `PORT` environment variable set to `port`.
+async fn start_agent_on_port(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    port: u16,
+) -> anyhow::Result<OwnedAgentId> {
+    executor
+        .start_agent_with(
+            &component.id,
+            agent.clone(),
+            HashMap::from([("PORT".to_string(), port.to_string())]),
+            Vec::new(),
+        )
+        .await
+}
+
+/// The number of `SpanClosed` entries that refer to the resource started at `send_index`.
+fn span_closes_of(history: &[PublicOplogEntryWithIndex], send_index: OplogIndex) -> usize {
+    history.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::SpanClosed(close)
+            if close.resource_start_index == Some(send_index))
+    })
+}
+
+/// The number of spans in an invocation context that the guest reported.
+fn span_count(context: &serde_json::Value) -> usize {
+    context
+        .as_object()
+        .unwrap()
+        .get("spans")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+}
+
 #[test]
 #[tracing::instrument]
 async fn get_oplog_1(
@@ -61,13 +109,11 @@ async fn get_oplog_1(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
 
     let agent_id = agent_key!("GolemHostApi", "getoplog1");
     let worker_id = executor
@@ -117,18 +163,15 @@ async fn get_oplog_1(
     assert_eq!(oplog2[0].oplog_index, OplogIndex::INITIAL);
     assert!(matches!(oplog2[0].entry, PublicOplogEntry::Create(_)));
 
-    let invoke_count = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
-                    invocation: PublicAgentInvocation::AgentMethodInvocation(_),
-                    ..
-                })
-            )
-        })
-        .count();
+    let invoke_count = oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                invocation: PublicAgentInvocation::AgentMethodInvocation(_),
+                ..
+            })
+        )
+    });
     assert!(
         invoke_count >= 3,
         "Expected at least 3 AgentInvocationStarted entries with AgentMethodInvocation, got {invoke_count}"
@@ -148,12 +191,11 @@ async fn ordinary_agent_is_not_never_live_after_restart(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("GolemHostApi", "ordinary-not-never-live");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -167,8 +209,7 @@ async fn ordinary_agent_is_not_never_live_after_restart(
         )
         .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(
             &component,
@@ -234,12 +275,13 @@ fn method_invocation_callers(
     method_name: &str,
 ) -> Vec<PublicCaller> {
     oplog
-        .iter()
+        .method_starts(method_name)
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 invocation: PublicAgentInvocation::AgentMethodInvocation(params),
                 ..
-            }) if params.method_name == method_name => Some(params.caller.clone()),
+            }) => Some(params.caller.clone()),
             _ => None,
         })
         .collect()
@@ -255,12 +297,11 @@ async fn public_oplog_shows_callers_and_keeps_claims_out_of_guest_reads(
 ) -> anyhow::Result<()> {
     const MARKER: &str = "claimsmarker7f3a";
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("GolemHostApi", "callers");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -353,7 +394,11 @@ async fn p3_unread_response_cleanup_reconstructs_before_next_accessor(
     #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let requests = Arc::new(AtomicUsize::new(0));
     let server_requests = requests.clone();
     let route = Router::new().route(
@@ -367,22 +412,8 @@ async fn p3_unread_response_cleanup_reconstructs_before_next_accessor(
         }),
     );
     let server = LocalHttpServer::serve(route).await?;
-    let port = server.port();
-
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
     let agent = agent_key!("RawWasiHttp", "p3-unread-cleanup-reconstruction");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let worker = start_agent_on_port(&executor, &component, &agent, server.port()).await?;
 
     let first = executor
         .invoke_and_await_agent(
@@ -398,14 +429,10 @@ async fn p3_unread_response_cleanup_reconstructs_before_next_accessor(
 
     let initial_oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let send_index = initial_oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("P3 send Start");
+        .starts_of("http::client::send")
+        .first()
+        .expect("P3 send Start")
+        .oplog_index;
     let cleanup = initial_oplog
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -417,15 +444,14 @@ async fn p3_unread_response_cleanup_reconstructs_before_next_accessor(
             _ => None,
         })
         .expect("span close hint referencing the P3 send");
-    assert_eq!(
-        cleanup.span_finished.outcome,
-        golem_common::model::oplog::PublicSpanOutcome::Abandoned
+    assert_eq!(cleanup.span_finished.outcome, PublicSpanOutcome::Abandoned);
+    assert!(
+        initial_oplog
+            .starts_of("http::client::span-cleanup")
+            .is_empty()
     );
-    assert!(!initial_oplog.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(start) if start.function_name == "http::client::span-cleanup")));
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let second = executor
         .invoke_and_await_agent(
             &component,
@@ -442,226 +468,284 @@ async fn p3_unread_response_cleanup_reconstructs_before_next_accessor(
         "completed replay must not redispatch the first P3 send"
     );
     let reconstructed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        reconstructed
-            .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::SpanClosed(close) if close.resource_start_index == Some(send_index)))
-            .count(),
-        1
-    );
+    assert_eq!(span_closes_of(&reconstructed, send_index), 1);
     drop(server);
     Ok(())
 }
 
+/// How the `HttpGc` agent drops the unread response: `live` in the original run, `restored` in
+/// the run reconstructed after the restart, and whether the guest read part of the body first.
+#[derive(Debug, Clone, Copy)]
+struct DropSchedule {
+    live: u8,
+    restored: u8,
+    partial_body: bool,
+}
+
+const FULL_BODY_DROP_SCHEDULES: [DropSchedule; 5] = [
+    DropSchedule {
+        live: 1,
+        restored: 0,
+        partial_body: false,
+    },
+    DropSchedule {
+        live: 0,
+        restored: 1,
+        partial_body: false,
+    },
+    DropSchedule {
+        live: 0,
+        restored: 2,
+        partial_body: false,
+    },
+    DropSchedule {
+        live: 2,
+        restored: 0,
+        partial_body: false,
+    },
+    DropSchedule {
+        live: 2,
+        restored: 2,
+        partial_body: false,
+    },
+];
+
+const PARTIAL_BODY_DROP_SCHEDULES: [DropSchedule; 4] = [
+    DropSchedule {
+        live: 1,
+        restored: 0,
+        partial_body: true,
+    },
+    DropSchedule {
+        live: 0,
+        restored: 1,
+        partial_body: true,
+    },
+    DropSchedule {
+        live: 0,
+        restored: 2,
+        partial_body: true,
+    },
+    DropSchedule {
+        live: 2,
+        restored: 0,
+        partial_body: true,
+    },
+];
+
 #[test]
 #[timeout("5m")]
-async fn p3_unread_response_reconstructs_with_changed_drop_schedule(
+async fn p3_unread_response_reconstructs_with_changed_drop_schedule_and_full_body(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-    use golem_worker_executor::services::golem_config::SnapshotPolicy;
-    use golem_worker_executor_test_utils::{TestExecutorOverrides, start_with_overrides};
-    use std::time::Duration;
+    for schedule in FULL_BODY_DROP_SCHEDULES {
+        check_drop_schedule(last_unique_id, deps, fixture, schedule).await?;
+    }
+    Ok(())
+}
 
-    let overrides = || TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
-        })),
-        ..Default::default()
-    };
-    for (live, restored, partial_body) in [
-        (1u8, 0u8, false),
-        (0, 1, false),
-        (0, 2, false),
-        (2, 0, false),
-        (2, 2, false),
-        (1, 0, true),
-        (0, 1, true),
-        (0, 2, true),
-        (2, 0, true),
-    ] {
-        let context = TestContext::new(last_unique_id);
-        let requests = Arc::new(AtomicUsize::new(0));
-        let server_requests = requests.clone();
-        let route = Router::new().route(
-            "/drop-unread",
-            post(move || {
-                server_requests.fetch_add(1, Ordering::SeqCst);
-                async {
-                    let mut trailers = HeaderMap::new();
-                    trailers.insert("x-finished", http::HeaderValue::from_static("yes"));
-                    let frames = futures::stream::iter([
-                        Ok::<_, std::convert::Infallible>(http_body::Frame::data(
-                            bytes::Bytes::from_static(b"unread response"),
-                        )),
-                        Ok(http_body::Frame::trailers(trailers)),
-                    ]);
-                    http::Response::builder()
-                        .status(201)
-                        .header("trailer", "x-finished")
-                        .body(axum::body::Body::new(http_body_util::StreamBody::new(
-                            frames,
-                        )))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = LocalHttpServer::serve(route).await?;
-        let port = server.port();
-        let executor = start_with_overrides(deps, &context, overrides()).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!("HttpGc", format!("drop-{live}-{restored}-{partial_body}"));
-        let worker = executor
-            .start_agent_with(
-                &component.id,
-                agent.clone(),
-                HashMap::from([("PORT".to_string(), port.to_string())]),
-                Vec::new(),
+#[test]
+#[timeout("5m")]
+async fn p3_unread_response_reconstructs_with_changed_drop_schedule_and_partial_body(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for schedule in PARTIAL_BODY_DROP_SCHEDULES {
+        check_drop_schedule(last_unique_id, deps, fixture, schedule).await?;
+    }
+    Ok(())
+}
+
+/// An HTTP server whose `/drop-unread` route answers 201 with a body and trailers, and counts
+/// its requests.
+fn unread_response_route(requests: Arc<AtomicUsize>) -> Router {
+    Router::new().route(
+        "/drop-unread",
+        post(move || {
+            requests.fetch_add(1, Ordering::SeqCst);
+            async {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("x-finished", http::HeaderValue::from_static("yes"));
+                let frames = futures::stream::iter([
+                    Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                        bytes::Bytes::from_static(b"unread response"),
+                    )),
+                    Ok(http_body::Frame::trailers(trailers)),
+                ]);
+                http::Response::builder()
+                    .status(201)
+                    .header("trailer", "x-finished")
+                    .body(axum::body::Body::new(http_body_util::StreamBody::new(
+                        frames,
+                    )))
+                    .unwrap()
+            }
+        }),
+    )
+}
+
+/// The `Start` entries of the HTTP host functions in `history`.
+fn http_starts(history: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
+    history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name.starts_with("http::") => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs the agent that drops an unread response as `schedule` says, suspends it after a
+/// snapshot, restarts the executor and checks that the reconstruction neither resends the
+/// request nor appends a span closure, and that a live drop of a replay-created response does.
+async fn check_drop_schedule(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    schedule: DropSchedule,
+) -> anyhow::Result<()> {
+    let DropSchedule {
+        live,
+        restored,
+        partial_body,
+    } = schedule;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = LocalHttpServer::serve(unread_response_route(requests.clone())).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        fixture,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let agent = agent_key!("HttpGc", format!("drop-{live}-{restored}-{partial_body}"));
+    let worker = start_agent_on_port(&executor, &component, &agent, server.port()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "configure", data_value!(live, restored))
+        .await?;
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &IdempotencyKey::fresh(),
+            "run",
+            data_value!(promise.clone(), partial_body),
+        )
+        .await?;
+    if partial_body && live == 2 {
+        // The retained consume-body task is unfinished HTTP work, not an idle owner.
+        // Suspend explicitly after the completed read and sentinel to test Store loss.
+        spin_until(SETTLE_TIMEOUT, "the http-gc sentinel", || async {
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(
+                if history.count_of(|entry| {
+                    matches!(entry,
+                    PublicOplogEntry::RemoveRetryPolicy(params)
+                        if params.name == "http-gc-sentinel")
+                }) > 0
+                {
+                    Ok(())
+                } else {
+                    Err("no http-gc-sentinel RemoveRetryPolicy".to_string())
+                },
+            )
+        })
+        .await?;
+        executor
+            .interrupt_loaded_worker(
+                &worker.agent_id,
+                InterruptKind::Suspend(Timestamp::now_utc()),
             )
             .await?;
-        executor
-            .invoke_and_await_agent(&component, &agent, "configure", data_value!(live, restored))
-            .await?;
-        let promise = executor
-            .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
-            .await?
-            .into_typed::<golem_common::model::PromiseId>()?;
-        executor
-            .invoke_agent_with_key(
-                &component,
-                &agent,
-                &IdempotencyKey::fresh(),
-                "run",
-                data_value!(promise.clone(), partial_body),
-            )
-            .await?;
-        if partial_body && live == 2 {
-            // The retained consume-body task is unfinished HTTP work, not an idle owner.
-            // Suspend explicitly after the completed read and sentinel to test Store loss.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                    if history.iter().any(|entry| {
-                        matches!(&entry.entry,
-                        PublicOplogEntry::RemoveRetryPolicy(params)
-                            if params.name == "http-gc-sentinel")
-                    }) {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await??;
-            executor
-                .interrupt_loaded_worker(
-                    &worker.agent_id,
-                    golem_common::model::InterruptKind::Suspend(
-                        golem_common::model::Timestamp::now_utc(),
-                    ),
-                )
-                .await?;
-        }
-        executor
-            .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
-            .await?;
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        assert!(
-            before
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-        );
-        let send_index = before
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .expect("send Start");
-        let closes = |history: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
-            history.iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::SpanClosed(close) if close.resource_start_index == Some(send_index))).count()
-        };
-        if !partial_body {
-            assert_eq!(closes(&before), usize::from(live != 2));
-        }
-        drop(executor);
-        let executor = start_with_overrides(deps, &context, overrides()).await?;
-        executor
-            .complete_promise(&context.default_environment_id, &promise, Vec::new())
-            .await?;
-        let report = executor
-            .invoke_and_await_agent(&component, &agent, "inspect", data_value!())
-            .await?
-            .into_typed::<(bool, u16)>()?;
-        assert_eq!(report, (true, 201), "schedule {live} -> {restored}");
-        assert_eq!(requests.load(Ordering::SeqCst), 1, "replay must not resend");
-        let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let http_starts = |history: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
-            history
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start) if start.function_name.starts_with("http::") => {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            http_starts(&after),
-            http_starts(&before),
-            "collection must not create HTTP calls"
-        );
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Suspended, SETTLE_TIMEOUT)
+        .await?;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(!before.snapshot_indexes().is_empty());
+    let send_index = before
+        .starts_of("http::client::send")
+        .first()
+        .expect("send Start")
+        .oplog_index;
+    let closes = |history: &[PublicOplogEntryWithIndex]| span_closes_of(history, send_index);
+    if !partial_body {
+        assert_eq!(closes(&before), usize::from(live != 2));
+    }
+    let executor = executor.restart(Teardown::Drop).await?;
+    executor
+        .complete_promise(&context.default_environment_id, &promise, Vec::new())
+        .await?;
+    let report = executor
+        .invoke_and_await_agent(&component, &agent, "inspect", data_value!())
+        .await?
+        .into_typed::<(bool, u16)>()?;
+    assert_eq!(report, (true, 201), "schedule {live} -> {restored}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "replay must not resend");
+    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        http_starts(&after),
+        http_starts(&before),
+        "collection must not create HTTP calls"
+    );
+    assert_eq!(
+        closes(&after),
+        closes(&before),
+        "replay drops must not append"
+    );
+    if !partial_body && live == 2 && restored == 0 {
+        // The original run retained the response; only replay drops it. SpanClosed
+        // describes a live release, not an obligation to repair at the live tail.
+        // Cleanup samples liveness at the drop, so even a later drain appends nothing.
         assert_eq!(
             closes(&after),
-            closes(&before),
-            "replay drops must not append"
+            0,
+            "a replay-only drop has no durable closure"
         );
-        if !partial_body && live == 2 && restored == 0 {
-            // The original run retained the response; only replay drops it. SpanClosed
-            // describes a live release, not an obligation to repair at the live tail.
-            // Cleanup samples liveness at the drop, so even a later drain appends nothing.
-            assert_eq!(
-                closes(&after),
-                0,
-                "a replay-only drop has no durable closure"
-            );
-            executor
-                .invoke_and_await_agent(&component, &agent, "release", data_value!())
-                .await?;
-            let released = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert_eq!(
-                closes(&released),
-                0,
-                "there is no retained response to close after the replay-only drop"
-            );
-        }
-        assert!(
-            !after.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(start) if start.function_name == "http::client::span-cleanup"))
+        executor
+            .invoke_and_await_agent(&component, &agent, "release", data_value!())
+            .await?;
+        let released = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            closes(&released),
+            0,
+            "there is no retained response to close after the replay-only drop"
         );
-        if !partial_body && live == 2 && restored == 2 {
-            executor
-                .invoke_and_await_agent(&component, &agent, "release", data_value!())
-                .await?;
-            let released = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert_eq!(
-                closes(&released),
-                1,
-                "a replay-created response dropped live must close its span"
-            );
-        }
-        drop(server);
     }
+    assert!(after.starts_of("http::client::span-cleanup").is_empty());
+    if !partial_body && live == 2 && restored == 2 {
+        executor
+            .invoke_and_await_agent(&component, &agent, "release", data_value!())
+            .await?;
+        let released = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            closes(&released),
+            1,
+            "a replay-created response dropped live must close its span"
+        );
+    }
+    drop(server);
     Ok(())
 }
 
@@ -673,81 +757,112 @@ async fn guest_span_reconstructs_completed_and_incomplete_operations(
     #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-
     for cut in 0..7 {
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!("InvocationContext", format!("span-prefix-{cut}"));
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        let original = executor
-            .invoke_and_await_agent(&component, &agent, "span_roundtrip", data_value!())
-            .await?
-            .into_typed::<String>()?;
-        let value: serde_json::Value = serde_json::from_str(&original)?;
-        assert_eq!(value["x"], "last");
-        assert_eq!(value["y"], "other");
-        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts: Vec<_> = oplog
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name.starts_with("golem::api::context") =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(starts.len(), 3, "creation, attributes, and one finish only");
-        let boundaries: Vec<_> = oplog.iter().filter(|entry| starts.contains(&entry.oplog_index) || matches!(&entry.entry, PublicOplogEntry::End(end) if starts.contains(&end.start_index))).map(|entry| entry.oplog_index).collect();
-        assert_eq!(boundaries.len(), 6);
-        let mut retained = None;
-        if cut < boundaries.len() {
-            let index = boundaries[cut];
-            executor
-                .revert(
-                    &worker,
-                    RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
-                        last_oplog_index: index,
-                    }),
-                )
-                .await?;
-            let reverted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            retained = Some((index, reverted.last().unwrap().oplog_index));
-        }
-        drop(executor);
+        check_span_cut(last_unique_id, deps, fixture, cut).await?;
+    }
+    Ok(())
+}
 
-        let executor = start(deps, &context).await?;
-        let reconstructed = executor
-            .invoke_and_await_agent(&component, &agent, "last_span", data_value!())
-            .await?
-            .into_typed::<String>()?;
-        assert_eq!(
-            reconstructed, original,
-            "cut {cut} must preserve id, timestamp, parent, headers, and attributes"
-        );
-        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let visible: Vec<_> = oplog
-            .iter()
-            .filter(|entry| {
-                retained.is_none_or(|(cut, revert)| {
-                    entry.oplog_index <= cut || entry.oplog_index > revert
-                })
-            })
-            .collect();
-        assert_eq!(visible.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.span_started.is_some())).count(), 1);
-        assert_eq!(visible.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.span_finished.is_some())).count(), 1);
-        for entry in &visible {
-            if let PublicOplogEntry::Start(start) = &entry.entry
-                && start.function_name.starts_with("golem::api::context")
+/// Runs `span_roundtrip`, reverts the agent to the `cut`-th `Start` or `End` of its span host
+/// calls (no revert when `cut` is past them), restarts the executor and checks that the
+/// reconstructed span equals the original and that the visible oplog has one span start, one
+/// span finish and one `End` per span host call.
+async fn check_span_cut(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    cut: usize,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
+    let agent = agent_key!("InvocationContext", format!("span-prefix-{cut}"));
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let original = executor
+        .invoke_and_await_agent(&component, &agent, "span_roundtrip", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    let value: serde_json::Value = serde_json::from_str(&original)?;
+    assert_eq!(value["x"], "last");
+    assert_eq!(value["y"], "other");
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name.starts_with("golem::api::context") =>
             {
-                assert_eq!(visible.iter().filter(|end| matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index)).count(), 1);
+                Some(entry.oplog_index)
             }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 3, "creation, attributes, and one finish only");
+    let mut boundaries: Vec<_> = starts
+        .iter()
+        .flat_map(|start| {
+            let ends: Vec<_> = oplog
+                .call(*start)
+                .ends
+                .iter()
+                .map(|end| end.oplog_index)
+                .collect();
+            std::iter::once(*start).chain(ends)
+        })
+        .collect();
+    boundaries.sort();
+    assert_eq!(boundaries.len(), 6);
+    let mut retained = None;
+    if cut < boundaries.len() {
+        let index = boundaries[cut];
+        executor
+            .revert(
+                &worker,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: index,
+                }),
+            )
+            .await?;
+        let reverted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        retained = Some((index, reverted.last().unwrap().oplog_index));
+    }
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let reconstructed = executor
+        .invoke_and_await_agent(&component, &agent, "last_span", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(
+        reconstructed, original,
+        "cut {cut} must preserve id, timestamp, parent, headers, and attributes"
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let visible: Vec<_> = oplog
+        .into_iter()
+        .filter(|entry| {
+            retained
+                .is_none_or(|(cut, revert)| entry.oplog_index <= cut || entry.oplog_index > revert)
+        })
+        .collect();
+    assert_eq!(
+        visible.count_of(
+            |entry| matches!(entry, PublicOplogEntry::Start(start) if start.span_started.is_some())
+        ),
+        1
+    );
+    assert_eq!(
+        visible.count_of(
+            |entry| matches!(entry, PublicOplogEntry::End(end) if end.span_finished.is_some())
+        ),
+        1
+    );
+    for entry in &visible {
+        if let PublicOplogEntry::Start(start) = &entry.entry
+            && start.function_name.starts_with("golem::api::context")
+        {
+            assert_eq!(visible.call(entry.oplog_index).ends.len(), 1);
         }
     }
     Ok(())
@@ -761,12 +876,11 @@ async fn finished_guest_span_attribute_error_does_not_open_operation(
     #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!("InvocationContext", "finished-span-error");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     assert!(
@@ -788,13 +902,11 @@ async fn search_oplog_1(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
 
     let repo_id = agent_key!("Repository", "search-oplog-1");
     let worker_id = executor.start_agent(&component.id, repo_id.clone()).await?;
@@ -879,13 +991,11 @@ async fn get_oplog_with_api_changing_updates(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -955,13 +1065,11 @@ async fn get_oplog_starting_with_updated_component(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v1)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
     let updated_component = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
@@ -1011,8 +1119,11 @@ async fn invocation_context_test(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
 
     let contexts = Arc::new(Mutex::new(Vec::new()));
     let contexts_clone = contexts.clone();
@@ -1040,11 +1151,6 @@ async fn invocation_context_test(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-
     let agent_id = agent_key!("InvocationContext", "w1");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env.clone(), Vec::new())
@@ -1064,19 +1170,20 @@ async fn invocation_context_test(
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?;
 
-    let start = std::time::Instant::now();
-    loop {
-        let contexts = contexts.lock().unwrap();
-        if contexts.len() == 3 {
-            break;
-        }
-        drop(contexts);
-
-        if start.elapsed().as_secs() > 30 {
-            panic!("Timeout waiting for contexts");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-    }
+    poll_until(
+        SETTLE_TIMEOUT,
+        CONTEXTS_POLL_INTERVAL,
+        "the three invocation contexts",
+        || async {
+            let count = contexts.lock().unwrap().len();
+            Ok(if count == 3 {
+                Ok(())
+            } else {
+                Err(format!("{count} contexts"))
+            })
+        },
+    )
+    .await?;
 
     let dump: Vec<_> = contexts.lock().unwrap().drain(..).collect();
     info!("{dump:#?}");
@@ -1091,39 +1198,9 @@ async fn invocation_context_test(
     assert_eq!(traceparents.len(), 3);
     assert!(traceparents.iter().all(|tp| tp.is_some()));
 
-    assert_eq!(
-        dump[0]
-            .as_object()
-            .unwrap()
-            .get("spans")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    ); // root, invoke-exported-function
-    assert_eq!(
-        dump[1]
-            .as_object()
-            .unwrap()
-            .get("spans")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        5
-    ); // + rpc-connection, rpc-invocation, invoke-exported-function
-    assert_eq!(
-        dump[2]
-            .as_object()
-            .unwrap()
-            .get("spans")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        10
-    ); // + custom1, custom2, rpc-connection, rpc-invocation, invoke-exported-function
+    assert_eq!(span_count(&dump[0]), 2); // root, invoke-exported-function
+    assert_eq!(span_count(&dump[1]), 5); // + rpc-connection, rpc-invocation, invoke-exported-function
+    assert_eq!(span_count(&dump[2]), 10); // + custom1, custom2, rpc-connection, rpc-invocation, invoke-exported-function
 
     Ok(())
 }
