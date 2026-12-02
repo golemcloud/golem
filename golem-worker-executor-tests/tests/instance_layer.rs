@@ -43,7 +43,10 @@ use golem_common::model::entity::{
 };
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
-use golem_common::model::oplog::payload::types::SerializablePermissionCardLiveness;
+use golem_common::model::oplog::payload::types::{
+    RecordedToolResult, SerializableEntityBodyExecution, SerializablePermissionCardLiveness,
+    SerializableToolOperationTerminal, SerializableToolStructuredResult,
+};
 use golem_common::model::oplog::payload::{
     HostRequest, HostRequestEntityInvocation, HostRequestNoInput,
     HostRequestPermissionCardLiveness, HostResponse, HostResponseEntityInvocation,
@@ -61,7 +64,7 @@ use golem_common::model::tool::{
 use golem_common::model::{AgentInvocation, AgentInvocationResult, InvocationId, OwnedAgentId};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::SchemaValue;
-use golem_common::schema::{SchemaGraph, SecretValuePayload};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, SecretValuePayload};
 use golem_common::{agent_key, data_value, widen_infallible};
 use golem_schema::schema::wit::{SecretResolver, decode_value, decode_value_with, encode_graph};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -125,6 +128,29 @@ struct FixedSecretsEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for FixedSecretsEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        Option<golem_common::model::card::owner::EnvironmentOwnerPattern>,
+        WorkerExecutorError,
+    > {
+        if !self
+            .secrets
+            .values()
+            .any(|secret| secret.environment_id == environment_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            },
+        ))
+    }
+
     async fn get_agent_deployment(
         &self,
         _environment: golem_common::model::environment::EnvironmentId,
@@ -1189,7 +1215,7 @@ async fn gol838_retained_replay_preparation_is_helped_or_fails_closed(
     Ok(())
 }
 
-async fn initialize_entity(
+pub(crate) async fn initialize_entity(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1266,7 +1292,7 @@ async fn invoke_sleep_p3(
     Ok(())
 }
 
-async fn invoke_entity_method(
+pub(crate) async fn invoke_entity_method(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1807,6 +1833,13 @@ async fn finish_entity_boundary(
     active: &ActiveAgent<TestWorkerCtx>,
     start_index: OplogIndex,
 ) -> Result<(), WorkerExecutorError> {
+    let terminal = SerializableToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Executed,
+        result: RecordedToolResult::Inline(Ok(SerializableToolStructuredResult { result: None })),
+        admission_refusal: None,
+    }
+    .into_typed_schema_value()
+    .unwrap();
     active
         .execution()
         .oplog()
@@ -1815,10 +1848,7 @@ async fn finish_entity_boundary(
             start_index,
             response: Some(OplogPayload::Inline(Box::new(
                 HostResponse::EntityInvocation(HostResponseEntityInvocation {
-                    result: Ok(golem_common::schema::TypedSchemaValue::new(
-                        SchemaGraph::anonymous(SchemaType::tuple(vec![])),
-                        SchemaValue::Tuple { elements: vec![] },
-                    )),
+                    result: Ok(terminal),
                 }),
             ))),
             forced_commit: false,
@@ -1829,7 +1859,7 @@ async fn finish_entity_boundary(
     Ok(())
 }
 
-fn middleware_activation(
+pub(crate) fn middleware_activation(
     executable: ExecutableTarget,
     middleware_name: ToolMiddlewareName,
 ) -> EntityActivation {
@@ -2385,8 +2415,9 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let expected_plaintext = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let secret_snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };
@@ -2671,8 +2702,9 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let expected = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };

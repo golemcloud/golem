@@ -109,8 +109,39 @@ pub struct SecretRevealAudit {
 #[desert(evolution())]
 pub enum SecretRevealError {
     Unavailable(String),
-    VersionNotFound(u64),
     Internal(String),
+}
+
+/// Value-free refusals of secret egress operations. Infrastructure failures are not refusals.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+    thiserror::Error,
+)]
+#[desert(evolution())]
+pub enum SecretEgressError {
+    #[error("secret egress is unavailable for this invocation")]
+    UnsupportedInvocation,
+    #[error("principal-secret authorization is unavailable")]
+    UnsupportedOwner,
+    #[error("invalid secret handle")]
+    InvalidHandle,
+    #[error("secret hold permission denied")]
+    HoldDenied,
+    #[error("secret egress network permission denied")]
+    NetworkDenied,
+    #[error("secret is unavailable")]
+    Unavailable,
+    #[error("secret destination rejected")]
+    DestinationRejected,
+    #[error("secret stand-in is unavailable for this holder")]
+    StandInUnavailable,
 }
 
 #[derive(
@@ -1167,6 +1198,13 @@ pub enum RecordedRpcResult {
 #[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
 pub struct PublicRpcResponse {
     pub result: Result<SchemaValue, SerializableRpcError>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub struct PublicSecretDisguised {
+    pub result: Result<String, SecretEgressError>,
 }
 
 #[derive(

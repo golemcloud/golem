@@ -69,6 +69,8 @@ service RegistryService {
   rpc GetActiveRoutesForDomain (GetActiveRoutesForDomainRequest) returns (GetActiveRoutesForDomainResponse);
   rpc GetActiveMcpForDomain (GetActiveMcpForDomainRequest) returns (GetActiveMcpForDomainResponse);
   rpc GetCurrentEnvironmentState (GetCurrentEnvironmentStateRequest) returns (GetCurrentEnvironmentStateResponse);
+  // Internal metadata for subsequent resource authorization, without an environment View grant.
+  rpc GetEnvironmentOwner (GetEnvironmentOwnerRequest) returns (GetEnvironmentOwnerResponse);
   rpc GetAgentSecretRevision (GetAgentSecretRevisionRequest) returns (GetAgentSecretRevisionResponse);
 
   // quotas api
@@ -599,6 +601,23 @@ message GetCurrentEnvironmentStateResponse {
 
 message GetCurrentEnvironmentStateSuccessResponse {
   EnvironmentState environment_state = 1;
+}
+
+message GetEnvironmentOwnerRequest {
+  golem.common.EnvironmentId environment_id = 1;
+}
+
+message GetEnvironmentOwnerResponse {
+  oneof result {
+    GetEnvironmentOwnerSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetEnvironmentOwnerSuccessResponse {
+  string account = 1;
+  string application = 2;
+  string environment = 3;
 }
 
 message GetAgentSecretRevisionRequest {
