@@ -372,6 +372,75 @@ fn except_subtracts_from_its_own_card_only() {
         &[],
         &[w.invoke(1)]
     ));
+
+    let read = [w.files(0, "read", "/data/x")];
+    for (except, allowed) in [
+        ("filesystem(/acme/ci/**) @ * : read : /data/**", true),
+        (
+            "filesystem(/acme/customer-1/team/**) @ * : read : /data/**",
+            true,
+        ),
+        (
+            "filesystem(/acme/customer-1/**) @ * : read : /data/**",
+            false,
+        ),
+        ("filesystem(/acme/**) @ * : read : /data/**", false),
+    ] {
+        let card = w.card(
+            4,
+            &["filesystem(/acme/customer-1/**) @ * : read : /data/**"],
+            &[except],
+        );
+        assert_eq!(
+            allows(&w, Some(&me), &[wallet(&card)], &[], &read),
+            allowed,
+            "{except}"
+        );
+    }
+    for (except, allowed) in [
+        ("network(/acme/ci) @ * : connect : *", true),
+        ("network(/acme/customer-1/**) @ * : connect : *", false),
+    ] {
+        let card = w.card(5, &["network(/acme/**) @ * : connect : *"], &[except]);
+        assert_eq!(
+            allows(
+                &w,
+                Some(&me),
+                &[wallet(&card)],
+                &[],
+                &[connect("93.184.216.34", 443)]
+            ),
+            allowed,
+            "{except}"
+        );
+    }
+    let card_id = CardId::Stored(Uuid::from_u128(900)).to_string();
+    let inspect = [Part {
+        verb: verb(Class::Card, "inspect"),
+        target: PartTarget::Entity(EntityIdText(w.promise(0, 12))),
+        resource: resource(Class::Card, &card_id),
+    }];
+    for (except, allowed) in [
+        (
+            "card(/acme/customer-1/-/billing/prod) @ * : inspect : *",
+            true,
+        ),
+        (
+            "card(/acme/customer-1/-/shop/prod) @ * : inspect : *",
+            false,
+        ),
+    ] {
+        let card = w.card(
+            6,
+            &["card(/acme/customer-1/**) @ * : inspect : *"],
+            &[except],
+        );
+        assert_eq!(
+            allows(&w, Some(&me), &[wallet(&card)], &[], &inspect),
+            allowed,
+            "{except}"
+        );
+    }
 }
 
 #[test]

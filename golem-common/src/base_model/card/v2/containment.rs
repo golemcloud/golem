@@ -578,6 +578,19 @@ fn holder_env() -> Env {
     }
 }
 
+/// The scope of the entity's owner, from the directory.
+fn entity_owner_scope(class: Class, id: &EntityIdText, directory: &dyn Directory) -> Option<Scope> {
+    Some(match directory.entity_owner(class, id)? {
+        EntityOwner::Account(path) => Scope::Account(Acct::Exact(path)),
+        EntityOwner::Environment(place) => Scope::Env(place_env(&place)),
+        EntityOwner::Agent {
+            agent_id,
+            fingerprint,
+        } => Scope::Agent(agent_id, Some(fingerprint)),
+        EntityOwner::Tool { place, tool_name } => Scope::Tool(place_env(&place), tool_name),
+    })
+}
+
 /// Whether `parent` covers `child`. In owner position an account covers the environments,
 /// agents, tools and entities in it; in recipient position an account selector matches account
 /// principals only.
@@ -591,19 +604,9 @@ fn scope_contains(
         if parent == child {
             return true;
         }
-        let owner = match directory.entity_owner(*class, id) {
-            Some(EntityOwner::Account(path)) => Scope::Account(Acct::Exact(path)),
-            Some(EntityOwner::Environment(place)) => Scope::Env(place_env(&place)),
-            Some(EntityOwner::Agent {
-                agent_id,
-                fingerprint,
-            }) => Scope::Agent(agent_id, Some(fingerprint)),
-            Some(EntityOwner::Tool { place, tool_name }) => {
-                Scope::Tool(place_env(&place), tool_name)
-            }
-            None => return false,
-        };
-        return position == Position::Owner && scope_contains(parent, &owner, position, directory);
+        return position == Position::Owner
+            && entity_owner_scope(*class, id, directory)
+                .is_some_and(|owner| scope_contains(parent, &owner, position, directory));
     }
     let agent_env = |id: &AgentId| {
         directory
@@ -1051,9 +1054,20 @@ fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentP
     }
 }
 
+/// Whether no account matches both patterns. An account that the holder decides may match
+/// anything.
+fn accts_disjoint(a: &Acct, b: &Acct) -> bool {
+    match (a, b) {
+        (Acct::Exact(x), Acct::Exact(y)) => x != y,
+        (Acct::Exact(x), Acct::Subtree(y)) | (Acct::Subtree(y), Acct::Exact(x)) => !y.contains(x),
+        (Acct::Subtree(x), Acct::Subtree(y)) => !x.contains(y) && !y.contains(x),
+        (Acct::Holder, _) | (_, Acct::Holder) => false,
+    }
+}
+
 fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
     let envs_disjoint = |a: &Env, b: &Env| {
-        matches!((&a.account, &b.account), (Acct::Exact(x), Acct::Exact(y)) if x != y)
+        accts_disjoint(&a.account, &b.account)
             || matches!((&a.application, &b.application), (Part::Name(x), Part::Name(y)) if x != y)
             || matches!((&a.environment, &b.environment), (Part::Name(x), Part::Name(y)) if x != y)
     };
@@ -1063,6 +1077,19 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
             .map(|place| place_env(&place.environment))
     };
     match (a, b) {
+        (Scope::Entity(_, x), Scope::Entity(_, y)) => x != y,
+        (Scope::Entity(class, id), other) | (other, Scope::Entity(class, id)) => {
+            entity_owner_scope(*class, id, directory)
+                .is_some_and(|owner| owners_disjoint(&owner, other, directory))
+        }
+        (Scope::Account(x), Scope::Account(y)) => accts_disjoint(x, y),
+        (Scope::Account(x), Scope::Env(e) | Scope::AgentType(e, _) | Scope::Tool(e, _))
+        | (Scope::Env(e) | Scope::AgentType(e, _) | Scope::Tool(e, _), Scope::Account(x)) => {
+            accts_disjoint(x, &e.account)
+        }
+        (Scope::Account(x), Scope::Agent(id, _)) | (Scope::Agent(id, _), Scope::Account(x)) => {
+            agent_env(id).is_some_and(|agent| accts_disjoint(x, &agent.account))
+        }
         (Scope::Agent(x, _), Scope::Agent(y, _)) => x != y,
         (Scope::AgentType(e1, t1), Scope::AgentType(e2, t2)) => t1 != t2 || envs_disjoint(e1, e2),
         (Scope::Tool(e1, n1), Scope::Tool(e2, n2)) => n1 != n2 || envs_disjoint(e1, e2),
@@ -1077,7 +1104,6 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
                 place.agent_type != *t || envs_disjoint(&place_env(&place.environment), e)
             })
         }
-        (Scope::Entity(_, x), Scope::Entity(_, y)) => x != y,
         _ => false,
     }
 }
