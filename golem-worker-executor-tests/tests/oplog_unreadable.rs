@@ -23,7 +23,7 @@
 use crate::Tracing;
 use crate::unreadable_call_paths::is_own_read_failure;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{assert_pending_for, poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
 
 use bytes::Bytes;
@@ -303,15 +303,20 @@ async fn wait_until_archived(
     context: &TestContext,
     owned_agent_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while agent_oplog_length(deps, context, owned_agent_id).await? > 0 {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the oplog of {owned_agent_id} was not archived"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        format!("the oplog of {owned_agent_id} to be archived"),
+        || async {
+            let length = agent_oplog_length(deps, context, owned_agent_id).await?;
+            Ok(if length > 0 {
+                Err(format!("{length} entries are in the primary oplog"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// Waits until scheduler storage holds no archive action, due or not, leased or not.
@@ -324,19 +329,22 @@ async fn wait_until_archive_actions_finish(
             .await
             .map_err(anyhow::Error::msg)?;
     let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while scheduler
-        .count_due(jiff::Timestamp::MAX, &assignment)
-        .await?
-        > 0
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "archive actions did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        "the archive actions to finish",
+        || async {
+            let due = scheduler
+                .count_due(jiff::Timestamp::MAX, &assignment)
+                .await?;
+            Ok(if due > 0 {
+                Err(format!("{due} archive actions remain"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// The stored history of a durable agent, as bytes: the primary oplog entries and the chunks of
@@ -1461,19 +1469,20 @@ async fn an_unavailable_archive_after_an_early_commit_receipt_recovers_the_agent
     .await?;
 
     agent.fault.restore();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let metadata = agent.executor.get_worker_metadata(&agent.agent_id).await?;
-        if metadata.status == AgentStatus::Idle {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the agent did not recover after the archive answered again: {:?}",
-            metadata.status
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    poll_until(
+        Duration::from_secs(90),
+        Duration::from_millis(200),
+        "the agent to recover after the archive answered again",
+        || async {
+            let metadata = agent.executor.get_worker_metadata(&agent.agent_id).await?;
+            Ok(if metadata.status == AgentStatus::Idle {
+                Ok(())
+            } else {
+                Err(format!("{:?}", metadata.status))
+            })
+        },
+    )
+    .await?;
     agent.invoke().await?;
     Ok(())
 }
@@ -1533,14 +1542,19 @@ async fn a_corrupt_archive_after_an_early_commit_receipt_fails_the_agent(
             );
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        while worker.is_loaded().await {
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "the agent whose status does not rebuild must stop"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        poll_until(
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            "the agent whose status does not rebuild to stop",
+            || async {
+                Ok(if worker.is_loaded().await {
+                    Err("the agent is still loaded".to_string())
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await?;
 
         let error = agent
             .executor
@@ -1664,32 +1678,35 @@ async fn a_failed_rebuild_does_not_fail_a_committed_invocation_whose_result_left
         "the first completion must be the committed success"
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while agent.executor.worker_is_loaded(&owned_agent_id).await {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the agent whose status does not rebuild must stop"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let republished = tokio::time::timeout(
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        "the agent whose status does not rebuild to stop",
+        || async {
+            Ok(if agent.executor.worker_is_loaded(&owned_agent_id).await {
+                Err("the agent is still loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    let mut republished = Box::pin(events.wait_for(|event| match event {
+        Event::InvocationCompleted {
+            agent_id,
+            idempotency_key,
+            result,
+        } if agent_id == &agent.agent_id.agent_id && idempotency_key == &committed => {
+            Some(result.clone())
+        }
+        _ => None,
+    }));
+    assert_pending_for(
+        &mut republished,
         Duration::from_millis(500),
-        events.wait_for(|event| match event {
-            Event::InvocationCompleted {
-                agent_id,
-                idempotency_key,
-                result,
-            } if agent_id == &agent.agent_id.agent_id && idempotency_key == &committed => {
-                Some(result.clone())
-            }
-            _ => None,
-        }),
+        "a second completion that the stop published for the committed invocation",
     )
     .await;
-    assert!(
-        republished.is_err(),
-        "the stop published a second completion for the committed invocation: {republished:?}"
-    );
 
     // The read failure fails the agent. The committed invocation finished, and the queued one
     // did not start.

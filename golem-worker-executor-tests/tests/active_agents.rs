@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::account::AccountId;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{assert_pending, spin_until, within};
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::{HasActiveAgents, HasOplog};
 use golem_worker_executor::worker::EvictionClass;
@@ -241,14 +241,10 @@ async fn lifecycle_interrupt_is_handled_after_permit_before_reconstruction_finis
             golem_common::model::Timestamp::now_utc(),
         ))
         .await?;
-    within(
+    spin_until(
         Duration::from_secs(10),
-        "suspended worker did not unload",
-        async {
-            while old.primary().is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        },
+        "the suspended worker to unload",
+        || async { Ok(loaded_state(old.primary().is_loaded().await)) },
     )
     .await?;
 
@@ -342,26 +338,22 @@ async fn ordinary_interrupt_completes_only_after_owner_retirement(
         });
         // A pending client can still be queued. The owner fence proves this request arrived
         // while the old execution is held, before success can make the agent idle.
-        within(
+        spin_until(
             Duration::from_secs(10),
-            "interrupt request did not fence the old owner",
-            async {
-                while old.entity_metadata().accepting_entities {
-                    assert!(
-                        !interrupt.is_finished(),
-                        "interrupt completed before fencing the old owner"
-                    );
-                    tokio::task::yield_now().await;
+            "the interrupt request to fence the old owner",
+            || async {
+                if !old.entity_metadata().accepting_entities {
+                    return Ok(Ok(()));
                 }
+                assert!(
+                    !interrupt.is_finished(),
+                    "interrupt completed before fencing the old owner"
+                );
+                Ok(Err("the old owner still accepts entities".to_string()))
             },
         )
         .await?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut interrupt)
-                .await
-                .is_err(),
-            "interrupt completed while old execution was still held"
-        );
+        assert_pending(&mut interrupt, "interrupt while the old execution is held").await;
         invocation_gate.release();
         interrupt.await??;
 
@@ -437,13 +429,12 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
         let agent_id = agent_id.clone();
         async move { executor.delete_worker(&agent_id).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while old.primary().is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("deletion did not start stopping the worker");
+    spin_until(
+        Duration::from_secs(10),
+        "the deletion to start stopping the worker",
+        || async { Ok(loaded_state(old.primary().is_loaded().await)) },
+    )
+    .await?;
     assert!(executor.worker_is_cached(&owned).await);
     assert!(executor.get_worker_metadata(&agent_id).await.is_ok());
     assert!(!deletion.is_finished());
@@ -464,13 +455,18 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     assert!(deletion.await.unwrap_err().is_cancelled());
     gate.release();
     let _ = invocation.await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("abandoned deletion did not finish");
+    spin_until(
+        Duration::from_secs(10),
+        "the abandoned deletion to finish",
+        || async {
+            Ok(if executor.worker_is_cached(&owned).await {
+                Err("the worker is still cached".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
@@ -602,11 +598,11 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
         };
         tokio::pin!(retirement);
         if let Some((gate, invocation)) = blocked_completion {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), retirement.as_mut())
-                    .await
-                    .is_err()
-            );
+            assert_pending(
+                &mut retirement.as_mut(),
+                "shard retirement while a completion is blocked",
+            )
+            .await;
             assert!(executor.worker_is_cached(&owned_agent_id).await);
             gate.release();
             retirement.as_mut().await?;
@@ -728,16 +724,20 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
     Ok(())
 }
 
+fn loaded_state(loaded: bool) -> Result<(), String> {
+    if loaded {
+        Err("the worker is still loaded".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 async fn wait_until(message: &str, mut condition: impl AsyncFnMut() -> bool) -> anyhow::Result<()> {
-    within(
-        Duration::from_secs(10),
-        format!("timed out waiting for {message}"),
-        async {
-            while !condition().await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        },
-    )
+    within(Duration::from_secs(10), message, async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
 }
 

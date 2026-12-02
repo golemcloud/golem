@@ -35,7 +35,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
@@ -263,31 +263,29 @@ async fn a_call_during_the_constructor_starts_after_its_result(
         let agent = agent.clone();
         async move { executor.start_agent(&component.id, agent).await }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let promise_start = loop {
-        let promise_start = executor
-            .get_oplog(&agent_id, OplogIndex::INITIAL)
-            .await
-            .ok()
-            .and_then(|oplog| {
-                oplog.into_iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start)
-                        if start.function_name.ends_with("create_promise") =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-            });
-        if let Some(promise_start) = promise_start {
-            break promise_start;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the constructor did not create its promise"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let promise_start = poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the promise of the constructor",
+        || async {
+            let promise_start = executor
+                .get_oplog(&agent_id, OplogIndex::INITIAL)
+                .await
+                .ok()
+                .and_then(|oplog| {
+                    oplog.into_iter().find_map(|entry| match &entry.entry {
+                        PublicOplogEntry::Start(start)
+                            if start.function_name.ends_with("create_promise") =>
+                        {
+                            Some(entry.oplog_index)
+                        }
+                        _ => None,
+                    })
+                });
+            Ok(promise_start.ok_or_else(|| "no create_promise call".to_string()))
+        },
+    )
+    .await?;
     let release = PromiseId {
         agent_id: agent_id.agent_id,
         fingerprint: executor.get_worker_metadata(&agent_id).await?.fingerprint,
@@ -299,28 +297,29 @@ async fn a_call_during_the_constructor_starts_after_its_result(
         let agent = agent.clone();
         async move { invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        if oplog.iter().any(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == "constructed"))
-        }) {
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the acceptance of the call",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            if !oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "constructed"))
+            }) {
+                return Ok(Err("the call is not pending".to_string()));
+            }
             assert!(
                 method_invocations(&executor, &agent_id, "constructed")
                     .await?
                     .is_empty(),
                 "the call started while the constructor ran"
             );
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the call was not accepted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+            Ok(Ok(()))
+        },
+    )
+    .await?;
     assert!(!construction.is_finished(), "the constructor did not wait");
 
     executor
@@ -382,50 +381,53 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
     executor
         .manual_update_worker(&agent_id, updated.revision, false)
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let update_started = oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)));
-        if update_started {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the manual update did not save its snapshot"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the snapshot of the manual update",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let update_started = oplog
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)));
+            Ok(if update_started {
+                Ok(())
+            } else {
+                Err("no pending update".to_string())
+            })
+        },
+    )
+    .await?;
     let call = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let agent = agent.clone();
         async move { invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let accepted = oplog.iter().any(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == "total"))
-        });
-        if accepted {
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the acceptance of the call",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let accepted = oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "total"))
+            });
+            if !accepted {
+                return Ok(Err("the call is not pending".to_string()));
+            }
             assert!(
                 !oplog
                     .iter()
                     .any(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_))),
                 "the update ended before the call arrived, so the test shows nothing"
             );
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the call was not accepted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+            Ok(Ok(()))
+        },
+    )
+    .await?;
 
     assert_eq!(call.await??, 5, "the call ran before the snapshot load");
     let check_order = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
@@ -508,14 +510,21 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
                 .into_typed::<String>()
         }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while observed_invocations(&executor, &agent_id).await?.is_empty() {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the start of the first invocation",
+        || async {
+            Ok(
+                if observed_invocations(&executor, &agent_id).await?.is_empty() {
+                    Err("no observed invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
     // B must not wait for A: A's promise is completed only after B returned.
     let second = within(
@@ -622,17 +631,24 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
             .await
         }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "spin_then_wait")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the start of spin_then_wait",
+        || async {
+            Ok(
+                if method_invocations(&executor, &agent_id, "spin_then_wait")
+                    .await?
+                    .is_empty()
+                {
+                    Err("spin_then_wait has not started".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
     let seen: u64 = invoke(&executor, &component, &agent, "add_spins", data_value!()).await?;
     assert_eq!(seen, SPINS, "B started before A blocked");
@@ -686,29 +702,31 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
     let woken: u64 = invoke(&executor, &component, &agent, "wake_waiters", data_value!()).await?;
     assert_eq!(woken, 1);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let timer = oplog.iter().find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        });
-        let ended = timer.is_some_and(|start| {
-            oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        "the timer of the woken background work to complete without another invocation",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let timer = oplog.iter().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            });
+            let ended = timer.is_some_and(|start| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
+                })
+            });
+            Ok(if ended {
+                Ok(())
+            } else {
+                Err(format!("the timer started at {timer:?} has not ended"))
             })
-        });
-        if ended {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the woken background work's timer did not complete without another invocation"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        },
+    )
+    .await?;
     let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
     assert_eq!(total, 5);
 
@@ -771,20 +789,8 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
         "count_directories",
         data_value!(release.clone(), "w".to_string(), ROUNDS),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "make_directories")
-        .await?
-        .is_empty()
-        || method_invocations(&executor, &agent_id, "count_directories")
-            .await?
-            .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the two invocations did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "make_directories", 1).await?;
+    wait_for_started(&executor, &agent_id, "count_directories", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -954,20 +960,8 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
         "list_directories",
         data_value!(release.clone(), "w".to_string(), ROUNDS),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "make_directories")
-        .await?
-        .is_empty()
-        || method_invocations(&executor, &agent_id, "list_directories")
-            .await?
-            .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the two invocations did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "make_directories", 1).await?;
+    wait_for_started(&executor, &agent_id, "list_directories", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1083,31 +1077,12 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         "grow_file",
         data_value!(release.clone(), "grown".to_string(), SIZE),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "grow_file")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the grower did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "grow_file", 1).await?;
     let reader = spawn_invocation(
         "measure_file",
         data_value!(release.clone(), "grown".to_string(), ROUNDS),
     );
-    while method_invocations(&executor, &agent_id, "measure_file")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the reader did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "measure_file", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1246,31 +1221,12 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         "append_bytes",
         data_value!(release.clone(), "appended".to_string(), SIZE),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "append_bytes")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the writer did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "append_bytes", 1).await?;
     let reader = spawn_invocation(
         "read_lengths",
         data_value!(release.clone(), "appended".to_string(), ROUNDS),
     );
-    while method_invocations(&executor, &agent_id, "read_lengths")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the reader did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "read_lengths", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1420,25 +1376,29 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
         .invoke_agent_with_key(&component, &agent, &key, "write_across_release", params())
         .await?;
     // A waits for the release once its promise wait is committed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        executor.commit_oplog(&agent_id.agent_id).await?;
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        if oplog.iter().any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "golem::api::get_promise_result"
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the promise wait of the writer",
+        || async {
+            executor.commit_oplog(&agent_id.agent_id).await?;
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            Ok(
+                if oplog.iter().any(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PublicOplogEntry::Start(parameters)
+                            if parameters.function_name == "golem::api::get_promise_result"
+                    )
+                }) {
+                    Ok(())
+                } else {
+                    Err("no promise wait".to_string())
+                },
             )
-        }) {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the writer did not reach its promise wait"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        },
+    )
+    .await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
 
@@ -1550,14 +1510,21 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
             data_value!(Some(release.clone()), 1u64),
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while observed_invocations(&executor, &agent_id).await?.is_empty() {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the start of the first invocation",
+        || async {
+            Ok(
+                if observed_invocations(&executor, &agent_id).await?.is_empty() {
+                    Err("no observed invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
 
@@ -1620,15 +1587,20 @@ async fn wait_for_started(
     method: &str,
     count: usize,
 ) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(executor, agent_id, method).await?.len() < count {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "{count} invocations of {method} did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Ok(())
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        format!("{count} started invocations of {method}"),
+        || async {
+            let started = method_invocations(executor, agent_id, method).await?.len();
+            Ok(if started < count {
+                Err(format!("{started} started"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// The running bound: with `max_running_invocations_per_agent = 2`, a third invocation stays
@@ -2208,26 +2180,7 @@ async fn a_serial_agent_starts_the_next_invocation_after_the_first_ends(
             data_value!(Option::<PromiseId>::None, 2u64),
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !executor
-        .get_oplog(&agent_id, OplogIndex::INITIAL)
-        .await?
-        .iter()
-        .any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(params)
-                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                        if call.method_name == "add_when_released")
-            )
-        })
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "add_when_released", 1).await?;
 
     executor
         .complete_promise(&component.environment_id, &release, vec![1])

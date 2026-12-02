@@ -20,7 +20,7 @@ use crate::Tracing;
 use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
 
 use golem_common::model::account::AccountId;
@@ -490,15 +490,20 @@ async fn wait_for_effects(
     target_name: &str,
     expected: (u64, u64),
 ) -> anyhow::Result<()> {
-    within(Duration::from_secs(60), "the condition", async {
-        loop {
-            if effects(executor, component, target_name).await? == expected {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await?
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        format!("the effects {expected:?} on {target_name}"),
+        || async {
+            let effects = effects(executor, component, target_name).await?;
+            Ok(if effects == expected {
+                Ok(())
+            } else {
+                Err(format!("{effects:?}"))
+            })
+        },
+    )
+    .await
 }
 
 /// The ephemeral agents of the component; every test schedules exactly one.
@@ -579,13 +584,16 @@ async fn sleep_until(instant: jiff::Timestamp) {
 async fn wait_for_acknowledged_duplicate(
     acknowledged: &Arc<Mutex<Vec<ScheduleId>>>,
 ) -> anyhow::Result<()> {
-    within(
+    poll_until(
         Duration::from_secs(60),
-        "the duplicate wake was never acknowledged",
-        async {
-            while acknowledged.lock().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+        Duration::from_millis(200),
+        "the acknowledgement of the duplicate wake",
+        || async {
+            Ok(if acknowledged.lock().unwrap().is_empty() {
+                Err("no wake is acknowledged".to_string())
+            } else {
+                Ok(())
+            })
         },
     )
     .await
@@ -596,15 +604,12 @@ async fn assert_inspection_is_answered(
     executor: &TestWorkerExecutor,
     target: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let read = tokio::time::timeout(
+    let _read = within(
         Duration::from_secs(3),
+        "the answer to a file read on a target that cannot start, which must not wait for a start",
         executor.get_file_contents(target, "/missing"),
     )
-    .await;
-    assert!(
-        read.is_ok(),
-        "inspecting a target that cannot start must not wait for a start"
-    );
+    .await?;
     Ok(())
 }
 

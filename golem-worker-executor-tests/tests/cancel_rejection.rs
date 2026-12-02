@@ -20,7 +20,7 @@
 
 use crate::Tracing;
 use golem_common::model::oplog::PublicOplogEntry;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::poll_until;
 use golem_worker_executor_test_utils::Teardown;
 
 use golem_common::model::InvocationRequestOperation;
@@ -665,17 +665,22 @@ async fn cancel_decides_before_reading_recent_results(
         .await
         .unwrap()
         .primary();
-    within(
+    poll_until(
         std::time::Duration::from_secs(60),
-        "the agent status",
-        async {
-            while !counter_worker
-                .get_last_known_status()
-                .await
-                .is_executing(&running)
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+        std::time::Duration::from_millis(50),
+        "the agent status to show the running invocation",
+        || async {
+            Ok(
+                if counter_worker
+                    .get_last_known_status()
+                    .await
+                    .is_executing(&running)
+                {
+                    Ok(())
+                } else {
+                    Err("the invocation is not executing".to_string())
+                },
+            )
         },
     )
     .await?;

@@ -19,8 +19,8 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::oplog::AgentError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::assert_worker_error;
-use golem_test_framework::dsl::poll_until;
 use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -299,15 +299,17 @@ async fn invocation_deadline_unwinds_parked_p3_wait(
     tokio::pin!(invocation);
     tokio::select! {
         result = &mut invocation => panic!("invocation ended before durable wait was observed: {result:?}"),
-        parked = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                if executor.get_oplog(&worker_id, boundary).await?.iter().any(|entry| matches!(
+        parked = poll_until(
+            Duration::from_secs(4),
+            Duration::from_millis(10),
+            "the durable wait in the oplog",
+            || async {
+                let parked = executor.get_oplog(&worker_id, boundary).await?.iter().any(|entry| matches!(
                     &entry.entry, PublicOplogEntry::Start(start) if start.function_name.contains("wait")
-                )) { break; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<(), anyhow::Error>(())
-        }) => { parked??; }
+                ));
+                Ok(if parked { Ok(()) } else { Err("no wait started".to_string()) })
+            },
+        ) => { parked?; }
     }
     assert!(executor.worker_is_loaded(&worker_id.clone()).await);
     let error = within(Duration::from_secs(10), "the invocation", invocation)
@@ -478,7 +480,7 @@ async fn run_insert_race(
     tokio::pin!(invocation);
     tokio::select! {
         result = &mut invocation => panic!("timer completed before its schedule was gated: {result:?}"),
-        entered = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => { entered?; }
+        entered = within(Duration::from_secs(10), "the gated schedule insert", entered.notified()) => { entered?; }
     }
     if matches!(position, InsertGatePosition::AfterResume) {
         let loads = executor.instance_load_count(&worker_id.agent_id);
@@ -505,11 +507,15 @@ async fn run_insert_race(
         release.notify_one();
         tokio::select! {
             result = &mut invocation => panic!("long timer completed before reconstruction: {result:?}"),
-            reloaded = tokio::time::timeout(Duration::from_secs(5), async {
-                while executor.instance_load_count(&worker_id.agent_id) <= loads {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }) => { reloaded?; }
+            reloaded = poll_until(
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+                "the reconstruction of the worker",
+                || async {
+                    let current = executor.instance_load_count(&worker_id.agent_id);
+                    Ok(if current > loads { Ok(()) } else { Err(format!("{current} loads")) })
+                },
+            ) => { reloaded?; }
         }
         assert!(executor.instance_load_count(&worker_id.agent_id) > loads);
     }
@@ -646,18 +652,22 @@ async fn status_follows_threshold_commits_while_the_invocation_runs(
 
     // Each call appends at least one entry. Without a fold on the threshold commits the index
     // stays at the start of the invocation until the promise completes.
-    let covered = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    let covered = poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the status to follow the threshold commits",
+        || async {
             let metadata = executor.get_worker_metadata(&worker_id).await?;
-            if metadata.last_oplog_index.as_u64() >= before.as_u64() + CALLS {
-                return Ok::<_, anyhow::Error>(metadata);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    let covered = covered
-        .map_err(|_| anyhow::anyhow!("the status did not follow the threshold commits"))??;
+            Ok(
+                if metadata.last_oplog_index.as_u64() >= before.as_u64() + CALLS {
+                    Ok(metadata)
+                } else {
+                    Err(format!("last oplog index {}", metadata.last_oplog_index))
+                },
+            )
+        },
+    )
+    .await?;
     assert_eq!(covered.status, AgentStatus::Running);
     assert!(
         !executor
@@ -826,8 +836,9 @@ async fn promise_completion_during_suspend_handoff_is_not_lost(
     // before unload. Completion must activate this stopping generation, not a cold one.
     assert!(executor.worker_is_loaded(&owned).await);
     let loads = executor.instance_load_count(&worker_id.agent_id);
-    let completion = tokio::time::timeout(
+    let completion = within(
         Duration::from_secs(5),
+        "the promise completion",
         executor.complete_promise(
             &context.default_environment_id,
             &promise_id_from_value(&promise_id),

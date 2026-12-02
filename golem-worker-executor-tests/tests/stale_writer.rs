@@ -263,19 +263,20 @@ async fn stale_writer_takeover(
 
     // Read storage without activating the worker. Assignment recovery itself must discover
     // and finish the accepted queue; a fresh invocation must not be what rescues it.
-    within(
+    poll_until(
         SETTLE_TIMEOUT,
-        "the new epoch owner did not recover the accepted queue",
-        async {
-            loop {
-                if new.stored_oplog(&worker_id).await.iter().any(|entry| {
-                    matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. }
-                    if *invocation_id == queued_id)
-                }) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        Duration::from_millis(10),
+        "the new epoch owner to recover the accepted queue",
+        || async {
+            let finished = new.stored_oplog(&worker_id).await.iter().any(|entry| {
+                matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. }
+                if *invocation_id == queued_id)
+            });
+            Ok(if finished {
+                Ok(())
+            } else {
+                Err("the queued invocation has not finished".to_string())
+            })
         },
     )
     .await?;

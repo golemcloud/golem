@@ -21,7 +21,7 @@ use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator}
 use crate::scheduled_ephemeral::{HoldFirstSchedule, PausedScheduler};
 use async_trait::async_trait;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
 
 use golem_common::model::component::ComponentDto;
@@ -157,20 +157,24 @@ async fn wait_for_scheduled_start(
     executor: &TestWorkerExecutor,
     target: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    within(
+    poll_until(
         Duration::from_secs(60),
-        "nothing started the scheduled invocation",
-        async {
-            while scheduled(&executor.get_oplog(target, OplogIndex::INITIAL).await?)
-                .starts
-                .is_empty()
-            {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            anyhow::Ok(())
+        Duration::from_millis(200),
+        "a start of the scheduled invocation",
+        || async {
+            Ok(
+                if scheduled(&executor.get_oplog(target, OplogIndex::INITIAL).await?)
+                    .starts
+                    .is_empty()
+                {
+                    Err("nothing started the scheduled invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
         },
     )
-    .await?
+    .await
 }
 
 async fn counter(
@@ -198,17 +202,20 @@ async fn assert_ran_once(
     target: &OwnedAgentId,
     expected: u64,
 ) -> anyhow::Result<()> {
-    within(
+    poll_until(
         Duration::from_secs(60),
-        "the scheduled invocation never ran",
-        async {
-            while counter(executor, component, target).await? < expected {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            anyhow::Ok(())
+        Duration::from_millis(200),
+        format!("the scheduled invocations to raise the counter to {expected}"),
+        || async {
+            let count = counter(executor, component, target).await?;
+            Ok(if count < expected {
+                Err(format!("the counter is {count}"))
+            } else {
+                Ok(())
+            })
         },
     )
-    .await??;
+    .await?;
     // A duplicate execution would come from a second wake or a recovery start; give it time.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(counter(executor, component, target).await?, expected);
@@ -672,13 +679,20 @@ async fn fork_preserves_completed_and_incomplete_self_bindings(
             Some(source_id.agent_id.to_string()),
             "fork replay must preserve the recorded binding ID"
         );
-        within(SETTLE_TIMEOUT, "the condition", async {
-            while counter(&executor, &component, &source_id).await? < 15 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await??;
+        poll_until(
+            SETTLE_TIMEOUT,
+            Duration::from_millis(100),
+            "the source counter to reach 15",
+            || async {
+                let count = counter(&executor, &component, &source_id).await?;
+                Ok(if count < 15 {
+                    Err(format!("the counter is {count}"))
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await?;
         assert_eq!(counter(&executor, &component, &source_id).await?, 15);
         let source_schedules =
             scheduled(&executor.get_oplog(&source_id, OplogIndex::INITIAL).await?);

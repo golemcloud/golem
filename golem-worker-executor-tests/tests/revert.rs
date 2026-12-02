@@ -32,8 +32,8 @@ use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
-use golem_test_framework::dsl::within;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
@@ -692,20 +692,26 @@ async fn count_based_revert_of_an_invocation_with_background_work(
                 _ => None,
             })
             .expect("add_after_release started");
-        let settled = within(SETTLE_TIMEOUT, "the oplog condition", async {
-            loop {
+        let settled = poll_until(
+            SETTLE_TIMEOUT,
+            std::time::Duration::from_millis(50),
+            "the settlement of add_after_release",
+            || async {
                 let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-                if oplog.iter().any(|entry| {
-                    matches!(&entry.entry,
-                        PublicOplogEntry::AgentInvocationSettled(settled)
-                            if settled.invocation_id == invocation)
-                }) {
-                    return Ok::<_, anyhow::Error>(oplog);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
+                Ok(
+                    if oplog.iter().any(|entry| {
+                        matches!(&entry.entry,
+                            PublicOplogEntry::AgentInvocationSettled(settled)
+                                if settled.invocation_id == invocation)
+                    }) {
+                        Ok(oplog)
+                    } else {
+                        Err("the invocation has not settled".to_string())
+                    },
+                )
+            },
+        )
+        .await?;
         assert_ne!(
             settled.last().map(|entry| entry.oplog_index),
             resolved_tail,
@@ -1318,8 +1324,11 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
 
     // The start writes the strategy entry after the admission entry, then fails to get the
     // target.
-    let pending_updates = within(SETTLE_TIMEOUT, "the oplog condition", async {
-        loop {
+    let pending_updates = poll_until(
+        SETTLE_TIMEOUT,
+        std::time::Duration::from_millis(50),
+        "two pending updates and a refused component request",
+        || async {
             let pending_updates = executor
                 .get_oplog(&worker_id, before_update.next())
                 .await?
@@ -1327,13 +1336,17 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
                 .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
                 .map(|entry| entry.oplog_index)
                 .collect::<Vec<_>>();
-            if pending_updates.len() >= 2 && outage.refused() > 0 {
-                break anyhow::Ok(pending_updates);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+            Ok(if pending_updates.len() >= 2 && outage.refused() > 0 {
+                Ok(pending_updates)
+            } else {
+                Err(format!(
+                    "pending updates {pending_updates:?}, {} refused",
+                    outage.refused()
+                ))
+            })
+        },
+    )
+    .await?;
     let admission = pending_updates[0];
 
     executor

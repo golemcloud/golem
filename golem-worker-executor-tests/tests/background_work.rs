@@ -131,8 +131,9 @@ impl Agents {
         tally_release: Option<PromiseId>,
         amount: u64,
     ) -> anyhow::Result<String> {
-        let result = tokio::time::timeout(
+        let result = within(
             RESULT_WAIT,
+            "the result of add_after_release, which must not wait for the background work",
             executor.invoke_and_await_agent_with_key(
                 &self.component,
                 &self.worker,
@@ -146,13 +147,7 @@ impl Agents {
                 ),
             ),
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "the result of add_after_release did not arrive within {RESULT_WAIT:?}: \
-                 it must not wait for the background work"
-            )
-        })??;
+        .await??;
         result.into_typed::<String>()
     }
 
@@ -187,19 +182,23 @@ impl Agents {
 
     /// Waits until an invocation is queued on the worker.
     async fn await_queued(&self, executor: &(impl TestDsl + Sync)) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while executor
-            .get_worker_metadata(&self.worker_id)
-            .await?
-            .pending_invocation_count
-            == 0
-        {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("no invocation was queued on the worker");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Ok(())
+        poll_until(
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            "an invocation queued on the worker",
+            || async {
+                let pending = executor
+                    .get_worker_metadata(&self.worker_id)
+                    .await?
+                    .pending_invocation_count;
+                Ok(if pending == 0 {
+                    Err("no invocation is queued".to_string())
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 
     /// Checks that `method` ran once and keeps its recorded result: nothing fails or cancels it.
@@ -244,8 +243,9 @@ impl Agents {
         amount: u64,
     ) -> anyhow::Result<String> {
         let millis = u64::try_from(timer.as_millis())?;
-        let result = tokio::time::timeout(
+        let result = within(
             RESULT_WAIT,
+            "the result of add_after_timer, which must not wait for the background work",
             executor.invoke_and_await_agent(
                 &self.component,
                 &self.worker,
@@ -253,13 +253,7 @@ impl Agents {
                 data_value!(millis, self.tally_name.clone(), amount),
             ),
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "the result of add_after_timer did not arrive within {RESULT_WAIT:?}: it must \
-                 not wait for the background work"
-            )
-        })??;
+        .await??;
         result.into_typed::<String>()
     }
 
@@ -270,22 +264,27 @@ impl Agents {
         executor: &(impl TestDsl + Sync),
         method: &str,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let oplog = executor
-                .get_oplog(&self.worker_id, OplogIndex::INITIAL)
-                .await?;
-            if method_starts(&oplog, method)
-                .first()
-                .is_some_and(|invocation| !settled_of(&oplog, invocation).is_empty())
-            {
-                return Ok(oplog);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("the invocation of {method} did not settle by itself");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        poll_until(
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            format!("the invocation of {method} to settle by itself"),
+            || async {
+                let oplog = executor
+                    .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+                    .await?;
+                Ok(
+                    if method_starts(&oplog, method)
+                        .first()
+                        .is_some_and(|invocation| !settled_of(&oplog, invocation).is_empty())
+                    {
+                        Ok(oplog)
+                    } else {
+                        Err(format!("the invocation of {method} has not settled"))
+                    },
+                )
+            },
+        )
+        .await
     }
 
     /// Invokes `trap_after_release` with `key` and returns its result within [`RESULT_WAIT`].
@@ -295,8 +294,9 @@ impl Agents {
         key: &IdempotencyKey,
         release: &PromiseId,
     ) -> anyhow::Result<AgentResult> {
-        let result = tokio::time::timeout(
+        let result = within(
             RESULT_WAIT,
+            "the result of trap_after_release",
             executor.invoke_and_await_agent_with_key(
                 &self.component,
                 &self.worker,
@@ -305,12 +305,7 @@ impl Agents {
                 data_value!(release.clone()),
             ),
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "the result of trap_after_release did not arrive within {RESULT_WAIT:?}"
-            )
-        })??;
+        .await??;
         Ok(result)
     }
 
@@ -767,7 +762,7 @@ fn never_suspending() -> TestExecutorOverrides {
 
 /// Checks that `queued`, an invocation queued behind the drain, failed because of the operator's
 /// interrupt.
-fn assert_failed_by_interrupt(queued: Result<anyhow::Result<u64>, tokio::time::error::Elapsed>) {
+fn assert_failed_by_interrupt(queued: anyhow::Result<anyhow::Result<u64>>) {
     match queued {
         Ok(Err(error)) => assert_worker_error!(
             error,
@@ -822,13 +817,16 @@ async fn a_restart_while_the_drain_waits_recovers_the_agent_by_itself(
         .await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
-    within(
+    poll_until(
         SETTLE_TIMEOUT,
-        "the restarted executor does not recover the draining agent",
-        async {
-            while !executor.worker_is_loaded(&owned_agent_id).await {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        Duration::from_millis(50),
+        "the restarted executor to recover the draining agent",
+        || async {
+            Ok(if executor.worker_is_loaded(&owned_agent_id).await {
+                Ok(())
+            } else {
+                Err("the agent is not loaded".to_string())
+            })
         },
     )
     .await?;
@@ -1255,7 +1253,11 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
     agents
         .assert_nothing_committed_after_result(&executor, "add_after_release")
         .await?;
-    let queued = tokio::time::timeout(RESULT_WAIT, agents.completions(&executor));
+    let queued = within(
+        RESULT_WAIT,
+        "the invocation queued behind the drain",
+        agents.completions(&executor),
+    );
     let (queued, interrupted) = tokio::join!(queued, async {
         agents.await_queued(&executor).await?;
         executor.interrupt(&agents.worker_id).await
@@ -1527,7 +1529,11 @@ async fn an_interrupt_while_the_drain_waits_to_retry_fails_the_queued_invocation
             .await?,
         "returned"
     );
-    let queued = tokio::time::timeout(RESULT_WAIT, agents.completions(&executor));
+    let queued = within(
+        RESULT_WAIT,
+        "the invocation queued behind the drain",
+        agents.completions(&executor),
+    );
     let (queued, interrupted) = tokio::join!(queued, async {
         agents.await_queued(&executor).await?;
         agents.complete(&executor, &release).await?;
@@ -2080,33 +2086,43 @@ async fn queued_invocations_store_each_settlement_with_the_next_start(
             .await?;
     }
     let deadline = tokio::time::Instant::now() + RESULT_WAIT;
-    while executor
-        .get_worker_metadata(&agents.tally_id)
-        .await?
-        .pending_invocation_count
-        < QUEUED as u64
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the invocations were not queued"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until(
+        RESULT_WAIT,
+        Duration::from_millis(20),
+        "the invocations to be queued",
+        || async {
+            let pending = executor
+                .get_worker_metadata(&agents.tally_id)
+                .await?
+                .pending_invocation_count;
+            Ok(if pending < QUEUED as u64 {
+                Err(format!("{pending} invocations are queued"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     let writes_before = executor
         .oplog_commit_writes(&agents.tally_id.agent_id)
         .len();
     agents.complete(&executor, &release).await?;
-    loop {
-        let metadata = executor.get_worker_metadata(&agents.tally_id).await?;
-        if metadata.status == AgentStatus::Idle && metadata.pending_invocation_count == 0 {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the queued invocations did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_millis(20),
+        "the queued invocations to finish",
+        || async {
+            let metadata = executor.get_worker_metadata(&agents.tally_id).await?;
+            Ok(
+                if metadata.status == AgentStatus::Idle && metadata.pending_invocation_count == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("{metadata:?}"))
+                },
+            )
+        },
+    )
+    .await?;
     let writes = executor.oplog_commit_writes(&agents.tally_id.agent_id)[writes_before..].to_vec();
     let oplog = executor
         .get_oplog(&agents.tally_id, OplogIndex::INITIAL)
@@ -2201,18 +2217,23 @@ async fn a_restart_before_the_next_start_settles_each_invocation_once(
             data_value!(None::<PromiseId>, 2u64),
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + RESULT_WAIT;
-    loop {
-        let metadata = executor.get_worker_metadata(&agents.tally_id).await?;
-        if metadata.status == AgentStatus::Running && metadata.pending_invocation_count == 1 {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start with the second queued"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until(
+        RESULT_WAIT,
+        Duration::from_millis(20),
+        "the first invocation to start with the second queued",
+        || async {
+            let metadata = executor.get_worker_metadata(&agents.tally_id).await?;
+            Ok(
+                if metadata.status == AgentStatus::Running && metadata.pending_invocation_count == 1
+                {
+                    Ok(())
+                } else {
+                    Err(format!("{metadata:?}"))
+                },
+            )
+        },
+    )
+    .await?;
     let mut started = executor
         .gate_next_invocation_started_append(&agents.tally_id.agent_id)
         .await;
