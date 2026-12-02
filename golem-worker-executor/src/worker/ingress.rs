@@ -1481,6 +1481,46 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             let caller_payload = invocation.clone().into_parts().1;
+            // Only callers' requests are checked: a method or a tool, not a manual update or work
+            // of the executor itself. A scheduled invocation is never refused, and an ephemeral
+            // agent runs only the invocation that created it.
+            let admission_request = (not_before.is_none()
+                && self.agent_mode() == AgentMode::Durable)
+                .then(|| caller_payload.operation())
+                .flatten()
+                .filter(|operation| {
+                    matches!(
+                        operation,
+                        golem_common::model::InvocationOperation::Method(_)
+                            | golem_common::model::InvocationOperation::Tool(_)
+                    )
+                })
+                .map(|operation| {
+                    let ancestors_here = invocation
+                        .ancestors()
+                        .on(&self.owned_agent_id.agent_id)
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    (ancestors_here, operation)
+                });
+            // Advisory: refuses a request to a full agent before its payload is uploaded, so
+            // retries against a full agent upload nothing. The append job decides. A request
+            // whose call tree lists the agent is never refused for the bound.
+            if let Some((ancestors_here, _)) = &admission_request
+                && ancestors_here.is_empty()
+            {
+                let limits = &self.deps.config().limits;
+                if super::invocation_loop::pending_bound_full(
+                    &*self.state_actor.try_status().await?,
+                    limits.max_pending_invocations_per_agent,
+                    Timestamp::now_utc(),
+                ) {
+                    return Err(WorkerExecutorError::PendingBoundFull {
+                        agent_id: self.owned_agent_id.agent_id,
+                        retry_after_seconds: limits.pending_bound_retry_after.as_secs(),
+                    });
+                }
+            }
             let (semantic_idempotency_key, entry) = self
                 .pending_invocation_entry(&self.oplog, invocation, not_before)
                 .await?;
@@ -1565,6 +1605,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             continue;
                         }
                     }
+                    let admission = match &admission_request {
+                        Some((ancestors_here, operation)) => Some(
+                            self.append_admission(
+                                status.component_revision,
+                                ancestors_here.clone(),
+                                operation.clone(),
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    };
                     match self
                         .state_actor
                         .append_invocation_if_version(
@@ -1573,6 +1624,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             *idempotency_key,
                             status.invocation_results.change_generation(),
                             status.invocation_results.revert_generation(),
+                            admission,
                             instance_guard,
                         )
                         .await?
@@ -1623,6 +1675,58 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         .instrument(span)
         .await
+    }
+
+    /// The admission checks of a new invocation request against the agent at
+    /// `component_revision`: the configured bounds, and, for a request whose call tree lists the
+    /// agent, whether its agent type is serial.
+    async fn append_admission(
+        &self,
+        component_revision: ComponentRevision,
+        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        operation: golem_common::model::InvocationOperation,
+    ) -> Result<super::state_actor::AppendAdmission, WorkerExecutorError> {
+        let limits = &self.deps.config().limits;
+        let policy = if ancestors_here.is_empty() {
+            None
+        } else {
+            Some((
+                super::invocation_loop::AdmissionPolicy::new(
+                    limits.max_running_invocations_per_agent,
+                    self.invocation_overlap_at(component_revision).await?,
+                ),
+                component_revision,
+            ))
+        };
+        Ok(super::state_actor::AppendAdmission {
+            policy,
+            ancestors_here,
+            operation,
+            agent_work_runs: self.agent_work_window.clone(),
+            pending_bound: limits.max_pending_invocations_per_agent,
+            pending_bound_retry_after: limits.pending_bound_retry_after,
+        })
+    }
+
+    /// Whether the invocations of the agent overlap at `component_revision`.
+    async fn invocation_overlap_at(
+        &self,
+        component_revision: ComponentRevision,
+    ) -> Result<crate::durable_host::replay_state::InvocationOverlap, WorkerExecutorError> {
+        Ok(match &self.parsed_agent_id {
+            None => crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None),
+            Some(agent_id) => {
+                let component = self
+                    .component_service()
+                    .get_metadata(self.component_id(), Some(component_revision))
+                    .await?;
+                crate::durable_host::replay_state::InvocationOverlap::of_agent_type(
+                    component
+                        .metadata
+                        .find_agent_type_by_name_ref(&agent_id.agent_type),
+                )
+            }
+        })
     }
 
     /// Commits scheduled work without starting the guest. Retrying acceptance repairs its wake

@@ -1296,6 +1296,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            agent_work_window: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
@@ -1358,6 +1359,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     idempotency_key,
                     status.invocation_results.change_generation(),
                     status.invocation_results.revert_generation(),
+                    None,
                     self.instance.clone().lock_owned().await,
                 )
                 .await?

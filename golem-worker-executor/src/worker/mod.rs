@@ -754,6 +754,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
+    /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
+    /// call tree makes on the agent then waits for that work, which waits for the call.
+    agent_work_window: Arc<AtomicBool>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -871,6 +874,15 @@ pub struct HydratedInvocation {
     pub(crate) payload: OplogPayload<StoredAgentInvocationPayload>,
 }
 
+/// The agent's own work while it runs; see [`Worker::begin_agent_work`].
+pub(crate) struct AgentWorkWindow(Arc<AtomicBool>);
+
+impl Drop for AgentWorkWindow {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn is_resolved(&self) -> bool {
         self.resolved.get().is_some()
@@ -983,6 +995,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &self.owned_agent_id,
             &self.initial_worker_metadata,
         )
+    }
+
+    /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
+    /// save with its hooks. Admission reads it with [`Self::agent_work_runs`].
+    pub(crate) fn begin_agent_work(&self) -> AgentWorkWindow {
+        self.agent_work_window.store(true, Ordering::Release);
+        AgentWorkWindow(self.agent_work_window.clone())
+    }
+
+    /// Whether a snapshot load or save of the agent, with its hooks, runs now.
+    pub(crate) fn agent_work_runs(&self) -> bool {
+        self.agent_work_window.load(Ordering::Acquire)
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {

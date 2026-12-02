@@ -245,6 +245,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                             key,
                             result_generation,
                             revert_generation,
+                            None,
                             lifecycle.clone().lock_owned().await,
                         )
                         .await

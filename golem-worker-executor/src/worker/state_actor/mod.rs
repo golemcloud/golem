@@ -270,6 +270,7 @@ enum StatusJob {
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
+        admission: Option<Box<AppendAdmission>>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         done: oneshot::Sender<Result<InvocationAppendOutcome, WorkerExecutorError>>,
     },
@@ -563,6 +564,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         idempotency_key,
                         expected_result_generation,
                         expected_revert_generation,
+                        admission,
                         instance_guard,
                         done,
                     } => {
@@ -594,6 +596,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     &status,
                                 )
                                 .await?;
+                                if let Some(admission) = admission {
+                                    // The policy belongs to the revision it was resolved for.
+                                    if admission.policy.as_ref().is_some_and(|(_, revision)| {
+                                        *revision != status.component_revision
+                                    }) {
+                                        return Ok(InvocationAppendOutcome::Retry);
+                                    }
+                                    admission.check(&status, &state.owned_agent_id.agent_id)?;
+                                }
                                 drop(status);
                                 let appended = if let Some(mut attachment) = attachment {
                                     state.oplog.add_pair(*entry, Box::new(move |index| {
@@ -955,6 +966,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
+        admission: Option<AppendAdmission>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
     ) -> Result<InvocationAppendOutcome, WorkerExecutorError> {
         self.commit
@@ -964,6 +976,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                 idempotency_key,
                 expected_result_generation,
                 expected_revert_generation,
+                admission: admission.map(Box::new),
                 instance_guard,
                 done,
             })
@@ -1708,6 +1721,59 @@ fn is_authority_state_entry(entry: &OplogEntry) -> bool {
             | OplogEntry::CardRevokedCascade { .. }
             | OplogEntry::CardTransferConfirmed { .. }
     )
+}
+
+/// The admission checks of a new invocation request, which the append job runs against the
+/// status it appends to: the reentrant call and the pending bound.
+pub(in crate::worker) struct AppendAdmission {
+    /// The admission policy of the agent at the component revision it was resolved for. Only a
+    /// request whose call tree lists the agent needs it; the pending bound alone does not.
+    pub policy: Option<(
+        crate::worker::invocation_loop::AdmissionPolicy,
+        golem_common::model::component::ComponentRevision,
+    )>,
+    /// The invocations of this agent that the request's call tree lists.
+    pub ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+    pub operation: golem_common::model::InvocationOperation,
+    /// Whether a snapshot load or save of the agent runs, read when the job runs.
+    pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
+    pub pending_bound: std::num::NonZeroUsize,
+    pub pending_bound_retry_after: std::time::Duration,
+}
+
+impl AppendAdmission {
+    fn check(
+        &self,
+        status: &AgentStatusRecord,
+        agent_id: &golem_common::model::AgentId,
+    ) -> Result<(), WorkerExecutorError> {
+        use crate::worker::invocation_loop::{AppendCheck, AppendRequest, pending_bound_full};
+        let now = golem_common::model::Timestamp::now_utc();
+        let check = match &self.policy {
+            Some((policy, _)) => policy.check_append(
+                status,
+                AppendRequest {
+                    ancestors_here: &self.ancestors_here,
+                    operation: &self.operation,
+                },
+                self.agent_work_runs.load(Ordering::Acquire),
+                self.pending_bound,
+                now,
+            ),
+            None if pending_bound_full(status, self.pending_bound, now) => {
+                AppendCheck::PendingBoundFull
+            }
+            None => AppendCheck::Append,
+        };
+        match check {
+            AppendCheck::Append => Ok(()),
+            AppendCheck::ReentrantCall => Err(WorkerExecutorError::reentrant_call(agent_id)),
+            AppendCheck::PendingBoundFull => Err(WorkerExecutorError::PendingBoundFull {
+                agent_id: *agent_id,
+                retry_after_seconds: self.pending_bound_retry_after.as_secs(),
+            }),
+        }
+    }
 }
 
 fn can_append_invocation(

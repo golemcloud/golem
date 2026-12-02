@@ -30,9 +30,11 @@
 //! needs no rule here.
 
 use crate::durable_host::replay_state::InvocationOverlap;
+use golem_common::base_model::AncestorInvocation;
 use golem_common::model::{
-    InvocationOperation, PendingInvocationRef, RunningInvocations, Timestamp,
+    AgentStatusRecord, InvocationOperation, PendingInvocationRef, RunningInvocations, Timestamp,
 };
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 /// What the agent runs when the loop selects its next work.
@@ -63,6 +65,26 @@ impl Occupancy {
             None => Self::Idle,
         }
     }
+
+    /// The occupancy after one more invocation of `operation` starts.
+    fn with_started(self, operation: Option<&InvocationOperation>) -> Self {
+        match (self, operation) {
+            (_, Some(InvocationOperation::Constructor)) | (Self::Constructing, _) => {
+                Self::Constructing
+            }
+            (Self::Running(running), _) => Self::Running(running.saturating_add(1)),
+            (Self::Idle | Self::BackgroundWork, _) => Self::Running(NonZeroUsize::MIN),
+        }
+    }
+}
+
+/// Whether an invocation of `operation` runs alone: an agent-hosted tool or work of the executor
+/// itself starts only while no other invocation runs, and nothing starts while it runs.
+fn runs_alone(operation: Option<&InvocationOperation>) -> bool {
+    matches!(
+        operation,
+        Some(InvocationOperation::Tool(_) | InvocationOperation::Internal)
+    )
 }
 
 /// Why the first due pending invocation does not start now.
@@ -76,6 +98,31 @@ pub enum AdmissionWait {
     UpdateWaitsForIdle,
     /// The constructor run has no result yet.
     ConstructorRuns,
+    /// The invocation runs alone, and other invocations run.
+    RunsAlone,
+    /// A manual update waits for the agent to become idle.
+    UpdatePending,
+}
+
+/// What admission does with a new invocation request, decided in the serialized append job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendCheck {
+    /// Append the request.
+    Append,
+    /// The request would wait for an invocation of this agent that its call tree lists, so it
+    /// would never start.
+    ReentrantCall,
+    /// The agent has as many due pending invocations as the pending bound allows.
+    PendingBoundFull,
+}
+
+/// A new invocation request, as the append checks see it.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendRequest<'a> {
+    /// The invocations of this agent that the request's call tree lists.
+    pub ancestors_here: &'a BTreeSet<AncestorInvocation>,
+    /// What the request runs.
+    pub operation: &'a InvocationOperation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,20 +166,119 @@ impl AdmissionPolicy {
         let Some(first_due) = pending.iter().find(|pending| pending.is_due(now)) else {
             return Admission::NothingDue;
         };
-        match self.wait(first_due, occupancy) {
+        // The loop applies a pending update before it asks, so no update is pending here.
+        match self.wait(
+            first_due.is_manual_update(),
+            first_due.operation.as_ref(),
+            occupancy,
+            false,
+        ) {
             Some(wait) => Admission::Wait(wait),
             None => Admission::Start(first_due),
         }
     }
 
-    fn wait(&self, pending: &PendingInvocationRef, occupancy: Occupancy) -> Option<AdmissionWait> {
+    /// Whether a new invocation of `operation`, appended behind `pending`, would wait under the
+    /// rules of [`Self::next`]: each due pending invocation ahead of it, in arrival order, either
+    /// waits, and the new one waits with it, or starts and takes a running slot. A pending
+    /// update waits for idle and holds them all, and so does `agent_work_runs`: a snapshot load,
+    /// save or hook that runs.
+    pub fn would_wait(
+        &self,
+        pending: &[PendingInvocationRef],
+        operation: &InvocationOperation,
+        update_pending: bool,
+        agent_work_runs: bool,
+        mut occupancy: Occupancy,
+        now: Timestamp,
+    ) -> bool {
+        if agent_work_runs {
+            return true;
+        }
+        for ahead in pending.iter().filter(|pending| pending.is_due(now)) {
+            let operation = ahead.operation.as_ref();
+            if self
+                .wait(
+                    ahead.is_manual_update(),
+                    operation,
+                    occupancy,
+                    update_pending,
+                )
+                .is_some()
+                || runs_alone(operation)
+            {
+                return true;
+            }
+            occupancy = occupancy.with_started(operation);
+        }
+        self.wait(false, Some(operation), occupancy, update_pending)
+            .is_some()
+    }
+
+    /// What admission does with `request`, checked against the folded `status` of the agent:
+    ///
+    /// - On a serial agent, a request whose call tree lists the agent at all is a reentrant call:
+    ///   every invocation of a serial agent waits for the one before it.
+    /// - On an agent that is not serial, a listed invocation that runs or settles, or listed
+    ///   agent work while `agent_work_runs`, occupies the agent. A request that occupies it and
+    ///   would wait is a reentrant call; one that would not wait is appended, and never counts
+    ///   against the pending bound.
+    /// - Otherwise the request is refused when the agent has `pending_bound` due pending
+    ///   invocations, not counting manual updates.
+    pub fn check_append(
+        &self,
+        status: &AgentStatusRecord,
+        request: AppendRequest<'_>,
+        agent_work_runs: bool,
+        pending_bound: NonZeroUsize,
+        now: Timestamp,
+    ) -> AppendCheck {
+        if !self.overlapping() && !request.ancestors_here.is_empty() {
+            return AppendCheck::ReentrantCall;
+        }
+        if occupies(request.ancestors_here, &status.running, agent_work_runs) {
+            let occupancy =
+                Occupancy::new(&status.running, status.running.settling().next().is_some());
+            return if self.would_wait(
+                &status.pending_invocations,
+                request.operation,
+                !status.pending_updates.is_empty(),
+                agent_work_runs,
+                occupancy,
+                now,
+            ) {
+                AppendCheck::ReentrantCall
+            } else {
+                AppendCheck::Append
+            };
+        }
+        if pending_bound_full(status, pending_bound, now) {
+            AppendCheck::PendingBoundFull
+        } else {
+            AppendCheck::Append
+        }
+    }
+
+    fn wait(
+        &self,
+        manual_update: bool,
+        operation: Option<&InvocationOperation>,
+        occupancy: Occupancy,
+        update_pending: bool,
+    ) -> Option<AdmissionWait> {
         match occupancy {
             Occupancy::Idle => return None,
             Occupancy::Constructing => return Some(AdmissionWait::ConstructorRuns),
             Occupancy::BackgroundWork | Occupancy::Running(_) => {}
         }
-        if pending.is_manual_update() {
+        if manual_update {
             return Some(AdmissionWait::UpdateWaitsForIdle);
+        }
+        if update_pending {
+            return Some(AdmissionWait::UpdatePending);
+        }
+        if runs_alone(operation) && matches!(occupancy, Occupancy::Running(_)) {
+            return Some(AdmissionWait::RunsAlone);
         }
         match (self.overlap, occupancy) {
             (InvocationOverlap::Serial, _) => Some(AdmissionWait::SerialAgentBusy),
@@ -144,6 +290,33 @@ impl AdmissionPolicy {
             (InvocationOverlap::Overlapping, _) => None,
         }
     }
+}
+
+/// Whether the agent has `pending_bound` due pending invocations, not counting manual updates.
+pub fn pending_bound_full(
+    status: &AgentStatusRecord,
+    pending_bound: NonZeroUsize,
+    now: Timestamp,
+) -> bool {
+    status
+        .pending_invocations
+        .iter()
+        .filter(|pending| pending.is_due(now) && !pending.is_manual_update())
+        .count()
+        >= pending_bound.get()
+}
+
+/// Whether one of `ancestors_here` occupies the agent: a listed invocation runs or settles, or
+/// listed agent work runs while `agent_work_runs`.
+pub fn occupies(
+    ancestors_here: &BTreeSet<AncestorInvocation>,
+    running: &RunningInvocations,
+    agent_work_runs: bool,
+) -> bool {
+    ancestors_here.iter().any(|ancestor| match ancestor {
+        AncestorInvocation::Invocation(id) => running.get(id).is_some(),
+        AncestorInvocation::AgentWork => agent_work_runs,
+    })
 }
 
 #[cfg(test)]
@@ -355,5 +528,277 @@ mod tests {
             started(serial.next(&queue, Occupancy::new(&constructing, false), now)),
             Some(5)
         );
+    }
+
+    /// What admission does with a new request, by the call tree it
+    /// carries, against what the agent runs and holds pending.
+    mod append_checks {
+        use super::*;
+        use golem_common::model::{AgentStatusRecord, PendingUpdateKind, PendingUpdateRef};
+        use test_r::test;
+
+        const BOUND: usize = 2;
+
+        fn bound() -> NonZeroUsize {
+            NonZeroUsize::new(BOUND).unwrap()
+        }
+
+        fn overlapping(running_bound: usize) -> AdmissionPolicy {
+            AdmissionPolicy::new(
+                NonZeroUsize::new(running_bound).unwrap(),
+                InvocationOverlap::Overlapping,
+            )
+        }
+
+        fn serial() -> AdmissionPolicy {
+            AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), InvocationOverlap::Serial)
+        }
+
+        /// The invocation that started at `index` in `started_invocations`.
+        fn invocation(index: u64) -> AncestorInvocation {
+            AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(index as u128)))
+        }
+
+        fn listing(ancestors: &[AncestorInvocation]) -> BTreeSet<AncestorInvocation> {
+            ancestors.iter().cloned().collect()
+        }
+
+        /// An agent that runs one method (the invocation started at index 1) and holds `pending`.
+        fn status(pending: Vec<PendingInvocationRef>) -> AgentStatusRecord {
+            AgentStatusRecord {
+                running: started_invocations(&[method()]),
+                pending_invocations: pending,
+                ..Default::default()
+            }
+        }
+
+        fn tool(index: u64) -> PendingInvocationRef {
+            PendingInvocationRef {
+                operation: Some(InvocationOperation::Tool("tool:t/run".to_string())),
+                ..pending(index, None)
+            }
+        }
+
+        fn method_call(index: u64) -> PendingInvocationRef {
+            PendingInvocationRef {
+                operation: Some(method()),
+                ..pending(index, None)
+            }
+        }
+
+        fn check(
+            policy: AdmissionPolicy,
+            status: &AgentStatusRecord,
+            ancestors: &[AncestorInvocation],
+            agent_work_runs: bool,
+        ) -> AppendCheck {
+            policy.check_append(
+                status,
+                AppendRequest {
+                    ancestors_here: &listing(ancestors),
+                    operation: &method(),
+                },
+                agent_work_runs,
+                bound(),
+                Timestamp::from(NOW),
+            )
+        }
+
+        #[test]
+        fn a_serial_agent_refuses_any_call_its_call_tree_lists() {
+            let idle = AgentStatusRecord::default();
+            // Listed and running, listed but finished, and listed agent work outside its window:
+            // every invocation of a serial agent waits for the one before it.
+            for ancestors in [
+                vec![invocation(1)],
+                vec![invocation(9)],
+                vec![AncestorInvocation::AgentWork],
+            ] {
+                assert_eq!(
+                    check(serial(), &idle, &ancestors, false),
+                    AppendCheck::ReentrantCall,
+                    "{ancestors:?}"
+                );
+            }
+            assert_eq!(check(serial(), &idle, &[], false), AppendCheck::Append);
+        }
+
+        #[test]
+        fn an_occupying_call_starts_when_it_has_room_and_is_refused_when_it_would_wait() {
+            // The running bound has room for the call: it is appended, and a full pending bound
+            // does not count against it.
+            let full = status(vec![
+                pending(5, Some(NOW + 1)),
+                method_call(6),
+                method_call(7),
+            ]);
+            assert_eq!(
+                check(overlapping(4), &status(vec![]), &[invocation(1)], false),
+                AppendCheck::Append
+            );
+            // One due call ahead with room for both: each takes a running slot.
+            assert_eq!(
+                check(
+                    overlapping(3),
+                    &status(vec![method_call(6)]),
+                    &[invocation(1)],
+                    false
+                ),
+                AppendCheck::Append
+            );
+            assert_eq!(
+                check(
+                    overlapping(2),
+                    &status(vec![method_call(6)]),
+                    &[invocation(1)],
+                    false
+                ),
+                AppendCheck::ReentrantCall
+            );
+            // The running bound is full: the call would wait for its own caller. A full pending
+            // bound makes it a reentrant call, never a `429`.
+            assert_eq!(
+                check(overlapping(1), &status(vec![]), &[invocation(1)], false),
+                AppendCheck::ReentrantCall
+            );
+            assert_eq!(
+                check(overlapping(1), &full, &[invocation(1)], false),
+                AppendCheck::ReentrantCall
+            );
+            assert_eq!(
+                check(overlapping(3), &full, &[invocation(1)], false),
+                AppendCheck::ReentrantCall,
+                "two due calls ahead fill the running bound before it"
+            );
+        }
+
+        #[test]
+        fn a_finished_ancestor_does_not_occupy_the_agent() {
+            let full = status(vec![method_call(6), method_call(7)]);
+            assert_eq!(
+                check(overlapping(1), &full, &[invocation(9)], false),
+                AppendCheck::PendingBoundFull
+            );
+            assert_eq!(
+                check(
+                    overlapping(1),
+                    &status(vec![method_call(6)]),
+                    &[invocation(9)],
+                    false
+                ),
+                AppendCheck::Append
+            );
+        }
+
+        #[test]
+        fn agent_work_occupies_the_agent_only_while_it_runs() {
+            let agent_work = [AncestorInvocation::AgentWork];
+            assert_eq!(
+                check(overlapping(4), &status(vec![]), &agent_work, true),
+                AppendCheck::ReentrantCall
+            );
+            assert_eq!(
+                check(overlapping(4), &status(vec![]), &agent_work, false),
+                AppendCheck::Append
+            );
+            assert_eq!(
+                check(
+                    overlapping(4),
+                    &status(vec![method_call(6), method_call(7)]),
+                    &agent_work,
+                    false
+                ),
+                AppendCheck::PendingBoundFull
+            );
+        }
+
+        #[test]
+        fn an_entry_that_runs_alone_or_a_pending_update_ahead_makes_an_occupying_call_wait() {
+            assert_eq!(
+                check(
+                    overlapping(4),
+                    &status(vec![tool(6)]),
+                    &[invocation(1)],
+                    false
+                ),
+                AppendCheck::ReentrantCall
+            );
+            assert_eq!(
+                check(
+                    overlapping(4),
+                    &status(vec![manual_update(6)]),
+                    &[invocation(1)],
+                    false
+                ),
+                AppendCheck::ReentrantCall
+            );
+            let mut update_pending = status(vec![]);
+            update_pending.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::from(900),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::new(2).unwrap(),
+                kind: PendingUpdateKind::Automatic,
+            });
+            assert_eq!(
+                check(overlapping(4), &update_pending, &[invocation(1)], false),
+                AppendCheck::ReentrantCall
+            );
+        }
+
+        #[test]
+        fn only_due_invocations_count_against_the_pending_bound() {
+            let not_due = status(vec![pending(5, Some(NOW + 1)), pending(6, Some(NOW + 1))]);
+            assert_eq!(
+                check(overlapping(4), &not_due, &[], false),
+                AppendCheck::Append
+            );
+            let updates = status(vec![manual_update(5), manual_update(6)]);
+            assert_eq!(
+                check(overlapping(4), &updates, &[], false),
+                AppendCheck::Append
+            );
+            let due = status(vec![pending(5, Some(NOW)), method_call(6)]);
+            assert_eq!(
+                check(overlapping(4), &due, &[], false),
+                AppendCheck::PendingBoundFull
+            );
+        }
+
+        /// `would_wait` with nothing ahead is the answer `next` gives for the same invocation.
+        #[test]
+        fn would_wait_agrees_with_next() {
+            let now = Timestamp::from(NOW);
+            let operations = [
+                method(),
+                InvocationOperation::Tool("tool:t/run".to_string()),
+                InvocationOperation::Internal,
+            ];
+            let constructing_occupancy = Occupancy::new(
+                &started_invocations(&[InvocationOperation::Constructor]),
+                false,
+            );
+            for policy in [overlapping(1), overlapping(2), serial()] {
+                for occupancy in [
+                    Occupancy::Idle,
+                    Occupancy::BackgroundWork,
+                    running(1),
+                    running(2),
+                    constructing_occupancy,
+                ] {
+                    for operation in &operations {
+                        let queue = [PendingInvocationRef {
+                            operation: Some(operation.clone()),
+                            ..pending(5, None)
+                        }];
+                        assert_eq!(
+                            policy.would_wait(&[], operation, false, false, occupancy, now),
+                            matches!(policy.next(&queue, occupancy, now), Admission::Wait(_)),
+                            "{policy:?} {occupancy:?} {operation:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

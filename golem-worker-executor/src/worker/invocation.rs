@@ -590,6 +590,8 @@ struct InvocationCall {
     defers_producer_settlement: bool,
     primary_body: Option<crate::durable_host::PrimaryInvocationBody>,
     deadline: Option<crate::durable_host::InvocationDeadline>,
+    /// Held while a snapshot load or save runs, with its hooks.
+    _agent_work: Option<super::AgentWorkWindow>,
 }
 
 impl InvocationCall {
@@ -610,6 +612,10 @@ impl InvocationCall {
             LoweredCall::SaveSnapshot { .. } | LoweredCall::LoadSnapshot { .. }
         );
         let reads_only = read_only_method.is_some() && matches!(&call, LoweredCall::Invoke { .. });
+        // Set before the guest can make a call, so admission sees the window for every call the
+        // load, save or hooks make.
+        let agent_work_window =
+            agent_work.then(|| store.data().get_public_state().worker().begin_agent_work());
 
         // The invocation start records the authority that admits any secret handles
         // carried by the input. Materialize those handles only after that admission.
@@ -701,6 +707,7 @@ impl InvocationCall {
                 defers_producer_settlement,
                 primary_body,
                 deadline,
+                _agent_work: agent_work_window,
             },
             call,
             invocation_identity,

@@ -131,7 +131,10 @@ pub use invocation::RecoveredInvocation;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
-use admission::{Admission, AdmissionPolicy, Occupancy};
+use admission::{Admission, Occupancy};
+pub(crate) use admission::{
+    AdmissionPolicy, AppendCheck, AppendRequest, occupies, pending_bound_full,
+};
 use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
