@@ -16,6 +16,8 @@ use crate::workspace_path;
 use golem_cli::model::language::GuestLanguage;
 use golem_common::model::agent::{AgentConfigSource, AgentMode, AgentTypeName, Snapshotting};
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
+use golem_common::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
+use golem_common::schema::schema_type::ResultSpec;
 use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, MetadataEnvelope,
     NamedField, NamedFieldType, OutputSchema, Role, SchemaGraph, SchemaType, SchemaTypeDef, TypeId,
@@ -109,6 +111,7 @@ pub fn agent(
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -348,6 +351,40 @@ pub fn json_agent(language: &str) -> AgentTypeSchema {
                 named_field("payload", SchemaType::json()),
                 named_field("maybe", SchemaType::option(SchemaType::json())),
                 named_field("items", SchemaType::list(SchemaType::json())),
+            ]),
+        )],
+        AgentMode::Durable,
+    )
+}
+
+/// An agent with an A2A handler shape: `on-message` takes the standard
+/// multimodal value and returns it or a `rejected` error, and `updates`
+/// streams task updates.
+pub fn a2a_handler_agent(language: &str) -> AgentTypeSchema {
+    agent(
+        "A2aHandlerAgent",
+        language,
+        vec![],
+        vec![
+            method(
+                "on-message",
+                vec![field("message", standard_multimodal_schema_type())],
+                Some(SchemaType::result(ResultSpec {
+                    ok: Some(Box::new(standard_multimodal_schema_type())),
+                    err: Some(Box::new(ref_to("handler-error"))),
+                })),
+            ),
+            method(
+                "updates",
+                vec![field("count", SchemaType::u32())],
+                Some(SchemaType::stream(Some(task_update_schema_type()))),
+            ),
+        ],
+        vec![def(
+            "handler-error",
+            SchemaType::variant(vec![
+                variant_case("rejected", Some(SchemaType::string())),
+                variant_case("unavailable", Some(SchemaType::string())),
             ]),
         )],
         AgentMode::Durable,

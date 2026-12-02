@@ -1667,7 +1667,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let active_plugins = if let Some(tool) = &new_owner.standalone_tool {
                     tool.activation
                         .processor_plugins()
-                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .map(|plugin| plugin.installation_id)
                         .collect()
                 } else {
                     component
@@ -1675,7 +1675,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
                         .unwrap_or_default()
                         .iter()
-                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .map(|plugin| plugin.installation_id)
                         .collect()
                 };
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get

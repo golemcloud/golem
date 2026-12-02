@@ -54,7 +54,6 @@ export type ExternalSpanData = OplogTypes.ExternalSpanData;
 export type OplogErrorKind = OplogTypes.OplogErrorKind;
 export type ErrorParameters = OplogTypes.ErrorParameters;
 export type OplogRegion = OplogTypes.OplogRegion;
-export type JumpParameters = OplogTypes.JumpParameters;
 export type SetRetryPolicyParameters = OplogTypes.SetRetryPolicyParameters;
 export type TypedSchemaValue = OplogTypes.TypedSchemaValue;
 export type AgentInitializationParameters = OplogTypes.AgentInitializationParameters;
@@ -146,7 +145,7 @@ export type OplogEntry = OplogTypes.OplogEntry;
 
 // Enriched types containing UUID-based fields
 
-export type EnvironmentPluginGrantId = {
+export type PluginInstallationId = {
   uuid: Uuid;
 };
 
@@ -189,7 +188,6 @@ export type PublicOplogEntry =
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'jump'; val: JumpParameters }
   | { tag: 'interrupted'; val: Timestamp }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }

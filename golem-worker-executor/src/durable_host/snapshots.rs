@@ -85,7 +85,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             agent_type_provision_config
                                 .into_iter()
                                 .flat_map(|c| c.plugins)
-                                .map(|installation| installation.environment_plugin_grant_id),
+                                .map(|installation| installation.installation_id),
                         ),
                         start_outcome::success_details_of(&reference),
                         bootstrap,
@@ -729,9 +729,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<
-            golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-        >,
+        new_active_plugins: HashSet<golem_common::base_model::component::PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {

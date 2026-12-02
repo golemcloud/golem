@@ -529,7 +529,7 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
         assert!(
             oplog
                 .iter()
-                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
         );
         assert_eq!(
             effects.load(Ordering::SeqCst),

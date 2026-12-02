@@ -44,11 +44,6 @@ const (
 	Error = oplogwit.PublicOplogEntryError
 	// A previously failed startup or replay completed successfully.
 	RecoverySucceeded = oplogwit.PublicOplogEntryRecoverySucceeded
-	// The agent needs to recover up to the given target oplog index and continue running from
-	// the source oplog index from there
-	// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-	// ignore all recorded operations in between.
-	Jump = oplogwit.PublicOplogEntryJump
 	// Indicates that the agent has been interrupted at this point.
 	// Only used to recompute the agent's (cached) status, has no effect on execution.
 	Interrupted = oplogwit.PublicOplogEntryInterrupted

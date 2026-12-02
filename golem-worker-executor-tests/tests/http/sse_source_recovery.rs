@@ -253,7 +253,7 @@ async fn recover_event_source(
     assert!(
         !oplog
             .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_))),
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "recovery must not roll back any history"
     );
     assert_eq!(

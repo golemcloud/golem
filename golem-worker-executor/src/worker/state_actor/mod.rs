@@ -363,7 +363,7 @@ struct StatusState<Ctx: WorkerCtx> {
     /// before the actor exists); read lock-free everywhere else.
     last_known_status: Arc<ArcSwap<AgentStatusRecord>>,
     /// Last committed prefix preceding the current invocation. Retained in memory only; repair
-    /// validates it through the same Jump/Revert checks as persisted checkpoint baselines.
+    /// validates it through the same Revert checks as persisted checkpoint baselines.
     invocation_start_status: arc_swap::ArcSwapOption<AgentStatusRecord>,
     /// Whether the published status is detached from the oplog (no longer incrementally
     /// foldable). Written only by this task; read lock-free elsewhere.
@@ -1562,8 +1562,8 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         }
 
         // Compared without the indexes, which move on nearly every fold, to tell a fold that changed
-        // other fields. Empty folds still finalize checkpoint pruning; do not bypass them on an
-        // empty receipt.
+        // other fields. The start-status filter in `calculate_plugin_status` prunes checkpoints
+        // even with no entries. Do not bypass the fold on an empty receipt.
         let mut updated_status = updated_status;
         let updated_index = updated_status.oplog_idx;
         let updated_state_index = updated_status.state_oplog_idx;

@@ -14,6 +14,7 @@
 
 pub mod matcher;
 pub mod payload;
+mod processor_batch;
 mod protobuf;
 mod public_types;
 pub(crate) mod raw_types;
@@ -91,10 +92,6 @@ impl OplogEntry {
                 ..
             }
             | OplogEntry::AgentInvocationFailed {
-                entity_parent_start_index,
-                ..
-            }
-            | OplogEntry::Jump {
                 entity_parent_start_index,
                 ..
             }
@@ -277,7 +274,6 @@ impl OplogEntry {
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }
@@ -373,7 +369,6 @@ impl OplogScopeProjection {
             } => self.starts.contains(parent_start_index),
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::SetRetryPolicy { .. }

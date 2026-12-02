@@ -355,7 +355,7 @@ async fn pending_block(
         let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
         let mut retained_raw = read_stored().await?;
         ensure!(retained_raw.range(..=prefix_last).eq(prefix.iter()), "the complete committed input-poll prefix must survive stop");
-        ensure!(retained_raw.values().all(|entry| !matches!(entry, OplogEntry::Jump { .. })));
+        ensure!(retained_raw.values().all(|entry| !matches!(entry, OplogEntry::Revert { .. })));
         ensure!(
             terminal_count(&stopped, poll_start) == 0,
             "interruption cannot invent a poll terminal"
