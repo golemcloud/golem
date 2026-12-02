@@ -181,6 +181,31 @@ impl ComponentDiff {
         }
     }
 
+    /// Whether the installation of a processor component in a middleware must refresh its pinned
+    /// revision. An unchanged middleware keeps it. A middleware that changed keeps it when the
+    /// diff shows the installed version. A middleware without a value diff refreshes.
+    fn middleware_plugin_changed(
+        &self,
+        middleware: &str,
+        installation: &str,
+        installed_version: &str,
+    ) -> bool {
+        let ComponentDiff::Diff { diff } = self else {
+            return true;
+        };
+        match diff
+            .tool_middleware_deployment_config_changes
+            .get(middleware)
+        {
+            None => false,
+            Some(diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff })) => diff
+                .plugins_by_installation_name
+                .get(installation)
+                .is_none_or(|plugin| plugin.version != installed_version),
+            Some(_) => true,
+        }
+    }
+
     pub fn tool_middlewares_changed(&self) -> bool {
         match self {
             ComponentDiff::All => true,
@@ -291,6 +316,52 @@ fn installs_same_source(current: &InstalledPlugin, requested: &PluginInstallatio
                 && current.plugin_name == source.component_name.0
         }
     }
+}
+
+/// The plugin actions that bring the installations of a tool middleware to the resolved ones.
+/// `plugin_changed` tells whether an installation from a processor component refreshes its
+/// pinned revision, given the installation name and the installed version. A refresh needs the
+/// right to view the processor component, which a change that leaves the processor alone must
+/// not need.
+fn middleware_plugin_updates(
+    current_plugins: &BTreeMap<&str, &InstalledPlugin>,
+    resolved_plugins: Vec<PluginInstallation>,
+    plugin_changed: impl Fn(&str, &str) -> bool,
+) -> Vec<PluginInstallationAction> {
+    let mut plugin_updates = Vec::new();
+    for (name, current) in current_plugins {
+        if !resolved_plugins.iter().any(|plugin| {
+            plugin.installation_name == *name && installs_same_source(current, plugin)
+        }) {
+            plugin_updates.push(PluginInstallationAction::Uninstall(PluginUninstallation {
+                installation_name: (*name).to_string(),
+            }));
+        }
+    }
+    for plugin in resolved_plugins {
+        match current_plugins.get(plugin.installation_name.as_str()) {
+            Some(current) if installs_same_source(current, &plugin) => {
+                let new_priority = (current.priority != plugin.priority).then_some(plugin.priority);
+                let new_parameters =
+                    (current.parameters != plugin.parameters).then_some(plugin.parameters);
+                let refresh_component =
+                    matches!(plugin.source, PluginInstallationSource::Component(_))
+                        && plugin_changed(&plugin.installation_name, &current.plugin_version);
+                if new_priority.is_some() || new_parameters.is_some() || refresh_component {
+                    plugin_updates.push(PluginInstallationAction::Update(
+                        PluginInstallationUpdate {
+                            installation_name: plugin.installation_name,
+                            new_priority,
+                            new_parameters,
+                            refresh_component,
+                        },
+                    ));
+                }
+            }
+            _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
+        }
+    }
+    plugin_updates
 }
 
 /// The creation request for the installation at `index` of an installation list, which sets its priority.
@@ -994,41 +1065,17 @@ impl<'a> ComponentStager<'a> {
                 .flat_map(|provision| &provision.plugins)
                 .map(|plugin| (plugin.installation_name.as_str(), plugin))
                 .collect::<BTreeMap<_, _>>();
-            let mut plugin_updates = Vec::new();
-            for (name, current) in &current_plugins {
-                if !resolved_plugins.iter().any(|plugin| {
-                    plugin.installation_name == *name && installs_same_source(current, plugin)
-                }) {
-                    plugin_updates.push(PluginInstallationAction::Uninstall(
-                        PluginUninstallation {
-                            installation_name: (*name).to_string(),
-                        },
-                    ));
-                }
-            }
-            for plugin in resolved_plugins {
-                match current_plugins.get(plugin.installation_name.as_str()) {
-                    Some(current) if installs_same_source(current, &plugin) => {
-                        let new_priority =
-                            (current.priority != plugin.priority).then_some(plugin.priority);
-                        let new_parameters =
-                            (current.parameters != plugin.parameters).then_some(plugin.parameters);
-                        let refresh_component =
-                            matches!(plugin.source, PluginInstallationSource::Component(_));
-                        if new_priority.is_some() || new_parameters.is_some() || refresh_component {
-                            plugin_updates.push(PluginInstallationAction::Update(
-                                PluginInstallationUpdate {
-                                    installation_name: plugin.installation_name,
-                                    new_priority,
-                                    new_parameters,
-                                    refresh_component,
-                                },
-                            ));
-                        }
-                    }
-                    _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
-                }
-            }
+            let plugin_updates = middleware_plugin_updates(
+                &current_plugins,
+                resolved_plugins,
+                |installation, installed_version| {
+                    self.diff.middleware_plugin_changed(
+                        name.as_str(),
+                        installation,
+                        installed_version,
+                    )
+                },
+            );
             let files_to_remove = changed_files
                 .removed_per_tool_middleware
                 .get(name)
@@ -1845,6 +1892,105 @@ mod tests {
         assert!(matches!(
             &resolved[1].source,
             PluginInstallationSource::Component(source) if source.component_name.0 == "pkg:exporter"
+        ));
+    }
+
+    #[test]
+    fn middleware_refreshes_a_processor_component_only_when_its_version_changed() {
+        let middleware = |name: &str, version: &str| {
+            let plugin = diff::PluginInstallation {
+                installation_name: "audit".to_string(),
+                priority: 0,
+                name: "pkg:processor".to_string(),
+                version: version.to_string(),
+                grant_id: None,
+                parameters: BTreeMap::new(),
+            };
+            (
+                name.to_string(),
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: diff::ToolMiddlewareDeploymentConfig {
+                        definition: golem_common::schema::tool::ToolMiddleware {
+                            name: name.to_string(),
+                            version: "1.0.0".to_string(),
+                            aliases: vec![],
+                            doc: Default::default(),
+                            scope: golem_common::schema::tool::ToolMiddlewareScope::Universal,
+                            parameter_schema: golem_common::schema::SchemaGraph::empty(),
+                        },
+                        config: golem_common::model::json::NormalizedJsonValue::new(
+                            serde_json::json!({}),
+                        ),
+                        env: BTreeMap::new(),
+                        files_by_path: BTreeMap::new(),
+                        plugins_by_installation_name: BTreeMap::from([(
+                            "audit".to_string(),
+                            plugin,
+                        )]),
+                    },
+                }),
+            )
+        };
+        // `env-only` keeps the installed processor version, `repinned` has a newer one, and
+        // `untouched` is not in the diff at all.
+        let diff = ComponentDiff::Diff {
+            diff: diff::ComponentDiff {
+                wasm_changed: false,
+                package_metadata_changed: false,
+                agent_type_changes: BTreeMap::new(),
+                component_config_changed: false,
+                agent_type_provision_config_changes: BTreeMap::new(),
+                tool_deployment_config_changes: BTreeMap::new(),
+                tool_middleware_deployment_config_changes: BTreeMap::from([
+                    middleware("env-only", "v1"),
+                    middleware("repinned", "v2"),
+                ]),
+            },
+        };
+
+        assert!(!diff.middleware_plugin_changed("env-only", "audit", "v1"));
+        assert!(diff.middleware_plugin_changed("repinned", "audit", "v1"));
+        assert!(!diff.middleware_plugin_changed("untouched", "audit", "v1"));
+        assert!(ComponentDiff::All.middleware_plugin_changed("untouched", "audit", "v1"));
+    }
+
+    #[test]
+    fn middleware_plugin_updates_refresh_a_processor_component_only_when_told() {
+        let installed = InstalledPlugin {
+            installation_id: Default::default(),
+            installation_name: "audit".to_string(),
+            environment_plugin_grant_id: None,
+            priority: PluginPriority(0),
+            parameters: BTreeMap::new(),
+            plugin_registration_id: None,
+            plugin_name: "pkg:processor".to_string(),
+            plugin_version: "v1".to_string(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by: golem_common::model::account::AccountId(uuid::Uuid::nil()),
+        };
+        let current = BTreeMap::from([("audit", &installed)]);
+        let requested = || {
+            vec![PluginInstallation {
+                installation_name: "audit".to_string(),
+                source: PluginInstallationSource::Component(PluginComponentSource {
+                    component_name: ComponentName("pkg:processor".to_string()),
+                }),
+                priority: PluginPriority(0),
+                parameters: BTreeMap::new(),
+            }]
+        };
+
+        let kept = middleware_plugin_updates(&current, requested(), |_, version| {
+            assert_eq!(version, "v1");
+            false
+        });
+        let refreshed = middleware_plugin_updates(&current, requested(), |_, _| true);
+
+        assert!(kept.is_empty());
+        assert!(matches!(
+            refreshed.as_slice(),
+            [PluginInstallationAction::Update(update)] if update.refresh_component
         ));
     }
 

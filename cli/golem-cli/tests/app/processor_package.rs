@@ -527,3 +527,40 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
     assert_eq!(consumer_revision(&ctx).await, consumer_after);
     Ok(())
 }
+
+#[test]
+#[timeout("20 minutes")]
+async fn package_pack_refuses_a_processor_installation_without_a_source() -> anyhow::Result<()> {
+    let counters = fixture("it_agent_counters_release.wasm");
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+
+    std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            {environment}app: audit-publisher
+            package: {{ name: audit-publisher, version: 1.0.0, calls: [Counter] }}
+            components:
+              it:agent-counters:
+                componentWasm: component.wasm
+            agents:
+              Counter:
+                plugins:
+                  - installationName: {INSTALLATION}
+        "#, environment = environment(versions::sdk::MANIFEST)},
+    )?;
+
+    let packed = ctx
+        .cli(["package", "pack", "--output", "publisher.tar"])
+        .await;
+    assert!(!packed.success(), "pack must refuse the installation");
+    let output = format!("{}{}", packed.stdout_text(), packed.stderr_text());
+    assert!(output.contains("must set either"), "{output}");
+    assert!(
+        !ctx.cwd_path_join("publisher.tar").exists(),
+        "no package is written"
+    );
+    Ok(())
+}

@@ -577,6 +577,32 @@ impl ComponentWriteService {
             new_wasm.as_deref(),
         )?;
 
+        refuse_self_installation(
+            &component_name,
+            component_provision_config
+                .iter()
+                .flat_map(|config| config.plugin_installations.iter())
+                .chain(
+                    agent_type_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_deployment_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .filter_map(|update| update.provision.as_ref())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_middleware_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                ),
+        )?;
+
         component.revision = component.revision.next()?;
 
         let environment_id = component.environment_id;
@@ -2048,6 +2074,33 @@ fn resolve_plugins_for_creation(
     Ok(result)
 }
 
+/// A component revision pins the processor revision that the environment has staged. An update
+/// that installs the updated component as its own processor would pin its previous revision.
+fn refuse_self_installation<'a>(
+    component_name: &ComponentName,
+    installations: impl IntoIterator<Item = &'a PluginInstallation>,
+) -> Result<(), ComponentError> {
+    for installation in installations {
+        if matches!(
+            &installation.source,
+            PluginInstallationSource::Component(source) if &source.component_name == component_name
+        ) {
+            return Err(ComponentError::InvalidComponentConfig(format!(
+                "Plugin installation {} installs component {} as its own oplog processor",
+                installation.installation_name, component_name.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn installs_of(updates: &[PluginInstallationAction]) -> impl Iterator<Item = &PluginInstallation> {
+    updates.iter().filter_map(|update| match update {
+        PluginInstallationAction::Install(installation) => Some(installation),
+        _ => None,
+    })
+}
+
 /// The grants and processor components that a set of plugin installations refers to.
 #[derive(Default)]
 struct ResolvedPluginSources {
@@ -2640,6 +2693,31 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn a_component_cannot_install_itself_as_its_oplog_processor() {
+        use super::{ComponentName, refuse_self_installation};
+        use golem_common::model::component::PluginPriority;
+        use golem_common::model::component::{
+            PluginComponentSource, PluginInstallation, PluginInstallationSource,
+        };
+
+        let installation = |processor: &str| PluginInstallation {
+            installation_name: "audit".to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: ComponentName(processor.to_string()),
+            }),
+            priority: PluginPriority(0),
+            parameters: Default::default(),
+        };
+        let component = ComponentName("pkg:processor".to_string());
+
+        assert!(refuse_self_installation(&component, [&installation("pkg:other")]).is_ok());
+        assert!(matches!(
+            refuse_self_installation(&component, [&installation("pkg:processor")]),
+            Err(ComponentError::InvalidComponentConfig(_))
+        ));
     }
 
     #[test]
