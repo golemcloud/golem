@@ -22,7 +22,6 @@ use axum::Router;
 use axum::routing::get;
 
 use fred::types::Expiration;
-use futures::future::BoxFuture;
 use golem_api_grpc::proto::golem::worker::log_event;
 use golem_common::config::RedisConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -45,8 +44,8 @@ use golem_common::model::{
     InvocationId, OwnedAgentId, PromiseId, RetryConfig, ScanCursor, StringFilterComparator,
 };
 use golem_common::redis::RedisPool;
+use golem_common::schema::SchemaValue;
 use golem_common::schema::schema_value::{ResultValuePayload, VariantValuePayload};
-use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::clients::registry::{
     RegistryService, RegistryServiceError, ResourceUsageUpdate,
@@ -108,7 +107,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use system_interface::fs::FileIoExt;
-use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
+use test_r::{define_matrix_dimension, inherit_test_dep, timeout};
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
@@ -116,9 +115,6 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, info};
-
-/// The shard manager process every shard push in these tests names.
-const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -732,187 +728,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-struct DeletionStageHook {
-    target: OwnedAgentId,
-    calls: Mutex<HashMap<WorkerDeletionStage, usize>>,
-    gated_stage: Option<WorkerDeletionStage>,
-    gated_once: AtomicBool,
-    entered: tokio::sync::Semaphore,
-    release: tokio::sync::Semaphore,
-    fail_once: Mutex<Option<WorkerDeletionStage>>,
-    claims: AtomicUsize,
-    started_claims: AtomicUsize,
-    claim_events: tokio::sync::Semaphore,
-    cleanup_timeout: Option<Duration>,
-    cleanup_gate: bool,
-    cleanup_calls: AtomicUsize,
-    cleanup_entered: tokio::sync::Semaphore,
-    cleanup_release: tokio::sync::Semaphore,
-    first_result: Mutex<Option<BoxFuture<'static, Result<(), WorkerExecutorError>>>>,
-}
-
-struct BeforeDeletionClaimHook {
-    target: OwnedAgentId,
-    gated_once: AtomicBool,
-    entered: tokio::sync::Semaphore,
-    release: tokio::sync::Semaphore,
-}
-
-impl BeforeDeletionClaimHook {
-    fn new(target: OwnedAgentId) -> Self {
-        Self {
-            target,
-            gated_once: AtomicBool::new(false),
-            entered: tokio::sync::Semaphore::new(0),
-            release: tokio::sync::Semaphore::new(0),
-        }
-    }
-
-    async fn wait_until_gated(&self) {
-        self.entered.acquire().await.unwrap().forget();
-    }
-
-    fn release(&self) {
-        self.release.add_permits(1);
-    }
-}
-
-#[async_trait]
-impl WorkerDeletionHook for BeforeDeletionClaimHook {
-    async fn before_claim(&self, owned_agent_id: &OwnedAgentId) {
-        if owned_agent_id != &self.target || self.gated_once.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.entered.add_permits(1);
-        self.release.acquire().await.unwrap().forget();
-    }
-
-    async fn before_stage(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _stage: WorkerDeletionStage,
-    ) -> Result<(), WorkerExecutorError> {
-        Ok(())
-    }
-}
-
-impl DeletionStageHook {
-    fn new(
-        target: OwnedAgentId,
-        gated_stage: Option<WorkerDeletionStage>,
-        fail_once: Option<WorkerDeletionStage>,
-    ) -> Self {
-        Self {
-            target,
-            calls: Mutex::new(HashMap::new()),
-            gated_stage,
-            gated_once: AtomicBool::new(false),
-            entered: tokio::sync::Semaphore::new(0),
-            release: tokio::sync::Semaphore::new(0),
-            fail_once: Mutex::new(fail_once),
-            claims: AtomicUsize::new(0),
-            started_claims: AtomicUsize::new(0),
-            claim_events: tokio::sync::Semaphore::new(0),
-            cleanup_timeout: None,
-            cleanup_gate: false,
-            cleanup_calls: AtomicUsize::new(0),
-            cleanup_entered: tokio::sync::Semaphore::new(0),
-            cleanup_release: tokio::sync::Semaphore::new(0),
-            first_result: Mutex::new(None),
-        }
-    }
-
-    async fn wait_until_gated(&self) {
-        self.entered.acquire().await.unwrap().forget();
-    }
-
-    fn release(&self) {
-        self.release.add_permits(1);
-    }
-
-    fn calls(&self, stage: WorkerDeletionStage) -> usize {
-        self.calls.lock().unwrap().get(&stage).copied().unwrap_or(0)
-    }
-
-    async fn wait_for_claims(&self, count: u32) {
-        self.claim_events
-            .acquire_many(count)
-            .await
-            .unwrap()
-            .forget();
-    }
-
-    fn claims(&self) -> (usize, usize) {
-        (
-            self.claims.load(Ordering::Acquire),
-            self.started_claims.load(Ordering::Acquire),
-        )
-    }
-}
-
-#[async_trait]
-impl WorkerDeletionHook for DeletionStageHook {
-    fn observe_result(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        result: BoxFuture<'static, Result<(), WorkerExecutorError>>,
-    ) {
-        if owned_agent_id == &self.target && self.claims.load(Ordering::Acquire) == 0 {
-            self.first_result.lock().unwrap().replace(result);
-        }
-    }
-
-    fn unload_deadline(&self, owned_agent_id: &OwnedAgentId, deadline: Instant) -> Instant {
-        if owned_agent_id == &self.target {
-            self.cleanup_timeout
-                .map_or(deadline, |timeout| Instant::now() + timeout)
-        } else {
-            deadline
-        }
-    }
-
-    async fn before_filesystem_cleanup(&self, owned_agent_id: &OwnedAgentId) {
-        if owned_agent_id == &self.target && self.cleanup_gate {
-            self.cleanup_calls.fetch_add(1, Ordering::AcqRel);
-            self.cleanup_entered.add_permits(1);
-            self.cleanup_release.acquire().await.unwrap().forget();
-        }
-    }
-
-    fn claimed(&self, owned_agent_id: &OwnedAgentId, started: bool) {
-        if owned_agent_id == &self.target {
-            self.claims.fetch_add(1, Ordering::AcqRel);
-            if started {
-                self.started_claims.fetch_add(1, Ordering::AcqRel);
-            }
-            self.claim_events.add_permits(1);
-        }
-    }
-
-    async fn before_stage(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        stage: WorkerDeletionStage,
-    ) -> Result<(), WorkerExecutorError> {
-        if owned_agent_id != &self.target {
-            return Ok(());
-        }
-        *self.calls.lock().unwrap().entry(stage).or_default() += 1;
-        if self.gated_stage == Some(stage) && !self.gated_once.swap(true, Ordering::AcqRel) {
-            self.entered.add_permits(1);
-            self.release.acquire().await.unwrap().forget();
-        }
-        let mut fail_once = self.fail_once.lock().unwrap();
-        if *fail_once == Some(stage) {
-            *fail_once = None;
-            return Err(WorkerExecutorError::runtime(
-                "injected worker deletion stage failure",
-            ));
-        }
-        Ok(())
-    }
-}
-
 test_r::tag_suite!(fenced_outcome, group5);
 test_r::tag_suite!(p2_ready, group5);
 
@@ -927,97 +742,12 @@ mod idempotency;
 mod interruption;
 mod invocation_errors;
 mod lifecycle;
+mod p2_ready;
 mod poll_loop;
 mod promises;
 mod scheduling;
 mod shard_ownership;
-mod p2_ready;
-
-async fn get_agent_wallet_cards(
-    executor: &TestWorkerExecutor,
-    agent_id: &AgentId,
-) -> anyhow::Result<Vec<Vec<u8>>> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetAgentWalletRequest, get_agent_wallet_response,
-    };
-
-    let response = executor
-        .client
-        .clone()
-        .get_agent_wallet(GetAgentWalletRequest {
-            agent_id: Some((*agent_id).into()),
-            component_owner_account_id: Some(executor.context.account_id.into()),
-            environment_id: Some(executor.context.default_environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
-        })
-        .await?
-        .into_inner();
-    match response.result {
-        Some(get_agent_wallet_response::Result::Success(success)) => Ok(success.wallet_cards),
-        Some(get_agent_wallet_response::Result::Failure(error)) => {
-            Err(anyhow!("failed to read agent wallet: {error:?}"))
-        }
-        None => Err(anyhow!("get agent wallet returned no result")),
-    }
-}
-
-fn promise_id_from_value(value: &SchemaValue) -> PromiseId {
-    PromiseId::from_value(value).expect("expected a promise ID returned by the guest")
-}
-
-/// The test executor runs `ShardManagerServiceSingleShard`, so every agent in
-/// these tests lives on shard 0. Moving that one shard moves all of them.
-async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::ShardId;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        RevokeShardsRequest, revoke_shards_response,
-    };
-
-    let revoked = executor
-        .client
-        .clone()
-        .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
-            revision: 1,
-            incarnation_id: TEST_SHARD_MANAGER.to_string(),
-            executor_count: 1,
-        })
-        .await?
-        .into_inner();
-    match revoked.result {
-        Some(revoke_shards_response::Result::Success(_)) => Ok(()),
-        other => bail!("the executor refused the revoke: {other:?}"),
-    }
-}
-
-/// Hands shard 0 back, so the agents on it are this executor's again.
-async fn assign_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        AssignShardsRequest, assign_shards_response,
-    };
-
-    let assigned = executor
-        .client
-        .clone()
-        .assign_shards(AssignShardsRequest {
-            executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 0,
-            }],
-            number_of_shards: 1,
-            revision: 2,
-            incarnation_id: TEST_SHARD_MANAGER.to_string(),
-        })
-        .await?
-        .into_inner();
-    match assigned.result {
-        Some(assign_shards_response::Result::Success(_)) => Ok(()),
-        other => bail!("the executor refused the assignment: {other:?}"),
-    }
-}
+mod support;
 
 #[cfg(unix)]
 mod unix;

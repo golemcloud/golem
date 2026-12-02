@@ -12,9 +12,91 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::{DeletionStageHook, get_agent_wallet_cards, wait_until_unloaded};
 use super::*;
+use crate::filesystem_inspection::{
+    assert_read_agent_not_found, file_system_node_is_not_found, first_read_frame,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ConnectWorkerRequest, DeleteWorkerRequest, GetAgentWalletRequest, delete_worker_response,
+    get_agent_wallet_response, get_file_contents_response,
+};
+use golem_common::model::agent::AgentFileSystemNodeKind;
+use golem_common::model::invocation_context::TraceId;
+use golem_common::model::oplog::{OplogEntry, OplogPayload, PublicAgentInvocation};
+use golem_test_framework::dsl::{
+    GATE_TIMEOUT, SETTLE_TIMEOUT, assert_pending, assert_pending_for, spin_until, within,
+};
+use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
+use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor::worker::status::calculate_last_known_status_with_checkpoint;
+use golem_worker_executor::worker::{Worker, WorkerDeletionHook};
 use pretty_assertions::assert_eq;
+use std::sync::atomic::{AtomicBool, Ordering};
 use test_r::{test, timeout};
+use tokio::sync::Semaphore;
+
+/// How long a test waits for an agent to reach a status.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The unload deadline the deletion hook gives a cleanup it holds, so that the deletion times out.
+const CLEANUP_DEADLINE: Duration = Duration::from_millis(50);
+/// How long the long RPC call runs before the test deletes its caller.
+const LONG_RPC_RUNNING: Duration = Duration::from_secs(10);
+/// How long the test waits for the dropped old shell of an agent to be freed.
+const OLD_SHELL_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the test waits for the first of the queued sleeps to run.
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the invoking task runs before the deleting task starts.
+const INVOKING_HEAD_START: Duration = Duration::from_millis(100);
+
+/// A deletion hook that holds the first claim of `target` until [`BeforeDeletionClaimHook::release`].
+struct BeforeDeletionClaimHook {
+    target: OwnedAgentId,
+    gated_once: AtomicBool,
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl BeforeDeletionClaimHook {
+    fn new(target: OwnedAgentId) -> Self {
+        Self {
+            target,
+            gated_once: AtomicBool::new(false),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        }
+    }
+
+    async fn wait_until_gated(&self) {
+        self.entered.acquire().await.unwrap().forget();
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+#[async_trait]
+impl WorkerDeletionHook for BeforeDeletionClaimHook {
+    async fn before_claim(&self, owned_agent_id: &OwnedAgentId) {
+        if owned_agent_id != &self.target || self.gated_once.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+    }
+
+    async fn before_stage(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _stage: WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+}
 
 /// Wallet, cancel and connect of an agent that does not exist, or that a delete has claimed,
 /// answer as for a missing agent.
@@ -23,10 +105,6 @@ async fn assert_management_finds_no_agent(
     agent: &OwnedAgentId,
     name: &str,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        ConnectWorkerRequest, GetAgentWalletRequest, get_agent_wallet_response,
-    };
-
     let wallet = executor
         .client
         .clone()
@@ -50,6 +128,7 @@ async fn assert_management_finds_no_agent(
         "{name}"
     );
 
+    // The DSL renders a refused cancel as text, so the check reads the variant name in it.
     let cancel = executor
         .cancel_invocation(agent, &InvocationId(uuid::Uuid::new_v4()))
         .await
@@ -120,106 +199,167 @@ async fn wallet_cancel_and_connect_of_a_missing_or_deleted_agent_create_nothing(
     Ok(())
 }
 
-/// A file read, listing, wallet, cancel or connect that meets a delete at any of its stages
-/// answers as for a missing agent and never recreates the agent, also while the deleted
-/// generation is still cached.
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
-async fn reads_and_management_racing_each_deletion_stage_find_no_agent(
+/// Where a deletion is when a read or a management call meets it.
+#[derive(Clone, Copy)]
+enum DeletionRace {
+    /// The deletion is held before `stage`.
+    HeldBefore(WorkerDeletionStage),
+    /// The deletion failed at `stage` and returned.
+    FailedAt(WorkerDeletionStage),
+}
+
+/// A file read, listing, wallet, cancel or connect that meets a delete at `race` answers as for
+/// a missing agent and never recreates the agent, also while the deleted generation is still
+/// cached.
+async fn reads_and_management_find_no_agent_during(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    _tracing: &Tracing,
-    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+    fixture: &PrecompiledComponent,
+    name: &str,
+    race: DeletionRace,
 ) -> anyhow::Result<()> {
-    use crate::filesystem_inspection::{
-        assert_read_agent_not_found, file_system_node_is_not_found,
-    };
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, fixture)
         .store()
         .await?;
-    for (name, gated_stage, fail_once) in [
-        (
-            "before-runtime-stopped",
-            Some(WorkerDeletionStage::RuntimeStopped),
-            None,
-        ),
-        (
-            "before-durable-state-removed",
-            Some(WorkerDeletionStage::DurableStateRemoved),
-            None,
-        ),
-        (
-            "before-cache-removed",
-            Some(WorkerDeletionStage::CacheRemoved),
-            None,
-        ),
-        (
-            "cache-removal-failed",
-            None,
-            Some(WorkerDeletionStage::CacheRemoved),
-        ),
-    ] {
-        let agent = executor
-            .start_agent(
-                &component.id,
-                agent_key!("Inspection", name, "/a.txt", b"abc".to_vec(), false),
-            )
-            .await?;
-        assert_eq!(
-            executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
-            b"abc",
-            "{name}"
-        );
-        let owned = agent.clone();
-        let hook = Arc::new(DeletionStageHook::new(
-            owned.clone(),
-            gated_stage,
-            fail_once,
-        ));
-        executor.set_worker_deletion_hook(hook.clone());
-        let deleting = tokio::spawn({
-            let executor = executor.clone();
-            let agent = agent.clone();
-            async move { executor.delete_worker(&agent).await }
-        });
-        let mut deleting = Some(deleting);
-        if gated_stage.is_some() {
-            hook.wait_until_gated().await;
-        } else {
-            let result = deleting.take().unwrap().await?;
-            assert!(result.is_err(), "{name}: injected failure ignored");
-        }
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            assert_read_agent_not_found(&executor, &agent, "/a.txt"),
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("Inspection", name, "/a.txt", b"abc".to_vec(), false),
         )
-        .await??;
-        assert!(
-            file_system_node_is_not_found(&executor, &agent, "/").await?,
-            "{name}"
-        );
-        assert_management_finds_no_agent(&executor, &agent, name).await?;
-
-        if let Some(deleting) = deleting {
-            hook.release();
-            tokio::time::timeout(Duration::from_secs(30), deleting).await???;
+        .await?;
+    assert_eq!(
+        executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
+        b"abc",
+        "{name}"
+    );
+    let hook = DeletionStageHook::observing(agent.clone());
+    let hook = Arc::new(match race {
+        DeletionRace::HeldBefore(stage) => hook.gated_at(stage),
+        DeletionRace::FailedAt(stage) => hook.failing_once_at(stage),
+    });
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let agent = agent.clone();
+        async move { executor.delete_worker(&agent).await }
+    });
+    let held_deletion = match race {
+        DeletionRace::HeldBefore(_) => {
+            hook.wait_until_gated().await;
+            Some(deleting)
         }
-        assert!(
-            executor.get_worker_metadata_opt(&agent).await?.is_none(),
-            "{name}: a read racing the delete recreated the agent"
-        );
-        assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
-        assert!(
-            executor.get_worker_metadata_opt(&agent).await?.is_none(),
-            "{name}"
-        );
+        DeletionRace::FailedAt(_) => {
+            let result = deleting.await?;
+            assert!(result.is_err(), "{name}: injected failure ignored");
+            None
+        }
+    };
+
+    within(
+        GATE_TIMEOUT,
+        "a read of the agent the delete claimed",
+        assert_read_agent_not_found(&executor, &agent, "/a.txt"),
+    )
+    .await??;
+    assert!(
+        file_system_node_is_not_found(&executor, &agent, "/").await?,
+        "{name}"
+    );
+    assert_management_finds_no_agent(&executor, &agent, name).await?;
+
+    if let Some(deleting) = held_deletion {
+        hook.release();
+        within(SETTLE_TIMEOUT, "the released delete", deleting).await???;
     }
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_none(),
+        "{name}: a read racing the delete recreated the agent"
+    );
+    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_none(),
+        "{name}"
+    );
     Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_and_management_racing_a_deletion_before_runtime_stopped_find_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    reads_and_management_find_no_agent_during(
+        last_unique_id,
+        deps,
+        fixture,
+        "before-runtime-stopped",
+        DeletionRace::HeldBefore(WorkerDeletionStage::RuntimeStopped),
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_and_management_racing_a_deletion_before_durable_state_removed_find_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    reads_and_management_find_no_agent_during(
+        last_unique_id,
+        deps,
+        fixture,
+        "before-durable-state-removed",
+        DeletionRace::HeldBefore(WorkerDeletionStage::DurableStateRemoved),
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_and_management_racing_a_deletion_before_cache_removed_find_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    reads_and_management_find_no_agent_during(
+        last_unique_id,
+        deps,
+        fixture,
+        "before-cache-removed",
+        DeletionRace::HeldBefore(WorkerDeletionStage::CacheRemoved),
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_and_management_after_a_failed_cache_removal_find_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    reads_and_management_find_no_agent_during(
+        last_unique_id,
+        deps,
+        fixture,
+        "cache-removal-failed",
+        DeletionRace::FailedAt(WorkerDeletionStage::CacheRemoved),
+    )
+    .await
 }
 
 /// A delete that fails before it removes durable state leaves the agent in place, so a read
@@ -234,9 +374,6 @@ async fn reads_after_a_delete_failed_before_removing_state_keep_the_deletion_err
     _tracing: &Tracing,
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use crate::filesystem_inspection::{assert_read_agent_not_found, first_read_frame};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::get_file_contents_response;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -255,14 +392,15 @@ async fn reads_after_a_delete_failed_before_removing_state_keep_the_deletion_err
             ),
         )
         .await?;
-    let owned = agent.clone();
-    executor.set_worker_deletion_hook(Arc::new(DeletionStageHook::new(
-        owned,
-        None,
-        Some(WorkerDeletionStage::DurableStateRemoved),
-    )));
+    executor.set_worker_deletion_hook(Arc::new(
+        DeletionStageHook::observing(agent.clone())
+            .failing_once_at(WorkerDeletionStage::DurableStateRemoved),
+    ));
     assert!(executor.delete_worker(&agent).await.is_err());
-    assert!(executor.get_worker_metadata_opt(&agent).await?.is_some());
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_some(),
+        "the failed delete leaves the agent in place"
+    );
 
     let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
     let Some(get_file_contents_response::Result::Failure(error)) = frame else {
@@ -294,13 +432,6 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use crate::filesystem_inspection::{assert_read_agent_not_found, first_read_frame};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::get_file_contents_response;
-    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
     let executor = start_with_overrides(
@@ -327,22 +458,25 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
             HashMap::new(),
         )
         .await?;
-    let owned = agent.clone();
 
     // Armed once the delete reaches the durable state, so the failure lands in the removal of the
     // derived state, after the runtime stopped and before the oplog is deleted.
-    let hook = Arc::new(DeletionStageHook::new(
-        owned,
-        Some(WorkerDeletionStage::DurableStateRemoved),
-        None,
-    ));
+    let hook = Arc::new(
+        DeletionStageHook::observing(agent.clone())
+            .gated_at(WorkerDeletionStage::DurableStateRemoved),
+    );
     executor.set_worker_deletion_hook(hook.clone());
     let deleting = tokio::spawn({
         let executor = executor.clone();
         let agent = agent.clone();
         async move { executor.delete_worker(&agent).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
+    within(
+        GATE_TIMEOUT,
+        "the delete to reach the durable state",
+        hook.wait_until_gated(),
+    )
+    .await?;
     faults.fail(
         "remove",
         1,
@@ -350,12 +484,15 @@ async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_de
     );
     hook.release();
     assert!(
-        tokio::time::timeout(Duration::from_secs(30), deleting)
+        within(SETTLE_TIMEOUT, "the first delete", deleting)
             .await??
             .is_err(),
         "the injected failure has to fail the first delete"
     );
-    assert!(executor.get_worker_metadata_opt(&agent).await?.is_some());
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_some(),
+        "the failed delete leaves the agent in place"
+    );
 
     let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
     let Some(get_file_contents_response::Result::Failure(error)) = frame else {
@@ -386,15 +523,6 @@ async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_a
     _tracing: &Tracing,
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use crate::filesystem_inspection::{
-        assert_read_agent_not_found, file_system_node_is_not_found,
-    };
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetAgentWalletRequest, get_agent_wallet_response,
-    };
-    use golem_common::model::agent::AgentFileSystemNodeKind;
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -426,32 +554,35 @@ async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_a
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let oplog = executor.get_oplog(&agent, before.next()).await.unwrap();
-            if oplog.iter().any(|entry| {
-                matches!(&entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(parameters)
-                if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
-            }) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    spin_until(GATE_TIMEOUT, "the blocking invocation to start", || async {
+        let oplog = executor.get_oplog(&agent, before.next()).await.unwrap();
+        let started = oplog.iter().any(|entry| {
+            matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(parameters)
+            if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
+        });
+        Ok(if started {
+            Ok(())
+        } else {
+            Err("no method invocation started".to_string())
+        })
     })
     .await?;
 
+    // A file read and a listing do not wait behind the guest work.
     assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            GATE_TIMEOUT,
+            "a file read behind the blocking invocation",
             executor.get_file_contents(&agent, "/a.txt")
         )
         .await??
         .as_ref(),
         b"abc"
     );
-    let listing = tokio::time::timeout(
-        Duration::from_secs(10),
+    let listing = within(
+        GATE_TIMEOUT,
+        "a listing behind the blocking invocation",
         executor.get_file_system_node(&agent, "/"),
     )
     .await??;
@@ -483,10 +614,12 @@ async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_a
         .try_get(&agent.clone())
         .await
         .expect("the agent is resident");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while worker.queued_command_count_for_test().await < 1 {
-            tokio::task::yield_now().await;
-        }
+    spin_until(GATE_TIMEOUT, "the wallet read to be queued", || async {
+        Ok(if worker.queued_command_count_for_test().await < 1 {
+            Err("no queued command".to_string())
+        } else {
+            Ok(())
+        })
     })
     .await?;
     assert!(
@@ -543,11 +676,11 @@ async fn delete_interrupts_long_rpc_call(
         )
         .await?;
 
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(LONG_RPC_RUNNING).await;
     executor.delete_worker(&worker_id).await?;
 
     let metadata = executor.get_worker_metadata(&worker_id).await;
-    assert!(metadata.is_err());
+    assert!(metadata.is_err(), "the deleted agent has no metadata");
 
     Ok(())
 }
@@ -624,11 +757,10 @@ async fn delete_during_initialization_deletes_the_initialized_agent(
         .await?;
     let counter_id = agent_key!("Counter", "delete-during-initialization");
     let worker_id = crate::agent::keyed_agent_id(component.environment_id, &counter_id);
-    let hook = Arc::new(DeletionStageHook::new(
-        OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id),
-        None,
-        None,
-    ));
+    let hook = Arc::new(DeletionStageHook::observing(OwnedAgentId::new(
+        context.default_environment_id,
+        &worker_id.agent_id,
+    )));
     executor.set_worker_deletion_hook(hook.clone());
     let mut gate = executor
         .gate_next_agent_initialization_enqueue(&worker_id.agent_id)
@@ -764,8 +896,6 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor::services::{HasOplog, HasOplogService};
-
     let context = TestContext::new(last_unique_id);
     let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
     let executor = start_with_overrides(
@@ -805,12 +935,11 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
         let target = target.clone();
         async move { crate::fork::fork_worker_to(&executor, &source, &target, cut).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), copy_entered).await??;
-    let hook = Arc::new(DeletionStageHook::new(
-        owned.clone(),
-        Some(WorkerDeletionStage::DurableStateRemoved),
-        None,
-    ));
+    within(GATE_TIMEOUT, "the fork's history copy", copy_entered).await??;
+    let hook = Arc::new(
+        DeletionStageHook::observing(owned.clone())
+            .gated_at(WorkerDeletionStage::DurableStateRemoved),
+    );
     executor.set_worker_deletion_hook(hook.clone());
     let mut deleting = tokio::spawn({
         let executor = executor.clone();
@@ -819,15 +948,20 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
     });
     hook.wait_until_gated().await;
     hook.release();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut deleting)
-            .await
-            .is_err()
-    );
+    assert_pending(
+        &mut deleting,
+        "the deletion of a fork source waits for its history copy",
+    )
+    .await;
     assert_eq!(hook.calls(WorkerDeletionStage::CacheRemoved), 0);
     release_copy.send(()).unwrap();
     // Once the hidden copy is complete, deletion must not wait for target publication.
-    tokio::time::timeout(Duration::from_secs(10), deleting).await???;
+    within(
+        GATE_TIMEOUT,
+        "the deletion after the history copy",
+        deleting,
+    )
+    .await???;
     assert!(!fork.is_finished());
     drop(target_guard);
     fork.await??;
@@ -857,15 +991,6 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::invocation_context::TraceId;
-    use golem_common::model::oplog::{OplogEntry, OplogPayload};
-    use golem_worker_executor::services::{HasOplog, UsesAllDeps};
-    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-    use golem_worker_executor::worker::Worker;
-
     for drop_old_shell in [true, false] {
         let context = TestContext::new(last_unique_id);
         let faults = KeyValueStorageFaults::default();
@@ -896,16 +1021,16 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
         let old = executor.active_agent(&owned).await.unwrap().primary();
         let all = old.all().clone();
         let old_oplog = old.oplog();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while executor.worker_is_loaded(&owned).await {
-                if executor.stop_worker_if_idle(&owned).await? {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        spin_until(GATE_TIMEOUT, "the agent to stop when idle", || async {
+            if !executor.worker_is_loaded(&owned).await
+                || executor.stop_worker_if_idle(&owned).await?
+            {
+                Ok(Ok(()))
+            } else {
+                Ok(Err("still loaded".to_string()))
             }
-            anyhow::Ok(())
         })
-        .await??;
+        .await?;
 
         faults.apply_before_failing();
         let gate = faults.gate_next(
@@ -953,15 +1078,21 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
         let mut retained_old = Some(old);
         if drop_old_shell {
             drop(retained_old.take());
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while old_weak.upgrade().is_some() {
-                    tokio::task::yield_now().await;
-                }
-            })
+            spin_until(
+                OLD_SHELL_DROP_TIMEOUT,
+                "the old shell to be dropped",
+                || async {
+                    Ok(if old_weak.upgrade().is_some() {
+                        Err("the old shell is alive".to_string())
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
             .await?;
         }
 
-        let hook = Arc::new(DeletionStageHook::new(owned.clone(), None, None));
+        let hook = Arc::new(DeletionStageHook::observing(owned.clone()));
         executor.set_worker_deletion_hook(hook.clone());
         let mut deleting = tokio::spawn({
             let executor = executor.clone();
@@ -969,11 +1100,11 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
             async move { executor.delete_worker(&worker_id).await }
         });
         hook.wait_for_claims(1).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut deleting)
-                .await
-                .is_err()
-        );
+        assert_pending(
+            &mut deleting,
+            "the deletion joins the old status actor's pending write",
+        )
+        .await;
         assert_eq!(hook.calls(WorkerDeletionStage::CacheRemoved), 0);
         gate.release();
         let failure = deleting.await?.unwrap_err().to_string();
@@ -981,17 +1112,16 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
         assert!(executor.worker_is_cached(&owned).await);
         executor.get_worker_metadata(&worker_id).await?;
         let metadata = Worker::get_latest_metadata(&all, &owned).await?.unwrap();
-        let reconstructed =
-            golem_worker_executor::worker::status::calculate_last_known_status_with_checkpoint(
-                &all,
-                &owned,
-                metadata.fingerprint,
-                metadata.agent_mode,
-                None,
-            )
-            .await
-            .map_err(anyhow::Error::msg)?
-            .unwrap();
+        let reconstructed = calculate_last_known_status_with_checkpoint(
+            &all,
+            &owned,
+            metadata.fingerprint,
+            metadata.agent_mode,
+            None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
         assert_eq!(metadata.last_known_status, reconstructed);
 
         // The old attempt keeps its error, but all old writes have finished. An explicit retry
@@ -1029,11 +1159,10 @@ async fn concurrent_deletes_share_worker_owned_completion(
         .await?;
     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
     let owned_agent_id = worker_id.clone();
-    let hook = Arc::new(DeletionStageHook::new(
-        owned_agent_id.clone(),
-        Some(WorkerDeletionStage::CacheRemoved),
-        None,
-    ));
+    let hook = Arc::new(
+        DeletionStageHook::observing(owned_agent_id.clone())
+            .gated_at(WorkerDeletionStage::CacheRemoved),
+    );
     executor.set_worker_deletion_hook(hook.clone());
 
     let initiating_executor = executor.clone();
@@ -1120,15 +1249,10 @@ async fn delete_reacquires_the_same_generation_retired_before_claim(
         )
         .await?;
     executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
     executor.interrupt(&worker_id).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned_agent_id).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    wait_until_unloaded(&executor, &owned_agent_id, GATE_TIMEOUT).await?;
     let hook = Arc::new(BeforeDeletionClaimHook::new(owned_agent_id.clone()));
     executor.set_worker_deletion_hook(hook.clone());
 
@@ -1192,7 +1316,7 @@ async fn stale_delete_does_not_follow_its_agent_id_to_a_replacement_generation(
 
     // A dispatch admitted by the service before replacement, or retried after a lost delete
     // reply, must keep the original fingerprint rather than capture the replacement's.
-    let stale_request = golem_api_grpc::proto::golem::workerexecutor::v1::DeleteWorkerRequest {
+    let stale_request = DeleteWorkerRequest {
         agent_id: Some(worker_id.agent_id.into()),
         environment_id: Some(worker_id.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
@@ -1206,7 +1330,7 @@ async fn stale_delete_does_not_follow_its_agent_id_to_a_replacement_generation(
             .delete_worker(stale_request.clone())
             .await?
             .into_inner();
-        let Some(golem_api_grpc::proto::golem::workerexecutor::v1::delete_worker_response::Result::Failure(error)) = response.result else {
+        let Some(delete_worker_response::Result::Failure(error)) = response.result else {
             bail!("a stale deletion did not refuse the replacement");
         };
         assert!(matches!(
@@ -1244,11 +1368,11 @@ async fn failed_delete_is_shared_and_one_retry_resumes_completed_stages(
         .start_agent(&component.id, agent_id.clone())
         .await?;
     let owned_agent_id = worker_id.clone();
-    let hook = Arc::new(DeletionStageHook::new(
-        owned_agent_id.clone(),
-        Some(WorkerDeletionStage::ExecutionFenced),
-        Some(WorkerDeletionStage::DurableStateRemoved),
-    ));
+    let hook = Arc::new(
+        DeletionStageHook::observing(owned_agent_id.clone())
+            .gated_at(WorkerDeletionStage::ExecutionFenced)
+            .failing_once_at(WorkerDeletionStage::DurableStateRemoved),
+    );
     executor.set_worker_deletion_hook(hook.clone());
 
     let first_executor = executor.clone();
@@ -1265,15 +1389,17 @@ async fn failed_delete_is_shared_and_one_retry_resumes_completed_stages(
 
     let first_error = first.await?.unwrap_err().to_string();
     let second_error = second.await?.unwrap_err().to_string();
-    assert_eq!(first_error, second_error);
+    assert_eq!(
+        first_error, second_error,
+        "concurrent deletes share one failure"
+    );
     assert!(first_error.contains("injected worker deletion stage failure"));
     assert!(executor.worker_is_cached(&owned_agent_id).await);
 
-    let retry_hook = Arc::new(DeletionStageHook::new(
-        owned_agent_id.clone(),
-        Some(WorkerDeletionStage::DurableStateRemoved),
-        None,
-    ));
+    let retry_hook = Arc::new(
+        DeletionStageHook::observing(owned_agent_id.clone())
+            .gated_at(WorkerDeletionStage::DurableStateRemoved),
+    );
     executor.set_worker_deletion_hook(retry_hook.clone());
     let retry_a_executor = executor.clone();
     let retry_a_worker_id = worker_id.clone();
@@ -1342,16 +1468,17 @@ async fn deletion_retry_joins_timed_out_cleanup_before_removing_storage(
         .await?;
     let owned = worker_id.clone();
     assert!(executor.worker_is_loaded(&owned).await);
-    let mut hook = DeletionStageHook::new(owned.clone(), None, None);
-    hook.cleanup_gate = true;
-    hook.cleanup_timeout = Some(Duration::from_millis(50));
-    let hook = Arc::new(hook);
+    let hook = Arc::new(
+        DeletionStageHook::observing(owned.clone())
+            .with_cleanup_gate()
+            .with_cleanup_timeout(CLEANUP_DEADLINE),
+    );
     executor.set_worker_deletion_hook(hook.clone());
 
     let first_executor = executor.clone();
     let first_id = worker_id.clone();
     let first = tokio::spawn(async move { first_executor.delete_worker(&first_id).await });
-    hook.cleanup_entered.acquire().await?.forget();
+    hook.wait_until_cleanup_gated().await?;
     let original_error = first.await?.unwrap_err().to_string();
     assert!(
         original_error.contains("unload deadline"),
@@ -1374,11 +1501,12 @@ async fn deletion_retry_joins_timed_out_cleanup_before_removing_storage(
     let retry_b = tokio::spawn(async move { b_executor.delete_worker(&b_id).await });
     hook.wait_for_claims(2).await;
     assert_eq!(hook.claims(), (4, 2));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut retry_a)
-            .await
-            .is_err()
-    );
+    assert_pending_for(
+        &mut retry_a,
+        CLEANUP_DEADLINE,
+        "a retry waits for the timed-out cleanup",
+    )
+    .await;
     assert!(!retry_b.is_finished());
     assert_eq!(hook.calls(WorkerDeletionStage::DurableStateRemoved), 0);
     assert!(executor.worker_is_cached(&owned).await);
@@ -1386,17 +1514,21 @@ async fn deletion_retry_joins_timed_out_cleanup_before_removing_storage(
     assert!(executor.worker_is_cached(&owned).await);
     executor.get_worker_metadata(&worker_id).await?;
 
-    hook.cleanup_release.add_permits(1);
+    hook.release_cleanup();
     retry_a.await??;
     retry_b.await??;
-    assert_eq!(hook.cleanup_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hook.cleanup_calls(),
+        1,
+        "the retries join the cleanup the first delete started"
+    );
     assert_eq!(hook.calls(WorkerDeletionStage::ExecutionFenced), 1);
     assert_eq!(hook.calls(WorkerDeletionStage::BarriersClosed), 1);
     assert_eq!(hook.calls(WorkerDeletionStage::RuntimeStopped), 2);
     assert_eq!(hook.calls(WorkerDeletionStage::DurableStateRemoved), 1);
     assert!(!executor.worker_is_cached(&owned).await);
     assert!(executor.get_worker_metadata(&worker_id).await.is_err());
-    let first_result = hook.first_result.lock().unwrap().take().unwrap();
+    let first_result = hook.take_first_result().unwrap();
     let late_error = first_result.await.unwrap_err().to_string();
     assert!(late_error.contains("unload deadline"), "{late_error}");
     Ok(())
@@ -1460,15 +1592,17 @@ async fn create_invoke_delete_create_invoke(
         .into_iter()
         .filter_map(|entry| match entry.entry {
             PublicOplogEntry::AgentInvocationStarted(started) => match started.invocation {
-                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
-                    method,
-                ) => Some(method.invocation_id),
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some(method.invocation_id),
                 _ => None,
             },
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(started, vec![recreated_invocation]);
+    assert_eq!(
+        started,
+        vec![recreated_invocation],
+        "the recreated agent starts only its own invocation"
+    );
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -1558,7 +1692,7 @@ async fn delete_worker_during_invocation(
     }
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(2))
+        .wait_for_status(&worker_id, AgentStatus::Running, RUNNING_TIMEOUT)
         .await?;
 
     info!("Deleting the worker");
@@ -1574,14 +1708,13 @@ async fn delete_worker_during_invocation(
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    let result_value = result
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
     // `sleep` returns `Result<(), String>`; in the schema-native model the unit
     // `()` ok branch carries no payload (`result<_, string>`), so the `Ok`
     // payload is `None`.
     assert_eq!(
-        result_value,
+        result
+            .into_return_value()
+            .ok_or_else(|| anyhow!("expected return value"))?,
         SchemaValue::Result(ResultValuePayload::Ok { value: None })
     );
     assert_eq!(metadata.pending_invocation_count, 0);
@@ -1670,7 +1803,7 @@ async fn invoking_worker_while_its_getting_deleted_works(
         })
     };
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(INVOKING_HEAD_START).await;
     let deleting_task_cancel_token = CancellationToken::new();
     {
         let executor = executor.clone();

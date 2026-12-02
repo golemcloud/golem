@@ -13,8 +13,70 @@
 // limitations under the License.
 
 use super::*;
+use golem_api_grpc::proto::golem::auth::AuthCtx as ProtoAuthCtx;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    CreateWorkerRequest, create_worker_response,
+};
+use golem_common::model::card::EffectiveSurface;
+use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
+use golem_worker_executor_test_utils::start_with_resource_limits;
 use pretty_assertions::assert_eq;
+use std::collections::HashSet;
+use std::sync::Mutex;
 use test_r::{test, timeout};
+
+/// The auth context of a caller of `caller_account_id`, which is not the component owner.
+fn caller_auth_ctx(context: &TestContext, caller_account_id: AccountId) -> ProtoAuthCtx {
+    AuthCtx::User(UserAuthCtx {
+        account_id: caller_account_id,
+        account_email: AccountEmail::new("caller@golem"),
+        account_plan_id: context.account_plan_id,
+        account_roles: context.account_roles.clone(),
+        effective_surface: EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        },
+        delegation_surface: None,
+    })
+    .into()
+}
+
+/// Records every `account_id` passed to `initialize_account`, while
+/// returning unlimited resources so the worker can run normally.
+struct RecordingResourceLimits {
+    initialized_accounts: Mutex<Vec<AccountId>>,
+}
+
+impl RecordingResourceLimits {
+    fn new() -> Self {
+        Self {
+            initialized_accounts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn initialized_accounts(&self) -> Vec<AccountId> {
+        self.initialized_accounts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ResourceLimits for RecordingResourceLimits {
+    async fn initialize_account(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Arc<AtomicResourceEntry>, WorkerExecutorError> {
+        self.initialized_accounts.lock().unwrap().push(account_id);
+        Ok(Arc::new(AtomicResourceEntry::new(
+            u64::MAX,
+            usize::MAX,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+        )))
+    }
+}
 
 /// Same environment, different account: when account A lazily creates a worker
 /// for a component owned by account B (e.g. via cross-account RPC), the newly
@@ -33,11 +95,6 @@ async fn worker_created_by_reflects_component_owner_not_caller(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -57,19 +114,7 @@ async fn worker_created_by_reflects_component_owner_not_caller(
 
     // Build an auth_ctx that carries the caller's account (A), simulating
     // what happens during cross-account RPC.
-    let caller_auth_ctx: golem_api_grpc::proto::golem::auth::AuthCtx = AuthCtx::User(UserAuthCtx {
-        account_id: caller_account_id,
-        account_email: golem_common::model::account::AccountEmail::new("caller@golem"),
-        account_plan_id: context.account_plan_id,
-        account_roles: context.account_roles.clone(),
-        effective_surface: golem_common::model::card::EffectiveSurface {
-            source_card_ids: Vec::new(),
-            lower: Vec::new(),
-            upper: Vec::new(),
-        },
-        delegation_surface: None,
-    })
-    .into();
+    let caller_auth_ctx = caller_auth_ctx(&context, caller_account_id);
 
     let agent_key = agent_key!("Clock", "cross-account-attribution-test");
     let agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_key);
@@ -129,12 +174,6 @@ async fn create_rejects_an_environment_that_does_not_own_the_component(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_common::model::environment::EnvironmentId;
-    use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -153,19 +192,7 @@ async fn create_rejects_an_environment_that_does_not_own_the_component(
     assert_ne!(caller_account_id, component_owner_account_id);
     assert_ne!(caller_environment_id, component_environment_id);
 
-    let caller_auth_ctx: golem_api_grpc::proto::golem::auth::AuthCtx = AuthCtx::User(UserAuthCtx {
-        account_id: caller_account_id,
-        account_email: golem_common::model::account::AccountEmail::new("caller@golem"),
-        account_plan_id: context.account_plan_id,
-        account_roles: context.account_roles.clone(),
-        effective_surface: golem_common::model::card::EffectiveSurface {
-            source_card_ids: Vec::new(),
-            lower: Vec::new(),
-            upper: Vec::new(),
-        },
-        delegation_surface: None,
-    })
-    .into();
+    let caller_auth_ctx = caller_auth_ctx(&context, caller_account_id);
 
     let agent_key = agent_key!("Clock", "cross-env-attribution-test");
     let agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_key);
@@ -231,54 +258,6 @@ async fn resource_limits_initialized_for_component_owner_not_caller(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use async_trait::async_trait;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
-    use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
-    use golem_worker_executor_test_utils::start_with_resource_limits;
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-
-    /// Records every `account_id` passed to `initialize_account`, while
-    /// returning unlimited resources so the worker can run normally.
-    struct RecordingResourceLimits {
-        initialized_accounts: Mutex<Vec<AccountId>>,
-    }
-
-    impl RecordingResourceLimits {
-        fn new() -> Self {
-            Self {
-                initialized_accounts: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn initialized_accounts(&self) -> Vec<AccountId> {
-            self.initialized_accounts.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl ResourceLimits for RecordingResourceLimits {
-        async fn initialize_account(
-            &self,
-            account_id: AccountId,
-        ) -> Result<
-            Arc<AtomicResourceEntry>,
-            golem_service_base::error::worker_executor::WorkerExecutorError,
-        > {
-            self.initialized_accounts.lock().unwrap().push(account_id);
-            Ok(Arc::new(AtomicResourceEntry::new(
-                u64::MAX,
-                usize::MAX,
-                usize::MAX,
-                u64::MAX,
-                u64::MAX,
-            )))
-        }
-    }
-
     let context = TestContext::new(last_unique_id);
     let recording = Arc::new(RecordingResourceLimits::new());
     let executor = start_with_resource_limits(deps, &context, recording.clone()).await?;
@@ -296,19 +275,7 @@ async fn resource_limits_initialized_for_component_owner_not_caller(
     let caller_account_id = AccountId::new();
     assert_ne!(caller_account_id, component_owner_account_id);
 
-    let caller_auth_ctx: golem_api_grpc::proto::golem::auth::AuthCtx = AuthCtx::User(UserAuthCtx {
-        account_id: caller_account_id,
-        account_email: golem_common::model::account::AccountEmail::new("caller@golem"),
-        account_plan_id: context.account_plan_id,
-        account_roles: context.account_roles.clone(),
-        effective_surface: golem_common::model::card::EffectiveSurface {
-            source_card_ids: Vec::new(),
-            lower: Vec::new(),
-            upper: Vec::new(),
-        },
-        delegation_surface: None,
-    })
-    .into();
+    let caller_auth_ctx = caller_auth_ctx(&context, caller_account_id);
 
     let agent_key = agent_key!("Clock", "resource-limits-attribution-test");
 

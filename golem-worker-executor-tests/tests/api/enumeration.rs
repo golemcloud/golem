@@ -12,9 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::promise_id_from_value;
 use super::*;
+use golem_api_grpc::proto::golem::worker::Cursor;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetWorkersMetadataRequest, get_workers_metadata_response,
+};
+use golem_common::model::PageScanRequest;
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::type_id::TypeId;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::worker_enumeration::AgentListing;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
+
+/// How long a test waits for a sleeping agent to be seen running or suspended.
+const SLEEPING_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a test waits for an agent to become idle after its invocation.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 #[tracing::instrument]
@@ -44,7 +62,7 @@ async fn get_workers_from_worker(
 
     async fn get_check(
         component: &ComponentDto,
-        caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
+        caller_agent_id: &ParsedAgentKey,
         name_filter: Option<String>,
         expected_count: usize,
         executor: &TestWorkerExecutor,
@@ -121,11 +139,6 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::Cursor;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetWorkersMetadataRequest, get_workers_metadata_response,
-    };
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let response = executor
@@ -149,7 +162,10 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
     match response.result {
         Some(get_workers_metadata_response::Result::Failure(error)) => {
             let error: WorkerExecutorError = error.try_into().map_err(anyhow::Error::msg)?;
-            assert!(matches!(error, WorkerExecutorError::InvalidRequest { .. }));
+            assert!(
+                matches!(error, WorkerExecutorError::InvalidRequest { .. }),
+                "a malformed cursor must be refused as an invalid request, got {error:?}"
+            );
         }
         other => panic!("expected InvalidRequest domain failure, got {other:?}"),
     }
@@ -168,16 +184,13 @@ impl WorkerEnumerationService for CountingWorkerEnumerationService {
     async fn get(
         &self,
         environment_id: &EnvironmentId,
-        type_id: golem_common::model::type_id::TypeId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-        page_scan: Option<golem_common::model::PageScanRequest>,
-    ) -> Result<
-        golem_worker_executor::services::worker_enumeration::AgentListing,
-        WorkerExecutorError,
-    > {
+        page_scan: Option<PageScanRequest>,
+    ) -> Result<AgentListing, WorkerExecutorError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .get(
@@ -193,6 +206,19 @@ impl WorkerEnumerationService for CountingWorkerEnumerationService {
     }
 }
 
+/// The index of the first `Start` of `function_name` after `after`.
+fn first_start_after(
+    oplog: &[PublicOplogEntryWithIndex],
+    function_name: &str,
+    after: OplogIndex,
+) -> Option<OplogIndex> {
+    oplog
+        .starts_of(function_name)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
+        .find(|index| *index > after)
+}
+
 async fn wait_for_enumeration_before_promise(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
@@ -200,10 +226,10 @@ async fn wait_for_enumeration_before_promise(
 ) -> anyhow::Result<()> {
     loop {
         let oplog = executor.get_oplog(worker_id, after).await?;
-        let invocation_start = oplog.iter().find_map(|entry| {
-            matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
-                .then_some(entry.oplog_index)
-        });
+        let invocation_start = oplog
+            .invocation_starts()
+            .first()
+            .map(|entry| entry.oplog_index);
         if let Some(invocation_start) = invocation_start {
             if oplog.iter().any(|entry| {
                 entry.oplog_index > invocation_start
@@ -213,43 +239,24 @@ async fn wait_for_enumeration_before_promise(
                     "enumeration invocation finished before reaching the promise wait"
                 ));
             }
-            let enumeration_start = oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if entry.oplog_index > invocation_start
-                        && start.function_name == "golem::api::get-agents::get-next" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            });
+            let enumeration_start =
+                first_start_after(&oplog, "golem::api::get-agents::get-next", invocation_start);
             if let Some(enumeration_start) = enumeration_start {
-                let enumeration_end = oplog.iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::End(end) if end.start_index == enumeration_start => {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                });
+                let enumeration_end = oplog
+                    .call(enumeration_start)
+                    .ends
+                    .first()
+                    .map(|entry| entry.oplog_index);
                 if let Some(enumeration_end) = enumeration_end {
-                    let promise_start = oplog.iter().find_map(|entry| match &entry.entry {
-                        PublicOplogEntry::Start(start)
-                            if entry.oplog_index > enumeration_end
-                                && start.function_name == "golem::api::get_promise_result" =>
-                        {
-                            Some(entry.oplog_index)
-                        }
-                        _ => None,
-                    });
-                    if let Some(promise_start) = promise_start {
-                        let settled = oplog.iter().any(|entry| match &entry.entry {
-                            PublicOplogEntry::End(end) => end.start_index == promise_start,
-                            PublicOplogEntry::Cancelled(cancelled) => {
-                                cancelled.start_index == promise_start
-                            }
-                            _ => false,
-                        });
-                        if !settled {
-                            return Ok(());
-                        }
+                    let promise_start = first_start_after(
+                        &oplog,
+                        "golem::api::get_promise_result",
+                        enumeration_end,
+                    );
+                    if let Some(promise_start) = promise_start
+                        && oplog.call(promise_start).terminal_count() == 0
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -278,7 +285,7 @@ async fn get_workers_opaque_cursor_replays_after_restart(
         })),
         ..TestExecutorOverrides::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -311,18 +318,17 @@ async fn get_workers_opaque_cursor_replays_after_restart(
     let component_clone = component.clone();
     let caller_clone = caller.clone();
     let key_clone = invocation_key.clone();
-    let mut pending_invocation =
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            executor_clone
-                .invoke_and_await_agent_with_key(
-                    &component_clone,
-                    &caller_clone,
-                    &key_clone,
-                    "get_agents_across_promise",
-                    params,
-                )
-                .await
-        }));
+    let mut pending_invocation = AbortOnDropHandle::new(tokio::spawn(async move {
+        executor_clone
+            .invoke_and_await_agent_with_key(
+                &component_clone,
+                &caller_clone,
+                &key_clone,
+                "get_agents_across_promise",
+                params,
+            )
+            .await
+    }));
     tokio::select! {
         biased;
         result = &mut pending_invocation => {
@@ -332,7 +338,11 @@ async fn get_workers_opaque_cursor_replays_after_restart(
             checkpoint?;
         }
     }
-    assert_eq!(enumeration_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        enumeration_calls.load(Ordering::SeqCst),
+        1,
+        "the first page is enumerated once before the promise wait"
+    );
     pending_invocation.abort();
     assert!(
         pending_invocation
@@ -341,8 +351,7 @@ async fn get_workers_opaque_cursor_replays_after_restart(
             .is_cancelled()
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .complete_promise(
             &executor.context.default_environment_id,
@@ -367,7 +376,10 @@ async fn get_workers_opaque_cursor_replays_after_restart(
     assert_eq!(pages[1].len(), 1);
     let first_page: HashSet<_> = pages[0].iter().cloned().collect();
     let second_page: HashSet<_> = pages[1].iter().cloned().collect();
-    assert!(first_page.is_disjoint(&second_page));
+    assert!(
+        first_page.is_disjoint(&second_page),
+        "the opaque cursor must not return an agent twice"
+    );
     assert_eq!(
         first_page
             .union(&second_page)
@@ -375,7 +387,11 @@ async fn get_workers_opaque_cursor_replays_after_restart(
             .collect::<HashSet<_>>(),
         expected_ids
     );
-    assert_eq!(enumeration_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        enumeration_calls.load(Ordering::SeqCst),
+        2,
+        "the restart replays the first page from the oplog and enumerates only the second"
+    );
     executor.check_oplog_is_queryable(&caller_id).await?;
 
     Ok(())
@@ -415,7 +431,7 @@ async fn get_metadata_from_worker(
 
     async fn get_check(
         component: &ComponentDto,
-        caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
+        caller_agent_id: &ParsedAgentKey,
         caller_worker_id: &OwnedAgentId,
         other_worker_id: &OwnedAgentId,
         executor: &TestWorkerExecutor,
@@ -498,7 +514,7 @@ async fn get_workers(
         let (cursor, values) = executor
             .get_workers_metadata(
                 &component.environment_id,
-                &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+                &AgentTypeName("Counter".to_string()),
                 filter,
                 ScanCursor::default(),
                 20,
@@ -592,7 +608,7 @@ async fn get_workers(
     let (cursor1, values1) = executor
         .get_workers_metadata(
             &component.environment_id,
-            &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+            &AgentTypeName("Counter".to_string()),
             None,
             ScanCursor::default(),
             (workers_count / 2) as u64,
@@ -606,7 +622,7 @@ async fn get_workers(
     let (cursor2, values2) = executor
         .get_workers_metadata(
             &component.environment_id,
-            &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+            &AgentTypeName("Counter".to_string()),
             None,
             cursor1.unwrap(),
             (workers_count - values1.len()) as u64,
@@ -620,7 +636,7 @@ async fn get_workers(
         let (_, values3) = executor
             .get_workers_metadata(
                 &component.environment_id,
-                &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+                &AgentTypeName("Counter".to_string()),
                 None,
                 cursor2,
                 workers_count as u64,
@@ -681,14 +697,14 @@ async fn get_worker_metadata(
         .wait_for_statuses(
             &worker_id,
             &[AgentStatus::Running, AgentStatus::Suspended],
-            Duration::from_secs(5),
+            SLEEPING_STATUS_TIMEOUT,
         )
         .await?;
 
     fiber.await??;
 
     let metadata2 = executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Idle, IDLE_TIMEOUT)
         .await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -725,7 +741,10 @@ async fn get_worker_metadata(
             _ => None,
         })
         .sum();
-    assert!(initial_memory > 0);
+    assert!(
+        initial_memory > 0,
+        "the Create entry must record the initial memory"
+    );
     assert_eq!(
         metadata2.total_linear_memory_size,
         initial_memory + memory_growth

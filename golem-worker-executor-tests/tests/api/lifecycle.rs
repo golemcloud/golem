@@ -12,9 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::wait_until_unloaded;
 use super::*;
+use futures::StreamExt;
+use golem_common::model::oplog::PublicAgentInvocation;
+use golem_common::schema::IntoSchema;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
+use redis::aio::MultiplexedConnection;
 use test_r::{test, timeout};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+/// How long a test waits for a status or a load state that the agent reaches soon after the
+/// test acts, and for the service graph of a dropped executor to be released.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a test checks again whether the service graph of a dropped executor is released.
+const RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long a test lets a long-running invocation run before it simulates a crash.
+const RUN_BEFORE_CRASH: Duration = Duration::from_secs(5);
 
 #[test]
 #[tracing::instrument]
@@ -48,11 +67,18 @@ async fn dropping_executor_releases_services(
 
     drop(executor);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while leak_detector.upgrade().is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    poll_until(
+        STATUS_TIMEOUT,
+        RELEASE_POLL_INTERVAL,
+        "the service graph to be released",
+        || async {
+            Ok(if leak_detector.upgrade().is_some() {
+                Err("the leak sentinel is alive".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await
     .expect("Service graph leaked after dropping an executor with a cached agent");
 
@@ -104,7 +130,7 @@ async fn interruption(
     );
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
 
     executor.interrupt(&worker_id).await?;
@@ -114,7 +140,10 @@ async fn interruption(
 
     assert!(result.is_err());
     let err_msg = format!("{}", result.err().unwrap());
-    assert!(err_msg.contains("Interrupted via the Golem API"));
+    assert!(
+        err_msg.contains("Interrupted via the Golem API"),
+        "expected the interrupt error, got: {err_msg}"
+    );
     Ok(())
 }
 
@@ -174,7 +203,7 @@ async fn max_invocation_duration_aborts_long_running_invocation(
     );
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Failed, STATUS_TIMEOUT)
         .await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -223,7 +252,7 @@ async fn simulated_crash(
         .in_current_span(),
     );
 
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(RUN_BEFORE_CRASH).await;
 
     let _ = executor.simulated_crash(&worker_id).await;
     let result = fiber.await?;
@@ -242,6 +271,24 @@ async fn simulated_crash(
         vec!["Starting interruption test\n"]
     );
     Ok(())
+}
+
+/// A line of the cart that `Repository.list` in the `agent_counters` component returns.
+#[derive(IntoSchema)]
+struct CartItem {
+    product_id: String,
+    name: String,
+    quantity: u64,
+}
+
+impl CartItem {
+    fn new(product_id: &str, name: &str, quantity: u64) -> Self {
+        Self {
+            product_id: product_id.to_string(),
+            name: name.to_string(),
+            quantity,
+        }
+    }
 }
 
 #[test]
@@ -313,31 +360,12 @@ async fn shopping_cart_example(
 
     assert_eq!(
         contents_value,
-        SchemaValue::List {
-            elements: vec![
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1000".to_string()),
-                        SchemaValue::String("Golem T-Shirt M".to_string()),
-                        SchemaValue::U64(1),
-                    ],
-                },
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1001".to_string()),
-                        SchemaValue::String("Golem Cloud Subscription 1y".to_string()),
-                        SchemaValue::U64(1),
-                    ],
-                },
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1002".to_string()),
-                        SchemaValue::String("Mud Golem".to_string()),
-                        SchemaValue::U64(2),
-                    ],
-                },
-            ],
-        }
+        vec![
+            CartItem::new("G1000", "Golem T-Shirt M", 1),
+            CartItem::new("G1001", "Golem Cloud Subscription 1y", 1),
+            CartItem::new("G1002", "Mud Golem", 2),
+        ]
+        .to_value()
     );
     Ok(())
 }
@@ -362,57 +390,26 @@ async fn dynamic_worker_creation(
     let args = executor
         .invoke_and_await_agent(&component, &agent_id, "get_arguments", data_value!())
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Result<Vec<String>, String>>()?;
 
     let env = executor
         .invoke_and_await_agent(&component, &agent_id, "get_environment", data_value!())
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Result<Vec<(String, String)>, String>>()?;
 
     let agent_key = agent_id.to_string();
     let worker_agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_id)
         .agent_id
         .to_string();
-    assert_eq!(
-        args,
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::List { elements: vec![] }))
-        })
-    );
+    assert_eq!(args, Ok(vec![]));
     assert_eq!(
         env,
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_ID".to_string()),
-                            SchemaValue::String(worker_agent_id),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_KEY".to_string()),
-                            SchemaValue::String(agent_key),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_COMPONENT_REVISION".to_string()),
-                            SchemaValue::String("0".to_string()),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_TYPE".to_string()),
-                            SchemaValue::String("Environment".to_string()),
-                        ],
-                    },
-                ],
-            }))
-        })
+        Ok(vec![
+            ("GOLEM_AGENT_ID".to_string(), worker_agent_id),
+            ("GOLEM_AGENT_KEY".to_string(), agent_key),
+            ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
+            ("GOLEM_AGENT_TYPE".to_string(), "Environment".to_string()),
+        ])
     );
     Ok(())
 }
@@ -503,47 +500,17 @@ async fn component_env_variables(
     let env = executor
         .invoke_and_await_agent(&component, &agent_id, "get_environment", data_value!())
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Result<Vec<(String, String)>, String>>()?;
 
     assert_eq!(
         env,
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("FOO".to_string()),
-                            SchemaValue::String("bar".to_string()),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_ID".to_string()),
-                            SchemaValue::String(worker_agent_id),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_KEY".to_string()),
-                            SchemaValue::String(agent_key),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_COMPONENT_REVISION".to_string()),
-                            SchemaValue::String("0".to_string()),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_TYPE".to_string()),
-                            SchemaValue::String("Environment".to_string()),
-                        ],
-                    },
-                ],
-            }))
-        })
+        Ok(vec![
+            ("FOO".to_string(), "bar".to_string()),
+            ("GOLEM_AGENT_ID".to_string(), worker_agent_id),
+            ("GOLEM_AGENT_KEY".to_string(), agent_key),
+            ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
+            ("GOLEM_AGENT_TYPE".to_string(), "Environment".to_string()),
+        ])
     );
 
     Ok(())
@@ -664,11 +631,7 @@ async fn component_env_variables_update(
         .await?;
 
     executor
-        .wait_for_component_revision(
-            &worker_id,
-            updated_component.revision,
-            Duration::from_secs(30),
-        )
+        .wait_for_component_revision(&worker_id, updated_component.revision, SETTLE_TIMEOUT)
         .await?;
 
     let env = executor
@@ -786,7 +749,7 @@ async fn cold_existing_only_acquisition_preserves_persisted_identity_without_sta
             data_value!(30_000u64),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(STATUS_TIMEOUT, "delayed_increment to start", async {
         while let Some(Some(event)) = rx.recv().await {
             if matches!(
                 event.event,
@@ -798,19 +761,13 @@ async fn cold_existing_only_acquisition_preserves_persisted_identity_without_sta
         }
         Err(anyhow!("Log stream ended before delayed_increment started"))
     })
-    .await
-    .map_err(|_| anyhow!("Timed out waiting for delayed_increment to start"))??;
+    .await??;
     let _ = abort_capture.send(());
     executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
     executor.interrupt(&worker_id).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned_agent_id).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    wait_until_unloaded(&executor, &owned_agent_id, STATUS_TIMEOUT).await?;
 
     let before = executor.get_worker_metadata(&worker_id).await?;
     executor.retire_unloaded_worker(&owned_agent_id).await?;
@@ -839,8 +796,6 @@ async fn existing_only_hydration_repairs_initialization_after_create_only_crash(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -865,9 +820,7 @@ async fn existing_only_hydration_repairs_initialization_after_create_only_crash(
     starting.abort();
     assert!(starting.await.unwrap_err().is_cancelled());
     drop(gate);
-    drop(executor);
-
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor.interrupt(&worker_id).await?;
     let result = executor
         .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
@@ -875,20 +828,20 @@ async fn existing_only_hydration_repairs_initialization_after_create_only_crash(
     assert_eq!(result.into_typed::<u32>()?, 1);
 
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let initialization_count = entries
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::PendingAgentInvocation(params)
-                    if matches!(
-                        params.invocation,
-                        PublicAgentInvocation::AgentInitialization(_)
-                    )
-            )
-        })
-        .count();
-    assert_eq!(initialization_count, 1);
+    let initialization_count = entries.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::PendingAgentInvocation(params)
+                if matches!(
+                    params.invocation,
+                    PublicAgentInvocation::AgentInitialization(_)
+                )
+        )
+    });
+    assert_eq!(
+        initialization_count, 1,
+        "the hydration must enqueue the initialization once"
+    );
     Ok(())
 }
 
@@ -934,8 +887,7 @@ async fn recovering_an_old_worker_after_updating_a_component(
         .await?;
 
     // Restarting the server to force worker recovery
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     // Call the first worker again to check if it is still working. The updated component no
     // longer implements `Counter`, so its key does not resolve, but its ID still reaches it.
@@ -1162,8 +1114,6 @@ async fn reconstruct_interrupted_state(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     #[dimension(durable_storage)] durable_storage: &Arc<PersistentStorage>,
 ) -> anyhow::Result<()> {
-    use futures::StreamExt;
-
     let context = TestContext::new(last_unique_id);
     let executor = durable_storage.start(deps, &context, None).await?;
 
@@ -1191,9 +1141,7 @@ async fn reconstruct_interrupted_state(
         )
         .await?;
 
-    let output = tokio_stream::wrappers::UnboundedReceiverStream::new(
-        executor.capture_output(&worker_id).await?,
-    );
+    let output = UnboundedReceiverStream::new(executor.capture_output(&worker_id).await?);
     let executor_clone = executor.clone();
     let component_clone = component.clone();
     let agent_id_clone = agent_id.clone();
@@ -1214,8 +1162,9 @@ async fn reconstruct_interrupted_state(
     );
 
     assert!(
-        tokio::time::timeout(
-            Duration::from_secs(30),
+        within(
+            SETTLE_TIMEOUT,
+            "the interrupted method to print its first line",
             output.any(|event| futures::future::ready(stdout_event_matching(
                 &event,
                 "Starting interruption test\n"
@@ -1250,7 +1199,10 @@ async fn reconstruct_interrupted_state(
 
     assert!(result.is_err());
     let err_msg = format!("{}", result.err().unwrap());
-    assert!(err_msg.contains("Interrupted via the Golem API"));
+    assert!(
+        err_msg.contains("Interrupted via the Golem API"),
+        "expected the interrupt error, got: {err_msg}"
+    );
     assert_eq!(status, AgentStatus::Interrupted);
 
     let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1258,7 +1210,7 @@ async fn reconstruct_interrupted_state(
 
     executor.resume(&worker_id, false).await?;
     executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
+        .wait_for_status(&worker_id, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
     let completed = executor
         .invoke_and_await_agent_with_key(
@@ -1296,36 +1248,95 @@ async fn losing_redis_ends_cached_sessions_but_preserves_agent_state(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = durable_storage.start_with_cache(deps, &context).await?;
-    let entered = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
-    let requests = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let _http_server = AbortOnDropHandle::new(tokio::spawn({
-        let entered = entered.clone();
-        let release = release.clone();
-        let requests = requests.clone();
-        async move {
-            let route = Router::new().route(
-                "/post-example",
-                axum::routing::post(move || {
-                    let entered = entered.clone();
-                    let release = release.clone();
-                    let requests = requests.clone();
-                    async move {
-                        requests.fetch_add(1, Ordering::SeqCst);
-                        entered.add_permits(1);
-                        release.acquire().await.unwrap().forget();
-                        axum::Json(serde_json::json!({
-                            "percentage": 17.5,
-                            "message": "cache loss did not interrupt the request"
-                        }))
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-    }));
+    let server = HeldPostServer::start().await?;
+    let agent = create_cache_loss_agent(&executor, &context, host_api_tests, server.port).await?;
+    let sign_in = CacheLossSignIn::sign_in(deps, &context, agent.component.id).await?;
+
+    let mut redis =
+        lose_the_cache_during_a_request(&executor, deps, &context, &agent, &server, &sign_in)
+            .await?;
+
+    cache_loss_before_restart(executor, &agent).await?;
+    let redis_keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}*", context.redis_prefix()))
+        .query_async(&mut redis)
+        .await?;
+    if !redis_keys.is_empty() {
+        let _: u64 = redis::cmd("DEL")
+            .arg(redis_keys)
+            .query_async(&mut redis)
+            .await?;
+    }
+    let executor = durable_storage.start_with_cache(deps, &context).await?;
+    cache_loss_after_restart(&executor, &agent).await?;
+    assert_eq!(
+        server.requests.load(Ordering::SeqCst),
+        1,
+        "the restart must not repeat the held request"
+    );
+    Ok(())
+}
+
+/// A `/post-example` endpoint that counts its requests and holds each one until the test
+/// releases it.
+struct HeldPostServer {
+    port: u16,
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+    requests: Arc<AtomicUsize>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl HeldPostServer {
+    async fn start() -> anyhow::Result<Self> {
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let task = AbortOnDropHandle::new(tokio::spawn({
+            let entered = entered.clone();
+            let release = release.clone();
+            let requests = requests.clone();
+            async move {
+                let route = Router::new().route(
+                    "/post-example",
+                    axum::routing::post(move || {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        let requests = requests.clone();
+                        async move {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                            axum::Json(serde_json::json!({
+                                "percentage": 17.5,
+                                "message": "cache loss did not interrupt the request"
+                            }))
+                        }
+                    }),
+                );
+                axum::serve(listener, route).await.unwrap();
+            }
+        }));
+        Ok(Self {
+            port,
+            entered,
+            release,
+            requests,
+            _task: task,
+        })
+    }
+}
+
+/// Creates the `GolemWasiHttp` agent that calls `port`, runs its first `increment`, and names the
+/// invocations of the test.
+async fn create_cache_loss_agent(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    host_api_tests: &PrecompiledComponent,
+    port: u16,
+) -> anyhow::Result<CacheLossAgent> {
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -1369,131 +1380,183 @@ async fn losing_redis_ends_cached_sessions_but_preserves_agent_state(
         .into_iter()
         .chain([constructor_key(&before)])
         .collect::<Box<[_]>>();
-
-    let redis_pool = RedisPool::configured(&RedisConfig {
-        host: deps.redis.public_host(),
-        port: deps.redis.public_port(),
-        key_prefix: context.redis_prefix(),
-        ..Default::default()
+    Ok(CacheLossAgent {
+        component,
+        agent_id,
+        worker_id,
+        keys,
+        expected_keys,
     })
-    .await?;
-    let oidc = OidcFixture::start().await?;
-    let scheme = Arc::new(SecuritySchemeDetails {
-        id: SecuritySchemeId::new(),
-        revision: SecuritySchemeRevision::INITIAL,
-        name: SecuritySchemeName("cache-loss-sign-in".into()),
-        provider_type: Provider::custom("fixture".into(), oidc.issuer.to_string())
-            .map_err(anyhow::Error::msg)?,
-        client_id: ClientId::new("fixture-client".into()),
-        client_secret: ClientSecret::new("fixture-secret".into()),
-        redirect_url: RedirectUrl::new("http://cache-loss.example.com/oidc/callback".into())?,
-        scopes: vec![Scope::new("email".into())],
-        login: SecuritySchemeLogin::Cookie(golem_schema::Empty {}),
-    });
-    let protected_route = ResolvedRouteEntry {
-        domain: Domain("cache-loss.example.com".into()),
-        public_scheme: "http".into(),
-        public_authority: "cache-loss.example.com".into(),
-        route: Arc::new(RichCompiledRoute {
-            account_id: AccountId::new(),
-            account_email: AccountEmail::new("owner@example.com"),
-            environment_id: context.default_environment_id,
-            deployment_revision: DeploymentRevision::INITIAL,
-            route_id: 1,
-            route_match: golem_common::model::agent::HttpMethod::Method(
-                golem_schema::http::HttpMethod::Get(Default::default()),
-            )
-            .into(),
-            path: vec![PathSegment::Literal {
-                value: "protected".into(),
-            }],
-            behavior: RichRouteBehaviour::WebhookCallback(WebhookCallbackBehaviour {
-                component_id: component.id,
-            }),
-            security: RichRouteSecurity::SecurityScheme(RichSecuritySchemeRouteSecurity {
-                security_scheme: scheme.clone(),
-            }),
-            cors: CorsOptions {
-                allowed_patterns: Vec::new(),
-            },
-        }),
-        captured_path_parameters: Vec::new(),
-        request_target: golem_schema::http::HttpRequestTarget::parse("/protected")
-            .map_err(anyhow::Error::msg)?,
-        openapi_inputs: None,
-    };
-    let oidc_handler = OidcHandler::new(
-        Arc::new(RedisSessionStore::new(
-            redis_pool.clone(),
-            Expiration::EX(300),
-        )),
-        Arc::new(DefaultIdentityProvider),
-    );
-    let mut unauthenticated =
-        RichRequest::new(poem::Request::builder().uri_str("/protected").finish());
-    let redirect = oidc_handler
-        .apply_oidc_incoming_middleware(&mut unauthenticated, &protected_route)
-        .await?
-        .expect("a protected route must require sign-in");
-    assert!(unauthenticated.authenticated_session().is_none());
-    assert_eq!(redirect.status, http::StatusCode::FOUND);
-    let provider = OidcFixture::client_without_redirects()
-        .get(redirect.headers[http::header::LOCATION].to_str()?)
-        .send()
+}
+
+/// A browser session of a route that the OIDC fixture protects, with its sessions in the Redis
+/// cache of the test.
+struct CacheLossSignIn {
+    oidc: OidcFixture,
+    protected_route: ResolvedRouteEntry,
+    handler: OidcHandler,
+    cookie: String,
+}
+
+impl CacheLossSignIn {
+    /// Signs in to the protected route and checks that the session cookie authenticates.
+    async fn sign_in(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        component_id: ComponentId,
+    ) -> anyhow::Result<Self> {
+        let redis_pool = RedisPool::configured(&RedisConfig {
+            host: deps.redis.public_host(),
+            port: deps.redis.public_port(),
+            key_prefix: context.redis_prefix(),
+            ..Default::default()
+        })
         .await?;
-    let callback_url = url::Url::parse(provider.headers()[http::header::LOCATION].to_str()?)?;
-    let mut callback = RichRequest::new(
-        poem::Request::builder()
-            .uri_str(format!(
-                "{}?{}",
-                callback_url.path(),
-                callback_url.query().unwrap()
-            ))
-            .finish(),
-    );
-    let callback = oidc_handler
-        .handle_oidc_callback_behaviour(&mut callback, &protected_route, &scheme)
-        .await?;
-    assert_eq!(callback.status, http::StatusCode::FOUND);
-    let cookie = callback.headers[http::header::SET_COOKIE]
-        .to_str()?
-        .split(';')
-        .next()
-        .expect("sign-in cookie");
-    let authenticated_request = || {
+        let oidc = OidcFixture::start().await?;
+        let scheme = Arc::new(SecuritySchemeDetails {
+            id: SecuritySchemeId::new(),
+            revision: SecuritySchemeRevision::INITIAL,
+            name: SecuritySchemeName("cache-loss-sign-in".into()),
+            provider_type: Provider::custom("fixture".into(), oidc.issuer.to_string())
+                .map_err(anyhow::Error::msg)?,
+            client_id: ClientId::new("fixture-client".into()),
+            client_secret: ClientSecret::new("fixture-secret".into()),
+            redirect_url: RedirectUrl::new("http://cache-loss.example.com/oidc/callback".into())?,
+            scopes: vec![Scope::new("email".into())],
+            login: SecuritySchemeLogin::Cookie(golem_schema::Empty {}),
+        });
+        let protected_route = ResolvedRouteEntry {
+            domain: Domain("cache-loss.example.com".into()),
+            public_scheme: "http".into(),
+            public_authority: "cache-loss.example.com".into(),
+            route: Arc::new(RichCompiledRoute {
+                account_id: AccountId::new(),
+                account_email: AccountEmail::new("owner@example.com"),
+                environment_id: context.default_environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                route_id: 1,
+                route_match: golem_common::model::agent::HttpMethod::Method(
+                    golem_schema::http::HttpMethod::Get(Default::default()),
+                )
+                .into(),
+                path: vec![PathSegment::Literal {
+                    value: "protected".into(),
+                }],
+                behavior: RichRouteBehaviour::WebhookCallback(WebhookCallbackBehaviour {
+                    component_id,
+                }),
+                security: RichRouteSecurity::SecurityScheme(RichSecuritySchemeRouteSecurity {
+                    security_scheme: scheme.clone(),
+                }),
+                cors: CorsOptions {
+                    allowed_patterns: Vec::new(),
+                },
+            }),
+            captured_path_parameters: Vec::new(),
+            request_target: golem_schema::http::HttpRequestTarget::parse("/protected")
+                .map_err(anyhow::Error::msg)?,
+            openapi_inputs: None,
+        };
+        let handler = OidcHandler::new(
+            Arc::new(RedisSessionStore::new(
+                redis_pool.clone(),
+                Expiration::EX(300),
+            )),
+            Arc::new(DefaultIdentityProvider),
+        );
+        let mut unauthenticated =
+            RichRequest::new(poem::Request::builder().uri_str("/protected").finish());
+        let redirect = handler
+            .apply_oidc_incoming_middleware(&mut unauthenticated, &protected_route)
+            .await?
+            .expect("a protected route must require sign-in");
+        assert!(unauthenticated.authenticated_session().is_none());
+        assert_eq!(redirect.status, http::StatusCode::FOUND);
+        let provider = OidcFixture::client_without_redirects()
+            .get(redirect.headers[http::header::LOCATION].to_str()?)
+            .send()
+            .await?;
+        let callback_url = url::Url::parse(provider.headers()[http::header::LOCATION].to_str()?)?;
+        let mut callback = RichRequest::new(
+            poem::Request::builder()
+                .uri_str(format!(
+                    "{}?{}",
+                    callback_url.path(),
+                    callback_url.query().unwrap()
+                ))
+                .finish(),
+        );
+        let callback = handler
+            .handle_oidc_callback_behaviour(&mut callback, &protected_route, &scheme)
+            .await?;
+        assert_eq!(callback.status, http::StatusCode::FOUND);
+        let cookie = callback.headers[http::header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .expect("sign-in cookie")
+            .to_string();
+        let sign_in = Self {
+            oidc,
+            protected_route,
+            handler,
+            cookie,
+        };
+        let mut authenticated = sign_in.request();
+        assert!(
+            sign_in
+                .handler
+                .apply_oidc_incoming_middleware(&mut authenticated, &sign_in.protected_route)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            authenticated.authenticated_session().unwrap().subject,
+            "fixture-user"
+        );
+        Ok(sign_in)
+    }
+
+    /// A request to the protected route with the session cookie.
+    fn request(&self) -> RichRequest {
         RichRequest::new(
             poem::Request::builder()
                 .uri_str("/protected")
-                .header(http::header::COOKIE, cookie)
+                .header(http::header::COOKIE, self.cookie.as_str())
                 .finish(),
         )
-    };
-    let mut authenticated = authenticated_request();
-    assert!(
-        oidc_handler
-            .apply_oidc_incoming_middleware(&mut authenticated, &protected_route)
-            .await?
-            .is_none()
-    );
-    assert_eq!(
-        authenticated.authenticated_session().unwrap().subject,
-        "fixture-user"
-    );
+    }
+}
 
+/// Deletes every Redis key of the test while the agent's `run` is held in its HTTP request, then
+/// checks that the sign-in session is lost and that `run` still completes with one request.
+/// Returns the Redis connection it used.
+async fn lose_the_cache_during_a_request(
+    executor: &TestWorkerExecutor,
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    agent: &CacheLossAgent,
+    server: &HeldPostServer,
+    sign_in: &CacheLossSignIn,
+) -> anyhow::Result<MultiplexedConnection> {
     let invocation = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        let key = keys[1].clone();
+        let component = agent.component.clone();
+        let agent_id = agent.agent_id.clone();
+        let key = agent.keys[1].clone();
         async move {
             executor
                 .invoke_and_await_agent_with_key(&component, &agent_id, &key, "run", data_value!())
                 .await
         }
     }));
-    tokio::time::timeout(Duration::from_secs(30), entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the run invocation to send its HTTP request",
+        server.entered.acquire(),
+    )
+    .await??
+    .forget();
 
     let mut redis = deps.redis.get_async_connection(0).await;
     let redis_keys: Vec<String> = redis::cmd("KEYS")
@@ -1506,42 +1569,22 @@ async fn losing_redis_ends_cached_sessions_but_preserves_agent_state(
         .query_async(&mut redis)
         .await?;
     assert!(removed > 0);
-    let mut expired = authenticated_request();
-    let sign_in = oidc_handler
-        .apply_oidc_incoming_middleware(&mut expired, &protected_route)
+    let mut expired = sign_in.request();
+    let sign_in_again = sign_in
+        .handler
+        .apply_oidc_incoming_middleware(&mut expired, &sign_in.protected_route)
         .await?
         .expect("the lost sign-in session must not authenticate the cookie");
-    assert_eq!(sign_in.status, http::StatusCode::FOUND);
+    assert_eq!(sign_in_again.status, http::StatusCode::FOUND);
     assert!(expired.authenticated_session().is_none());
-    let sign_in_url = url::Url::parse(sign_in.headers[http::header::LOCATION].to_str()?)?;
-    assert_eq!(sign_in_url.origin(), oidc.issuer.origin());
+    let sign_in_url = url::Url::parse(sign_in_again.headers[http::header::LOCATION].to_str()?)?;
+    assert_eq!(sign_in_url.origin(), sign_in.oidc.issuer.origin());
     assert_eq!(sign_in_url.path(), "/authorize");
-    release.add_permits(1);
-    invocation.await??;
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-    let agent = CacheLossAgent {
-        component,
-        agent_id,
-        worker_id,
-        keys,
-        expected_keys,
-    };
-    cache_loss_before_restart(executor, &agent).await?;
-    let redis_keys: Vec<String> = redis::cmd("KEYS")
-        .arg(format!("{}*", context.redis_prefix()))
-        .query_async(&mut redis)
-        .await?;
-    if !redis_keys.is_empty() {
-        let _: u64 = redis::cmd("DEL")
-            .arg(redis_keys)
-            .query_async(&mut redis)
-            .await?;
-    }
-    let executor = durable_storage.start_with_cache(deps, &context).await?;
-    cache_loss_after_restart(&executor, &agent).await?;
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
-    Ok(())
+    server.release.add_permits(1);
+    invocation.await??;
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    Ok(redis)
 }
 
 struct CacheLossAgent {

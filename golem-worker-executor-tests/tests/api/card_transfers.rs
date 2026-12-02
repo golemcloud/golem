@@ -12,16 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::get_agent_wallet_cards;
 use super::*;
+use futures::future::join_all;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    DeliverCardTransferRequest, deliver_card_transfer_response,
+};
+use golem_common::base_model::oplog::{PublicQueuedCardEvent, QueuedCardEvent};
+use golem_common::model::Timestamp;
+use golem_common::model::card::{
+    AgentCardHolder, Card, CardHolder, CardId, EffectiveSurface, StoredCard,
+    parse_permission_fields,
+};
+use golem_common::model::oplog::{LogLevel, OplogEntry, PublicOplogEntryWithIndex};
+use golem_service_base::model::auth::UserAuthCtx;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::grpc::{
+    PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH, PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT,
+};
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
+use uuid::Uuid;
 
 async fn deliver_card_transfer(
     executor: &TestWorkerExecutor,
-    request: golem_api_grpc::proto::golem::workerexecutor::v1::DeliverCardTransferRequest,
+    request: DeliverCardTransferRequest,
 ) -> anyhow::Result<Result<(), WorkerExecutorError>> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::deliver_card_transfer_response;
-
     let response = executor
         .client
         .clone()
@@ -37,6 +55,66 @@ async fn deliver_card_transfer(
     }
 }
 
+/// The queued `TransferReceived` receipts of `transfer_id`.
+fn transfer_receipts(oplog: &[PublicOplogEntryWithIndex], transfer_id: Uuid) -> usize {
+    oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::CardEventQueued(params)
+                if matches!(
+                    &params.event,
+                    PublicQueuedCardEvent::TransferReceived(receipt)
+                        if receipt.transfer_id == transfer_id
+                )
+        )
+    })
+}
+
+/// The queued `TransferStarted` source events of `transfer_id`.
+fn queued_transfer_starts(oplog: &[PublicOplogEntryWithIndex], transfer_id: Uuid) -> usize {
+    oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::CardEventQueued(params)
+                if matches!(
+                    &params.event,
+                    PublicQueuedCardEvent::TransferStarted(transfer)
+                        if transfer.transfer_id == transfer_id
+                )
+        )
+    })
+}
+
+/// The `CardTransferStarted` source intents of `transfer_id`.
+fn card_transfer_starts(oplog: &[PublicOplogEntryWithIndex], transfer_id: Uuid) -> usize {
+    oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::CardTransferStarted(transfer) if transfer.transfer_id == transfer_id
+        )
+    })
+}
+
+/// The `CardTransferred` target admissions of `transfer_id`.
+fn card_transfers(oplog: &[PublicOplogEntryWithIndex], transfer_id: Uuid) -> usize {
+    oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::CardTransferred(transfer) if transfer.transfer_id == transfer_id
+        )
+    })
+}
+
+/// The `CardTransferConfirmed` source confirmations of `transfer_id`.
+fn card_transfer_confirmations(oplog: &[PublicOplogEntryWithIndex], transfer_id: Uuid) -> usize {
+    oplog.count_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::CardTransferConfirmed(transfer) if transfer.transfer_id == transfer_id
+        )
+    })
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
@@ -46,10 +124,6 @@ async fn card_transfer_to_an_unknown_agent_does_not_create_it(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::DeliverCardTransferRequest;
-    use golem_common::model::card::{Card, CardId, StoredCard, parse_permission_fields};
-    use golem_service_base::model::auth::AuthCtx;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -90,7 +164,7 @@ async fn card_transfer_to_an_unknown_agent_does_not_create_it(
             DeliverCardTransferRequest {
                 target_agent_id: Some(target_agent_id.agent_id.into()),
                 environment_id: Some(context.default_environment_id.into()),
-                transfer_id: Some(uuid::Uuid::new_v4().into()),
+                transfer_id: Some(Uuid::new_v4().into()),
                 card: desert_rust::serialize_to_byte_vec(&card)?,
                 auth_ctx: Some(AuthCtx::System.into()),
                 source_card_id: Some(CardId::new().0.into()),
@@ -110,109 +184,81 @@ async fn card_transfer_to_an_unknown_agent_does_not_create_it(
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("8m")]
-async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_conflicts(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
-    _tracing: &Tracing,
+/// The target agent of the delivery test and the request of its first transfer, which the
+/// other requests of the test vary.
+struct TransferTarget {
+    agent_id: OwnedAgentId,
+    transfer_id: Uuid,
+    source_card_id: CardId,
+    card: StoredCard,
+    request: DeliverCardTransferRequest,
+}
+
+/// The transfers that the delivery test rejects, and the request whose payload conflicts with
+/// the first transfer.
+struct RejectedTransfers {
+    mismatching_transfer_id: Uuid,
+    non_system_transfer_id: Uuid,
+    malformed_transfer_id: Uuid,
+    panicking_payload_transfer_id: Uuid,
+    conflicting_request: DeliverCardTransferRequest,
+}
+
+/// The transfers of the concurrent deliveries of the delivery test.
+struct ConcurrentTransfers {
+    identical_transfer_id: Uuid,
+    conflicting_transfer_id: Uuid,
+}
+
+/// Delivers the first transfer twice. The target records one receipt.
+async fn deliver_twice_records_one_receipt(
+    executor: &TestWorkerExecutor,
+    target: &TransferTarget,
 ) -> anyhow::Result<()> {
-    use futures::future::join_all;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::DeliverCardTransferRequest;
-    use golem_common::base_model::oplog::{PublicQueuedCardEvent, QueuedCardEvent};
-    use golem_common::model::card::{
-        CardId, EffectiveSurface, StoredCard, parse_permission_fields,
-    };
-    use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
-    use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
-    use golem_worker_executor::grpc::{
-        PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH, PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT,
-    };
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let target_agent_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("Counter", "permission-transfer-target"),
-        )
-        .await?;
-    let mut wallet_before = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
-    wallet_before.sort();
-    let oplog_before = executor.oplog_max_index(&target_agent_id).await?;
-
-    let transfer_id = uuid::Uuid::new_v4();
-    let source_card_id = CardId::new();
-    let card = registry_test_card();
-    let request = DeliverCardTransferRequest {
-        target_agent_id: Some(target_agent_id.agent_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        transfer_id: Some(transfer_id.into()),
-        card: desert_rust::serialize_to_byte_vec(&card)?,
-        auth_ctx: Some(AuthCtx::System.into()),
-        source_card_id: Some(source_card_id.0.into()),
-    };
-
     assert_eq!(
-        deliver_card_transfer(&executor, request.clone()).await?,
+        deliver_card_transfer(executor, target.request.clone()).await?,
         Ok(())
     );
     assert_eq!(
-        deliver_card_transfer(&executor, request.clone()).await?,
+        deliver_card_transfer(executor, target.request.clone()).await?,
         Ok(())
     );
-
-    let count_receipts = |entries: &[PublicOplogEntryWithIndex],
-                          expected_transfer_id: uuid::Uuid| {
-        entries
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    &entry.entry,
-                    PublicOplogEntry::CardEventQueued(params)
-                        if matches!(
-                            &params.event,
-                            PublicQueuedCardEvent::TransferReceived(receipt)
-                                if receipt.transfer_id == expected_transfer_id
-                        )
-                )
-            })
-            .count()
-    };
     let entries = executor
-        .get_oplog(&target_agent_id, OplogIndex::INITIAL)
+        .get_oplog(&target.agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(count_receipts(&entries, transfer_id), 1);
+    assert_eq!(transfer_receipts(&entries, target.transfer_id), 1);
+    Ok(())
+}
 
-    let detached_status_transfer_id = uuid::Uuid::new_v4();
+/// Commits a receipt that the worker status does not know, restarts the executor so that the
+/// status is reconstructed from the oplog, and retries that transfer. Returns the restarted
+/// executor and the ID of that transfer.
+async fn retry_after_reconstruction_is_deduplicated(
+    executor: TestWorkerExecutor,
+    target: &TransferTarget,
+) -> anyhow::Result<(TestWorkerExecutor, Uuid)> {
+    let detached_status_transfer_id = Uuid::new_v4();
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &target_agent_id.agent_id,
-            golem_common::model::oplog::OplogEntry::card_event_queued(
+            &target.agent_id.agent_id,
+            OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_received(
                     detached_status_transfer_id,
-                    source_card_id,
-                    card.clone(),
+                    target.source_card_id,
+                    target.card.clone(),
                 )),
             ),
         )
         .await?;
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     assert_eq!(
         deliver_card_transfer(
             &executor,
             DeliverCardTransferRequest {
                 transfer_id: Some(detached_status_transfer_id.into()),
-                ..request.clone()
+                ..target.request.clone()
             },
         )
         .await?,
@@ -220,12 +266,23 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         "the durable receipt must deduplicate a retry after status is reconstructed from the oplog"
     );
     let entries = executor
-        .get_oplog(&target_agent_id, OplogIndex::INITIAL)
+        .get_oplog(&target.agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(count_receipts(&entries, detached_status_transfer_id), 1);
+    assert_eq!(transfer_receipts(&entries, detached_status_transfer_id), 1);
+    Ok((executor, detached_status_transfer_id))
+}
 
-    let mismatching_transfer_id = uuid::Uuid::new_v4();
-    let mut mismatching_card = card.clone();
+/// Delivers a card for another recipient, a payload that conflicts with the first transfer, a
+/// request of a non-system caller, a malformed card and a card whose decoding panics. Each is
+/// rejected.
+async fn conflicting_payloads_are_rejected(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    target: &TransferTarget,
+) -> anyhow::Result<RejectedTransfers> {
+    let request = &target.request;
+    let mismatching_transfer_id = Uuid::new_v4();
+    let mut mismatching_card = target.card.clone();
     match &mut mismatching_card {
         StoredCard::Concrete(card) => {
             card.lower_positive = vec![parse_permission_fields(
@@ -240,7 +297,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
     }
     assert_eq!(
         deliver_card_transfer(
-            &executor,
+            executor,
             DeliverCardTransferRequest {
                 transfer_id: Some(mismatching_transfer_id.into()),
                 card: desert_rust::serialize_to_byte_vec(&mismatching_card)?,
@@ -253,7 +310,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         ))
     );
 
-    let mut conflicting_card = card.clone();
+    let mut conflicting_card = target.card.clone();
     match &mut conflicting_card {
         StoredCard::Concrete(card) => card.system_card = true,
         StoredCard::Polymorphic(_) => unreachable!(),
@@ -263,7 +320,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         ..request.clone()
     };
     assert_eq!(
-        deliver_card_transfer(&executor, conflicting_request.clone()).await?,
+        deliver_card_transfer(executor, conflicting_request.clone()).await?,
         Err(WorkerExecutorError::invalid_request(
             PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
         ))
@@ -271,70 +328,100 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
 
     let non_system_auth = AuthCtx::User(UserAuthCtx {
         account_id: context.account_id,
-        account_email: golem_common::model::account::AccountEmail::new("caller@golem"),
+        account_email: AccountEmail::new("caller@golem"),
         account_plan_id: context.account_plan_id,
         account_roles: context.account_roles.clone(),
         effective_surface: EffectiveSurface::default(),
         delegation_surface: None,
     });
-    let non_system_transfer_id = uuid::Uuid::new_v4();
-    assert!(matches!(
-        deliver_card_transfer(
-            &executor,
-            DeliverCardTransferRequest {
-                transfer_id: Some(non_system_transfer_id.into()),
-                auth_ctx: Some(non_system_auth.into()),
-                ..request.clone()
-            },
-        )
-        .await?,
-        Err(WorkerExecutorError::InvalidRequest { .. })
-    ));
-    let malformed_transfer_id = uuid::Uuid::new_v4();
-    assert!(matches!(
-        deliver_card_transfer(
-            &executor,
-            DeliverCardTransferRequest {
-                transfer_id: Some(malformed_transfer_id.into()),
-                card: b"not-a-card".to_vec(),
-                ..request.clone()
-            },
-        )
-        .await?,
-        Err(WorkerExecutorError::InvalidRequest { .. })
-    ));
-    let panicking_payload_transfer_id = uuid::Uuid::new_v4();
+    let non_system_transfer_id = Uuid::new_v4();
+    assert!(
+        matches!(
+            deliver_card_transfer(
+                executor,
+                DeliverCardTransferRequest {
+                    transfer_id: Some(non_system_transfer_id.into()),
+                    auth_ctx: Some(non_system_auth.into()),
+                    ..request.clone()
+                },
+            )
+            .await?,
+            Err(WorkerExecutorError::InvalidRequest { .. })
+        ),
+        "only the system may deliver a card transfer"
+    );
+    let malformed_transfer_id = Uuid::new_v4();
+    assert!(
+        matches!(
+            deliver_card_transfer(
+                executor,
+                DeliverCardTransferRequest {
+                    transfer_id: Some(malformed_transfer_id.into()),
+                    card: b"not-a-card".to_vec(),
+                    ..request.clone()
+                },
+            )
+            .await?,
+            Err(WorkerExecutorError::InvalidRequest { .. })
+        ),
+        "a card that does not decode is an invalid request"
+    );
+    let panicking_payload_transfer_id = Uuid::new_v4();
     let mut panicking_payload = vec![0, 0, 0];
     panicking_payload.extend_from_slice(&[0; 16]);
     panicking_payload.push(0x03);
-    assert!(matches!(
-        deliver_card_transfer(
-            &executor,
-            DeliverCardTransferRequest {
-                transfer_id: Some(panicking_payload_transfer_id.into()),
-                card: panicking_payload,
-                ..request.clone()
-            },
-        )
-        .await?,
-        Err(WorkerExecutorError::InvalidRequest { .. })
-    ));
+    assert!(
+        matches!(
+            deliver_card_transfer(
+                executor,
+                DeliverCardTransferRequest {
+                    transfer_id: Some(panicking_payload_transfer_id.into()),
+                    card: panicking_payload,
+                    ..request.clone()
+                },
+            )
+            .await?,
+            Err(WorkerExecutorError::InvalidRequest { .. })
+        ),
+        "a card whose decoding panics is an invalid request"
+    );
+    Ok(RejectedTransfers {
+        mismatching_transfer_id,
+        non_system_transfer_id,
+        malformed_transfer_id,
+        panicking_payload_transfer_id,
+        conflicting_request,
+    })
+}
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-
+/// After a restart, the first transfer is still accepted and the conflicting payload is still
+/// rejected.
+async fn retries_after_a_restart_keep_their_answers(
+    executor: &TestWorkerExecutor,
+    target: &TransferTarget,
+    conflicting_request: &DeliverCardTransferRequest,
+) -> anyhow::Result<()> {
     assert_eq!(
-        deliver_card_transfer(&executor, request.clone()).await?,
+        deliver_card_transfer(executor, target.request.clone()).await?,
         Ok(())
     );
     assert_eq!(
-        deliver_card_transfer(&executor, conflicting_request.clone()).await?,
+        deliver_card_transfer(executor, conflicting_request.clone()).await?,
         Err(WorkerExecutorError::invalid_request(
             PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
         ))
     );
+    Ok(())
+}
 
-    let concurrent_transfer_id = uuid::Uuid::new_v4();
+/// Delivers one new transfer eight times at once, which all succeed, and two payloads of one
+/// other new transfer at once, of which one is accepted and one conflicts.
+async fn concurrent_deliveries_accept_one_payload(
+    executor: &TestWorkerExecutor,
+    target: &TransferTarget,
+) -> anyhow::Result<ConcurrentTransfers> {
+    let request = &target.request;
+    let concurrent_transfer_id = Uuid::new_v4();
     let concurrent_request = DeliverCardTransferRequest {
         transfer_id: Some(concurrent_transfer_id.into()),
         ..request.clone()
@@ -349,7 +436,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         assert_eq!(result?, Ok(()));
     }
 
-    let conflicting_transfer_id = uuid::Uuid::new_v4();
+    let conflicting_transfer_id = Uuid::new_v4();
     let conflicting_source_card_id = CardId::new();
     let concurrent_conflict_requests = [
         DeliverCardTransferRequest {
@@ -384,18 +471,214 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         }
     }
     assert_eq!((accepted, conflicted), (1, 1));
+    Ok(ConcurrentTransfers {
+        identical_transfer_id: concurrent_transfer_id,
+        conflicting_transfer_id,
+    })
+}
+
+/// An exact retry of the admitted first transfer reuses its terminal receipt without reading
+/// or committing the oplog, and a conflicting payload is still rejected.
+async fn terminal_retry_reuses_the_receipt(
+    executor: &TestWorkerExecutor,
+    target: &TransferTarget,
+    conflicting_request: DeliverCardTransferRequest,
+) -> anyhow::Result<()> {
+    let agent_id = &target.agent_id.agent_id;
+    let read_exact_before = executor.oplog_service_call_count(agent_id, "read_exact");
+    let commit_before = executor.oplog_service_call_count(agent_id, "commit");
+    assert_eq!(
+        deliver_card_transfer(executor, target.request.clone()).await?,
+        Ok(()),
+        "an exact retry after target admission must reuse the terminal receipt"
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(agent_id, "read_exact"),
+        read_exact_before,
+        "an indexed terminal duplicate lookup must not scan the worker oplog"
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(agent_id, "commit"),
+        commit_before,
+        "an indexed terminal duplicate lookup must not force an empty oplog commit"
+    );
+    assert_eq!(
+        deliver_card_transfer(executor, conflicting_request).await?,
+        Err(WorkerExecutorError::invalid_request(
+            PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
+        ))
+    );
+    let entries_after_terminal_retry = executor
+        .get_oplog(&target.agent_id, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        transfer_receipts(&entries_after_terminal_retry, target.transfer_id),
+        1
+    );
+    assert_eq!(
+        card_transfers(&entries_after_terminal_retry, target.transfer_id),
+        1
+    );
+    Ok(())
+}
+
+/// A transfer of a card that the registry does not know fails at target admission. An exact
+/// retry reuses the failed receipt, a conflicting payload is rejected, and admission is not
+/// repeated.
+async fn failed_transfer_retry_reuses_the_failed_receipt(
+    executor: &TestWorkerExecutor,
+    target: &TransferTarget,
+) -> anyhow::Result<()> {
+    let failed_transfer_id = Uuid::new_v4();
+    let mut unregistered_card = target.card.clone();
+    match &mut unregistered_card {
+        StoredCard::Concrete(card) => card.card_id = CardId::new(),
+        StoredCard::Polymorphic(_) => unreachable!(),
+    }
+    let failed_request = DeliverCardTransferRequest {
+        transfer_id: Some(failed_transfer_id.into()),
+        card: desert_rust::serialize_to_byte_vec(&unregistered_card)?,
+        ..target.request.clone()
+    };
+    assert_eq!(
+        deliver_card_transfer(executor, failed_request.clone()).await?,
+        Ok(())
+    );
+    let _ = get_agent_wallet_cards(executor, &target.agent_id.agent_id).await?;
+    assert_eq!(
+        deliver_card_transfer(executor, failed_request.clone()).await?,
+        Ok(()),
+        "an exact retry after terminal admission failure must reuse the failed receipt"
+    );
+    let mut conflicting_failed_card = unregistered_card;
+    match &mut conflicting_failed_card {
+        StoredCard::Concrete(card) => card.system_card = !card.system_card,
+        StoredCard::Polymorphic(_) => unreachable!(),
+    }
+    assert_eq!(
+        deliver_card_transfer(
+            executor,
+            DeliverCardTransferRequest {
+                card: desert_rust::serialize_to_byte_vec(&conflicting_failed_card)?,
+                ..failed_request
+            },
+        )
+        .await?,
+        Err(WorkerExecutorError::invalid_request(
+            PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
+        ))
+    );
+    let entries_after_failed_retry = executor
+        .get_oplog(&target.agent_id, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        transfer_receipts(&entries_after_failed_retry, failed_transfer_id),
+        1
+    );
+    let failed_receipt_index = entries_after_failed_retry
+        .first_index_of(|entry| {
+            matches!(
+                entry,
+                PublicOplogEntry::CardEventQueued(params)
+                    if matches!(
+                        &params.event,
+                        PublicQueuedCardEvent::TransferReceived(receipt)
+                            if receipt.transfer_id == failed_transfer_id
+                    )
+            )
+        })
+        .expect("failed transfer must retain its durable receipt in the oplog");
+    assert_eq!(
+        entries_after_failed_retry.count_of(|entry| matches!(
+            entry,
+            PublicOplogEntry::CardInstallFailed(params)
+                if params.queued_event_index == failed_receipt_index
+        )),
+        1,
+        "retrying a terminally failed transfer must not repeat target admission"
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("8m")]
+async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_conflicts(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let target_agent_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("Counter", "permission-transfer-target"),
+        )
+        .await?;
+    let mut wallet_before = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
+    wallet_before.sort();
+    let oplog_before = executor.oplog_max_index(&target_agent_id).await?;
+
+    let transfer_id = Uuid::new_v4();
+    let source_card_id = CardId::new();
+    let card = registry_test_card();
+    let request = DeliverCardTransferRequest {
+        target_agent_id: Some(target_agent_id.agent_id.into()),
+        environment_id: Some(context.default_environment_id.into()),
+        transfer_id: Some(transfer_id.into()),
+        card: desert_rust::serialize_to_byte_vec(&card)?,
+        auth_ctx: Some(AuthCtx::System.into()),
+        source_card_id: Some(source_card_id.0.into()),
+    };
+    let target = TransferTarget {
+        agent_id: target_agent_id.clone(),
+        transfer_id,
+        source_card_id,
+        card: card.clone(),
+        request,
+    };
+
+    deliver_twice_records_one_receipt(&executor, &target).await?;
+    let (executor, detached_status_transfer_id) =
+        retry_after_reconstruction_is_deduplicated(executor, &target).await?;
+    let rejected = conflicting_payloads_are_rejected(&executor, &context, &target).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    retries_after_a_restart_keep_their_answers(&executor, &target, &rejected.conflicting_request)
+        .await?;
+    let ConcurrentTransfers {
+        identical_transfer_id: concurrent_transfer_id,
+        conflicting_transfer_id,
+    } = concurrent_deliveries_accept_one_payload(&executor, &target).await?;
 
     let entries = executor
         .get_oplog(&target_agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(count_receipts(&entries, transfer_id), 1);
-    assert_eq!(count_receipts(&entries, detached_status_transfer_id), 1);
-    assert_eq!(count_receipts(&entries, concurrent_transfer_id), 1);
-    assert_eq!(count_receipts(&entries, conflicting_transfer_id), 1);
-    assert_eq!(count_receipts(&entries, mismatching_transfer_id), 0);
-    assert_eq!(count_receipts(&entries, non_system_transfer_id), 0);
-    assert_eq!(count_receipts(&entries, malformed_transfer_id), 0);
-    assert_eq!(count_receipts(&entries, panicking_payload_transfer_id), 0);
+    assert_eq!(transfer_receipts(&entries, transfer_id), 1);
+    assert_eq!(transfer_receipts(&entries, detached_status_transfer_id), 1);
+    assert_eq!(transfer_receipts(&entries, concurrent_transfer_id), 1);
+    assert_eq!(transfer_receipts(&entries, conflicting_transfer_id), 1);
+    assert_eq!(
+        transfer_receipts(&entries, rejected.mismatching_transfer_id),
+        0
+    );
+    assert_eq!(
+        transfer_receipts(&entries, rejected.non_system_transfer_id),
+        0
+    );
+    assert_eq!(
+        transfer_receipts(&entries, rejected.malformed_transfer_id),
+        0
+    );
+    assert_eq!(
+        transfer_receipts(&entries, rejected.panicking_payload_transfer_id),
+        0
+    );
     assert!(
         entries
             .iter()
@@ -405,7 +688,9 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
                 PublicOplogEntry::CardInstalled(_)
                     | PublicOplogEntry::CardDerived(_)
                     | PublicOplogEntry::CardTransferred(_)
-            ))
+            )),
+        "a delivery only queues a receipt; the target admits the card at its next card event \
+         boundary"
     );
 
     let mut wallet_after = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
@@ -455,121 +740,8 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         "reinstalling the same card through another transfer must not bump the target generation"
     );
 
-    let read_exact_before =
-        executor.oplog_service_call_count(&target_agent_id.agent_id, "read_exact");
-    let commit_before = executor.oplog_service_call_count(&target_agent_id.agent_id, "commit");
-    assert_eq!(
-        deliver_card_transfer(&executor, request.clone()).await?,
-        Ok(()),
-        "an exact retry after target admission must reuse the terminal receipt"
-    );
-    assert_eq!(
-        executor.oplog_service_call_count(&target_agent_id.agent_id, "read_exact"),
-        read_exact_before,
-        "an indexed terminal duplicate lookup must not scan the worker oplog"
-    );
-    assert_eq!(
-        executor.oplog_service_call_count(&target_agent_id.agent_id, "commit"),
-        commit_before,
-        "an indexed terminal duplicate lookup must not force an empty oplog commit"
-    );
-    assert_eq!(
-        deliver_card_transfer(&executor, conflicting_request).await?,
-        Err(WorkerExecutorError::invalid_request(
-            PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
-        ))
-    );
-    let entries_after_terminal_retry = executor
-        .get_oplog(&target_agent_id, OplogIndex::INITIAL)
-        .await?;
-    assert_eq!(
-        count_receipts(&entries_after_terminal_retry, transfer_id),
-        1
-    );
-    assert_eq!(
-        entries_after_terminal_retry
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferred(params) if params.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
-
-    let failed_transfer_id = uuid::Uuid::new_v4();
-    let mut unregistered_card = card.clone();
-    match &mut unregistered_card {
-        StoredCard::Concrete(card) => card.card_id = CardId::new(),
-        StoredCard::Polymorphic(_) => unreachable!(),
-    }
-    let failed_request = DeliverCardTransferRequest {
-        transfer_id: Some(failed_transfer_id.into()),
-        card: desert_rust::serialize_to_byte_vec(&unregistered_card)?,
-        ..request.clone()
-    };
-    assert_eq!(
-        deliver_card_transfer(&executor, failed_request.clone()).await?,
-        Ok(())
-    );
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
-    assert_eq!(
-        deliver_card_transfer(&executor, failed_request.clone()).await?,
-        Ok(()),
-        "an exact retry after terminal admission failure must reuse the failed receipt"
-    );
-    let mut conflicting_failed_card = unregistered_card;
-    match &mut conflicting_failed_card {
-        StoredCard::Concrete(card) => card.system_card = !card.system_card,
-        StoredCard::Polymorphic(_) => unreachable!(),
-    }
-    assert_eq!(
-        deliver_card_transfer(
-            &executor,
-            DeliverCardTransferRequest {
-                card: desert_rust::serialize_to_byte_vec(&conflicting_failed_card)?,
-                ..failed_request
-            },
-        )
-        .await?,
-        Err(WorkerExecutorError::invalid_request(
-            PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT
-        ))
-    );
-    let entries_after_failed_retry = executor
-        .get_oplog(&target_agent_id, OplogIndex::INITIAL)
-        .await?;
-    assert_eq!(
-        count_receipts(&entries_after_failed_retry, failed_transfer_id),
-        1
-    );
-    let failed_receipt_index = entries_after_failed_retry
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::CardEventQueued(params)
-                if matches!(
-                    &params.event,
-                    PublicQueuedCardEvent::TransferReceived(receipt)
-                        if receipt.transfer_id == failed_transfer_id
-                ) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("failed transfer must retain its durable receipt in the oplog");
-    assert_eq!(
-        entries_after_failed_retry
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardInstallFailed(params)
-                    if params.queued_event_index == failed_receipt_index
-            ))
-            .count(),
-        1,
-        "retrying a terminally failed transfer must not repeat target admission"
-    );
+    terminal_retry_reuses_the_receipt(&executor, &target, rejected.conflicting_request).await?;
+    failed_transfer_retry_reuses_the_failed_receipt(&executor, &target).await?;
 
     Ok(())
 }
@@ -583,22 +755,18 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::base_model::oplog::{PublicQueuedCardEvent, QueuedCardEvent};
-    use golem_common::model::card::{AgentCardHolder, CardHolder};
-    use golem_common::model::oplog::{OplogEntry, PublicOplogEntry};
-
     let worker_service = EmulatedWorkerService::start(
         WorkerServiceOptions::default().accept_card_transfers_without_delivery(),
     )
     .await?;
     let overrides = TestExecutorOverrides::default().with_worker_service(&worker_service);
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = Uuid::new_v4();
     let source_agent_id = executor
         .start_agent(
             &component.id,
@@ -619,9 +787,9 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         agent_id: target_agent_id.agent_id,
     });
     let card = registry_test_card();
-    let pending_transfer_id = uuid::Uuid::new_v4();
-    let started_transfer_id = uuid::Uuid::new_v4();
-    let completed_transfer_id = uuid::Uuid::new_v4();
+    let pending_transfer_id = Uuid::new_v4();
+    let started_transfer_id = Uuid::new_v4();
+    let completed_transfer_id = Uuid::new_v4();
 
     let commit_count_before =
         executor.oplog_service_call_count(&source_agent_id.agent_id, "commit");
@@ -710,10 +878,12 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
             ),
         )
         .await?;
-    assert!(worker_service.card_transfers().is_empty());
+    assert!(
+        worker_service.card_transfers().is_empty(),
+        "no transfer is delivered before the replay"
+    );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
 
     assert_eq!(
@@ -737,49 +907,23 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         completed_transfer_id,
     ] {
         assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(
-                    &entry.entry,
-                    PublicOplogEntry::CardEventQueued(params)
-                        if matches!(
-                            &params.event,
-                            PublicQueuedCardEvent::TransferStarted(transfer)
-                                if transfer.transfer_id == transfer_id
-                        )
-                ))
-                .count(),
+            queued_transfer_starts(&entries, transfer_id),
             1,
             "recovery must not duplicate the queued source retry payload"
         );
         assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(
-                    &entry.entry,
-                    PublicOplogEntry::CardTransferStarted(transfer)
-                        if transfer.transfer_id == transfer_id
-                ))
-                .count(),
+            card_transfer_starts(&entries, transfer_id),
             1,
             "recovery must append at most one source intent"
         );
         assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(
-                    &entry.entry,
-                    PublicOplogEntry::CardTransferConfirmed(transfer)
-                        if transfer.transfer_id == transfer_id
-                ))
-                .count(),
+            card_transfer_confirmations(&entries, transfer_id),
             1,
             "recovery must append at most one source confirmation"
         );
     }
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     assert_eq!(
         worker_service.card_transfers().len(),
@@ -802,8 +946,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         "reverting source terminal entries must preserve the externally completed transfer"
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     assert_eq!(
         worker_service.card_transfers().len(),
@@ -823,11 +966,6 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::base_model::oplog::QueuedCardEvent;
-    use golem_common::model::Timestamp;
-    use golem_common::model::card::{AgentCardHolder, CardHolder};
-    use golem_common::model::oplog::{LogLevel, OplogEntry, PublicOplogEntry};
-
     // The old boundary read every entry from the queued transfer to the end of the oplog, so its
     // cost grew with these entries.
     const ENTRIES_AFTER_QUEUED_TRANSFER: u64 = 50;
@@ -843,7 +981,7 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = Uuid::new_v4();
     let source_agent_id = executor
         .start_agent(
             &component.id,
@@ -860,7 +998,7 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
         agent_id: target_agent_id.agent_id,
     });
     let card = registry_test_card();
-    let transfer_id = uuid::Uuid::new_v4();
+    let transfer_id = Uuid::new_v4();
 
     executor
         .add_and_commit_oplog_entry(
@@ -891,7 +1029,10 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
             )
             .await?;
     }
-    assert!(worker_service.card_transfers().is_empty());
+    assert!(
+        worker_service.card_transfers().is_empty(),
+        "no transfer is delivered before the next card event boundary"
+    );
 
     // The next boundary starts, delivers and confirms the pending transfer. It must take the
     // progress of the transfer from the status, not from the entries after the queued event.
@@ -903,17 +1044,7 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
     let entries = executor
         .get_oplog(&source_agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferConfirmed(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(card_transfer_confirmations(&entries, transfer_id), 1);
     assert_eq!(
         entries_read, 0,
         "the wallet read, whose card event boundary prepares and confirms the pending source \
@@ -931,17 +1062,13 @@ async fn pending_self_card_transfer_recovery_does_not_deadlock(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::base_model::oplog::{PublicQueuedCardEvent, QueuedCardEvent};
-    use golem_common::model::card::{AgentCardHolder, CardHolder};
-    use golem_common::model::oplog::{OplogEntry, PublicOplogEntry};
-
     let worker_service = EmulatedWorkerService::start(
         WorkerServiceOptions::default().record_card_transfer_attempts(),
     )
     .await?;
     let overrides = TestExecutorOverrides::default().with_worker_service(&worker_service);
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
@@ -951,13 +1078,13 @@ async fn pending_self_card_transfer_recovery_does_not_deadlock(
             &component.id,
             agent_key!(
                 "Counter",
-                format!("pending-self-transfer-{}", uuid::Uuid::new_v4())
+                format!("pending-self-transfer-{}", Uuid::new_v4())
             ),
         )
         .await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
 
-    let transfer_id = uuid::Uuid::new_v4();
+    let transfer_id = Uuid::new_v4();
     let card = registry_test_card();
     let self_holder = CardHolder::Agent(AgentCardHolder {
         environment_id: source_agent_id.environment_id,
@@ -978,56 +1105,21 @@ async fn pending_self_card_transfer_recovery_does_not_deadlock(
         )
         .await?;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    let executor = executor.restart(Teardown::Drop).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the pending self-transfer recovery to finish without a deadlock",
         get_agent_wallet_cards(&executor, &source_agent_id.agent_id),
     )
-    .await
-    .map_err(|_| anyhow!("pending self-transfer recovery deadlocked"))??;
+    .await??;
 
     assert_eq!(worker_service.card_transfers().len(), 1);
     let entries = executor
         .get_oplog(&source_agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardEventQueued(params)
-                    if matches!(
-                        &params.event,
-                        PublicQueuedCardEvent::TransferReceived(receipt)
-                            if receipt.transfer_id == transfer_id
-                    )
-            ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferred(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferConfirmed(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(transfer_receipts(&entries, transfer_id), 1);
+    assert_eq!(card_transfers(&entries, transfer_id), 1);
+    assert_eq!(card_transfer_confirmations(&entries, transfer_id), 1);
 
     Ok(())
 }
@@ -1041,11 +1133,7 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::base_model::oplog::{PublicQueuedCardEvent, QueuedCardEvent};
-    use golem_common::model::card::{AgentCardHolder, CardHolder};
-    use golem_common::model::oplog::{OplogEntry, PublicOplogEntry};
-
-    let transfer_id = uuid::Uuid::new_v4();
+    let transfer_id = Uuid::new_v4();
     let worker_service = EmulatedWorkerService::start(
         WorkerServiceOptions::default().record_card_transfer_attempts(),
     )
@@ -1053,12 +1141,12 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     worker_service.lose_response_of_card_transfer(transfer_id);
     let overrides = TestExecutorOverrides::default().with_worker_service(&worker_service);
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let run_id = uuid::Uuid::new_v4();
+    let run_id = Uuid::new_v4();
     let source_agent_id = executor
         .start_agent(
             &component.id,
@@ -1111,8 +1199,7 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
         )
         .await?;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let first_recovery_error = get_agent_wallet_cards(&executor, &source_agent_id.agent_id)
         .await
         .expect_err("losing the target response must leave source recovery pending");
@@ -1138,14 +1225,7 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
         .get_oplog(&source_agent_id, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
-        source_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferConfirmed(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
+        card_transfer_confirmations(&source_entries, transfer_id),
         0,
         "the source must not confirm a transfer whose success response was lost"
     );
@@ -1153,36 +1233,17 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
         .get_oplog(&target_agent_id, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
-        target_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardEventQueued(params)
-                    if matches!(
-                        &params.event,
-                        PublicQueuedCardEvent::TransferReceived(receipt)
-                            if receipt.transfer_id == transfer_id
-                    )
-            ))
-            .count(),
+        transfer_receipts(&target_entries, transfer_id),
         1,
         "the target must durably retain the delivery whose response was lost"
     );
     assert_eq!(
-        target_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferred(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
+        card_transfers(&target_entries, transfer_id),
         1,
         "target admission must complete exactly once before both sides restart"
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     assert_eq!(
@@ -1194,75 +1255,16 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     let source_entries = executor
         .get_oplog(&source_agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        source_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardEventQueued(params)
-                    if matches!(
-                        &params.event,
-                        PublicQueuedCardEvent::TransferStarted(transfer)
-                            if transfer.transfer_id == transfer_id
-                    )
-            ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        source_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferStarted(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        source_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferConfirmed(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(queued_transfer_starts(&source_entries, transfer_id), 1);
+    assert_eq!(card_transfer_starts(&source_entries, transfer_id), 1);
+    assert_eq!(card_transfer_confirmations(&source_entries, transfer_id), 1);
     let target_entries = executor
         .get_oplog(&target_agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        target_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardEventQueued(params)
-                    if matches!(
-                        &params.event,
-                        PublicQueuedCardEvent::TransferReceived(receipt)
-                            if receipt.transfer_id == transfer_id
-                    )
-            ))
-            .count(),
-        1
-    );
-    assert_eq!(
-        target_entries
-            .iter()
-            .filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CardTransferred(transfer)
-                    if transfer.transfer_id == transfer_id
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(transfer_receipts(&target_entries, transfer_id), 1);
+    assert_eq!(card_transfers(&target_entries, transfer_id), 1);
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     assert_eq!(

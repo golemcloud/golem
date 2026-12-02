@@ -12,9 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::DeletionStageHook;
 use super::*;
+use golem_api_grpc::proto::golem::worker::{
+    AgentInvocationMode as Mode, ExternalToolInvocation, InvocationFreshnessDisposition,
+    InvocationStart, InvocationStatus,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ActivatePluginRequest, CreateWorkerRequest, InterruptWorkerRequest, activate_plugin_response,
+    create_worker_response, interrupt_worker_response,
+};
+use golem_common::model::{
+    InvocationRequestKey, OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
+};
+use golem_common::schema::{SchemaGraph, SchemaType, TypedSchemaValue};
+use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, poll_until, within};
+use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor::storage::scheduler::{
+    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+};
 use pretty_assertions::assert_eq;
+use std::sync::OnceLock;
 use test_r::{test, timeout};
+
+/// How long a test waits for the answer to an invocation that a deletion may refuse.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the wallet test reads the length of the worker's command queue.
+const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The agent name of the failed-deletion management test, which also names its panics.
+const FAILED_DELETE_MANAGEMENT: &str = "failed-delete-management";
 
 // Sends an `increment` in `mode`, scheduled an hour ahead when `delayed`, that names the
 // incarnation by `fingerprint` when one is given, and describes how it was answered.
@@ -23,7 +54,7 @@ async fn send_increment(
     component: &ComponentDto,
     worker_id: &OwnedAgentId,
     fingerprint: Option<AgentFingerprint>,
-    mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode,
+    mode: Mode,
     delayed: bool,
 ) -> anyhow::Result<String> {
     let start = {
@@ -42,12 +73,12 @@ async fn send_increment(
             nanos: 0,
         });
         start.expected_callee_fingerprint = fingerprint.map(|fingerprint| fingerprint.0.into());
-        start.request_key =
-            Some(golem_common::model::InvocationRequestKey::external(None, None).into());
+        start.request_key = Some(InvocationRequestKey::external(None, None).into());
         start
     };
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let result = within(
+        ANSWER_TIMEOUT,
+        "the answer to the increment",
         executor.invoke_agent_session(start),
     )
     .await;
@@ -67,7 +98,6 @@ async fn fingerprinted_calls_during_deletion(
     agent_counters: &PrecompiledComponent,
     stage: WorkerDeletionStage,
 ) -> anyhow::Result<Vec<String>> {
-    use golem_api_grpc::proto::golem::worker::AgentInvocationMode as Mode;
     let mut report = Vec::new();
     for (mode, delayed) in [
         (Mode::Await, false),
@@ -84,7 +114,7 @@ async fn fingerprinted_calls_during_deletion(
         let worker_id = executor.start_agent(&component.id, name.clone()).await?;
         let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
         let owned = worker_id.clone();
-        let hook = Arc::new(DeletionStageHook::new(owned.clone(), Some(stage), None));
+        let hook = Arc::new(DeletionStageHook::observing(owned.clone()).gated_at(stage));
         executor.set_worker_deletion_hook(hook.clone());
         let deleting = tokio::spawn({
             let executor = executor.clone();
@@ -103,10 +133,60 @@ async fn fingerprinted_calls_during_deletion(
         .await?;
         report.push(format!("{stage:?} {answer}"));
         hook.release();
-        let _ = tokio::time::timeout(Duration::from_secs(20), deleting).await;
+        let _ = within(CALL_TIMEOUT, "the held deletion to finish", deleting).await;
         drop(executor);
     }
     Ok(report)
+}
+
+/// Starts deleting `worker_id`, holds the deletion once it reaches the durable state, makes the
+/// next key-value removal fail, and releases it, so the first delete fails.
+async fn fail_deletion_at_durable_state(
+    executor: &TestWorkerExecutor,
+    faults: &KeyValueStorageFaults,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    // Armed once the delete reaches the durable state, so the failure lands after the runtime
+    // and its status actor stopped and before the oplog is deleted.
+    let hook = Arc::new(
+        DeletionStageHook::observing(worker_id.clone())
+            .gated_at(WorkerDeletionStage::DurableStateRemoved),
+    );
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        async move { executor.delete_worker(&worker_id).await }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the deletion to reach the durable state",
+        hook.wait_until_gated(),
+    )
+    .await?;
+    faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
+    );
+    hook.release();
+    assert!(
+        within(SETTLE_TIMEOUT, "the first deletion to finish", deleting)
+            .await??
+            .is_err(),
+        "the injected failure has to fail the first delete"
+    );
+    Ok(())
+}
+
+fn fault_injecting_key_value_storage(faults: &KeyValueStorageFaults) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        wrap_key_value_storage: Some(Arc::new({
+            let faults = faults.clone();
+            move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+        })),
+        ..TestExecutorOverrides::default()
+    }
 }
 
 // A caller that names an incarnation by its fingerprint gets the deletion's refusal while a
@@ -152,26 +232,10 @@ async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::AgentInvocationMode as Mode;
-    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_key_value_storage: Some(Arc::new({
-                let faults = faults.clone();
-                move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
-            })),
-            ..TestExecutorOverrides::default()
-        },
-    )
-    .await?;
+    let executor =
+        start_with_overrides(deps, &context, fault_injecting_key_value_storage(&faults)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
@@ -183,39 +247,14 @@ async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
         )
         .await?;
     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let owned = worker_id.clone();
 
-    // Armed once the delete reaches the durable state, so the failure lands after the runtime
-    // and its status actor stopped and before the oplog is deleted.
-    let hook = Arc::new(DeletionStageHook::new(
-        owned,
-        Some(WorkerDeletionStage::DurableStateRemoved),
-        None,
-    ));
-    executor.set_worker_deletion_hook(hook.clone());
-    let deleting = tokio::spawn({
-        let executor = executor.clone();
-        let worker_id = worker_id.clone();
-        async move { executor.delete_worker(&worker_id).await }
-    });
-    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
-    faults.fail(
-        "remove",
-        1,
-        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
-    );
-    hook.release();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(30), deleting)
-            .await??
-            .is_err(),
-        "the injected failure has to fail the first delete"
-    );
+    fail_deletion_at_durable_state(&executor, &faults, &worker_id).await?;
     assert!(
         executor
             .get_worker_metadata_opt(&worker_id)
             .await?
-            .is_some()
+            .is_some(),
+        "the failed deletion leaves the agent in place"
     );
 
     let mut failures = Vec::new();
@@ -248,7 +287,435 @@ async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
         executor
             .get_worker_metadata_opt(&worker_id)
             .await?
-            .is_none()
+            .is_none(),
+        "the retried deletion removes the agent"
+    );
+    Ok(())
+}
+
+/// Claims nothing until armed, so a wake is delivered only to the generation the failed
+/// deletion left. Counts the claims that follow the claim of the wake of `target`: the
+/// scheduler processes what it claimed before it claims again. Records whether that wake was
+/// acknowledged, which only a delivery to a live generation does.
+#[derive(Debug)]
+struct WakeAfterArming {
+    inner: Arc<dyn SchedulerStorage + Send + Sync>,
+    target: std::sync::OnceLock<AgentId>,
+    armed: AtomicBool,
+    wakes: std::sync::Mutex<Vec<ScheduleId>>,
+    wake_acked: AtomicBool,
+    processed: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl SchedulerStorage for WakeAfterArming {
+    async fn reschedule(
+        &self,
+        id: &ScheduleId,
+        owner: uuid::Uuid,
+        due: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.reschedule(id, owner, due, now).await
+    }
+
+    async fn insert(
+        &self,
+        id: ScheduleId,
+        due: jiff::Timestamp,
+        shard: ShardId,
+        action: &[u8],
+    ) -> Result<(), SchedulerStorageError> {
+        self.inner.insert(id, due, shard, action).await
+    }
+
+    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
+        self.inner.cancel(id).await
+    }
+
+    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+        self.inner.get_action(id).await
+    }
+
+    async fn replace_action(
+        &self,
+        id: &ScheduleId,
+        expected: &[u8],
+        action: &[u8],
+        due: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.replace_action(id, expected, action, due).await
+    }
+
+    async fn claim_due(
+        &self,
+        now: jiff::Timestamp,
+        assignment: &ShardAssignment,
+        limit: u32,
+        ttl: Duration,
+    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
+        if !self.armed.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        if !self.wakes.lock().unwrap().is_empty() {
+            self.processed.add_permits(1);
+        }
+        let claimed = self.inner.claim_due(now, assignment, limit, ttl).await?;
+        self.wakes
+            .lock()
+            .unwrap()
+            .extend(claimed.iter().filter_map(|claimed| {
+                matches!(&claimed.action, ScheduledAction::WakeInvocation { owned_agent_id, .. }
+                if self.target.get() == Some(&owned_agent_id.agent_id))
+                .then_some(claimed.schedule_id)
+            }));
+        Ok(claimed)
+    }
+
+    async fn count_due(
+        &self,
+        now: jiff::Timestamp,
+        assignment: &ShardAssignment,
+    ) -> Result<u64, SchedulerStorageError> {
+        self.inner.count_due(now, assignment).await
+    }
+
+    async fn extend_lease(
+        &self,
+        id: &ScheduleId,
+        owner: uuid::Uuid,
+        until: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.extend_lease(id, owner, until, now).await
+    }
+
+    async fn ack(
+        &self,
+        id: &ScheduleId,
+        owner: uuid::Uuid,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        if self.wakes.lock().unwrap().contains(id) {
+            self.wake_acked.store(true, Ordering::Release);
+        }
+        self.inner.ack(id, owner, now).await
+    }
+}
+
+// Called on the client, because the test DSL panics on a refused interrupt.
+async fn interrupt_on_client(
+    executor: &TestWorkerExecutor,
+    environment_id: EnvironmentId,
+    worker_id: AgentId,
+) -> anyhow::Result<()> {
+    let response = executor
+        .client
+        .clone()
+        .interrupt_worker(InterruptWorkerRequest {
+            agent_id: Some(worker_id.into()),
+            recover_immediately: false,
+            environment_id: Some(environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
+        Some(interrupt_worker_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
+        None => Err(anyhow!("no result")),
+    }
+}
+
+async fn activate_plugin_on_client(
+    executor: &TestWorkerExecutor,
+    environment_id: EnvironmentId,
+    worker_id: AgentId,
+) -> anyhow::Result<()> {
+    let response = executor
+        .client
+        .clone()
+        .activate_plugin(ActivatePluginRequest {
+            agent_id: Some(worker_id.into()),
+            plugin_priority: 0,
+            environment_id: Some(environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(activate_plugin_response::Result::Success(_)) => Ok(()),
+        Some(activate_plugin_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
+        None => Err(anyhow!("no result")),
+    }
+}
+
+/// A create of `agent_id` that waits for its initialization, sent on the client.
+async fn create_on_client(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let response = executor
+        .client
+        .clone()
+        .create_worker(CreateWorkerRequest {
+            constructor: Some(crate::agent::proto_agent_key(agent_id)?),
+            component_id: Some(component.id.into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            ignore_already_existing: true,
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(create_worker_response::Result::Success(_)) => Ok(()),
+        Some(create_worker_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
+        None => Err(anyhow!("no result")),
+    }
+}
+
+/// The answers to the interrupt, resume, update and plugin activation of `worker_id`, in that
+/// order.
+async fn management_answers(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    worker_id: &OwnedAgentId,
+) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "interrupt",
+            format!(
+                "{:?}",
+                interrupt_on_client(executor, component.environment_id, worker_id.agent_id).await
+            ),
+        ),
+        (
+            "resume",
+            format!("{:?}", executor.resume(worker_id, false).await),
+        ),
+        (
+            "update",
+            format!(
+                "{:?}",
+                executor
+                    .auto_update_worker(worker_id, component.revision, false)
+                    .await
+            ),
+        ),
+        (
+            "activate plugin",
+            format!(
+                "{:?}",
+                activate_plugin_on_client(executor, component.environment_id, worker_id.agent_id)
+                    .await
+            ),
+        ),
+    ]
+}
+
+/// Starts an executor whose oldest invocation results leave the exact index and stay only in
+/// its Bloom filter, whose key-value storage fails on `faults`, and whose scheduler storage
+/// claims nothing until armed. Returns the executor and that scheduler storage.
+async fn start_with_unarmed_scheduler(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    faults: &KeyValueStorageFaults,
+) -> anyhow::Result<(TestWorkerExecutor, Arc<WakeAfterArming>)> {
+    let scheduler = Arc::new(OnceLock::<Arc<WakeAfterArming>>::new());
+    let executor = start_with_overrides(
+        deps,
+        context,
+        TestExecutorOverrides {
+            // The oldest results leave the exact index and stay only in its Bloom filter.
+            configure: Some(Arc::new(|config| {
+                config.invocation_results.recent_capacity = 1;
+                config.invocation_results.bloom_bits = 64;
+            })),
+            wrap_scheduler_storage: Some(Arc::new({
+                let scheduler = scheduler.clone();
+                move |inner| {
+                    scheduler
+                        .get_or_init(|| {
+                            Arc::new(WakeAfterArming {
+                                inner,
+                                target: std::sync::OnceLock::new(),
+                                armed: AtomicBool::new(false),
+                                wakes: std::sync::Mutex::new(Vec::new()),
+                                wake_acked: AtomicBool::new(false),
+                                processed: tokio::sync::Semaphore::new(0),
+                            })
+                        })
+                        .clone()
+                }
+            })),
+            ..fault_injecting_key_value_storage(faults)
+        },
+    )
+    .await?;
+    let scheduler = scheduler
+        .get()
+        .expect("the executor wraps its scheduler storage")
+        .clone();
+    Ok((executor, scheduler))
+}
+
+/// Runs eight keyed increments, so the result of the first one is only in the Bloom filter of
+/// the result index, and returns the ID of that first invocation.
+async fn evict_oldest_result(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<InvocationId> {
+    let fingerprint = executor.get_worker_metadata(worker_id).await?.fingerprint;
+    let mut oldest_key = None;
+    for _ in 0..8 {
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_and_await_agent_with_key(component, agent_id, &key, "increment", data_value!())
+            .await?;
+        oldest_key.get_or_insert(key);
+    }
+    Ok(OwnedInvocationId::external(
+        worker_id.agent_id,
+        fingerprint,
+        "increment",
+        executor.idempotency_scope(),
+        oldest_key.as_ref(),
+    )
+    .id())
+}
+
+/// Schedules an `increment` due in one second. It is due before the deletion fails, and woken
+/// only once the scheduler is armed after it.
+async fn schedule_increment_due_in_a_second(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    executor
+        .invoke_agent_session({
+            let mut start = executor
+                .invocation(component, "increment")
+                .on_agent(worker_id)
+                .mode(Mode::Schedule)
+                .build()?;
+            start.input = Some(
+                SchemaValue::Record { fields: vec![] }
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?,
+            );
+            start.schedule_at = Some(prost_types::Timestamp {
+                seconds: jiff::Timestamp::now().as_second() + 1,
+                nanos: 0,
+            });
+            start.request_key = Some(InvocationRequestKey::external(None, None).into());
+            start
+        })
+        .await?;
+    Ok(())
+}
+
+/// The create, the management calls and a cancel of `oldest_invocation`, which only the Bloom
+/// filter may contain, all get the deletion's refusal.
+async fn assert_calls_get_the_deletion_refusal(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+    oldest_invocation: &InvocationId,
+) {
+    let mut answers = vec![(
+        "create",
+        format!(
+            "{:?}",
+            create_on_client(executor, component, agent_id).await
+        ),
+    )];
+    answers.extend(management_answers(executor, component, worker_id).await);
+    answers.push((
+        "cancel",
+        format!(
+            "{:?}",
+            executor
+                .cancel_invocation(worker_id, oldest_invocation)
+                .await
+        ),
+    ));
+    let failures: Vec<_> = answers
+        .iter()
+        .filter(|(operation, answer)| {
+            let refusal = if *operation == "cancel" {
+                "Cannot cancel invocation on a deleting worker"
+            } else {
+                "being deleted"
+            };
+            !answer.starts_with("Err(") || !answer.contains(refusal)
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Arms the scheduler and checks that the wake reaches the generation the failed deletion left,
+/// which refuses it without a panic.
+async fn assert_wake_is_refused_without_a_panic(scheduler: &WakeAfterArming) -> anyhow::Result<()> {
+    scheduler.armed.store(true, Ordering::Release);
+    let woken = within(
+        SETTLE_TIMEOUT,
+        "the scheduler to process the wake of the agent",
+        scheduler.processed.acquire(),
+    )
+    .await;
+    let panics = crate::panic_watch::panics_naming(FAILED_DELETE_MANAGEMENT);
+    assert!(panics.is_empty(), "{panics:#?}");
+    woken?.unwrap().forget();
+    assert!(
+        !scheduler.wake_acked.load(Ordering::Acquire),
+        "the wake must reach the generation the failed deletion left, which refuses it"
+    );
+    Ok(())
+}
+
+/// A deletion that fails before it stops the state actor gets the same refusal.
+async fn assert_early_failed_deletion_refuses(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
+    let early_worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("Counter", "failed-delete-management-early"),
+        )
+        .await?;
+    executor.set_worker_deletion_hook(Arc::new(
+        DeletionStageHook::observing(early_worker_id.clone())
+            .failing_once_at(WorkerDeletionStage::StreamsCleaned),
+    ));
+    assert!(
+        executor.delete_worker(&early_worker_id).await.is_err(),
+        "the injected failure has to fail the first delete"
+    );
+    let answers = management_answers(executor, component, &early_worker_id).await;
+    let failures: Vec<_> = answers
+        .iter()
+        .filter(|(_, answer)| !answer.contains("being deleted"))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    executor.delete_worker(&early_worker_id).await?;
+    assert!(
+        executor
+            .get_worker_metadata_opt(&early_worker_id)
+            .await?
+            .is_none(),
+        "the retried deletion removes the agent"
     );
     Ok(())
 }
@@ -268,439 +735,46 @@ async fn calls_after_a_failed_deletion_get_the_deletion_refusal_without_a_panic(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        ActivatePluginRequest, CreateWorkerRequest, InterruptWorkerRequest,
-        activate_plugin_response, create_worker_response, interrupt_worker_response,
-    };
-    use golem_common::model::{
-        OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
-    };
-    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-    use golem_worker_executor::storage::scheduler::{
-        ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-    };
-
-    /// Claims nothing until armed, so a wake is delivered only to the generation the failed
-    /// deletion left. Counts the claims that follow the claim of the wake of `target`: the
-    /// scheduler processes what it claimed before it claims again. Records whether that wake was
-    /// acknowledged, which only a delivery to a live generation does.
-    #[derive(Debug)]
-    struct WakeAfterArming {
-        inner: Arc<dyn SchedulerStorage + Send + Sync>,
-        target: std::sync::OnceLock<AgentId>,
-        armed: AtomicBool,
-        wakes: std::sync::Mutex<Vec<ScheduleId>>,
-        wake_acked: AtomicBool,
-        processed: tokio::sync::Semaphore,
-    }
-
-    #[async_trait]
-    impl SchedulerStorage for WakeAfterArming {
-        async fn reschedule(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            due: jiff::Timestamp,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.reschedule(id, owner, due, now).await
-        }
-
-        async fn insert(
-            &self,
-            id: ScheduleId,
-            due: jiff::Timestamp,
-            shard: ShardId,
-            action: &[u8],
-        ) -> Result<(), SchedulerStorageError> {
-            self.inner.insert(id, due, shard, action).await
-        }
-
-        async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-            self.inner.cancel(id).await
-        }
-
-        async fn get_action(
-            &self,
-            id: &ScheduleId,
-        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-            self.inner.get_action(id).await
-        }
-
-        async fn replace_action(
-            &self,
-            id: &ScheduleId,
-            expected: &[u8],
-            action: &[u8],
-            due: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.replace_action(id, expected, action, due).await
-        }
-
-        async fn claim_due(
-            &self,
-            now: jiff::Timestamp,
-            assignment: &ShardAssignment,
-            limit: u32,
-            ttl: Duration,
-        ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-            if !self.armed.load(Ordering::Acquire) {
-                return Ok(Vec::new());
-            }
-            if !self.wakes.lock().unwrap().is_empty() {
-                self.processed.add_permits(1);
-            }
-            let claimed = self.inner.claim_due(now, assignment, limit, ttl).await?;
-            self.wakes
-                .lock()
-                .unwrap()
-                .extend(claimed.iter().filter_map(|claimed| {
-                    matches!(&claimed.action, ScheduledAction::WakeInvocation { owned_agent_id, .. }
-                    if self.target.get() == Some(&owned_agent_id.agent_id))
-                    .then_some(claimed.schedule_id)
-                }));
-            Ok(claimed)
-        }
-
-        async fn count_due(
-            &self,
-            now: jiff::Timestamp,
-            assignment: &ShardAssignment,
-        ) -> Result<u64, SchedulerStorageError> {
-            self.inner.count_due(now, assignment).await
-        }
-
-        async fn extend_lease(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            until: jiff::Timestamp,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.extend_lease(id, owner, until, now).await
-        }
-
-        async fn ack(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            if self.wakes.lock().unwrap().contains(id) {
-                self.wake_acked.store(true, Ordering::Release);
-            }
-            self.inner.ack(id, owner, now).await
-        }
-    }
-
-    let name = "failed-delete-management";
-    crate::panic_watch::watch_panics_naming(name);
+    crate::panic_watch::watch_panics_naming(FAILED_DELETE_MANAGEMENT);
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let scheduler = Arc::new(std::sync::OnceLock::<Arc<WakeAfterArming>>::new());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            // The oldest results leave the exact index and stay only in its Bloom filter.
-            configure: Some(Arc::new(|config| {
-                config.invocation_results.recent_capacity = 1;
-                config.invocation_results.bloom_bits = 64;
-            })),
-            wrap_key_value_storage: Some(Arc::new({
-                let faults = faults.clone();
-                move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
-            })),
-            wrap_scheduler_storage: Some(Arc::new({
-                let scheduler = scheduler.clone();
-                move |inner| {
-                    scheduler
-                        .get_or_init(|| {
-                            Arc::new(WakeAfterArming {
-                                inner,
-                                target: std::sync::OnceLock::new(),
-                                armed: AtomicBool::new(false),
-                                wakes: std::sync::Mutex::new(Vec::new()),
-                                wake_acked: AtomicBool::new(false),
-                                processed: tokio::sync::Semaphore::new(0),
-                            })
-                        })
-                        .clone()
-                }
-            })),
-            ..TestExecutorOverrides::default()
-        },
-    )
-    .await?;
+    let (executor, scheduler) = start_with_unarmed_scheduler(deps, &context, &faults).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_key!("Counter", name);
+    let agent_id = agent_key!("Counter", FAILED_DELETE_MANAGEMENT);
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let mut oldest_key = None;
-    for _ in 0..8 {
-        let key = IdempotencyKey::fresh();
-        executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &agent_id,
-                &key,
-                "increment",
-                data_value!(),
-            )
-            .await?;
-        oldest_key.get_or_insert(key);
-    }
-    let oldest_invocation = OwnedInvocationId::external(
-        worker_id.agent_id,
-        fingerprint,
-        "increment",
-        executor.idempotency_scope(),
-        oldest_key.as_ref(),
-    )
-    .id();
-
-    // Due before the deletion fails, and woken only once the scheduler is armed after it.
-    let scheduler = scheduler
-        .get()
-        .expect("the executor wraps its scheduler storage");
+    let oldest_invocation =
+        evict_oldest_result(&executor, &component, &agent_id, &worker_id).await?;
     scheduler.target.set(worker_id.agent_id).unwrap();
-    executor
-        .invoke_agent_session({
-            let mut start = executor
-                .invocation(&component, "increment")
-                .on_agent(&worker_id)
-                .mode(AgentInvocationMode::Schedule)
-                .build()?;
-            start.input = Some(
-                SchemaValue::Record { fields: vec![] }
-                    .try_into()
-                    .map_err(anyhow::Error::msg)?,
-            );
-            start.schedule_at = Some(prost_types::Timestamp {
-                seconds: jiff::Timestamp::now().as_second() + 1,
-                nanos: 0,
-            });
-            start.request_key =
-                Some(golem_common::model::InvocationRequestKey::external(None, None).into());
-            start
-        })
-        .await?;
+    schedule_increment_due_in_a_second(&executor, &component, &worker_id).await?;
 
-    let hook = Arc::new(DeletionStageHook::new(
-        worker_id.clone(),
-        Some(WorkerDeletionStage::DurableStateRemoved),
-        None,
-    ));
-    executor.set_worker_deletion_hook(hook.clone());
-    let deleting = tokio::spawn({
-        let executor = executor.clone();
-        let worker_id = worker_id.clone();
-        async move { executor.delete_worker(&worker_id).await }
-    });
-    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
-    faults.fail(
-        "remove",
-        1,
-        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
-    );
-    hook.release();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(30), deleting)
-            .await??
-            .is_err(),
-        "the injected failure has to fail the first delete"
-    );
+    fail_deletion_at_durable_state(&executor, &faults, &worker_id).await?;
 
-    // Called on the client, because the test DSL panics on a refused interrupt.
-    let interrupt = |worker_id: AgentId| {
-        let mut client = executor.client.clone();
-        let request = InterruptWorkerRequest {
-            agent_id: Some(worker_id.into()),
-            recover_immediately: false,
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
-            expected_fingerprint: None,
-        };
-        async move {
-            let response = client.interrupt_worker(request).await?.into_inner();
-            match response.result {
-                Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
-                Some(interrupt_worker_response::Result::Failure(error)) => {
-                    Err(anyhow!("{error:?}"))
-                }
-                None => Err(anyhow!("no result")),
-            }
-        }
-    };
-    let activate_plugin = |worker_id: AgentId| {
-        let mut client = executor.client.clone();
-        let request = ActivatePluginRequest {
-            agent_id: Some(worker_id.into()),
-            plugin_priority: 0,
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
-            expected_fingerprint: None,
-        };
-        async move {
-            let response = client.activate_plugin(request).await?.into_inner();
-            match response.result {
-                Some(activate_plugin_response::Result::Success(_)) => Ok(()),
-                Some(activate_plugin_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
-                None => Err(anyhow!("no result")),
-            }
-        }
-    };
-    let create = async {
-        let response = executor
-            .client
-            .clone()
-            .create_worker(CreateWorkerRequest {
-                constructor: Some(crate::agent::proto_agent_key(&agent_id)?),
-                component_id: Some(component.id.into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                environment_id: Some(component.environment_id.into()),
-                ignore_already_existing: true,
-                auth_ctx: Some(executor.auth_ctx().into()),
-                caller: Some(callers::anonymous().into()),
-                ..Default::default()
-            })
-            .await?
-            .into_inner();
-        match response.result {
-            Some(create_worker_response::Result::Success(_)) => Ok(()),
-            Some(create_worker_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
-            None => Err(anyhow!("no result")),
-        }
-    };
-    let answers = [
-        ("create", format!("{:?}", create.await)),
-        (
-            "interrupt",
-            format!("{:?}", interrupt(worker_id.agent_id).await),
-        ),
-        (
-            "resume",
-            format!("{:?}", executor.resume(&worker_id, false).await),
-        ),
-        (
-            "update",
-            format!(
-                "{:?}",
-                executor
-                    .auto_update_worker(&worker_id, component.revision, false)
-                    .await
-            ),
-        ),
-        (
-            "activate plugin",
-            format!("{:?}", activate_plugin(worker_id.agent_id).await),
-        ),
-        (
-            "cancel",
-            format!(
-                "{:?}",
-                executor
-                    .cancel_invocation(&worker_id, &oldest_invocation)
-                    .await
-            ),
-        ),
-    ];
-    let failures: Vec<_> = answers
-        .iter()
-        .filter(|(operation, answer)| {
-            let refusal = if *operation == "cancel" {
-                "Cannot cancel invocation on a deleting worker"
-            } else {
-                "being deleted"
-            };
-            !answer.starts_with("Err(") || !answer.contains(refusal)
-        })
-        .collect();
-    assert!(failures.is_empty(), "{failures:#?}");
-
-    scheduler.armed.store(true, Ordering::Release);
-    let woken = tokio::time::timeout(Duration::from_secs(30), scheduler.processed.acquire()).await;
-    let panics = crate::panic_watch::panics_naming(name);
-    assert!(panics.is_empty(), "{panics:#?}");
-    woken
-        .map_err(|_| anyhow!("the scheduler did not process the wake of the agent"))?
-        .unwrap()
-        .forget();
-    assert!(
-        !scheduler.wake_acked.load(Ordering::Acquire),
-        "the wake must reach the generation the failed deletion left, which refuses it"
-    );
+    assert_calls_get_the_deletion_refusal(
+        &executor,
+        &component,
+        &agent_id,
+        &worker_id,
+        &oldest_invocation,
+    )
+    .await;
+    assert_wake_is_refused_without_a_panic(&scheduler).await?;
 
     executor.delete_worker(&worker_id).await?;
     assert!(
         executor
             .get_worker_metadata_opt(&worker_id)
             .await?
-            .is_none()
+            .is_none(),
+        "the retried deletion removes the agent"
     );
 
-    // A deletion that fails before it stops the state actor gets the same refusal.
-    let early_worker_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("Counter", "failed-delete-management-early"),
-        )
-        .await?;
-    executor.set_worker_deletion_hook(Arc::new(DeletionStageHook::new(
-        early_worker_id.clone(),
-        None,
-        Some(WorkerDeletionStage::StreamsCleaned),
-    )));
-    assert!(
-        executor.delete_worker(&early_worker_id).await.is_err(),
-        "the injected failure has to fail the first delete"
-    );
-    let answers = [
-        (
-            "interrupt",
-            format!("{:?}", interrupt(early_worker_id.agent_id).await),
-        ),
-        (
-            "resume",
-            format!("{:?}", executor.resume(&early_worker_id, false).await),
-        ),
-        (
-            "update",
-            format!(
-                "{:?}",
-                executor
-                    .auto_update_worker(&early_worker_id, component.revision, false)
-                    .await
-            ),
-        ),
-        (
-            "activate plugin",
-            format!("{:?}", activate_plugin(early_worker_id.agent_id).await),
-        ),
-    ];
-    let failures: Vec<_> = answers
-        .iter()
-        .filter(|(_, answer)| !answer.contains("being deleted"))
-        .collect();
-    assert!(failures.is_empty(), "{failures:#?}");
-    executor.delete_worker(&early_worker_id).await?;
-    assert!(
-        executor
-            .get_worker_metadata_opt(&early_worker_id)
-            .await?
-            .is_none()
-    );
-    let panics = crate::panic_watch::panics_naming(name);
+    assert_early_failed_deletion_refuses(&executor, &component).await?;
+    let panics = crate::panic_watch::panics_naming(FAILED_DELETE_MANAGEMENT);
     assert!(panics.is_empty(), "{panics:#?}");
     Ok(())
 }
@@ -741,11 +815,21 @@ async fn wallet_read_answered_before_a_deletion_gets_the_deletion_refusal(
     let mut wallet = Box::pin(worker.get_wallet_cards());
     assert!(futures::poll!(&mut wallet).is_pending());
     // Taken off the queue, so the loop answers it before any stop does.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while worker.queued_command_count_for_test().await > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let queued_worker = &worker;
+    poll_until(
+        GATE_TIMEOUT,
+        QUEUE_POLL_INTERVAL,
+        "the wallet read to leave the command queue",
+        move || async move {
+            let worker = queued_worker;
+            let queued = worker.queued_command_count_for_test().await;
+            Ok(if queued > 0 {
+                Err(format!("{queued} commands queued"))
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     executor.delete_worker(&worker_id).await?;
 
@@ -781,29 +865,24 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         .start_agent(&component.id, agent_key!("Counter", "tool-lookup"))
         .await?;
     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let lookup =
-        |fingerprint: AgentFingerprint| golem_api_grpc::proto::golem::worker::InvocationStart {
-            target: Some(id_target(&worker_id)),
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
-            idempotency_key: Some(IdempotencyKey::fresh().into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
-            expected_callee_fingerprint: Some(fingerprint.0.into()),
-            external_tool: Some(
-                golem_api_grpc::proto::golem::worker::ExternalToolInvocation {
-                    tool_name: "tool".into(),
-                    command_path: vec!["run".into()],
-                    fresh_owner: false,
-                    ..Default::default()
-                },
-            ),
-            caller: Some(callers::anonymous().into()),
+    let lookup = |fingerprint: AgentFingerprint| InvocationStart {
+        target: Some(id_target(&worker_id)),
+        mode: Mode::Lookup as i32,
+        idempotency_key: Some(IdempotencyKey::fresh().into()),
+        component_owner_account_id: Some(component.account_id.into()),
+        environment_id: Some(component.environment_id.into()),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
+        expected_callee_fingerprint: Some(fingerprint.0.into()),
+        external_tool: Some(ExternalToolInvocation {
+            tool_name: "tool".into(),
+            command_path: vec!["run".into()],
+            fresh_owner: false,
             ..Default::default()
-        };
+        }),
+        caller: Some(callers::anonymous().into()),
+        ..Default::default()
+    };
     let answer = |result: anyhow::Result<_>| match result {
         Ok(_) => "admitted".to_string(),
         Err(error) => format!("{error:#}"),
@@ -818,10 +897,7 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
     );
     assert!(stale.contains("NOT_FOUND"), "{stale}");
     // A fresh owner is created for the call, so a fingerprint cannot name it in any mode.
-    for mode in [
-        golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup,
-        golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await,
-    ] {
+    for mode in [Mode::Lookup, Mode::Await] {
         let mut fresh = lookup(fingerprint);
         fresh.mode = mode as i32;
         fresh.component_id = Some(component.id.into());
@@ -858,7 +934,8 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         executor
             .get_worker_metadata_opt(&virtual_owner)
             .await?
-            .is_none()
+            .is_none(),
+        "the virtual owner does not exist before the lookups"
     );
     let mut virtual_lookup = lookup(fingerprint);
     virtual_lookup.target = Some(id_target(&virtual_owner));
@@ -867,18 +944,16 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         let result = executor
             .invoke_agent_session(virtual_lookup.clone())
             .await?;
-        assert_eq!(
-            result.status,
-            Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Unknown as i32)
-        );
+        assert_eq!(result.status, Some(InvocationStatus::Unknown as i32));
         assert!(
             executor
                 .get_worker_metadata_opt(&virtual_owner)
                 .await?
-                .is_none()
+                .is_none(),
+            "a lookup of a virtual receipt never creates its owner"
         );
     }
-    virtual_lookup.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
+    virtual_lookup.mode = Mode::Await as i32;
     let virtual_call = answer(executor.invoke_agent_session(virtual_lookup).await);
     assert!(
         virtual_call.contains("VALIDATION")
@@ -889,15 +964,14 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         executor
             .get_worker_metadata_opt(&virtual_owner)
             .await?
-            .is_none()
+            .is_none(),
+        "a refused call on a virtual receipt does not create its owner"
     );
 
     let owned = worker_id.clone();
-    let hook = Arc::new(DeletionStageHook::new(
-        owned,
-        Some(WorkerDeletionStage::ExecutionFenced),
-        None,
-    ));
+    let hook = Arc::new(
+        DeletionStageHook::observing(owned).gated_at(WorkerDeletionStage::ExecutionFenced),
+    );
     executor.set_worker_deletion_hook(hook.clone());
     let deleting = tokio::spawn({
         let executor = executor.clone();
@@ -906,22 +980,21 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
     });
     hook.wait_until_gated().await;
     let during_deletion = answer(
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            ANSWER_TIMEOUT,
+            "the answer to the lookup during the deletion",
             executor.invoke_agent_session(lookup(fingerprint)),
         )
         .await?,
     );
     // A call, not only a lookup, is refused before it is resolved against the deleting generation.
     let mut call = lookup(fingerprint);
-    call.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
-    call.request_key = Some(golem_common::model::InvocationRequestKey::external(None, None).into());
+    call.mode = Mode::Await as i32;
+    call.request_key = Some(InvocationRequestKey::external(None, None).into());
     if let Some(tool) = call.external_tool.as_mut() {
         tool.input = Some(
-            golem_common::schema::TypedSchemaValue::new(
-                golem_common::schema::SchemaGraph::anonymous(
-                    golem_common::schema::SchemaType::record(vec![]),
-                ),
+            TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(vec![])),
                 SchemaValue::Record { fields: vec![] },
             )
             .try_into()
@@ -929,10 +1002,15 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         );
     }
     let call_during_deletion = answer(
-        tokio::time::timeout(Duration::from_secs(10), executor.invoke_agent_session(call)).await?,
+        within(
+            ANSWER_TIMEOUT,
+            "the answer to the call during the deletion",
+            executor.invoke_agent_session(call),
+        )
+        .await?,
     );
     hook.release();
-    let _ = tokio::time::timeout(Duration::from_secs(20), deleting).await;
+    let _ = within(CALL_TIMEOUT, "the held deletion to finish", deleting).await;
     assert!(
         during_deletion.contains("VALIDATION") && during_deletion.contains("being deleted"),
         "{during_deletion}"

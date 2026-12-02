@@ -12,9 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::promise_id_from_value;
 use super::*;
+use golem_common::model::oplog::PublicAgentInvocation;
+use golem_common::model::{IdempotencyScope, OwnedInvocationId};
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
+
+/// How often the duplicate-reads test reads the oplog length again while the body runs.
+const BODY_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Asserts that `error` rejects a request that reuses an accepted invocation's identity with a
+/// different request.
+fn assert_idempotency_conflict(error: &anyhow::Error, message: &str) {
+    assert_worker_error!(
+        *error,
+        WorkerExecutorError::InvalidRequest { details }
+            if details.starts_with("IdempotencyConflict:"),
+        "{message}"
+    );
+}
 
 #[test]
 #[tracing::instrument]
@@ -25,9 +46,6 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::PublicAgentInvocation;
-    use golem_common::model::{IdempotencyScope, OwnedInvocationId};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -80,17 +98,13 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
         )
         .await
         .expect_err("changed input must not reuse the accepted invocation");
-    assert!(
-        conflict.to_string().contains("IdempotencyConflict:"),
-        "{conflict}"
+    assert_idempotency_conflict(&conflict, "changed input under the same key");
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog.count_of(|entry| is_method_start_of(entry, final_key)),
+        1,
+        "the repeated and the conflicting request must not start the invocation again"
     );
-    let starts = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?
-        .into_iter().filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(parameters)
-                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.invocation_id == final_key)
-        )).count();
-    assert_eq!(starts, 1);
 
     let contents = executor
         .invoke_and_await_agent(&component, &repo_id, "list", data_value!())
@@ -182,9 +196,6 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::PublicAgentInvocation;
-    use golem_common::model::{IdempotencyScope, OwnedInvocationId};
-
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
@@ -195,7 +206,7 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         })),
         ..TestExecutorOverrides::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
@@ -224,8 +235,7 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         oldest_key.get_or_insert(idempotency_key);
     }
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor.resume(&worker_id, false).await?;
 
     let oldest_key = oldest_key.unwrap();
@@ -269,13 +279,11 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         .into_typed::<u32>()?;
     assert_eq!(next_result, 33);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let starts = oplog
-        .iter().filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(parameters)
-                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.invocation_id == final_key)
-        )).count();
-    assert_eq!(starts, 1);
+    assert_eq!(
+        oplog.count_of(|entry| is_method_start_of(entry, final_key)),
+        1,
+        "the duplicate after the restart must not start the invocation again"
+    );
 
     // Every terminal names the invocation that started before it, across the restart.
     let mut started_invocation_id = None;
@@ -318,9 +326,12 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         finished, started,
         "every started invocation must finish exactly once"
     );
-    assert!(oplog.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::AgentInvocationFinished(parameters)
-            if parameters.invocation_id == final_key)));
+    assert!(
+        oplog.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationFinished(parameters)
+                if parameters.invocation_id == final_key)),
+        "the deduplicated invocation must have finished"
+    );
 
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
@@ -354,7 +365,7 @@ async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -386,13 +397,20 @@ async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
                 request(calls, &promise_id),
             )
             .await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while executor.oplog_max_index(&worker_id).await?.as_u64() < started.as_u64() + calls {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+        poll_until(
+            SETTLE_TIMEOUT,
+            BODY_PROGRESS_POLL_INTERVAL,
+            format!("the body to commit its {calls} local calls"),
+            || async {
+                let max_index = executor.oplog_max_index(&worker_id).await?;
+                Ok(if max_index.as_u64() < started.as_u64() + calls {
+                    Err(format!("oplog at {max_index}"))
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await?;
 
         let before = executor.oplog_entries_read(&worker_id.agent_id);
         executor
@@ -415,10 +433,7 @@ async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
             )
             .await
             .expect_err("a changed request must conflict while the invocation runs");
-        assert!(
-            conflict.to_string().contains("IdempotencyConflict"),
-            "{conflict}"
-        );
+        assert_idempotency_conflict(&conflict, "a changed request while the invocation runs");
 
         executor
             .complete_promise(
@@ -457,8 +472,7 @@ async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
     }
     assert_eq!(reads[0], reads[1], "running and completed duplicate reads");
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut restarted = Vec::new();
     for (agent_id, worker_id, key, calls, promise_id) in &agents {
         restarted.push(
@@ -486,10 +500,7 @@ async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
 async fn measured_duplicate_reads(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
-    (agent_id, worker_id): (
-        &golem_common::model::agent::ParsedAgentKey,
-        &golem_common::model::AgentId,
-    ),
+    (agent_id, worker_id): (&ParsedAgentKey, &AgentId),
     key: &IdempotencyKey,
     calls: u64,
     promise_id: &SchemaValue,
@@ -512,9 +523,17 @@ async fn measured_duplicate_reads(
     let conflict = duplicate(calls + 1)
         .await
         .expect_err("a changed request must conflict after the invocation completed");
-    assert!(
-        conflict.to_string().contains("IdempotencyConflict"),
-        "{conflict}"
+    assert_idempotency_conflict(
+        &conflict,
+        "a changed request after the invocation completed",
     );
     Ok(reads)
+}
+
+/// Whether `entry` is the `AgentInvocationStarted` of the agent method invocation `invocation_id`.
+fn is_method_start_of(entry: &PublicOplogEntry, invocation_id: InvocationId) -> bool {
+    matches!(entry,
+        PublicOplogEntry::AgentInvocationStarted(parameters)
+            if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                if method.invocation_id == invocation_id))
 }

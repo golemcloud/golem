@@ -12,9 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::promise_id_from_value;
 use super::*;
+use golem_test_framework::dsl::within;
+use golem_worker_executor::services::promise::promise_namespace_of;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageLabelledApi};
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
+
+/// How long a test waits for an agent to suspend on its promise, or to become idle after it.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the executor checks a blocked guest for suspension in the tests that wait for it to
+/// suspend. The default interval equals [`STATUS_TIMEOUT`].
+const SUSPEND_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a deletion that must wait for a paused promise write is watched for finishing early.
+const DELETION_HOLD_WINDOW: Duration = Duration::from_secs(3);
+
+/// Tells the test when a deletion reaches the removal of the durable state.
+struct DurableStateRemovalReached(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl WorkerDeletionHook for DurableStateRemovalReached {
+    async fn before_stage(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        stage: WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
+        if stage == WorkerDeletionStage::DurableStateRemoved {
+            self.0.notify_one();
+        }
+        Ok(())
+    }
+}
 
 #[test]
 #[tracing::instrument]
@@ -34,7 +69,7 @@ async fn promise(
         &context,
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
-                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+                config.suspend.wait_suspend_check_interval = SUSPEND_CHECK_INTERVAL;
             })),
             ..Default::default()
         },
@@ -85,7 +120,7 @@ async fn promise(
             let invoke_result = result??;
             return Err(anyhow!("await_promise returned immediately instead of suspending: {:?}", invoke_result));
         }
-        status = executor.wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10)) => {
+        status = executor.wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT) => {
             status?;
         }
     }
@@ -104,15 +139,7 @@ async fn promise(
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    let result_value = result
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-    assert_eq!(
-        result_value,
-        SchemaValue::List {
-            elements: vec![SchemaValue::U8(42)]
-        }
-    );
+    assert_eq!(result.into_typed::<Vec<u8>>()?, vec![42]);
 
     Ok(())
 }
@@ -126,18 +153,14 @@ async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor::services::promise::promise_namespace_of;
-    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageLabelledApi};
-
     let context = TestContext::new(last_unique_id);
-    let storage: Arc<std::sync::Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> =
-        Arc::default();
+    let storage: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> = Arc::default();
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
-                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+                config.suspend.wait_suspend_check_interval = SUSPEND_CHECK_INTERVAL;
             })),
             wrap_key_value_storage: Some(Arc::new({
                 let storage = storage.clone();
@@ -268,7 +291,7 @@ async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
         result = &mut fiber => {
             return Err(anyhow!("the new promise was not pending: {:?}", result??));
         }
-        status = executor.wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10)) => {
+        status = executor.wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT) => {
             status?;
         }
     }
@@ -279,12 +302,7 @@ async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
             vec![2],
         )
         .await?;
-    assert_eq!(
-        fiber.await??.into_return_value(),
-        Some(SchemaValue::List {
-            elements: vec![SchemaValue::U8(2)]
-        })
-    );
+    assert_eq!(fiber.await??.into_typed::<Vec<u8>>()?, vec![2]);
 
     // The new incarnation cannot await the old incarnation's promise either.
     let error = executor
@@ -317,28 +335,6 @@ async fn promise_completion_racing_agent_deletion_leaves_no_row_of_the_deleted_i
     _tracing: &Tracing,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor::services::promise::promise_namespace_of;
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageLabelledApi};
-
-    struct DurableStateRemovalReached(Arc<tokio::sync::Notify>);
-
-    #[async_trait]
-    impl WorkerDeletionHook for DurableStateRemovalReached {
-        async fn before_stage(
-            &self,
-            _owned_agent_id: &OwnedAgentId,
-            stage: WorkerDeletionStage,
-        ) -> Result<(), WorkerExecutorError> {
-            if stage == WorkerDeletionStage::DurableStateRemoved {
-                self.0.notify_one();
-            }
-            Ok(())
-        }
-    }
-
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
     let storage: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> = Arc::default();
@@ -419,7 +415,12 @@ async fn promise_completion_racing_agent_deletion_leaves_no_row_of_the_deleted_i
     removal_reached.notified().await;
     // Deletion now removes the incarnation's durable state, promises included. It must wait for
     // the paused write; the bound only ends the wait for a deletion that must not finish.
-    let early_deletion = tokio::time::timeout(Duration::from_secs(3), &mut deletion).await;
+    let early_deletion = within(
+        DELETION_HOLD_WINDOW,
+        "the deletion that must wait for the paused write",
+        &mut deletion,
+    )
+    .await;
     let deletion_finished_during_write = early_deletion.is_ok();
     write.release();
     let completion = completion.await?;
@@ -518,14 +519,13 @@ async fn p3_promise_suspend_survives_executor_restart(
         .await?;
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
     executor
@@ -537,7 +537,7 @@ async fn p3_promise_suspend_survives_executor_restart(
         .await?;
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
 
     let result = executor
@@ -550,15 +550,7 @@ async fn p3_promise_suspend_survives_executor_restart(
         )
         .await?;
 
-    let result_value = result
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-    assert_eq!(
-        result_value,
-        SchemaValue::List {
-            elements: vec![SchemaValue::U8(42)]
-        }
-    );
+    assert_eq!(result.into_typed::<Vec<u8>>()?, vec![42]);
 
     Ok(())
 }

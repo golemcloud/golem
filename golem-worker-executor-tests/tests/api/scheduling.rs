@@ -12,9 +12,60 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::{unload_when_idle, wait_until_unloaded};
 use super::*;
+use golem_api_grpc::proto::golem::worker::v1::worker_execution_error;
+use golem_api_grpc::proto::golem::worker::{
+    InvocationRejectionReason, invocation_response, invocation_session_completion,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, invocation_handle_response, invocation_handle_success,
+};
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::caller::Caller;
+use golem_common::model::oplog::{OplogEntry, PublicAgentInvocation};
+use golem_common::model::{
+    AgentInvocation, IdempotencyScope, InvocationRequestKey, OwnedInvocationId, ScheduleId,
+    ScheduledAction, ShardAssignment, ShardId,
+};
+use golem_common::serialization::{deserialize, serialize};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, original_native_method_input, poll_until, spin_until, within,
+};
+use golem_worker_executor::model::LookupResult;
+use golem_worker_executor::services::worker_activator::ExactExistingDelivery;
+use golem_worker_executor::services::{HasPromiseService, HasRpc, HasWorkerActivator, UsesAllDeps};
+use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
+use golem_worker_executor::storage::scheduler::{
+    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+};
+use golem_worker_executor::worker::CancelInvocationOutcome;
+use golem_worker_executor_test_utils::{Teardown, scheduler_sqlite_storage_config};
 use pretty_assertions::assert_eq;
+use std::sync::atomic::{AtomicBool, Ordering};
 use test_r::{test, timeout};
+
+/// How long a test waits for the sleeping agent to suspend, and then to unload.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `scheduled_invocation` polls for a scheduled call to run: the test's own timeout.
+const SCHEDULED_RUN_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+/// How often `scheduled_invocation` reads the counter that a scheduled call increments.
+const SCHEDULED_RUN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long `scheduled_invocation` waits before it checks that a cancelled schedule did not run.
+const CANCELLED_SCHEDULE_WAIT: Duration = Duration::from_millis(300);
+/// How long a test waits for a due wake to run a scheduled invocation on an unloaded target.
+const DUE_WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for a wake restored by an owner load to run a scheduled invocation.
+const RESTORED_WAKE_TIMEOUT: Duration = Duration::from_secs(90);
+/// How often a test reads the target oplog while it waits for a woken invocation.
+const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a test waits for each step of the arbitration between a cancellation and the start
+/// of a scheduled invocation.
+const ARBITRATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a test waits for the result of a scheduled invocation.
+const SCHEDULED_RESULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a test looks up the result of a scheduled invocation.
+const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[test]
 #[tracing::instrument]
@@ -69,16 +120,15 @@ async fn scheduled_timer_completion_resumes_its_existing_incarnation(
         .in_current_span()
     });
     executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SUSPEND_TIMEOUT)
         .await?;
-    let owned = worker_id.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    let result = tokio::time::timeout(Duration::from_secs(30), invocation).await???;
+    wait_until_unloaded(&executor, &worker_id, SUSPEND_TIMEOUT).await?;
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the sleeping invocation to finish",
+        invocation,
+    )
+    .await???;
     assert_eq!(result.into_typed::<u32>()?, 2);
     assert_eq!(
         executor.get_worker_metadata(&worker_id).await?.fingerprint,
@@ -88,7 +138,8 @@ async fn scheduled_timer_completion_resumes_its_existing_incarnation(
     assert!(
         oplog
             .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_))),
+        "the agent suspended during the timer"
     );
     let (started, finished) = count_agent_invocation_pair_since(&oplog, boundary);
     assert_eq!((started, finished), (1, 1));
@@ -111,13 +162,6 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
-    use golem_common::serialization::serialize;
-    use golem_worker_executor::services::{HasPromiseService, UsesAllDeps};
-    use golem_worker_executor::storage::scheduler::SchedulerStorage;
-    use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
-    use golem_worker_executor_test_utils::scheduler_sqlite_storage_config;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -155,15 +199,13 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                     .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
                     .await?;
                 executor
-                    .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
+                    .wait_for_status(&worker_id, AgentStatus::Idle, SETTLE_TIMEOUT)
                     .await?;
-                assert!(executor.stop_worker_if_idle(&owned).await?);
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    while executor.worker_is_loaded(&owned).await {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await?;
+                assert!(
+                    executor.stop_worker_if_idle(&owned).await?,
+                    "the idle replacement must stop"
+                );
+                wait_until_unloaded(&executor, &owned, SETTLE_TIMEOUT).await?;
                 executor.retire_unloaded_worker(&owned).await?;
                 assert!(!executor.worker_is_cached(&owned).await);
                 (
@@ -185,7 +227,7 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                 "wake-invocation" => ScheduledAction::WakeInvocation {
                     owned_agent_id: owned.clone(),
                     target_worker_fingerprint: original.fingerprint,
-                    idempotency_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                    idempotency_key: InvocationId(uuid::Uuid::new_v4()),
                 },
                 "resume" => ScheduledAction::Resume {
                     agent_created_by: component.account_id,
@@ -207,16 +249,21 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                     &serialize(&action).map_err(anyhow::Error::msg)?,
                 )
                 .await?;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while storage
-                    .count_due(jiff::Timestamp::now(), &assignment)
-                    .await
-                    .unwrap()
-                    != 0
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
+            spin_until(
+                SETTLE_TIMEOUT,
+                format!("the stale {kind} action to leave the due schedule"),
+                || async {
+                    let due = storage
+                        .count_due(jiff::Timestamp::now(), &assignment)
+                        .await
+                        .unwrap();
+                    Ok(if due == 0 {
+                        Ok(())
+                    } else {
+                        Err(format!("{due} due"))
+                    })
+                },
+            )
             .await?;
             assert!(
                 !promise.is_ready().await,
@@ -227,7 +274,8 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                     .poll(context.default_environment_id, promise_id)
                     .await?
                     .is_ready()
-                    .await
+                    .await,
+                "{kind} completed the stale promise for a fresh poll"
             );
             assert!(
                 !executor.worker_is_cached(&owned).await,
@@ -293,97 +341,17 @@ async fn scheduled_invocation(
     let scheduling_account = callers::account(AccountId::new());
     let other_account = callers::account(AccountId::new());
 
-    // first invocation: schedule increment in the future and poll
-    {
-        executor
-            .invoke_and_await_agent_as_caller(
-                &component,
-                &client_agent_id,
-                scheduling_account.clone(),
-                "test1",
-                data_value!(server_agent_name.clone()),
-            )
-            .await?;
-        // The schedule is accepted only after the target committed it.
-        assert!(
-            executor
-                .get_oplog(&server_worker, OplogIndex::INITIAL)
-                .await?
-                .iter()
-                .any(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::PendingAgentInvocation(pending)
-                        if pending.not_before.is_some())),
-            "the scheduled invocation must be in the target oplog when schedule returns"
-        );
-
-        let mut done = false;
-        while !done {
-            let result = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &server_agent_id,
-                    "get_global_value",
-                    data_value!(),
-                )
-                .await?;
-
-            if result.into_typed::<u64>()? == 1 {
-                done = true;
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-
-    // second invocation: schedule increment in the future and cancel beforehand
-    {
-        executor
-            .invoke_and_await_agent(
-                &component,
-                &client_agent_id,
-                "test2",
-                data_value!(server_agent_name.clone()),
-            )
-            .await?;
-
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &server_agent_id,
-                "get_global_value",
-                data_value!(),
-            )
-            .await?;
-
-        assert_eq!(result.into_typed::<u64>()?, 1);
-    }
-
-    // third invocation: schedule increment on self in the future and poll
-    {
-        executor
-            .invoke_and_await_agent(&component, &client_agent_id, "test3", data_value!())
-            .await?;
-
-        let mut done = false;
-        while !done {
-            let result = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &client_agent_id,
-                    "get_global_value",
-                    data_value!(),
-                )
-                .await?;
-
-            if result.into_typed::<u64>()? == 1 {
-                done = true;
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
+    let agents = ScheduledInvocationAgents {
+        component: &component,
+        server_agent_name: &server_agent_name,
+        server_agent_id: &server_agent_id,
+        server_worker: &server_worker,
+        client_agent_id: &client_agent_id,
+        scheduling_account: &scheduling_account,
+    };
+    schedule_and_poll_remote(&executor, &agents).await?;
+    schedule_and_cancel_remote(&executor, &agents).await?;
+    schedule_and_poll_self(&executor, &agents).await?;
 
     // fourth invocation: a schedule keeps the caller of the invocation that made it, also when
     // another caller invokes the scheduling agent before the scheduled call runs
@@ -421,21 +389,28 @@ async fn scheduled_invocation(
             jiff::Timestamp::now() < due,
             "the second caller must reach the client before the scheduled call runs"
         );
-        loop {
-            let value = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &late_server_agent_id,
-                    "get_global_value",
-                    data_value!(),
-                )
-                .await?
-                .into_typed::<u64>()?;
-            if value == 17 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        poll_until(
+            SCHEDULED_RUN_TIMEOUT,
+            SCHEDULED_RUN_POLL_INTERVAL,
+            "the scheduled increment of the late server",
+            || async {
+                let value = executor
+                    .invoke_and_await_agent(
+                        &component,
+                        &late_server_agent_id,
+                        "get_global_value",
+                        data_value!(),
+                    )
+                    .await?
+                    .into_typed::<u64>()?;
+                Ok(if value == 17 {
+                    Ok(())
+                } else {
+                    Err(format!("global value {value}"))
+                })
+            },
+        )
+        .await?;
 
         let client = callers::agent_in(
             client_worker.agent_id,
@@ -447,7 +422,7 @@ async fn scheduled_invocation(
             component.environment_id,
         )
         .immediate;
-        let expected = golem_common::model::caller::Caller {
+        let expected = Caller {
             immediate: client,
             ..scheduling_account.clone()
         };
@@ -484,6 +459,136 @@ async fn scheduled_invocation(
     Ok(())
 }
 
+/// The agents of `scheduled_invocation` that its phases share, and the account that starts the
+/// schedules. The server's and the client's global values count every scheduled increment that
+/// ran, so each phase sees the effects of the phases before it.
+struct ScheduledInvocationAgents<'a> {
+    component: &'a ComponentDto,
+    server_agent_name: &'a str,
+    server_agent_id: &'a ParsedAgentKey,
+    server_worker: &'a OwnedAgentId,
+    client_agent_id: &'a ParsedAgentKey,
+    scheduling_account: &'a Caller,
+}
+
+/// The client schedules an increment of the server in the future; the server's value reaches 1.
+async fn schedule_and_poll_remote(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledInvocationAgents<'_>,
+) -> anyhow::Result<()> {
+    executor
+        .invoke_and_await_agent_as_caller(
+            agents.component,
+            agents.client_agent_id,
+            agents.scheduling_account.clone(),
+            "test1",
+            data_value!(agents.server_agent_name.to_string()),
+        )
+        .await?;
+    // The schedule is accepted only after the target committed it.
+    assert!(
+        executor
+            .get_oplog(agents.server_worker, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .any(|entry| matches!(&entry.entry,
+                PublicOplogEntry::PendingAgentInvocation(pending)
+                    if pending.not_before.is_some())),
+        "the scheduled invocation must be in the target oplog when schedule returns"
+    );
+
+    poll_until(
+        SCHEDULED_RUN_TIMEOUT,
+        SCHEDULED_RUN_POLL_INTERVAL,
+        "the scheduled increment of the server",
+        || async {
+            let value = executor
+                .invoke_and_await_agent(
+                    agents.component,
+                    agents.server_agent_id,
+                    "get_global_value",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<u64>()?;
+            Ok(if value == 1 {
+                Ok(())
+            } else {
+                Err(format!("global value {value}"))
+            })
+        },
+    )
+    .await
+}
+
+/// The client schedules an increment of the server in the future and cancels it beforehand; the
+/// server's value stays 1.
+async fn schedule_and_cancel_remote(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledInvocationAgents<'_>,
+) -> anyhow::Result<()> {
+    executor
+        .invoke_and_await_agent(
+            agents.component,
+            agents.client_agent_id,
+            "test2",
+            data_value!(agents.server_agent_name.to_string()),
+        )
+        .await?;
+
+    tokio::time::sleep(CANCELLED_SCHEDULE_WAIT).await;
+
+    let result = executor
+        .invoke_and_await_agent(
+            agents.component,
+            agents.server_agent_id,
+            "get_global_value",
+            data_value!(),
+        )
+        .await?;
+
+    assert_eq!(result.into_typed::<u64>()?, 1);
+    Ok(())
+}
+
+/// The client schedules an increment of itself in the future; the client's value reaches 1.
+async fn schedule_and_poll_self(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledInvocationAgents<'_>,
+) -> anyhow::Result<()> {
+    executor
+        .invoke_and_await_agent(
+            agents.component,
+            agents.client_agent_id,
+            "test3",
+            data_value!(),
+        )
+        .await?;
+
+    poll_until(
+        SCHEDULED_RUN_TIMEOUT,
+        SCHEDULED_RUN_POLL_INTERVAL,
+        "the scheduled increment of the client",
+        || async {
+            let value = executor
+                .invoke_and_await_agent(
+                    agents.component,
+                    agents.client_agent_id,
+                    "get_global_value",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<u64>()?;
+            Ok(if value == 1 {
+                Ok(())
+            } else {
+                Err(format!("global value {value}"))
+            })
+        },
+    )
+    .await
+}
+
 #[test]
 #[timeout("4m")]
 async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruction(
@@ -491,9 +596,6 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocation;
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -505,20 +607,19 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
     let owned = target.clone();
     drop(executor);
 
-    let pending_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
-    let complete_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
-    let raced_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let pending_key = InvocationId(uuid::Uuid::new_v4());
+    let complete_key = InvocationId(uuid::Uuid::new_v4());
+    let raced_key = InvocationId(uuid::Uuid::new_v4());
     let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
-    let request =
-        |key: &golem_common::model::InvocationId, value, scope_card| AgentInvocation::AgentMethod {
-            idempotency_key: *key,
-            method_name: "inc_global_by".to_string(),
-            allow_streams: false,
-            input: data_value!(value).into_parts().1.try_into().unwrap(),
-            invocation_context: InvocationContextStack::fresh(),
-            caller: callers::anonymous(),
-            scope_card,
-        };
+    let request = |key: &InvocationId, value, scope_card| AgentInvocation::AgentMethod {
+        idempotency_key: *key,
+        method_name: "inc_global_by".to_string(),
+        allow_streams: false,
+        input: data_value!(value).into_parts().1.try_into().unwrap(),
+        invocation_context: InvocationContextStack::fresh(),
+        caller: callers::anonymous(),
+        scope_card,
+    };
     let changed_card = ScopeCard {
         scope_card_id: CardId::new(),
         root_card_ids: vec![],
@@ -651,12 +752,6 @@ async fn grpc_schedule_commits_pending_without_loading_target(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::{
-        InvocationRequest, invocation_request, invocation_response,
-    };
-    use golem_common::model::oplog::PublicAgentInvocation;
-    use golem_common::model::{IdempotencyScope, InvocationRequestKey, OwnedInvocationId};
-
     let context = TestContext::new(last_unique_id);
     let mut executor = start(deps, &context).await?;
     let component = executor
@@ -666,14 +761,7 @@ async fn grpc_schedule_commits_pending_without_loading_target(
     let agent = agent_key!("ScheduledInvocationServer", "grpc-scheduled");
     let target = executor.start_agent(&component.id, agent.clone()).await?;
     let owned = target.clone();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_when_idle(&executor, &owned, SETTLE_TIMEOUT).await?;
     assert!(!executor.worker_is_loaded(&owned).await);
     let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
     let raw_key = IdempotencyKey::new("scheduled-key-not-a-uuid".to_string());
@@ -693,8 +781,7 @@ async fn grpc_schedule_commits_pending_without_loading_target(
 
     for round in 0..2 {
         if round == 1 {
-            drop(executor);
-            executor = start(deps, &context).await?;
+            executor = executor.restart(Teardown::Drop).await?;
         }
         // A repair may change its proposed deadline, but cannot change the accepted input.
         for (at, value) in [
@@ -715,20 +802,10 @@ async fn grpc_schedule_commits_pending_without_loading_target(
                 seconds: at.as_second(),
                 nanos: at.subsec_nanosecond() as u32 as i32,
             });
-            let request = InvocationRequest {
-                request: Some(invocation_request::Request::Start(request_start)),
-            };
-            let (sender, receiver) = tokio::sync::mpsc::channel(1);
-            sender.send(request).await?;
-            let mut responses = executor
-                .client
-                .clone()
-                .invoke_agent_session(tokio_stream::wrappers::ReceiverStream::new(receiver))
-                .await?
-                .into_inner();
+            let mut session = executor.open_unvalidated_session(request_start).await?;
             let mut accepted = false;
             let mut conflict = false;
-            while let Some(response) = responses.message().await? {
+            while let Some(response) = session.message().await? {
                 match response.response {
                     Some(invocation_response::Response::Accepted(acceptance)) => {
                         assert_eq!(acceptance.idempotency_key, Some(key.into()));
@@ -738,9 +815,9 @@ async fn grpc_schedule_commits_pending_without_loading_target(
                     Some(invocation_response::Response::Rejected(error)) => {
                         assert_eq!(value, 999, "unchanged schedule was rejected: {error:?}");
                         assert_eq!(
-                        error.reason,
-                        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::IdempotencyConflict as i32,
-                    );
+                            error.reason,
+                            InvocationRejectionReason::IdempotencyConflict as i32,
+                        );
                         let worker_error: WorkerExecutorError = error
                             .worker_error
                             .expect("conflict must retain its worker error")
@@ -752,18 +829,24 @@ async fn grpc_schedule_commits_pending_without_loading_target(
                         conflict = true;
                     }
                     Some(invocation_response::Response::Finished(completion)) => {
-                        assert!(matches!(
-                        completion.outcome,
-                        Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Success(_))
-                    ), "schedule failed: {completion:?}");
+                        assert!(
+                            matches!(
+                                completion.outcome,
+                                Some(invocation_session_completion::Outcome::Success(_))
+                            ),
+                            "schedule failed: {completion:?}"
+                        );
                     }
                     _ => {}
                 }
             }
             assert_eq!(accepted, value == 101);
             assert_eq!(conflict, value == 999);
-            assert!(!executor.worker_is_loaded(&owned).await);
-            drop(sender);
+            assert!(
+                !executor.worker_is_loaded(&owned).await,
+                "the schedule must not load the target"
+            );
+            drop(session);
         }
         let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
         assert!(!entries.iter().any(|entry| matches!(&entry.entry,
@@ -788,7 +871,7 @@ async fn grpc_schedule_commits_pending_without_loading_target(
             unreachable!()
         };
         assert_eq!(
-            golem_test_framework::dsl::original_native_method_input(&method.function_input)?,
+            original_native_method_input(&method.function_input)?,
             data_value!(101u64).into_parts().1
         );
     }
@@ -817,9 +900,6 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -832,14 +912,7 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
     let target = executor.start_agent(&component.id, server.clone()).await?;
     executor.start_agent(&component.id, caller.clone()).await?;
     let owned = target.clone();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_when_idle(&executor, &owned, SETTLE_TIMEOUT).await?;
 
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3);
     executor
@@ -857,8 +930,11 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
     assert!(!executor.worker_is_loaded(&owned).await);
 
     // Only the wake can start the target: nothing invokes it until the scheduled work finished.
-    let (key, finished) = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
+    let (key, finished) = poll_until(
+        DUE_WAKE_TIMEOUT,
+        WAKE_POLL_INTERVAL,
+        "the due wake to run the scheduled invocation on the unloaded target",
+        || async {
             let mut key = None;
             let mut not_before = None;
             let mut started_at = Vec::new();
@@ -899,13 +975,12 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
                     started_at[0].to_millis() >= not_before.unwrap().to_millis(),
                     "the scheduled invocation must not start before its deadline"
                 );
-                break anyhow::Ok((key.unwrap(), finished));
+                return Ok(Ok((key.unwrap(), finished)));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .context("the due wake did not run the scheduled invocation on the unloaded target")??;
+            Ok(Err(format!("{started} started, {finished} finished")))
+        },
+    )
+    .await?;
     assert_eq!(finished, 1);
     assert!(
         executor
@@ -932,15 +1007,6 @@ async fn owner_load_restores_lost_invocation_wake(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use golem_common::model::oplog::PublicAgentInvocation;
-    use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
-    use golem_common::serialization::deserialize;
-    use golem_worker_executor::storage::scheduler::{
-        ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     /// Loses the first wake insert, as if the scheduling call failed between the pending
     /// commit and the wake insert.
     #[derive(Debug)]
@@ -1051,7 +1117,7 @@ async fn owner_load_restores_lost_invocation_wake(
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
@@ -1074,9 +1140,8 @@ async fn owner_load_restores_lost_invocation_wake(
         lost.load(Ordering::Acquire),
         "the first wake insert must be lost"
     );
-    drop(executor);
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     // Loading the owner before the deadline is the only chance to restore the wake: nothing
     // invokes the target after this read.
     assert_eq!(
@@ -1091,8 +1156,11 @@ async fn owner_load_restores_lost_invocation_wake(
         "the owner load must precede the scheduled deadline"
     );
 
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
+    poll_until(
+        RESTORED_WAKE_TIMEOUT,
+        WAKE_POLL_INTERVAL,
+        "the restored wake to run the scheduled invocation",
+        || async {
             let mut scheduled = None;
             let mut started = 0;
             let mut finished = false;
@@ -1120,13 +1188,12 @@ async fn owner_load_restores_lost_invocation_wake(
             }
             if finished {
                 assert_eq!(started, 1, "the restored wake must run the invocation once");
-                break anyhow::Ok(());
+                return Ok(Ok(()));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .context("the restored wake did not run the scheduled invocation")??;
+            Ok(Err(format!("{started} started, finished: {finished}")))
+        },
+    )
+    .await?;
     assert_eq!(
         executor
             .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
@@ -1144,9 +1211,6 @@ async fn local_schedule_rejects_recreated_cached_target(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocation;
-    use golem_worker_executor::services::{HasRpc, UsesAllDeps};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1163,7 +1227,7 @@ async fn local_schedule_rejects_recreated_cached_target(
     let owned = target.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let key = IdempotencyKey::new("stale-incarnation-schedule".to_string());
-    let accepted_id = golem_common::model::InvocationRequestKey::Internal(key.clone())
+    let accepted_id = InvocationRequestKey::Internal(key.clone())
         .finalize(target.agent_id, original, "inc_global_by")
         .id();
     let result = worker
@@ -1172,7 +1236,7 @@ async fn local_schedule_rejects_recreated_cached_target(
         .schedule_invocation(
             &owned,
             original,
-            golem_common::model::InvocationRequestKey::Internal(key.clone()),
+            InvocationRequestKey::Internal(key.clone()),
             AgentInvocation::AgentMethod {
                 idempotency_key: accepted_id,
                 method_name: "inc_global_by".to_string(),
@@ -1208,10 +1272,6 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
     _tracing: &Tracing,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use golem_common::model::AgentInvocation;
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1228,8 +1288,8 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
         .await?;
     let owned = target.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
-    let cancelled_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
-    let started_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let cancelled_key = InvocationId(uuid::Uuid::new_v4());
+    let started_key = InvocationId(uuid::Uuid::new_v4());
 
     for (key, value, cancel_wins) in [(cancelled_key, 71u64, true), (started_key, 29u64, false)] {
         let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
@@ -1243,9 +1303,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                     invocation_context: InvocationContextStack::fresh(),
                     caller: callers::agent(
                         owner.agent_id,
-                        golem_common::model::agent::AgentTypeName(
-                            "ScheduledInvocationClient".to_string(),
-                        ),
+                        AgentTypeName("ScheduledInvocationClient".to_string()),
                     ),
                     scope_card: None,
                 },
@@ -1253,8 +1311,9 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             )
             .await?;
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(30),
+            within(
+                ARBITRATION_TIMEOUT,
+                "reading the counter before the scheduled deadline",
                 executor.invoke_and_await_agent(
                     &component,
                     &server,
@@ -1262,8 +1321,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                     data_value!(),
                 ),
             )
-            .await
-            .context("reading the counter before the scheduled deadline timed out")??
+            .await??
             .into_typed::<u64>()?,
             0,
             "the scheduled mutation must not execute before its deadline"
@@ -1282,15 +1340,21 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                 jiff::Timestamp::now() < due,
                 "the selection gate must precede the deadline"
             );
-            tokio::time::timeout(Duration::from_secs(30), selected)
-                .await
-                .context("waiting for selected invocation hydration timed out")??;
+            within(
+                ARBITRATION_TIMEOUT,
+                "selected invocation hydration",
+                selected,
+            )
+            .await??;
             // Hydration has selected the pending item, but cancellation can still remove it.
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(30), worker.cancel_invocation(key))
-                    .await
-                    .context("cancelling the selected invocation before Started timed out")??,
-                golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
+                within(
+                    ARBITRATION_TIMEOUT,
+                    "cancelling the selected invocation before Started",
+                    worker.cancel_invocation(key),
+                )
+                .await??,
+                CancelInvocationOutcome::Withdrawn
             );
             release_selection.send(()).unwrap();
         } else {
@@ -1305,9 +1369,12 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                 executor.worker_is_loaded(&owned).await,
                 "the due wake must start work on a resident target"
             );
-            tokio::time::timeout(Duration::from_secs(30), started.entered())
-                .await
-                .context("waiting for the scheduled invocation's Started append timed out")?;
+            within(
+                ARBITRATION_TIMEOUT,
+                "the scheduled invocation's Started append",
+                started.entered(),
+            )
+            .await?;
             let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
             let cancel = tokio::spawn({
                 let worker = worker.clone();
@@ -1318,22 +1385,29 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                     cancellation.await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(30), blocked_rx)
-                .await
-                .context("waiting for cancellation to block behind Started timed out")??;
+            within(
+                ARBITRATION_TIMEOUT,
+                "cancellation to block behind Started",
+                blocked_rx,
+            )
+            .await??;
             // The Started append holds the instance lock; cancellation has already tried it.
             drop(started);
             assert_ne!(
-                tokio::time::timeout(Duration::from_secs(30), cancel)
-                    .await
-                    .context("cancellation did not finish after releasing Started")???,
-                golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
+                within(
+                    ARBITRATION_TIMEOUT,
+                    "cancellation to finish after releasing Started",
+                    cancel,
+                )
+                .await???,
+                CancelInvocationOutcome::Withdrawn
             );
         }
 
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(30),
+            within(
+                ARBITRATION_TIMEOUT,
+                "reading the counter after cancellation/start arbitration",
                 executor.invoke_and_await_agent(
                     &component,
                     &server,
@@ -1341,15 +1415,14 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                     data_value!(),
                 ),
             )
-            .await
-            .context("reading the counter after cancellation/start arbitration timed out")??
+            .await??
             .into_typed::<u64>()?,
             if cancel_wins { 0 } else { 29 }
         );
 
         let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
         let mut current_key = None;
-        let mut pairs = HashMap::<golem_common::model::InvocationId, (usize, usize)>::new();
+        let mut pairs = HashMap::<InvocationId, (usize, usize)>::new();
         for entry in entries {
             match entry.entry {
                 PublicOplogEntry::AgentInvocationStarted(parameters) => {
@@ -1388,10 +1461,6 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocation;
-    use golem_common::model::oplog::OplogEntry;
-    use golem_worker_executor::model::LookupResult;
-
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
@@ -1400,7 +1469,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
@@ -1413,21 +1482,20 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
             agent_key!("ScheduledInvocationClient", "cancelled-schedule-owner"),
         )
         .await?;
-    let invocation =
-        |key: &golem_common::model::InvocationId, value: u64| AgentInvocation::AgentMethod {
-            idempotency_key: *key,
-            method_name: "inc_global_by".to_string(),
-            allow_streams: false,
-            input: data_value!(value).into_parts().1.try_into().unwrap(),
-            invocation_context: InvocationContextStack::fresh(),
-            caller: callers::agent(
-                owner.agent_id,
-                golem_common::model::agent::AgentTypeName("ScheduledInvocationClient".to_string()),
-            ),
-            scope_card: None,
-        };
+    let invocation = |key: &InvocationId, value: u64| AgentInvocation::AgentMethod {
+        idempotency_key: *key,
+        method_name: "inc_global_by".to_string(),
+        allow_streams: false,
+        input: data_value!(value).into_parts().1.try_into().unwrap(),
+        invocation_context: InvocationContextStack::fresh(),
+        caller: callers::agent(
+            owner.agent_id,
+            AgentTypeName("ScheduledInvocationClient".to_string()),
+        ),
+        scope_card: None,
+    };
     let owned = target.clone();
-    let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let key = InvocationId(uuid::Uuid::new_v4());
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let receipt = worker
@@ -1435,7 +1503,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         .await?;
     assert_eq!(
         worker.cancel_invocation(key).await?,
-        golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
+        CancelInvocationOutcome::Withdrawn
     );
     assert_eq!(
         worker
@@ -1444,9 +1512,8 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         receipt
     );
     drop(worker);
-    drop(executor);
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         executor
             .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
@@ -1467,20 +1534,21 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         worker.lookup_invocation_result(&key).await?,
         LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
     );
-    let fresh_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let fresh_key = InvocationId(uuid::Uuid::new_v4());
     worker
         .schedule_invocation(invocation(&fresh_key, 29), due)
         .await?;
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            if let LookupResult::Complete(result) =
-                worker.lookup_invocation_result(&fresh_key).await?
-            {
-                break result;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    let result = poll_until(
+        SCHEDULED_RESULT_TIMEOUT,
+        RESULT_POLL_INTERVAL,
+        "the result of the fresh scheduled invocation",
+        || async {
+            Ok(match worker.lookup_invocation_result(&fresh_key).await? {
+                LookupResult::Complete(result) => Ok(result),
+                other => Err(format!("{other:?}")),
+            })
+        },
+    )
     .await??;
     assert!(jiff::Timestamp::now() >= due);
     assert_eq!(
@@ -1532,9 +1600,6 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocation;
-    use golem_worker_executor::model::LookupResult;
-
     let context = TestContext::new(last_unique_id);
     // Without management permission, only the recorded starter may cancel.
     let executor = start_with_overrides(
@@ -1569,7 +1634,7 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
         )
         .await?;
     let owned = target.clone();
-    let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let key = InvocationId(uuid::Uuid::new_v4());
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     worker
@@ -1582,9 +1647,7 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
                 invocation_context: InvocationContextStack::fresh(),
                 caller: callers::agent(
                     owner.agent_id,
-                    golem_common::model::agent::AgentTypeName(
-                        "ScheduledInvocationClient".to_string(),
-                    ),
+                    AgentTypeName("ScheduledInvocationClient".to_string()),
                 ),
                 scope_card: None,
             },
@@ -1599,30 +1662,33 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
         &target,
         &other.agent_id,
         key,
-        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel,
+        InvocationHandleOperation::Cancel,
     )
     .await?;
     assert!(
         matches!(
             &refused,
-            golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Failure(error)
+            invocation_handle_response::Result::Failure(error)
                 if matches!(
                     error.error,
-                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::PermissionDenied(_))
+                    Some(worker_execution_error::Error::PermissionDenied(_))
                 )
         ),
         "{refused:?}"
     );
 
     // The call completes with a successful result: it was not cancelled.
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            if let LookupResult::Complete(result) = worker.lookup_invocation_result(&key).await? {
-                break result;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    poll_until(
+        SCHEDULED_RESULT_TIMEOUT,
+        RESULT_POLL_INTERVAL,
+        "the result of the scheduled invocation",
+        || async {
+            Ok(match worker.lookup_invocation_result(&key).await? {
+                LookupResult::Complete(result) => Ok(result),
+                other => Err(format!("{other:?}")),
+            })
+        },
+    )
     .await??;
     assert_eq!(
         executor
@@ -1642,10 +1708,6 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::{AgentInvocation, ScheduleId};
-    use golem_worker_executor::services::worker_activator::ExactExistingDelivery;
-    use golem_worker_executor::services::{HasWorkerActivator, UsesAllDeps};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1658,14 +1720,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     let target = executor.start_agent(&component.id, server.clone()).await?;
     let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
     let owned = target.clone();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_when_idle(&executor, &owned, SETTLE_TIMEOUT).await?;
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     executor
         .invoke_and_await_agent(
@@ -1691,9 +1746,8 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
     let receipt = ScheduleId::for_invocation(fingerprint, &key);
     drop(status);
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &caller, "cancel_scheduled", data_value!())
         .await?;
@@ -1723,9 +1777,8 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         }
     }
     assert!(!executor.worker_is_loaded(&owned).await);
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         executor
             .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
@@ -1734,10 +1787,9 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         0
     );
     executor.delete_worker(&target).await?;
-    drop(executor);
 
     // Completed caller replay must not look up or recreate the deleted schedule recipient.
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &caller, "get_global_value", data_value!())
         .await?;
@@ -1748,7 +1800,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     // The successor's invocations get IDs derived from its own fingerprint, so the same request
     // key gives it another ID, and the old ID names nothing there: a cancel through it is not
     // found and leaves the successor's schedule alone.
-    let request_key = golem_common::model::InvocationRequestKey::Internal(IdempotencyKey::fresh());
+    let request_key = InvocationRequestKey::Internal(IdempotencyKey::fresh());
     let derived = |fingerprint| {
         request_key
             .finalize(target.agent_id, fingerprint, "inc_global_by")
@@ -1779,16 +1831,16 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         &target,
         &caller_id.agent_id,
         key,
-        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel,
+        InvocationHandleOperation::Cancel,
     )
     .await?;
     assert!(
         matches!(
             &stale,
-            golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(success)
+            invocation_handle_response::Result::Success(success)
                 if matches!(
                     success.result,
-                    Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::NotFound(_))
+                    Some(invocation_handle_success::Result::NotFound(_))
                 )
         ),
         "{stale:?}"

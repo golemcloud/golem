@@ -12,9 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::support::promise_id_from_value;
 use super::*;
+use golem_api_grpc::proto::golem::worker::{
+    AgentTarget, InvocationFreshnessDisposition, InvocationStart, InvocationStatus, agent_target,
+};
+use golem_common::model::agent::{AgentMethodInput, JsonMethodInput};
+use golem_common::model::caller::Caller;
+use golem_common::model::oplog::{AgentError, OplogEntry, PublicAgentInvocation};
+use golem_common::model::{AgentInvocation, InvocationRequestKey};
+use golem_common::schema::IntoSchema;
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, poll_until, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::model::LookupResult;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
+use tokio::sync::oneshot;
+
+/// How long a test waits for an interrupted agent to report its status.
+const INTERRUPTED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a test waits for queued invocations to show in the agent's metadata.
+const PENDING_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a test reads the agent's metadata again while it waits for queued invocations.
+const PENDING_COUNT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long a test waits for a suspended or cancelled invocation to reach the state it checks.
+const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a test reads the oplog again while it waits for an invocation to start.
+const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[test]
 #[tracing::instrument]
@@ -97,9 +127,9 @@ async fn invocation_queue_is_persistent(
 
     let response = Arc::new(Mutex::new("initial".to_string()));
     let response_clone = response.clone();
-    let first_poll_release = Arc::new(tokio::sync::Semaphore::new(0));
+    let first_poll_release = Arc::new(Semaphore::new(0));
     let first_poll_release_clone = first_poll_release.clone();
-    let (first_poll_entered_tx, first_poll_entered_rx) = tokio::sync::oneshot::channel();
+    let (first_poll_entered_tx, first_poll_entered_rx) = oneshot::channel();
     let first_poll_entered_tx = Arc::new(Mutex::new(Some(first_poll_entered_tx)));
 
     let route = Router::new().route(
@@ -120,18 +150,20 @@ async fn invocation_queue_is_persistent(
     );
 
     let http_server = LocalHttpServer::serve(route).await?;
-    let host_http_port = http_server.port();
 
     let component = executor
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
     let agent_id = agent_key!("HttpClient2");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
 
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
 
     executor.log_output(&worker_id).await?;
@@ -140,35 +172,47 @@ async fn invocation_queue_is_persistent(
         .invoke_agent(&component, &agent_id, "start_polling", data_value!("done"))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(10), first_poll_entered_rx).await??;
-
-    executor
-        .invoke_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-
-    executor
-        .invoke_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-
-    executor
-        .invoke_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let metadata = executor.get_worker_metadata(&worker_id).await?;
-            if metadata.pending_invocation_count == 3 {
-                break Ok::<(), WorkerExecutorError>(());
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
+    within(
+        GATE_TIMEOUT,
+        "the first poll of the poll loop",
+        first_poll_entered_rx,
+    )
     .await??;
+
+    executor
+        .invoke_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    executor
+        .invoke_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    executor
+        .invoke_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    poll_until(
+        PENDING_COUNT_TIMEOUT,
+        PENDING_COUNT_POLL_INTERVAL,
+        "three pending invocations",
+        || async {
+            let metadata = executor.get_worker_metadata(&worker_id).await?;
+            Ok(if metadata.pending_invocation_count == 3 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} pending invocations",
+                    metadata.pending_invocation_count
+                ))
+            })
+        },
+    )
+    .await?;
 
     executor.interrupt(&worker_id).await?;
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Interrupted, Duration::from_secs(5))
+        .wait_for_status(&worker_id, AgentStatus::Interrupted, INTERRUPTED_TIMEOUT)
         .await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -179,8 +223,7 @@ async fn invocation_queue_is_persistent(
     }
     first_poll_release.add_permits(1);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     executor
         .invoke_agent(&component, &agent_id, "increment", data_value!())
@@ -206,8 +249,6 @@ async fn invalid_fresh_invocations_leave_no_agent(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::{AgentMethodInput, JsonMethodInput};
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -237,18 +278,15 @@ async fn invalid_fresh_invocations_leave_no_agent(
             .invocation(&component, "increment")
             .with_component_id()
             .build()?;
-        start.target = Some(golem_api_grpc::proto::golem::worker::AgentTarget {
-            target: Some(
-                golem_api_grpc::proto::golem::worker::agent_target::Target::Key(
-                    counter.clone().try_into().map_err(anyhow::Error::msg)?,
-                ),
-            ),
+        start.target = Some(AgentTarget {
+            target: Some(agent_target::Target::Key(
+                counter.clone().try_into().map_err(anyhow::Error::msg)?,
+            )),
         });
         start.idempotency_key = None;
         start.captured_method_input =
             Some(golem_common::serialization::serialize(&json).map_err(anyhow::Error::msg)?);
-        start.request_key =
-            Some(golem_common::model::InvocationRequestKey::external(None, None).into());
+        start.request_key = Some(InvocationRequestKey::external(None, None).into());
         start
     };
     assert!(executor.invoke_agent_session(start).await.is_err());
@@ -274,8 +312,6 @@ async fn fenced_pre_guest_rejection_does_not_publish_a_recorded_rejection(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::OplogEntry;
-
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
@@ -302,7 +338,7 @@ async fn fenced_pre_guest_rejection_does_not_publish_a_recorded_rejection(
             matches!(
                 entry,
                 OplogEntry::Error {
-                    error: golem_common::model::oplog::AgentError::InvalidRequest(_),
+                    error: AgentError::InvalidRequest(_),
                     ..
                 }
             )
@@ -318,10 +354,15 @@ async fn fenced_pre_guest_rejection_does_not_publish_a_recorded_rejection(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(20), rejection.entered()).await?;
+    within(
+        CALL_TIMEOUT,
+        "the commit gate of the rejection",
+        rejection.entered(),
+    )
+    .await?;
     take_agent_oplog_over_at_epoch(deps, &context, &id, 1).await?;
     rejection.release();
-    let error = tokio::time::timeout(Duration::from_secs(20), invoke)
+    let error = within(CALL_TIMEOUT, "the fenced invocation", invoke)
         .await??
         .expect_err("a refused rejection commit must not succeed");
     let details = format!("{error:#}");
@@ -337,10 +378,11 @@ async fn fenced_pre_guest_rejection_does_not_publish_a_recorded_rejection(
             .any(|entry| matches!(
                 entry,
                 OplogEntry::Error {
-                    error: golem_common::model::oplog::AgentError::InvalidRequest(_),
+                    error: AgentError::InvalidRequest(_),
                     ..
                 }
-            ))
+            )),
+        "a fenced executor must not store the rejection"
     );
     Ok(())
 }
@@ -353,11 +395,6 @@ async fn invoke_with_non_existing_function(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocation;
-    use golem_common::model::caller::Caller;
-    use golem_common::model::oplog::{AgentError, OplogEntry};
-    use golem_worker_executor::model::LookupResult;
-
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
@@ -446,9 +483,7 @@ async fn invoke_with_non_existing_function(
         }
         .try_into()
         .unwrap(),
-        golem_common::model::agent::AgentMethodInput::PublicJson(
-            golem_common::model::agent::JsonMethodInput::capture(br#"{"unexpected":7}"#).unwrap(),
-        ),
+        AgentMethodInput::PublicJson(JsonMethodInput::capture(br#"{"unexpected":7}"#).unwrap()),
     ] {
         let mut rejected = invocation(InvocationId(uuid::Uuid::new_v4()), "increment");
         if let AgentInvocation::AgentMethod { input: value, .. } = &mut rejected {
@@ -712,8 +747,11 @@ async fn cancelling_pending_invocations(
     let stored_ik_await = executor
         .external_invocation_key(&worker_id.agent_id, &ik_await, "await_promise")
         .await?;
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
+    poll_until(
+        CANCELLATION_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "the await_promise invocation to start",
+        || async {
             let started = executor
                 .get_oplog(&worker_id, OplogIndex::INITIAL)
                 .await?
@@ -722,16 +760,17 @@ async fn cancelling_pending_invocations(
                     matches!(&entry.entry,
                         PublicOplogEntry::AgentInvocationStarted(parameters)
                             if matches!(&parameters.invocation,
-                                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(method)
+                                PublicAgentInvocation::AgentMethodInvocation(method)
                                     if method.invocation_id == stored_ik_await))
                 });
-            if started {
-                break anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+            Ok(if started {
+                Ok(())
+            } else {
+                Err("not started".to_string())
+            })
+        },
+    )
+    .await?;
 
     // Queue inc_by(6) with ik2 and inc_by(7) with ik3 while suspended
     executor
@@ -768,16 +807,18 @@ async fn cancelling_pending_invocations(
     });
     let cancel1 = executor.cancel_invocation(&worker_id, &stored_ik1).await;
     let cancel2 = executor.cancel_invocation(&worker_id, &stored_ik2).await;
-    let waited = tokio::time::timeout(Duration::from_secs(60), waiter)
-        .await
-        .map_err(|_| anyhow!("a waiter of a cancelled invocation must be woken"))??;
-    let waited_error = format!(
-        "{:?}",
-        waited.expect_err("a waiter of a cancelled invocation must not get a result")
-    );
-    assert!(
-        waited_error.contains("InvocationCancelled"),
-        "expected a cancelled outcome, got {waited_error}"
+    let waited = within(
+        CANCELLATION_TIMEOUT,
+        "the waiter of a cancelled invocation to be woken",
+        waiter,
+    )
+    .await??;
+    let waited_error =
+        waited.expect_err("a waiter of a cancelled invocation must not get a result");
+    assert_worker_error!(
+        waited_error,
+        WorkerExecutorError::InvocationCancelled,
+        "expected a cancelled outcome"
     );
     let cancel_running = executor
         .cancel_invocation(&worker_id, &stored_ik_await)
@@ -819,28 +860,24 @@ async fn cancelling_pending_invocations(
     let reused = executor
         .invoke_and_await_agent_with_key(&component, &agent_id, &ik2, "inc_by", data_value!(6u64))
         .await;
-    let reused_error = format!(
-        "{:?}",
-        reused.expect_err("a cancelled key must not run again")
-    );
-    assert!(
-        reused_error.contains("InvocationCancelled"),
-        "expected a cancelled outcome, got {reused_error}"
+    let reused_error = reused.expect_err("a cancelled key must not run again");
+    assert_worker_error!(
+        reused_error,
+        WorkerExecutorError::InvocationCancelled,
+        "expected a cancelled outcome"
     );
     // A second cancel of the same key reports that it is no longer pending.
     assert!(!executor.cancel_invocation(&worker_id, &stored_ik2).await?);
 
     let lookup_status = |executor: &TestWorkerExecutor| {
-        let start = golem_api_grpc::proto::golem::worker::InvocationStart {
+        let start = InvocationStart {
             target: Some(id_target(&worker_id)),
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
+            mode: AgentInvocationMode::Lookup as i32,
             idempotency_key: Some(IdempotencyKey::new(stored_ik2.to_string()).into()),
             component_owner_account_id: Some(component.account_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
+            freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
             caller: Some(callers::anonymous().into()),
             ..Default::default()
         };
@@ -854,27 +891,24 @@ async fn cancelling_pending_invocations(
     };
     assert_eq!(
         lookup_status(&executor).await?,
-        Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled as i32)
+        Some(InvocationStatus::Cancelled as i32)
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     assert_eq!(
         lookup_status(&executor).await?,
-        Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled as i32)
+        Some(InvocationStatus::Cancelled as i32)
     );
 
     let reused = executor
         .invoke_and_await_agent_with_key(&component, &agent_id, &ik2, "inc_by", data_value!(6u64))
         .await;
-    let reused_error = format!(
-        "{:?}",
-        reused.expect_err("a cancelled key must stay cancelled after a restart")
-    );
-    assert!(
-        reused_error.contains("InvocationCancelled"),
-        "expected a cancelled outcome after restart, got {reused_error}"
+    let reused_error = reused.expect_err("a cancelled key must stay cancelled after a restart");
+    assert_worker_error!(
+        reused_error,
+        WorkerExecutorError::InvocationCancelled,
+        "expected a cancelled outcome after restart"
     );
     let value_after_restart = executor
         .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
@@ -884,20 +918,26 @@ async fn cancelling_pending_invocations(
     let cancelled_starts = executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?
-        .into_iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
+        .count_of(|entry| {
+            matches!(entry,
                 PublicOplogEntry::AgentInvocationStarted(parameters)
                     if matches!(&parameters.invocation,
-                        golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(method)
+                        PublicAgentInvocation::AgentMethodInvocation(method)
                             if method.invocation_id == stored_ik2))
-        })
-        .count();
+        });
     assert_eq!(
         cancelled_starts, 0,
         "a cancelled invocation must never start"
     );
     Ok(())
+}
+
+/// What `GolemHostApi.resolve_component` in the `host_api_tests` component found.
+#[derive(IntoSchema)]
+struct ResolveComponentResult {
+    component_found: bool,
+    worker_found: bool,
+    strict_worker_found: bool,
 }
 
 /// Test resolving a component_id from the name.
@@ -952,13 +992,12 @@ async fn resolve_components_from_name(
 
     assert_eq!(
         result,
-        SchemaValue::Record {
-            fields: vec![
-                SchemaValue::Bool(true),
-                SchemaValue::Bool(true),
-                SchemaValue::Bool(false),
-            ],
+        ResolveComponentResult {
+            component_found: true,
+            worker_found: true,
+            strict_worker_found: false,
         }
+        .to_value()
     );
 
     executor.check_oplog_is_queryable(&resolve_worker).await?;
