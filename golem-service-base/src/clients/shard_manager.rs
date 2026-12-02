@@ -26,6 +26,7 @@ use golem_api_grpc::proto::golem::shardmanager::v1::{
 };
 use golem_common::config::{ConfigExample, HasConfigExamples};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::protobuf::{
     executor_count_from_proto, ip_addr_to_proto, lease_expiry_from_ttl, shard_epochs_from_proto,
     shard_epochs_to_proto,
@@ -167,11 +168,12 @@ impl From<ExecutorEndpoint> for GrpcExecutorEndpoint {
     }
 }
 
-/// What a successful `Register` returns: the cluster's shard count plus this
-/// executor's shard lease.
+/// What a successful `Register` returns: the installation issuer, the cluster's shard count,
+/// and this executor's shard lease.
 #[derive(Debug, Clone)]
 pub struct ShardRegistration {
     pub number_of_shards: u32,
+    pub golem_issuer: GolemIssuer,
     pub lease: ShardLease,
 }
 
@@ -369,6 +371,11 @@ impl ShardManager for GrpcShardManager {
                         Some(register_response::Result::Success(success)) => {
                             Ok(ShardRegistration {
                                 number_of_shards: success.number_of_shards,
+                                golem_issuer: success.golem_issuer.parse().map_err(|error| {
+                                    ShardManagerError::ConversionError(format!(
+                                        "RegisterSuccess.golem_issuer: {error}"
+                                    ))
+                                })?,
                                 lease: ShardLease {
                                     shard_epochs: shard_epochs_from_proto(success.shard_epochs)
                                         .map_err(ShardManagerError::ConversionError)?,
