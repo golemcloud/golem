@@ -1927,7 +1927,7 @@ dependencies = [
 [[package]]
 name = "componentize-py"
 version = "0.25.0"
-source = "git+https://github.com/golemcloud/componentize-py?rev=40a55480e0ab8e9aaef8e05ffed27da7af773326#40a55480e0ab8e9aaef8e05ffed27da7af773326"
+source = "git+https://github.com/golemcloud/componentize-py?rev=f21c9d55b19c196b9ee48855823e685231709acc#f21c9d55b19c196b9ee48855823e685231709acc"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1949,6 +1949,7 @@ dependencies = [
  "wasm-encoder 0.258.3",
  "wasmparser 0.258.3",
  "wasmtime",
+ "wasmtime-wasi",
  "wit-component 0.258.3",
  "zstd 0.13.6",
 ]
@@ -1956,7 +1957,7 @@ dependencies = [
 [[package]]
 name = "componentize-py-test-generator"
 version = "0.25.0"
-source = "git+https://github.com/golemcloud/componentize-py?rev=40a55480e0ab8e9aaef8e05ffed27da7af773326#40a55480e0ab8e9aaef8e05ffed27da7af773326"
+source = "git+https://github.com/golemcloud/componentize-py?rev=f21c9d55b19c196b9ee48855823e685231709acc#f21c9d55b19c196b9ee48855823e685231709acc"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",

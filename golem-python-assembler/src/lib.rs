@@ -6,12 +6,7 @@
 //! pre-initializes the result on Golem's shared Wasmtime engine. The build
 //! does not process WIT, generate code or compile CPython.
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use componentize_py::prepared::{Assembler, Prepared};
@@ -20,7 +15,7 @@ use wasmtime::{
     component::{Linker, Resource, ResourceTable},
 };
 use wasmtime_wasi::{
-    Deterministic, FsPerms, IoCtx, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
+    IoCtx, WasiCtx, WasiCtxView, WasiView,
     filesystem::WasiFilesystemView,
     p2::{
         FsResult,
@@ -179,38 +174,6 @@ impl WasiView for Host {
     }
 }
 
-/// The clock seen during pre-initialization. It starts at the Unix epoch and
-/// advances one microsecond each time it is read, so nothing the application
-/// saves depends on when it was built.
-#[derive(Default)]
-struct BuildClock(AtomicU64);
-
-impl BuildClock {
-    fn tick(&self) -> u64 {
-        self.0.fetch_add(1000, Ordering::Relaxed)
-    }
-}
-
-impl wasmtime_wasi::HostWallClock for BuildClock {
-    fn resolution(&self) -> Duration {
-        Duration::from_micros(1)
-    }
-
-    fn now(&self) -> Duration {
-        Duration::from_nanos(self.tick())
-    }
-}
-
-impl wasmtime_wasi::HostMonotonicClock for BuildClock {
-    fn resolution(&self) -> u64 {
-        1000
-    }
-
-    fn now(&self) -> u64 {
-        self.tick()
-    }
-}
-
 fn validate_entry_module(module: &str) -> Result<()> {
     ensure!(
         !module.is_empty()
@@ -252,23 +215,10 @@ pub async fn build(prepared: &Prepared, app: &Application<'_>) -> Result<Vec<u8>
     let plan = &assembly.plan;
     let stdout = MemoryOutputPipe::new(OUTPUT_CAPACITY);
     let stderr = MemoryOutputPipe::new(OUTPUT_CAPACITY);
-    let mut wasi = WasiCtxBuilder::new();
-    wasi.stdout(stdout.clone()).stderr(stderr.clone());
-    wasi.secure_random(Deterministic::new(plan.entropy.random_bytes.clone()))
-        .insecure_random(Deterministic::new(plan.entropy.random_bytes.clone()))
-        .insecure_random_seed(plan.entropy.insecure_seed)
-        .wall_clock(BuildClock::default())
-        .monotonic_clock(BuildClock::default())
+    let mut wasi = plan.wasi_builder()?;
+    wasi.stdout(stdout.clone())
+        .stderr(stderr.clone())
         .env(ENTRY_MODULES_VAR, app.entry_modules.join(","));
-    for (key, value) in &plan.env {
-        wasi.env(key, value);
-    }
-    for preopen in &plan.preopens {
-        wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)
-            .map_err(|error| {
-                anyhow::Error::from(error).context(preopen.host.display().to_string())
-            })?;
-    }
     let (ctx, io) = wasi.build();
 
     let engine =
