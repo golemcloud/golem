@@ -46,6 +46,7 @@ use golem_common::model::{
 };
 use golem_common::schema::{IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::test;
 
 const ENVIRONMENT: Uuid = Uuid::from_u128(0xe0);
@@ -81,6 +82,10 @@ struct Oplog {
     retained_start: u64,
     /// The reads that the server refuses, although it reads the entries one at a time.
     refused: Option<Refused>,
+    /// The fingerprint of an earlier incarnation of the agent. The first read of the `Create`
+    /// entry gives it; then the agent is deleted and created again with this oplog.
+    earlier_fingerprint: Option<Uuid>,
+    create_reads: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,6 +100,8 @@ impl Oplog {
             entries: vec![],
             retained_start: 1,
             refused: None,
+            earlier_fingerprint: None,
+            create_reads: AtomicUsize::new(0),
         };
         oplog.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -130,6 +137,20 @@ impl Oplog {
 
     fn last_index(&self) -> u64 {
         self.entries.len() as u64
+    }
+
+    /// Refuses a read that expects another incarnation, as the server does.
+    fn check_fingerprint(
+        &self,
+        expected: Option<&Uuid>,
+    ) -> Result<(), golem_client::Error<WorkerError>> {
+        let PublicOplogEntry::Create(create) = &self.entries[0].entry else {
+            unreachable!("the first entry is Create")
+        };
+        match expected {
+            Some(expected) if *expected != create.instance_id => Err(not_found()),
+            _ => Ok(()),
+        }
     }
 
     fn started(&mut self, invocation_id: Uuid, method_name: &str) -> u64 {
@@ -342,13 +363,14 @@ impl WorkerClient for FakeServer {
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
         _include: Option<&OplogInclude>,
-        _expected_fingerprint: Option<&Uuid>,
+        expected_fingerprint: Option<&Uuid>,
         to: Option<u64>,
         scan_entries: Option<u64>,
         _scan_millis: Option<u64>,
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         assert_eq!(*environment_id, ENVIRONMENT);
         let oplog = self.oplog(agent_id)?;
+        oplog.check_fingerprint(expected_fingerprint)?;
         let last_index = oplog.last_index();
         let start = cursor
             .map(|cursor| cursor.next_oplog_index)
@@ -451,10 +473,21 @@ impl WorkerClient for FakeServer {
         oplog_index: u64,
         _component_revision: Option<u64>,
         _include: Option<&OplogInclude>,
-        _expected_fingerprint: Option<&Uuid>,
+        expected_fingerprint: Option<&Uuid>,
     ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
         assert_eq!(*environment_id, ENVIRONMENT);
         let oplog = self.oplog(agent_id)?;
+        oplog.check_fingerprint(expected_fingerprint)?;
+        if oplog_index == 1
+            && let Some(earlier) = oplog.earlier_fingerprint
+            && oplog.create_reads.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            let mut create = oplog.entries[0].clone();
+            if let PublicOplogEntry::Create(params) = &mut create.entry {
+                params.instance_id = earlier;
+            }
+            return Ok(create);
+        }
         // The server reads the `Create` entry also after it expired.
         if oplog_index < oplog.retained_start && oplog_index != 1 {
             return Err(expired());
@@ -959,5 +992,29 @@ async fn a_range_read_that_spends_its_allowance_before_the_calls_is_partial() {
 
     assert_eq!(tree.root.start_index, Some(started));
     assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+async fn an_agent_created_again_during_its_step_is_opaque() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.settled(invocation);
+    oplog.earlier_fingerprint = Some(Uuid::from_u128(0xf1));
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+
+    let tree = server.trace(&root, 10).await;
+
+    assert_eq!(tree.root.invocation_id, Some(root.to_string()));
+    assert_eq!(tree.root.start_index, None);
+    assert_eq!(tree.root.state, CallTreeNodeState::Opaque);
     assert!(tree.root.children.is_empty());
 }

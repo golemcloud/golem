@@ -134,6 +134,12 @@ struct Slot {
 /// A read that the server refused or did not find.
 struct Denied;
 
+/// The agent of a step, in the incarnation whose `Create` entry the step read.
+struct Incarnation {
+    agent_id: AgentId,
+    fingerprint: Uuid,
+}
+
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
     pub async fn walk(&self, root: &OwnedInvocationId) -> anyhow::Result<CallTree> {
         let Some(agent_id) = root.agent_id() else {
@@ -206,6 +212,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let Ok(fingerprint) = self.fingerprint(&agent_id).await? else {
             return Ok(Err(Denied));
         };
+        // Every later read expects the incarnation whose `Create` gave the fingerprint, so that
+        // an agent that is deleted and created again during the step becomes opaque.
+        let incarnation = Incarnation {
+            agent_id,
+            fingerprint: fingerprint.0,
+        };
         let invocation_id = match &slots[index].target {
             Target::Invocation(invocation_id) => invocation_id.clone(),
             Target::Awaited(call) => call.awaited_invocation_id(fingerprint),
@@ -227,7 +239,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     invocation_id.uuid()
                 )),
                 None,
-                None,
+                Some(&incarnation.fingerprint),
                 None,
                 None,
                 None,
@@ -247,7 +259,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             {
                 continue;
             }
-            let Ok(entry) = self.full_entry(&agent_id, page_entry).await? else {
+            let Ok(entry) = self.full_entry(&incarnation, page_entry).await? else {
                 return Ok(Err(Denied));
             };
             if let PublicOplogEntry::AgentInvocationStarted(params) = &entry.entry
@@ -273,7 +285,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             self.read_calls(
                 slots,
                 index,
-                &agent_id,
+                &incarnation,
                 &invocation_id,
                 start_index,
                 search.last_index,
@@ -290,11 +302,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         &self,
         slots: &mut Vec<Slot>,
         index: usize,
-        agent_id: &AgentId,
+        incarnation: &Incarnation,
         invocation_id: &OwnedInvocationId,
         start_index: u64,
         last_index: u64,
     ) -> anyhow::Result<Result<CallTreeNodeState, Denied>> {
+        let agent_id = &incarnation.agent_id;
         // The node that each `Start` index numbers calls for: the invocation, its tool
         // invocations, and the custom durable invocations of both.
         let mut anchors = HashMap::from([(start_index, index)]);
@@ -313,7 +326,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     cursor.as_ref(),
                     None,
                     None,
-                    None,
+                    Some(&incarnation.fingerprint),
                     Some(last_index),
                     allowance.map(|allowance| allowance.entries),
                     allowance.map(|allowance| allowance.millis),
@@ -338,7 +351,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 if !needed {
                     continue;
                 }
-                let Ok(entry) = self.full_entry(agent_id, page_entry).await? else {
+                let Ok(entry) = self.full_entry(incarnation, page_entry).await? else {
                     return Ok(Err(Denied));
                 };
                 let entry_index = entry.oplog_index.as_u64();
@@ -461,7 +474,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     /// The full form of an entry that a page includes or omits.
     async fn full_entry(
         &self,
-        agent_id: &AgentId,
+        incarnation: &Incarnation,
         entry: &PublicOplogPageEntry,
     ) -> anyhow::Result<Result<PublicOplogEntryWithIndex, Denied>> {
         match entry {
@@ -470,11 +483,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 .reads
                 .get_oplog_entry(
                     &self.environment_id,
-                    &agent_id.0,
+                    &incarnation.agent_id.0,
                     omitted.oplog_index.as_u64(),
                     Some(omitted.component_revision.into()),
                     None,
-                    None,
+                    Some(&incarnation.fingerprint),
                 )
                 .await
                 .map(Ok)
