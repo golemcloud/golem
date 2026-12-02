@@ -19382,7 +19382,7 @@ components:
           description: The registered plugin's name, or the name of the processor component.
         pluginVersion:
           type: string
-          description: The registered plugin's version, or the hex content hash of the processor component's Wasm.
+          description: The registered plugin's version, or the hex hash of the processor component revision.
         oplogProcessorComponentId:
           type: string
           format: uuid
