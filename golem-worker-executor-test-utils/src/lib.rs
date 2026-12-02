@@ -920,6 +920,7 @@ impl TestWorkerExecutor {
                 Payload::ProcessOplogEntries { caller, .. } => {
                     ("process-oplog-entries".to_string(), caller)
                 }
+                Payload::WebhookDelivery { caller, .. } => ("webhook-delivery".to_string(), caller),
                 Payload::ManualUpdate { .. } => continue,
             };
             rows.push((format!("{prefix}{name}"), caller));
@@ -1609,6 +1610,25 @@ impl TestWorkerExecutor {
                 AgentMode::Durable,
             )
             .await?)
+    }
+
+    /// Sends `send` to the existing durable agent of the incarnation `fingerprint`, through the
+    /// executor's one append path for webhook deliveries and promise sends.
+    pub async fn send_to_owner(
+        &self,
+        agent_id: &AgentId,
+        fingerprint: AgentFingerprint,
+        send: golem_worker_executor::worker::OwnerSend,
+    ) -> Result<golem_worker_executor::worker::SendOutcome, WorkerExecutorError> {
+        Worker::send_to_owner(
+            self.services
+                .as_ref()
+                .expect("test service graph is captured"),
+            &OwnedAgentId::new(self.context.default_environment_id, agent_id),
+            Some(fingerprint),
+            send,
+        )
+        .await
     }
 
     pub async fn attached_agent_status(

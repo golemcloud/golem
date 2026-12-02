@@ -100,6 +100,7 @@ pub mod tool_streaming;
 pub mod transactions;
 mod unreadable_call_paths;
 pub mod wasi;
+mod webhooks_and_promises;
 pub mod websocket;
 pub mod worker_initialization;
 
