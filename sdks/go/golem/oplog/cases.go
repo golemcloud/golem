@@ -95,6 +95,16 @@ const (
 	OplogProcessorCheckpoint = oplogwit.PublicOplogEntryOplogProcessorCheckpoint
 	// A committed secret stand-in, with its token redacted by the host.
 	SecretStandInCreated = oplogwit.PublicOplogEntrySecretStandInCreated
+	// The owner created a webhook
+	WebhookCreated = oplogwit.PublicOplogEntryWebhookCreated
+	// The owner created a promise
+	PromiseCreated = oplogwit.PublicOplogEntryPromiseCreated
+	// The owner closed a webhook
+	WebhookClosed = oplogwit.PublicOplogEntryWebhookClosed
+	// A sender completed a promise of the owner
+	PromiseCompleted = oplogwit.PublicOplogEntryPromiseCompleted
+	// The owner opened or closed the gate of a webhook
+	WebhookGate = oplogwit.PublicOplogEntryWebhookGate
 	// Sets or overwrites a named retry policy
 	SetRetryPolicy = oplogwit.PublicOplogEntrySetRetryPolicy
 	// Removes a named retry policy by name

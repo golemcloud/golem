@@ -16,7 +16,7 @@
 
 package golem.host.js
 
-import golem.host.js.schema.JsTypedSchemaValue
+import golem.host.js.schema.{JsSchemaGraph, JsTypedSchemaValue}
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSName
@@ -663,8 +663,9 @@ sealed trait JsRevertParameters extends js.Object {
 
 @js.native
 sealed trait JsCancelPendingInvocationParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def invocationId: JsUuid  = js.native
+  def timestamp: JsDatetime             = js.native
+  def invocationId: JsUuid              = js.native
+  def removalReason: js.UndefOr[String] = js.native
 }
 
 // --- BeginRemoteTransactionParameters ---
@@ -706,6 +707,75 @@ sealed trait JsSnapshotParameters extends js.Object {
 sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def timestamp: JsDatetime      = js.native
   def filesystemSnapshot: String = js.native
+}
+
+// --- Webhooks and promises ---
+
+@js.native
+sealed trait JsWebhookOptions extends js.Object {
+  def methods: js.Array[String] = js.native
+  def maxBodyBytes: js.BigInt   = js.native
+  def bufferedCount: js.BigInt  = js.native
+}
+
+@js.native
+sealed trait JsWebhookHeader extends js.Object {
+  def name: String      = js.native
+  def value: Uint8Array = js.native
+}
+
+@js.native
+sealed trait JsWebhookRequest extends js.Object {
+  def method: String                     = js.native
+  def headers: js.Array[JsWebhookHeader] = js.native
+  def body: Uint8Array                   = js.native
+}
+
+@js.native
+sealed trait JsWebhookDeliveryParameters extends js.Object {
+  def invocationId: JsUuid      = js.native
+  def webhookNumber: js.BigInt  = js.native
+  def acceptedAt: JsDatetime    = js.native
+  def request: JsWebhookRequest = js.native
+  def caller: JsPublicCaller    = js.native
+}
+
+@js.native
+sealed trait JsWebhookCreatedParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def number: js.BigInt                    = js.native
+  def kind: String                         = js.native
+  def options: JsWebhookOptions            = js.native
+  def creationCardId: js.UndefOr[JsCardId] = js.native
+}
+
+@js.native
+sealed trait JsPromiseCreatedParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def number: js.BigInt                    = js.native
+  def schema: JsSchemaGraph                = js.native
+  def creatingInvocationId: JsUuid         = js.native
+  def creationCardId: js.UndefOr[JsCardId] = js.native
+}
+
+@js.native
+sealed trait JsWebhookClosedParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def number: js.BigInt     = js.native
+}
+
+@js.native
+sealed trait JsPromiseCompletedParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def number: js.BigInt         = js.native
+  def value: JsTypedSchemaValue = js.native
+}
+
+@js.native
+sealed trait JsWebhookGateParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def number: js.BigInt     = js.native
+  def open: Boolean         = js.native
 }
 
 // --- SecretStandInCreatedParameters ---
