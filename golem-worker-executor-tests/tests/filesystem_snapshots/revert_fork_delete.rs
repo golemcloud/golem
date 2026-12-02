@@ -46,14 +46,18 @@ async fn store_holds(
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
     expected.sort();
-    eventually(Duration::from_secs(60), || {
-        let expected = expected.clone();
-        async move {
-            let mut held = store.snapshot_names(&incarnation.0, incarnation.1).await;
-            held.sort();
-            Ok((held == expected).then_some(held))
-        }
-    })
+    poll_some(
+        UPDATE_TIMEOUT,
+        "the store to hold the expected snapshots",
+        || {
+            let expected = expected.clone();
+            async move {
+                let mut held = store.snapshot_names(&incarnation.0, incarnation.1).await;
+                held.sort();
+                Ok((held == expected).then_some(held))
+            }
+        },
+    )
     .await
 }
 
@@ -67,8 +71,7 @@ async fn a_deleted_agent_leaves_no_filesystem_snapshot_in_the_store(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "deleted", &[]).await?;
         let (_, name) = agent
             .apply_and_confirm(
@@ -101,8 +104,7 @@ async fn a_recreated_agent_keeps_the_snapshots_of_its_new_incarnation_after_the_
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let old = Agent::start(&executor, &context, initial_file_system, "recreated", &[]).await?;
         old.apply_and_confirm(
             &executor,
@@ -146,8 +148,7 @@ async fn a_revert_deletes_the_snapshots_of_the_dropped_region_and_a_start_restor
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "reverted", &[]).await?;
         let (first_index, first) = agent
             .apply_and_confirm(
@@ -205,7 +206,7 @@ async fn a_revert_whose_commit_finds_a_new_owner_fails_and_deletes_no_snapshot(
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
     let executor =
-        start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
     let agent = Agent::start(&executor, &context, initial_file_system, "fenced", &[]).await?;
     let (first_index, first) = agent
         .apply_and_confirm(
@@ -230,7 +231,7 @@ async fn a_revert_whose_commit_finds_a_new_owner_fails_and_deletes_no_snapshot(
     // The last committed entry is the confirmation of the second snapshot. This lowers the chance
     // that an entry is still buffered, which would let an earlier commit find the new owner; it
     // cannot prove it, because the oplog that the test reads holds only committed entries.
-    eventually(Duration::from_secs(30), || async {
+    poll_some(SNAPSHOT_TIMEOUT, "the last oplog entry", || async {
         let oplog = executor
             .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
             .await?;
@@ -286,8 +287,7 @@ async fn a_revert_keeps_a_name_that_a_record_before_the_cut_uses_and_the_start_r
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "reused", &[]).await?;
         let (first_index, first) = agent
             .apply_and_confirm(
@@ -338,7 +338,7 @@ async fn a_fork_target_restores_the_copied_snapshot_of_the_source(
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let source =
@@ -386,7 +386,7 @@ async fn a_fork_after_the_delete_of_an_old_target_incarnation_keeps_its_baseline
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let source =
@@ -422,9 +422,13 @@ async fn a_fork_after_the_delete_of_an_old_target_incarnation_keeps_its_baseline
         let old_incarnation = target.incarnation(&executor, &context).await?;
         let held = store.hold_next_delete_all();
         executor.delete_worker(&target.worker_id).await?;
-        eventually(Duration::from_secs(30), || async { Ok(held.name()) })
-            .await
-            .context("the delete of the old incarnation did not start")?;
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await
+        .context("the delete of the old incarnation did not start")?;
 
         source.fork_into(&executor, &target, cut).await?;
         let new_incarnation = target.incarnation(&executor, &context).await?;
@@ -519,8 +523,7 @@ async fn three_manual_updates_and_a_revert_behind_the_first_restore_its_snapshot
     // uses its own, so the first one stays after the third update.
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let (agent, incarnation, components, names) = three_manual_updates(
             &executor,
             &context,
@@ -531,9 +534,11 @@ async fn three_manual_updates_and_a_revert_behind_the_first_restore_its_snapshot
         .await?;
         // Retention runs after each confirmation: it lists the snapshots, then deletes. The names that
         // it keeps are read after the listing of the retention of the third update.
-        eventually(Duration::from_secs(60), || async {
-            Ok(store.listed_after_save_of(&names[2]).then_some(()))
-        })
+        poll_some(
+            UPDATE_TIMEOUT,
+            "a listing after the save of the third update",
+            || async { Ok(store.listed_after_save_of(&names[2]).then_some(())) },
+        )
         .await
         .context("the retention of the third update made no listing")?;
         let mut held_after_the_updates = update_names(&store, &incarnation).await;
@@ -565,15 +570,16 @@ async fn three_manual_updates_and_a_revert_behind_the_first_restore_its_snapshot
             )
             .await
             .context("the revert failed")?;
-        let held_after_the_revert = match eventually(Duration::from_secs(60), || async {
-            let held = update_names(&store, &incarnation).await;
-            Ok((held == [names[0].clone()]).then_some(held))
-        })
-        .await
-        {
-            Ok(held) => held,
-            Err(_) => update_names(&store, &incarnation).await,
-        };
+        let held_after_the_revert =
+            match poll_some(UPDATE_TIMEOUT, "the store after the revert", || async {
+                let held = update_names(&store, &incarnation).await;
+                Ok((held == [names[0].clone()]).then_some(held))
+            })
+            .await
+            {
+                Ok(held) => held,
+                Err(_) => update_names(&store, &incarnation).await,
+            };
         lose_periodic_snapshots(&store, &incarnation).await;
         let restores = store.restored_names().len();
         let tree = updated(&components[0])
@@ -605,7 +611,7 @@ async fn a_fork_whose_cut_lies_in_a_region_a_later_revert_dropped_is_refused(
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let (agent, incarnation, _, names) = three_manual_updates(
@@ -633,9 +639,13 @@ async fn a_fork_whose_cut_lies_in_a_region_a_later_revert_dropped_is_refused(
                 }),
             )
             .await?;
-        eventually(Duration::from_secs(60), || async {
-            Ok((!update_names(&store, &incarnation).await.contains(&names[2])).then_some(()))
-        })
+        poll_some(
+            UPDATE_TIMEOUT,
+            "the delete of the third update snapshot",
+            || async {
+                Ok((!update_names(&store, &incarnation).await.contains(&names[2])).then_some(()))
+            },
+        )
         .await?;
         let target = agent.fork_target("fork-dropped-region")?;
 
@@ -672,7 +682,7 @@ async fn a_fork_whose_snapshot_copy_fails_fails_and_publishes_no_target(
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let source =
@@ -722,7 +732,7 @@ async fn concurrent_attempts_of_one_fork_copy_once_and_both_succeed(
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let source =
@@ -741,7 +751,7 @@ async fn concurrent_attempts_of_one_fork_copy_once_and_both_succeed(
         let fork = || source.fork_into(&executor, &target, cut);
 
         let (first, second, ()) = futures::join!(fork(), fork(), async move {
-            eventually(Duration::from_secs(30), || async {
+            poll_some(SNAPSHOT_TIMEOUT, "the held upload", || async {
                 Ok(held.name().map(|_| ()))
             })
             .await
@@ -776,7 +786,7 @@ async fn a_retry_of_a_published_fork_succeeds_after_the_source_lost_its_baseline
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let (agent, incarnation, _, names) = three_manual_updates(
@@ -819,8 +829,7 @@ async fn an_ephemeral_agent_with_a_snapshot_policy_makes_no_store_call(
     // no store call for it.
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let component = executor
             .component_dep(&context.default_environment_id, constructor_parameter_echo)
             .store()

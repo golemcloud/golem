@@ -15,6 +15,7 @@
 //! SQLite databases in the agent filesystem across snapshots and tail replays.
 
 use super::*;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -62,8 +63,7 @@ async fn ts_sqlite_snapshot_keeps_in_memory_databases_and_restores_file_database
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let component = executor
             .component_dep(&context.default_environment_id, constructor_parameter_echo)
             .store()
@@ -138,9 +138,7 @@ async fn ts_sqlite_snapshot_keeps_in_memory_databases_and_restores_file_database
             "the location of relativeDb is {relative}"
         );
 
-        executor.release().await?;
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = executor.restart(Teardown::Release).await?;
         let mut events = executor.capture_output(&worker_id).await?;
 
         let after = sqlite_state(&executor, &component, &agent).await?;
@@ -187,8 +185,7 @@ async fn ts_sqlite_tail_replay_after_a_filesystem_restore_matches_the_live_run(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let component = executor
             .component_dep(&context.default_environment_id, constructor_parameter_echo)
             .store()
@@ -221,9 +218,7 @@ async fn ts_sqlite_tail_replay_after_a_filesystem_restore_matches_the_live_run(
             "no invocation is recorded after the last snapshot"
         );
 
-        executor.release().await?;
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = executor.restart(Teardown::Release).await?;
         let mut events = executor.capture_output(&worker_id).await?;
 
         let after = sqlite_state(&executor, &component, &agent).await?;
@@ -264,7 +259,7 @@ async fn effect_sqlite_snapshots_restore_files_and_replay_the_suffix_in_both_mod
         let context = TestContext::new(last_unique_id);
         with_snapshot_store(|store| async move {
             let executor =
-                start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+                start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
             let component = executor
                 .component_dep(&context.default_environment_id, snapshot_sqlite_effect)
                 .store()
@@ -337,9 +332,7 @@ async fn effect_sqlite_snapshots_restore_files_and_replay_the_suffix_in_both_mod
                     PublicOplogEntry::AgentInvocationStarted(_)
                 ))
             );
-            executor.release().await?;
-            let executor =
-                start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+            let executor = executor.restart(Teardown::Release).await?;
             let mut events = executor.capture_output(&worker_id).await?;
             let restored = executor
                 .invoke_and_await_agent(&component, &agent, "inspect", data_value!())

@@ -60,7 +60,7 @@ async fn captures_reach(
     outcome: &str,
     count: u64,
 ) -> anyhow::Result<()> {
-    eventually(Duration::from_secs(30), || async {
+    poll_some(SNAPSHOT_TIMEOUT, "the filesystem captures", || async {
         Ok((executor.filesystem_captures(outcome) >= count).then_some(()))
     })
     .await
@@ -97,7 +97,7 @@ async fn without_filesystem_snapshots_a_tree_of_initial_files_takes_snapshots_an
 
     let live = agent.describe(&executor).await?;
     agent.applied(&executor).await?;
-    eventually(Duration::from_secs(30), || async {
+    poll_some(SNAPSHOT_TIMEOUT, "two snapshot records", || async {
         Ok((agent.records(&executor).await?.snapshots.len() >= 2).then_some(()))
     })
     .await?;
@@ -131,9 +131,16 @@ async fn without_filesystem_snapshots_a_tree_of_initial_files_takes_snapshots_an
     let before_update = updated_agent.records(&executor).await?.snapshots.len();
     let after_update = updated_agent.describe(&executor).await?;
     updated_agent.applied(&executor).await?;
-    eventually(Duration::from_secs(30), || async {
-        Ok((updated_agent.records(&executor).await?.snapshots.len() > before_update).then_some(()))
-    })
+    poll_some(
+        SNAPSHOT_TIMEOUT,
+        "a snapshot record after the update",
+        || async {
+            Ok(
+                (updated_agent.records(&executor).await?.snapshots.len() > before_update)
+                    .then_some(()),
+            )
+        },
+    )
     .await?;
     let updated_records = updated_agent.records(&executor).await?;
     let outcomes = updated_agent.update_results(&executor).await?;
@@ -184,7 +191,7 @@ async fn without_filesystem_snapshots_changed_files_take_no_snapshot_and_fail_a_
     agent.applied(&executor).await?;
     // The initialization and `applied` each take a snapshot after they returned, so both records
     // exist before the write.
-    eventually(Duration::from_secs(30), || async {
+    poll_some(SNAPSHOT_TIMEOUT, "two snapshot records", || async {
         Ok((agent.records(&executor).await?.snapshots.len() >= 2).then_some(()))
     })
     .await?;
@@ -322,7 +329,7 @@ async fn without_filesystem_snapshots_an_agent_with_only_initial_files_gets_an_a
     )
     .await?;
     agent.applied(&executor).await?;
-    eventually(Duration::from_secs(30), || async {
+    poll_some(SNAPSHOT_TIMEOUT, "a snapshot record", || async {
         Ok((!agent.records(&executor).await?.snapshots.is_empty()).then_some(()))
     })
     .await?;
@@ -359,8 +366,7 @@ async fn without_filesystem_snapshots_a_pending_assisted_update_of_a_named_recor
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -379,7 +385,12 @@ async fn without_filesystem_snapshots_a_pending_assisted_update_of_a_named_recor
         executor
             .auto_update_worker(&agent.worker_id, target.revision, false)
             .await?;
-        let restoring = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let restoring = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         drop(executor);
 
         let root = tempfile::tempdir()?;
@@ -418,8 +429,7 @@ async fn without_filesystem_snapshots_a_pending_manual_update_of_a_named_record_
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -438,7 +448,12 @@ async fn without_filesystem_snapshots_a_pending_manual_update_of_a_named_record_
         executor
             .manual_update_worker(&agent.worker_id, target.revision, false)
             .await?;
-        let restoring = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let restoring = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         drop(executor);
 
         let root = tempfile::tempdir()?;

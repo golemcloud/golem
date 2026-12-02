@@ -15,6 +15,7 @@
 //! Snapshot-assisted and automatic updates that restore the files of their record.
 
 use super::*;
+use golem_test_framework::dsl::within;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -39,7 +40,7 @@ const SNAPSHOT_SPACING: Duration = Duration::from_secs(10 * 60);
 
 /// The overrides of `snapshotting` with a status checkpoint at each snapshot record.
 fn snapshotting_with_checkpoints(store: &TestFilesystemSnapshotStore) -> TestExecutorOverrides {
-    let mut overrides = snapshotting(store, Duration::from_secs(30), None);
+    let mut overrides = snapshotting(store, CONFIRMATION_WAIT, None);
     let configure = overrides.configure.take();
     overrides.configure = Some(Arc::new(move |config| {
         if let Some(configure) = &configure {
@@ -61,10 +62,14 @@ async fn store_keeps(
     kept: &str,
     others: usize,
 ) -> anyhow::Result<Vec<String>> {
-    match eventually(Duration::from_secs(60), || async {
-        let held = store.snapshot_names(&incarnation.0, incarnation.1).await;
-        Ok((held.iter().any(|name| name == kept) && held.len() == others + 1).then_some(held))
-    })
+    match poll_some(
+        UPDATE_TIMEOUT,
+        "the store to keep only the expected snapshots",
+        || async {
+            let held = store.snapshot_names(&incarnation.0, incarnation.1).await;
+            Ok((held.iter().any(|name| name == kept) && held.len() == others + 1).then_some(held))
+        },
+    )
     .await
     {
         Ok(held) => Ok(held),
@@ -244,7 +249,7 @@ async fn assert_a_fork_before_a_manual_update_is_paired_cancels_the_update(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let mut overrides = snapshotting(&store, Duration::from_secs(30), None);
+        let mut overrides = snapshotting(&store, CONFIRMATION_WAIT, None);
         let configure = overrides.configure.take();
         overrides.configure = Some(Arc::new(move |config| {
             if let Some(configure) = &configure {
@@ -289,16 +294,20 @@ async fn assert_a_fork_before_a_manual_update_is_paired_cancels_the_update(
         executor
             .manual_update_worker(&source.worker_id, updated.revision, false)
             .await?;
-        let admission = eventually(Duration::from_secs(30), || async {
-            Ok(executor
-                .stored_oplog(&source.worker_id.agent_id)
-                .await
-                .iter()
-                .enumerate()
-                .skip(before_update)
-                .find(|(_, entry)| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
-                .map(|(position, _)| OplogIndex::from_u64(position as u64 + 1)))
-        })
+        let admission = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the admission of the queued invocation",
+            || async {
+                Ok(executor
+                    .stored_oplog(&source.worker_id.agent_id)
+                    .await
+                    .iter()
+                    .enumerate()
+                    .skip(before_update)
+                    .find(|(_, entry)| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+                    .map(|(position, _)| OplogIndex::from_u64(position as u64 + 1)))
+            },
+        )
         .await?;
         let target = source.fork_target("fork-manual-admission")?;
 
@@ -366,7 +375,7 @@ async fn a_fork_after_an_assisted_update_restores_its_snapshot_and_is_refused_wi
         let executor = crate::fork::start_with_local_resume_and(
             deps,
             &context,
-            snapshotting(&store, Duration::from_secs(30), None),
+            snapshotting(&store, CONFIRMATION_WAIT, None),
         )
         .await?;
         let source = Agent::start(
@@ -470,7 +479,12 @@ async fn an_assisted_update_restores_the_files_before_its_record_and_replays_a_w
         // and the write is in the history after the selected record.
         let held = store.hold_next_save();
         agent.apply_all(&executor, &[write("after.txt")]).await?;
-        eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         let target = agent.new_revision(&executor).await?;
 
         agent.automatic_update_to(&executor, &target).await?;
@@ -501,8 +515,7 @@ async fn a_start_after_an_assisted_update_whose_newer_records_are_lost_restores_
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -563,8 +576,7 @@ async fn an_assisted_update_waits_for_the_upload_of_the_newest_record_and_select
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -578,22 +590,31 @@ async fn an_assisted_update_waits_for_the_upload_of_the_newest_record_and_select
             .await?;
         let held = store.hold_next_save();
         agent.apply_all(&executor, &[write("after.txt")]).await?;
-        let unconfirmed = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
-        let unconfirmed_index = eventually(Duration::from_secs(30), || async {
-            Ok(executor
-                .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
-                .await?
-                .into_iter()
-                .find_map(|entry| match entry.entry {
-                    PublicOplogEntry::Snapshot(snapshot)
-                        if snapshot.filesystem_snapshot.as_deref()
-                            == Some(unconfirmed.as_str()) =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                }))
-        })
+        let unconfirmed = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
+        let unconfirmed_index = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the snapshot record of the unconfirmed upload",
+            || async {
+                Ok(executor
+                    .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+                    .await?
+                    .into_iter()
+                    .find_map(|entry| match entry.entry {
+                        PublicOplogEntry::Snapshot(snapshot)
+                            if snapshot.filesystem_snapshot.as_deref()
+                                == Some(unconfirmed.as_str()) =>
+                        {
+                            Some(entry.oplog_index)
+                        }
+                        _ => None,
+                    }))
+            },
+        )
         .await?;
         let target = agent.new_revision(&executor).await?;
         // A stop does not wait for the upload; the next start of the agent does.
@@ -606,15 +627,19 @@ async fn an_assisted_update_waits_for_the_upload_of_the_newest_record_and_select
         // While the upload of the newest record is held, the start waits for it before it
         // chooses the strategy: a start that did not wait would write a strategy of the
         // previous record now.
-        let strategy_while_held = eventually(Duration::from_secs(3), || async {
-            let strategies = executor
-                .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
-                .await?
-                .into_iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
-                .count();
-            Ok((strategies > 1).then_some(()))
-        })
+        let strategy_while_held = poll_some(
+            Duration::from_secs(3),
+            "a second pending update while the upload is held",
+            || async {
+                let strategies = executor
+                    .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
+                    .count();
+                Ok((strategies > 1).then_some(()))
+            },
+        )
         .await;
         held.release();
         executor
@@ -657,8 +682,7 @@ async fn a_lost_snapshot_of_an_assisted_update_fails_it_once_and_the_next_reques
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -717,8 +741,7 @@ async fn a_revert_to_records_whose_snapshots_retention_deleted_fails_one_request
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -766,10 +789,14 @@ async fn a_revert_to_records_whose_snapshots_retention_deleted_fails_one_request
             .auto_update_worker(&agent.worker_id, target.revision, false)
             .await?;
         executor.resume(&agent.worker_id, false).await?;
-        let first = eventually(Duration::from_secs(60), || async {
-            let results = agent.update_results(&executor).await?;
-            Ok((!results.is_empty()).then_some(results))
-        })
+        let first = poll_some(
+            UPDATE_TIMEOUT,
+            "the outcome of the first update",
+            || async {
+                let results = agent.update_results(&executor).await?;
+                Ok((!results.is_empty()).then_some(results))
+            },
+        )
         .await;
         // The start on the source after the failure skips the previous record too, because its
         // snapshot is also gone, and only a start that prepares the agent ends that skip. The
@@ -778,7 +805,7 @@ async fn a_revert_to_records_whose_snapshots_retention_deleted_fails_one_request
         let owned = agent.owned(&context);
         let prepared = match first {
             Ok(_) => {
-                eventually(Duration::from_secs(60), || async {
+                poll_some(UPDATE_TIMEOUT, "the agent to be evicted", || async {
                     Ok(executor.worker_eviction_class(&owned).await.map(|_| ()))
                 })
                 .await
@@ -845,7 +872,12 @@ async fn an_executor_shutdown_while_an_assisted_update_restores_its_record_write
         executor
             .auto_update_worker(&agent.worker_id, target.revision, false)
             .await?;
-        let restoring = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let restoring = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         drop(executor);
 
         let restarted =
@@ -895,7 +927,7 @@ async fn a_failed_store_call_while_a_start_restores_the_record_of_an_update_retr
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
         let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+            start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let assisted = Agent::start(
             &executor,
             &context,
@@ -950,9 +982,8 @@ async fn a_failed_store_call_while_a_start_restores_the_record_of_an_update_retr
                     executor, Some(&key), "apply",
                     data_value!("rename".to_string(), "before.txt".to_string(), "after.txt".to_string()),
                 );
-                let result = tokio::time::timeout(Duration::from_secs(60), rename())
+                let result = within(UPDATE_TIMEOUT, "the rename after the update", rename())
                     .await
-                    .map_err(anyhow::Error::from)
                     .and_then(|result| result);
                 let result = match result {
                     Ok(result) => result,
@@ -1002,7 +1033,7 @@ async fn strategy_within(
     admissions: usize,
     limit: Duration,
 ) -> bool {
-    eventually(limit, || async {
+    poll_some(limit, "the pending update", || async {
         let pending = executor
             .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
             .await?
@@ -1025,8 +1056,7 @@ async fn an_automatic_update_of_a_loaded_agent_waits_for_the_upload_of_the_newes
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -1040,7 +1070,12 @@ async fn an_automatic_update_of_a_loaded_agent_waits_for_the_upload_of_the_newes
             .await?;
         let held = store.hold_next_save();
         agent.apply_all(&executor, &[write("after.txt")]).await?;
-        let uploading = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let uploading = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         let uploading_index = agent.newest_record(&executor).await?;
         let first = agent.new_revision(&executor).await?;
 
@@ -1144,8 +1179,7 @@ async fn an_automatic_update_that_waits_for_an_upload_longer_than_the_unload_dea
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -1163,7 +1197,12 @@ async fn an_automatic_update_that_waits_for_an_upload_longer_than_the_unload_dea
             .await?;
         let held = store.hold_next_save();
         agent.apply_all(&executor, &[write("after.txt")]).await?;
-        let uploading = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let uploading = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         let uploading_index = agent.newest_record(&executor).await?;
         let first = agent.new_revision(&executor).await?;
 
@@ -1203,8 +1242,7 @@ async fn a_revert_or_a_delete_during_the_wait_of_an_automatic_update_for_an_uplo
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let mut outcomes = Vec::new();
         for revert in [true, false] {
             let name = if revert {
@@ -1218,7 +1256,12 @@ async fn a_revert_or_a_delete_during_the_wait_of_an_automatic_update_for_an_uplo
                 .await?;
             let held = store.hold_next_save();
             agent.apply_all(&executor, &[write("after.txt")]).await?;
-            eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+            poll_some(
+                SNAPSHOT_TIMEOUT,
+                "the held upload to get its name",
+                || async { Ok(held.name()) },
+            )
+            .await?;
             let uploading_index = agent.newest_record(&executor).await?;
             let first = agent.new_revision(&executor).await?;
             executor
@@ -1226,7 +1269,7 @@ async fn a_revert_or_a_delete_during_the_wait_of_an_automatic_update_for_an_uplo
                 .await?;
             let chosen_while_held =
                 strategy_within(&agent, &executor, 1, Duration::from_secs(3)).await;
-            let (stopped, took) = timed(tokio::time::timeout(Duration::from_secs(20), async {
+            let (stopped, took) = timed(within(Duration::from_secs(20), name, async {
                 if revert {
                     executor
                         .revert(

@@ -16,6 +16,7 @@
 //! failed or interrupted upload never reaches the wrong incarnation.
 
 use super::*;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::{assert_eq, assert_ne};
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -45,8 +46,7 @@ async fn a_periodic_snapshot_brings_the_files_back_after_a_restart(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "periodic", &[]).await?;
 
         agent
@@ -71,8 +71,7 @@ async fn a_periodic_snapshot_brings_the_files_back_after_a_restart(
         executor.release().await?;
         let restores = store.restored_names().len();
 
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let restored = agent.describe(&restarted).await?;
 
         assert_eq!(restored, live);
@@ -93,8 +92,7 @@ async fn a_restart_from_a_snapshot_gives_the_tree_of_a_full_replay(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -167,10 +165,7 @@ async fn a_restart_from_a_snapshot_gives_the_tree_of_a_full_replay(
             .await?;
         agent.confirmed(&executor).await?;
         let live = agent.describe(&executor).await?;
-        executor.release().await?;
-
-        let from_snapshot =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let from_snapshot = executor.restart(Teardown::Release).await?;
         let restored = agent.describe(&from_snapshot).await?;
         from_snapshot.release().await?;
         let replay_root = tempfile::tempdir()?;
@@ -196,7 +191,7 @@ async fn a_late_snapshot_publication_cannot_reach_a_recreated_incarnation(
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
         let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+            start_snapshotting(deps, &context, &store, SHORT_CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -219,7 +214,12 @@ async fn a_late_snapshot_publication_cannot_reach_a_recreated_incarnation(
                 }],
             )
             .await?;
-        let late = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let late = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         let records = agent.records(&executor).await?;
         assert_eq!(records.newest_name(), Some(late.clone()));
         assert!(!records.is_confirmed(&late));
@@ -243,20 +243,26 @@ async fn a_late_snapshot_publication_cannot_reach_a_recreated_incarnation(
         assert_eq!(store.publication_result(&late), None);
 
         held.release();
-        eventually(Duration::from_secs(30), || async {
-            Ok(store.publication_result(&late))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the publication result of the late upload",
+            || async { Ok(store.publication_result(&late)) },
+        )
         .await?
         .map_err(anyhow::Error::msg)?;
         // On the submitting executor, cleanup waits for the outstanding store call to return.
         // The successful publication makes an empty namespace evidence of cleanup, not a missed write.
-        eventually(Duration::from_secs(30), || async {
-            Ok(store
-                .snapshot_names(&old.0, old.1)
-                .await
-                .is_empty()
-                .then_some(()))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the delete of the old incarnation snapshots",
+            || async {
+                Ok(store
+                    .snapshot_names(&old.0, old.1)
+                    .await
+                    .is_empty()
+                    .then_some(()))
+            },
+        )
         .await?;
         let records = agent.records(&executor).await?;
         assert!(
@@ -274,9 +280,7 @@ async fn a_late_snapshot_publication_cannot_reach_a_recreated_incarnation(
             live,
             [r#"state.txt file links=1 writable=true content="new incarnation""#]
         );
-        executor.release().await?;
-
-        let cold = start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let cold = executor.restart(Teardown::Release).await?;
         let recovered = agent.describe(&cold).await?;
         assert!(store.completed_restore_names().contains(&newer));
         assert!(!store.restored_names().contains(&late));
@@ -303,7 +307,7 @@ async fn a_late_snapshot_publication_after_cold_recovery_cannot_overwrite_newer_
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
         let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+            start_snapshotting(deps, &context, &store, SHORT_CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -327,7 +331,12 @@ async fn a_late_snapshot_publication_after_cold_recovery_cannot_overwrite_newer_
                 }],
             )
             .await?;
-        let late = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let late = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         let records = agent.records(&executor).await?;
         assert_eq!(records.newest_name(), Some(late.clone()));
         assert!(!records.is_confirmed(&late));
@@ -357,9 +366,7 @@ async fn a_late_snapshot_publication_after_cold_recovery_cannot_overwrite_newer_
             published_before
         );
         // Discard the executor and its files, but keep the submitted storage write held.
-        executor.release().await?;
-
-        let cold = start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let cold = executor.restart(Teardown::Release).await?;
         assert_eq!(agent.incarnation(&cold, &context).await?, incarnation);
         let recovered = agent.describe(&cold).await?;
         assert_eq!(
@@ -381,9 +388,11 @@ async fn a_late_snapshot_publication_after_cold_recovery_cannot_overwrite_newer_
             .await?;
         assert_eq!(store.publication_result(&late), None);
         held.release();
-        eventually(Duration::from_secs(30), || async {
-            Ok(store.publication_result(&late))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the publication result of the late upload",
+            || async { Ok(store.publication_result(&late)) },
+        )
         .await?
         .map_err(anyhow::Error::msg)?;
         let records = agent.records(&cold).await?;
@@ -397,10 +406,7 @@ async fn a_late_snapshot_publication_after_cold_recovery_cannot_overwrite_newer_
                 r#"dir/current.txt file links=1 writable=true content="after cold recovery""#,
             ]
         );
-        cold.release().await?;
-
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let restarted = cold.restart(Teardown::Release).await?;
         let restored = agent.describe(&restarted).await?;
         assert!(store.completed_restore_names().contains(&newer));
         assert!(!store.restored_names().contains(&late));
@@ -427,7 +433,7 @@ async fn a_late_snapshot_publication_after_a_cold_delete_cannot_reach_a_new_inca
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
         let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+            start_snapshotting(deps, &context, &store, SHORT_CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -450,11 +456,13 @@ async fn a_late_snapshot_publication_after_a_cold_delete_cannot_reach_a_new_inca
                 }],
             )
             .await?;
-        let late = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
-        executor.release().await?;
-
-        let other =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let late = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
+        let other = executor.restart(Teardown::Release).await?;
         assert_eq!(agent.incarnation(&other, &context).await?, old);
         let recovered = agent.describe(&other).await?;
         assert_eq!(
@@ -467,16 +475,25 @@ async fn a_late_snapshot_publication_after_a_cold_delete_cannot_reach_a_new_inca
         assert!(store.completed_restore_names().contains(&baseline));
         let deleting = store.hold_next_delete_all();
         other.delete_worker(&agent.worker_id).await?;
-        eventually(Duration::from_secs(30), || async { Ok(deleting.name()) }).await?;
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(deleting.name()) },
+        )
+        .await?;
         assert_eq!(store.publication_result(&late), None);
         deleting.release();
-        eventually(Duration::from_secs(30), || async {
-            Ok(store
-                .snapshot_names(&old.0, old.1)
-                .await
-                .is_empty()
-                .then_some(()))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the delete of the old incarnation snapshots",
+            || async {
+                Ok(store
+                    .snapshot_names(&old.0, old.1)
+                    .await
+                    .is_empty()
+                    .then_some(()))
+            },
+        )
         .await?;
         other
             .start_agent(&agent.component.id, agent.agent.clone().unwrap())
@@ -494,9 +511,11 @@ async fn a_late_snapshot_publication_after_a_cold_delete_cannot_reach_a_new_inca
             .await?;
         assert_eq!(store.publication_result(&late), None);
         held.release();
-        eventually(Duration::from_secs(30), || async {
-            Ok(store.publication_result(&late))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the publication result of the late upload",
+            || async { Ok(store.publication_result(&late)) },
+        )
         .await?
         .map_err(anyhow::Error::msg)?;
         // A submitted write can land after its executor shuts down. Another executor cannot
@@ -512,9 +531,7 @@ async fn a_late_snapshot_publication_after_a_cold_delete_cannot_reach_a_new_inca
             live,
             [r#"state.txt file links=1 writable=true content="new incarnation""#]
         );
-        other.release().await?;
-
-        let cold = start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let cold = other.restart(Teardown::Release).await?;
         let restored = agent.describe(&cold).await?;
         assert!(store.completed_restore_names().contains(&newer));
         assert!(!store.restored_names().contains(&late));
@@ -540,7 +557,7 @@ async fn an_injected_upload_failure_falls_back_and_a_later_upload_recovers(
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
         let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+            start_snapshotting(deps, &context, &store, SHORT_CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "failure", &[]).await?;
         agent
             .apply_all(
@@ -564,16 +581,13 @@ async fn an_injected_upload_failure_falls_back_and_a_later_upload_recovers(
             )
             .await?;
         let saves = store.save_count();
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "another save", || async {
             Ok((store.save_count() > saves).then_some(()))
         })
         .await?;
         let failed = agent.records(&executor).await?;
         let live = agent.describe(&executor).await?;
-        executor.release().await?;
-
-        let falling_back =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+        let falling_back = executor.restart(Teardown::Release).await?;
         let after_failure = agent.describe(&falling_back).await?;
         store.fail_next_saves(0);
         agent
@@ -590,7 +604,7 @@ async fn an_injected_upload_failure_falls_back_and_a_later_upload_recovers(
         falling_back.release().await?;
         let restores = store.restored_names().len();
         let recovering =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(1), None).await?;
+            start_snapshotting(deps, &context, &store, SHORT_CONFIRMATION_WAIT, None).await?;
         let after_recovery = agent.describe(&recovering).await?;
 
         assert_eq!(
@@ -622,7 +636,7 @@ async fn a_periodic_snapshot_whose_upload_failed_is_taken_again_while_the_agent_
     const PERIOD: Duration = Duration::from_millis(500);
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let mut overrides = snapshotting(&store, Duration::from_secs(30), None);
+        let mut overrides = snapshotting(&store, CONFIRMATION_WAIT, None);
         let configure = overrides.configure.take();
         overrides.configure = Some(Arc::new(move |config| {
             if let Some(configure) = &configure {
@@ -634,7 +648,7 @@ async fn a_periodic_snapshot_whose_upload_failed_is_taken_again_while_the_agent_
         let agent = Agent::start(&executor, &context, initial_file_system, "retry", &[]).await?;
         // The record after the constructor holds only initial files: it has no name and saves
         // nothing, so the injected failure meets the save of the write.
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "a snapshot record", || async {
             Ok((!agent.records(&executor).await?.snapshots.is_empty()).then_some(()))
         })
         .await?;
@@ -684,8 +698,7 @@ async fn invocations_during_an_upload_keep_their_results_after_a_restart(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "during", &[]).await?;
         store.set_save_delay(Duration::from_secs(2));
 
@@ -712,10 +725,7 @@ async fn invocations_during_an_upload_keep_their_results_after_a_restart(
         let applied = agent.applied(&executor).await?;
         agent.confirmed(&executor).await?;
         store.set_save_delay(Duration::ZERO);
-        executor.release().await?;
-
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = executor.restart(Teardown::Release).await?;
 
         assert_eq!(agent.describe(&restarted).await?, live);
         assert_eq!(agent.applied(&restarted).await?, applied);
@@ -734,8 +744,7 @@ async fn the_next_start_confirms_the_snapshot_of_an_agent_that_stopped_during_it
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "stopping", &[]).await?;
         let (live, named) = stop_during_an_upload(&executor, &context, &store, &agent).await?;
         let while_stopped = agent.records(&executor).await?;
@@ -764,15 +773,13 @@ async fn a_start_on_another_executor_confirms_a_whole_snapshot_and_restores_it(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "moved", &[]).await?;
         let (live, named) = stop_during_an_upload(&executor, &context, &store, &agent).await?;
         executor.release().await?;
         let restores = store.restored_names().len();
 
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         restarted.resume(&agent.worker_id, false).await?;
         let after_start = agent.describe(&restarted).await?;
         let records = agent.records(&restarted).await?;
@@ -805,22 +812,33 @@ async fn stop_during_an_upload(
         )
         .await?;
     let live = agent.describe(executor).await?;
-    let named = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+    let named = poll_some(
+        SNAPSHOT_TIMEOUT,
+        "the held upload to get its name",
+        || async { Ok(held.name()) },
+    )
+    .await?;
     let (owned, fingerprint) = agent.incarnation(executor, context).await?;
     agent.stop(executor, context).await?;
     held.release();
-    eventually(Duration::from_secs(30), || async {
-        Ok(store.publication_result(&named))
-    })
+    poll_some(
+        SNAPSHOT_TIMEOUT,
+        "the publication result of the named upload",
+        || async { Ok(store.publication_result(&named)) },
+    )
     .await?
     .map_err(anyhow::Error::msg)?;
-    eventually(Duration::from_secs(30), || async {
-        Ok(store
-            .snapshot_names(&owned, fingerprint)
-            .await
-            .contains(&named)
-            .then_some(()))
-    })
+    poll_some(
+        SNAPSHOT_TIMEOUT,
+        "the store to hold the named snapshot",
+        || async {
+            Ok(store
+                .snapshot_names(&owned, fingerprint)
+                .await
+                .contains(&named)
+                .then_some(()))
+        },
+    )
     .await?;
     Ok((live, named))
 }
@@ -880,7 +898,7 @@ async fn a_crash_during_an_upload_restarts_with_the_tree_of_a_run_without_a_cras
         let context = TestContext::new(last_unique_id);
         with_snapshot_store(|store| async move {
             let executor =
-                start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+                start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
             let agent =
                 Agent::start(&executor, &context, initial_file_system, "crashing", &[]).await?;
             let (before, last) = operations.split_at(operations.len() - 1);
@@ -890,7 +908,7 @@ async fn a_crash_during_an_upload_restarts_with_the_tree_of_a_run_without_a_cras
             agent.apply_all(&executor, last).await?;
             // The snapshot of the last operation can be skipped, when the job before it still deletes
             // older snapshots at that moment. A `describe` changes no file and takes the snapshot then.
-            let blocked = eventually(Duration::from_secs(30), || async {
+            let blocked = poll_some(SNAPSHOT_TIMEOUT, "the blocked start", || async {
                 match held.name() {
                     Some(name) => Ok(Some(name)),
                     None => agent.describe(&executor).await.map(|_| None),
@@ -904,7 +922,7 @@ async fn a_crash_during_an_upload_restarts_with_the_tree_of_a_run_without_a_cras
             let restores = store.restored_names().len();
 
             let restarted =
-                start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+                start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
             let tree = agent.describe(&restarted).await?;
             let restored = store.restored_names()[restores..].to_vec();
             let records = agent.records(&restarted).await?;
@@ -958,7 +976,7 @@ async fn a_start_waits_for_a_running_upload_until_the_limit_and_then_falls_back(
             )
             .await?;
         let live = agent.describe(&executor).await?;
-        let named = eventually(Duration::from_secs(30), || async {
+        let named = poll_some(SNAPSHOT_TIMEOUT, "a named snapshot", || async {
             let records = agent.records(&executor).await?;
             Ok(records.oldest_name())
         })
@@ -1034,8 +1052,7 @@ async fn a_start_during_an_upload_waits_for_it_and_then_confirms_its_snapshot(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent =
             Agent::start(&executor, &context, initial_file_system, "start-waits", &[]).await?;
         store.set_save_delay(Duration::from_secs(3));
@@ -1049,7 +1066,7 @@ async fn a_start_during_an_upload_waits_for_it_and_then_confirms_its_snapshot(
             )
             .await?;
         let live = agent.describe(&executor).await?;
-        let named = eventually(Duration::from_secs(30), || async {
+        let named = poll_some(SNAPSHOT_TIMEOUT, "a named snapshot", || async {
             let records = agent.records(&executor).await?;
             Ok(records.newest_name())
         })
@@ -1117,7 +1134,7 @@ async fn an_invocation_during_a_stop_waits_for_the_upload_only_in_its_start_and_
             )
             .await?;
         let live = agent.describe(&executor).await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "a named snapshot record", || async {
             let records = agent.records(&executor).await?;
             Ok(records.oldest_name())
         })

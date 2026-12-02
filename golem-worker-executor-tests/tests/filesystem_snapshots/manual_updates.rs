@@ -15,6 +15,11 @@
 //! Manual updates of an agent with filesystem snapshots, also while an upload runs.
 
 use super::*;
+use golem_api_grpc::proto::golem::shardmanager::ShardId;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    RevokeShardsRequest, revoke_shards_response,
+};
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -44,8 +49,7 @@ async fn a_manual_update_brings_the_files_into_the_target_revision(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -103,9 +107,7 @@ async fn a_manual_update_brings_the_files_into_the_target_revision(
             worker_id: agent.worker_id.clone(),
         };
         let after_update = updated_agent.describe(&executor).await?;
-        executor.release().await?;
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = executor.restart(Teardown::Release).await?;
 
         assert!(store.save_count() > saves);
         assert_eq!(
@@ -133,8 +135,7 @@ async fn a_changed_file_at_a_changed_declaration_fails_both_updates_the_same_way
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let files = [entry(
             "baz.txt",
             "/config.txt",
@@ -206,9 +207,11 @@ async fn a_changed_file_at_a_changed_declaration_fails_both_updates_the_same_way
         assert_eq!(manual.describe(&executor).await?, manual_before);
         // A failed automatic update writes its failed update once at the update point, and the
         // agent starts again at its current revision.
-        let automatic_after = eventually(Duration::from_secs(60), || async {
-            Ok(automatic.describe(&executor).await.ok())
-        })
+        let automatic_after = poll_some(
+            UPDATE_TIMEOUT,
+            "the automatic update after the manual one",
+            || async { Ok(automatic.describe(&executor).await.ok()) },
+        )
         .await?;
         assert_eq!(automatic_after, automatic_before);
         assert_eq!(
@@ -218,9 +221,7 @@ async fn a_changed_file_at_a_changed_declaration_fails_both_updates_the_same_way
         );
 
         // A restart neither writes a failed update again nor loses it.
-        executor.release().await?;
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = executor.restart(Teardown::Release).await?;
         assert_eq!(manual.describe(&restarted).await?, manual_before);
         assert_eq!(automatic.describe(&restarted).await?, automatic_before);
         assert_eq!(
@@ -253,8 +254,7 @@ async fn a_manual_update_during_an_upload_waits_for_the_upload_and_succeeds(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -273,7 +273,7 @@ async fn a_manual_update_during_an_upload_waits_for_the_upload_and_succeeds(
                 }],
             )
             .await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "a named snapshot record", || async {
             let records = agent.records(&executor).await?;
             Ok(records.oldest_name())
         })
@@ -326,8 +326,7 @@ async fn a_named_manual_update_record_fails_a_start_without_filesystem_snapshots
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -400,8 +399,7 @@ async fn a_pending_manual_update_whose_snapshot_is_lost_fails_and_the_agent_stay
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -433,7 +431,12 @@ async fn a_pending_manual_update_whose_snapshot_is_lost_fails_and_the_agent_stay
         executor
             .manual_update_worker(&agent.worker_id, updated.revision, false)
             .await?;
-        let name = eventually(Duration::from_secs(30), || async { Ok(held.name()) }).await?;
+        let name = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the held upload to get its name",
+            || async { Ok(held.name()) },
+        )
+        .await?;
         store.fail_restores_of(&name);
         held.release();
 
@@ -468,8 +471,7 @@ async fn failed_manual_updates_never_delete_the_snapshot_of_the_last_successful_
     let spacing = Duration::from_secs(10 * 60);
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let declared = || entry("baz.txt", "/config.txt", AgentFilePermissions::ReadWrite);
         let agent = Agent::start(
             &executor,
@@ -523,10 +525,14 @@ async fn failed_manual_updates_never_delete_the_snapshot_of_the_last_successful_
             .await
             .into_iter()
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let after_retention = eventually(Duration::from_secs(30), || async {
-            let names = update_names().await;
-            Ok((names.len() == baseline.len() + 2).then_some(names))
-        })
+        let after_retention = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the retention of the older snapshots",
+            || async {
+                let names = update_names().await;
+                Ok((names.len() == baseline.len() + 2).then_some(names))
+            },
+        )
         .await?;
         let records = agent.records(&executor).await?;
         futures::stream::iter(store.snapshot_names(&owned, fingerprint).await)
@@ -612,8 +618,7 @@ async fn a_terminal_interrupt_ends_a_manual_update_that_waits_for_an_upload(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -632,7 +637,7 @@ async fn a_terminal_interrupt_ends_a_manual_update_that_waits_for_an_upload(
                 }],
             )
             .await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "a named snapshot record", || async {
             let records = agent.records(&executor).await?;
             Ok(records.oldest_name())
         })
@@ -669,11 +674,6 @@ const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
 /// Revokes shard 0, the only shard of a test executor. The executor retires its agents for a
 /// lost shard.
 async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::ShardId;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        RevokeShardsRequest, revoke_shards_response,
-    };
-
     let revoked = executor
         .client
         .clone()
@@ -701,8 +701,7 @@ async fn a_lost_shard_ends_a_manual_update_that_waits_for_an_upload_without_a_fa
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -721,7 +720,7 @@ async fn a_lost_shard_ends_a_manual_update_that_waits_for_an_upload_without_a_fa
                 }],
             )
             .await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "a named snapshot record", || async {
             let records = agent.records(&executor).await?;
             Ok(records.oldest_name())
         })
@@ -741,7 +740,7 @@ async fn a_lost_shard_ends_a_manual_update_that_waits_for_an_upload_without_a_fa
 
         revoke_shard_zero(&executor).await?;
         let owned = agent.owned(&context);
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "the agent to unload", || async {
             Ok((!executor.worker_is_loaded(&owned).await).then_some(()))
         })
         .await?;
@@ -788,8 +787,7 @@ async fn a_terminal_interrupt_ends_a_manual_update_during_its_upload(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -826,9 +824,11 @@ async fn a_terminal_interrupt_ends_a_manual_update_during_its_upload(
         );
         // The save that the interrupt stopped runs to its end, and the capture goes after it
         // returned.
-        eventually(Duration::from_secs(90), || async {
-            Ok((!capture[0].exists()).then_some(()))
-        })
+        poll_some(
+            Duration::from_secs(90),
+            "the capture directory to be removed",
+            || async { Ok((!capture[0].exists()).then_some(())) },
+        )
         .await?;
         Ok(())
     })

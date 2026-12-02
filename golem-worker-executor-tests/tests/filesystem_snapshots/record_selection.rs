@@ -15,6 +15,7 @@
 //! Which snapshot record a start selects, and how it falls back when a record does not load.
 
 use super::*;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -44,8 +45,7 @@ async fn a_tree_of_initial_files_writes_records_without_a_name_and_uses_no_store
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let files = [
             entry("foo.txt", "/ro-top.txt", AgentFilePermissions::ReadOnly),
             entry(
@@ -65,16 +65,14 @@ async fn a_tree_of_initial_files_writes_records_without_a_name_and_uses_no_store
 
         let live = agent.describe(&executor).await?;
         agent.applied(&executor).await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "two snapshot records", || async {
             let records = agent.records(&executor).await?;
             Ok((records.snapshots.len() >= 2).then_some(()))
         })
         .await?;
         let records = agent.records(&executor).await?;
         let unchanged = executor.filesystem_captures("unchanged");
-        executor.release().await?;
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = executor.restart(Teardown::Release).await?;
         let restarted = agent.describe(&executor).await?;
         let updated = executor
             .update_component_with_files(
@@ -153,8 +151,7 @@ async fn an_unchanged_tree_reuses_the_confirmed_name_and_saves_nothing(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent =
             Agent::start(&executor, &context, initial_file_system, "unchanged", &[]).await?;
         agent
@@ -172,15 +169,13 @@ async fn an_unchanged_tree_reuses_the_confirmed_name_and_saves_nothing(
 
         let live = agent.describe(&executor).await?;
         agent.applied(&executor).await?;
-        eventually(Duration::from_secs(30), || async {
+        poll_some(SNAPSHOT_TIMEOUT, "two more snapshot records", || async {
             let records = agent.records(&executor).await?;
             Ok((records.snapshots.len() >= snapshots_before + 2).then_some(records))
         })
         .await?;
         let records = agent.records(&executor).await?;
-        executor.release().await?;
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = executor.restart(Teardown::Release).await?;
 
         assert_eq!(store.save_count(), saves);
         assert!(
@@ -244,8 +239,7 @@ async fn a_newer_and_an_older_record_that_both_fail_to_load_end_in_a_full_replay
         tree_without_snapshots(deps, last_unique_id, initial_file_system, &operations).await?;
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent =
             Agent::start(&executor, &context, initial_file_system, "both-fail", &[]).await?;
         let (older, older_name) = agent.apply_and_confirm(&executor, operations[0]).await?;
@@ -284,8 +278,7 @@ async fn a_record_that_reuses_a_name_and_fails_to_load_falls_back_to_the_record_
         tree_without_snapshots(deps, last_unique_id, initial_file_system, &operations).await?;
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -297,7 +290,7 @@ async fn a_record_that_reuses_a_name_and_fails_to_load_falls_back_to_the_record_
         let (first, name) = agent.apply_and_confirm(&executor, operations[0]).await?;
         // The next invocation changes no file, so its record reuses the name of the first one.
         agent.applied(&executor).await?;
-        let reused = eventually(Duration::from_secs(30), || async {
+        let reused = poll_some(SNAPSHOT_TIMEOUT, "a record that reuses a name", || async {
             Ok(executor
                 .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
                 .await?
@@ -341,8 +334,7 @@ async fn a_failed_snapshot_load_preserves_the_recovered_calls_and_tree(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let failing =
             Agent::start(&executor, &context, initial_file_system, "failing", &[]).await?;
         let clean = Agent {
@@ -407,8 +399,7 @@ async fn a_rejected_record_stays_rejected_after_a_restart_and_the_older_record_s
         tree_without_snapshots(deps, last_unique_id, initial_file_system, &operations).await?;
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(&executor, &context, initial_file_system, "rejected", &[]).await?;
         let (_, older_name) = agent.apply_and_confirm(&executor, operations[0]).await?;
         let (newer, newer_name) = agent.apply_and_confirm(&executor, operations[1]).await?;
@@ -420,16 +411,17 @@ async fn a_rejected_record_stays_rejected_after_a_restart_and_the_older_record_s
 
         // The start runs no invocation, so it writes no newer snapshot record.
         executor.resume(&agent.worker_id, false).await?;
-        let first_start = eventually(Duration::from_secs(30), || async {
-            let restored = store.restored_names()[restores..].to_vec();
-            Ok((restored.len() >= 2).then_some(restored))
-        })
+        let first_start = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the first start to restore a record",
+            || async {
+                let restored = store.restored_names()[restores..].to_vec();
+                Ok((restored.len() >= 2).then_some(restored))
+            },
+        )
         .await?;
         agent.stop(&executor, &context).await?;
-        executor.release().await?;
-
-        let restarted =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let restarted = executor.restart(Teardown::Release).await?;
         let restores = store.restored_names().len();
         let tree = agent.describe(&restarted).await?;
         let applied = agent.applied(&restarted).await?;
@@ -465,8 +457,7 @@ async fn a_newest_record_whose_filesystem_does_not_restore_falls_back_to_the_old
         tree_without_snapshots(deps, last_unique_id, initial_file_system, &operations).await?;
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,

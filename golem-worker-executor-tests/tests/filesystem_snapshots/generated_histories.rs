@@ -15,6 +15,8 @@
 //! Generated histories: a restart from a snapshot gives the tree and the results of a full replay.
 
 use super::*;
+use proptest::prelude::*;
+use proptest::strategy::{Strategy, ValueTree};
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -55,7 +57,6 @@ fn declaration_set(index: usize) -> Vec<IFSEntry> {
 }
 
 fn step_strategy() -> impl proptest::strategy::Strategy<Value = Step> {
-    use proptest::prelude::*;
     let path = prop::sample::select(vec![
         "x.txt",
         "d",
@@ -187,8 +188,7 @@ async fn run_history(
 ) -> anyhow::Result<(HistoryRun, RestartSelection)> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -226,7 +226,7 @@ async fn run_history(
         let restores = store.completed_restore_names().len();
         let restarted = match restart {
             Restart::FromSnapshot => {
-                start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?
+                start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?
             }
             Restart::FullReplay => {
                 start_replaying_with(deps, &context, root.path(), Some(&store)).await?
@@ -265,7 +265,6 @@ async fn generated_histories_restart_from_a_snapshot_with_the_tree_and_the_resul
     #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use proptest::strategy::{Strategy, ValueTree};
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let histories = (
         0usize..3,
@@ -351,7 +350,6 @@ enum AutomaticStep {
 }
 
 fn automatic_step_strategy() -> impl proptest::strategy::Strategy<Value = AutomaticStep> {
-    use proptest::prelude::*;
     prop_oneof![
         3 => step_strategy().prop_filter_map("an operation", |step| match step {
             Step::Operation(operation) => Some(AutomaticStep::Operation(operation)),
@@ -413,8 +411,7 @@ async fn run_automatic_history(
 ) -> anyhow::Result<AutomaticHistoryRun> {
     let context = TestContext::new(last_unique_id);
     with_snapshot_store(|store| async move {
-        let executor =
-            start_snapshotting(deps, &context, &store, Duration::from_secs(30), None).await?;
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
         let agent = Agent::start(
             &executor,
             &context,
@@ -438,17 +435,21 @@ async fn run_automatic_history(
                             AutomaticStep::AutomaticUpdate { set, reject_last } => {
                                 // The last record is usable: it has no name, or its
                                 // confirmation is in the oplog.
-                                eventually(Duration::from_secs(30), || async {
-                                    let records = agent.records(executor).await?;
-                                    Ok(records
-                                        .snapshots
-                                        .last()
-                                        .is_none_or(|name| {
-                                            name.as_deref()
-                                                .is_none_or(|name| records.is_confirmed(name))
-                                        })
-                                        .then_some(()))
-                                })
+                                poll_some(
+                                    SNAPSHOT_TIMEOUT,
+                                    "the newest snapshot of the history",
+                                    || async {
+                                        let records = agent.records(executor).await?;
+                                        Ok(records
+                                            .snapshots
+                                            .last()
+                                            .is_none_or(|name| {
+                                                name.as_deref()
+                                                    .is_none_or(|name| records.is_confirmed(name))
+                                            })
+                                            .then_some(()))
+                                    },
+                                )
                                 .await?;
                                 let records = executor
                                     .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
@@ -524,7 +525,6 @@ async fn generated_histories_with_automatic_updates_give_the_tree_and_the_result
     #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use proptest::strategy::{Strategy, ValueTree};
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let histories = (
         0usize..3,

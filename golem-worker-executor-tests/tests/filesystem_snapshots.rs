@@ -26,10 +26,12 @@ use golem_common::model::oplog::{
     MultipartPartData, OplogEntry, PublicAgentInvocation, PublicOplogEntry, PublicSnapshotData,
 };
 use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex, OwnedAgentId};
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, TestDsl, failed_updates, successful_updates};
+use golem_test_framework::dsl::{
+    AgentResult, TestDsl, failed_updates, poll_until, successful_updates,
+};
 use golem_test_framework::model::IFSEntry;
 use golem_worker_executor::filesystem_snapshot_testing::{
     TestFilesystemSnapshotStore, with_snapshot_store,
@@ -68,6 +70,12 @@ inherit_test_dep!(Tracing);
 
 /// The agent type of the test component that takes snapshots.
 const AGENT_TYPE: &str = "SnapshotTree";
+
+/// How long a start waits for a running upload to confirm its snapshot.
+const CONFIRMATION_WAIT: Duration = Duration::from_secs(30);
+
+/// A confirmation wait short enough that a start falls back instead of waiting for an upload.
+const SHORT_CONFIRMATION_WAIT: Duration = Duration::from_secs(1);
 
 /// The upload settings of the tests: a short wait of a start for an upload. The test store answers
 /// an injected failure of a save at once.
@@ -311,19 +319,14 @@ impl Agent {
             path.to_string(),
             argument.to_string(),
         );
-        match self
-            .invoke(
-                executor,
-                None,
-                "apply",
-                data_value!(operation, path, argument),
-            )
-            .await?
-            .into_return_value()
-        {
-            Some(SchemaValue::String(outcome)) => Ok(outcome),
-            other => Err(anyhow!("apply gave {other:?}")),
-        }
+        self.invoke(
+            executor,
+            None,
+            "apply",
+            data_value!(operation, path, argument),
+        )
+        .await?
+        .into_typed::<String>()
     }
 
     /// Applies each operation and requires `ok`.
@@ -346,20 +349,9 @@ impl Agent {
     }
 
     async fn describe(&self, executor: &TestWorkerExecutor) -> anyhow::Result<Vec<String>> {
-        match self
-            .invoke(executor, None, "describe", data_value!())
+        self.invoke(executor, None, "describe", data_value!())
             .await?
-            .into_return_value()
-        {
-            Some(SchemaValue::List { elements }) => elements
-                .into_iter()
-                .map(|element| match element {
-                    SchemaValue::String(line) => Ok(line),
-                    other => Err(anyhow!("describe gave {other:?}")),
-                })
-                .collect(),
-            other => Err(anyhow!("describe gave {other:?}")),
-        }
+            .into_typed::<Vec<String>>()
     }
 
     async fn applied(&self, executor: &TestWorkerExecutor) -> anyhow::Result<u32> {
@@ -402,18 +394,23 @@ impl Agent {
     /// Waits until the confirmation of the newest snapshot record with a name is in the oplog,
     /// and gives the name.
     async fn confirmed(&self, executor: &TestWorkerExecutor) -> anyhow::Result<String> {
-        eventually(Duration::from_secs(30), || async {
-            let records = self.records(executor).await?;
-            Ok(records.newest_name().filter(|name| {
-                records.confirmations.last().map(|confirmed| &**confirmed) == Some(name.as_str())
-            }))
-        })
+        poll_some(
+            SNAPSHOT_TIMEOUT,
+            "the newest named snapshot to be confirmed",
+            || async {
+                let records = self.records(executor).await?;
+                Ok(records.newest_name().filter(|name| {
+                    records.confirmations.last().map(|confirmed| &**confirmed)
+                        == Some(name.as_str())
+                }))
+            },
+        )
         .await
     }
 
     /// Waits until the oplog holds a failed update, and gives the details of each one.
     async fn failed_updates(&self, executor: &TestWorkerExecutor) -> anyhow::Result<Vec<String>> {
-        eventually(Duration::from_secs(60), || async {
+        poll_some(UPDATE_TIMEOUT, "a failed update in the oplog", || async {
             let records = self.records(executor).await?;
             Ok((!records.failed_updates.is_empty()).then(|| {
                 records
@@ -437,15 +434,19 @@ impl Agent {
         self.apply_all(executor, &[operation]).await?;
         // The snapshot record of the operation comes after the invocation ends, so the wait
         // looks only at the records that the oplog did not hold before the operation.
-        let name = eventually(Duration::from_secs(30), || async {
-            let records = self.records(executor).await?;
-            Ok(records
-                .snapshots
-                .get(before..)
-                .and_then(|newer| newer.iter().rev().flatten().next())
-                .filter(|name| records.is_confirmed(name))
-                .map(|name| name.to_string()))
-        })
+        let name = poll_some(
+            SNAPSHOT_TIMEOUT,
+            "a confirmed snapshot after the restart",
+            || async {
+                let records = self.records(executor).await?;
+                Ok(records
+                    .snapshots
+                    .get(before..)
+                    .and_then(|newer| newer.iter().rev().flatten().next())
+                    .filter(|name| records.is_confirmed(name))
+                    .map(|name| name.to_string()))
+            },
+        )
         .await?;
         let oplog = executor
             .get_oplog(&self.worker_id, OplogIndex::INITIAL)
@@ -500,12 +501,16 @@ impl Agent {
         executor: &TestWorkerExecutor,
         context: &TestContext,
     ) -> anyhow::Result<()> {
-        eventually(Duration::from_secs(10), || async {
-            Ok(executor
-                .stop_worker_if_idle(&self.owned(context))
-                .await?
-                .then_some(()))
-        })
+        poll_some(
+            Duration::from_secs(10),
+            "the agent to stop when idle",
+            || async {
+                Ok(executor
+                    .stop_worker_if_idle(&self.owned(context))
+                    .await?
+                    .then_some(()))
+            },
+        )
         .await
     }
 
@@ -528,9 +533,11 @@ impl Agent {
         executor
             .manual_update_worker(&self.worker_id, updated.revision, false)
             .await?;
-        eventually(Duration::from_secs(60), || async {
-            Ok((self.update_results(executor).await?.len() > outcomes).then_some(()))
-        })
+        poll_some(
+            UPDATE_TIMEOUT,
+            "the outcome of the manual update",
+            || async { Ok((self.update_results(executor).await?.len() > outcomes).then_some(())) },
+        )
         .await?;
         Ok(updated)
     }
@@ -583,9 +590,11 @@ impl Agent {
         executor
             .auto_update_worker(&self.worker_id, target.revision, false)
             .await?;
-        eventually(Duration::from_secs(60), || async {
-            Ok((self.update_results(executor).await?.len() > outcomes).then_some(()))
-        })
+        poll_some(
+            UPDATE_TIMEOUT,
+            "the outcome of the automatic update",
+            || async { Ok((self.update_results(executor).await?.len() > outcomes).then_some(())) },
+        )
         .await
     }
 
@@ -703,22 +712,31 @@ impl Records {
     }
 }
 
-/// Calls `check` until it gives a value, for at most `limit`.
-async fn eventually<T, Check, Checking>(limit: Duration, check: Check) -> anyhow::Result<T>
+/// How long a test waits for a snapshot record, a confirmation or an upload.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a test waits for the outcome of an update, or for the store after a retention.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often [`poll_some`] checks.
+const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Calls `check` every [`SNAPSHOT_POLL_INTERVAL`] until it gives a value, for at most `timeout`,
+/// as [`poll_until`] does. `check` gives `None` while the condition does not hold.
+async fn poll_some<T, Check, Checking>(
+    timeout: Duration,
+    what: impl std::fmt::Display,
+    check: Check,
+) -> anyhow::Result<T>
 where
     Check: Fn() -> Checking,
     Checking: std::future::Future<Output = anyhow::Result<Option<T>>>,
 {
-    let checks = futures::stream::repeat(())
-        .then(|()| async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            check().await
-        })
-        .filter_map(|checked| std::future::ready(checked.transpose()));
-    tokio::time::timeout(limit, std::pin::pin!(checks).next())
-        .await
-        .map_err(|_| anyhow!("the condition did not hold within {limit:?}"))?
-        .ok_or_else(|| anyhow!("the checks ended"))?
+    poll_until(timeout, SNAPSHOT_POLL_INTERVAL, what, || {
+        let checking = check();
+        async move { Ok(checking.await?.ok_or_else(|| "not yet".to_string())) }
+    })
+    .await
 }
 
 /// The shape of the invocation entries of an oplog after a restart.
@@ -908,29 +926,35 @@ pub(crate) async fn newest_snapshot_confirmed(
     executor: &TestWorkerExecutor,
     worker_id: &golem_common::model::OwnedAgentId,
 ) -> anyhow::Result<()> {
-    eventually(Duration::from_secs(30), || async {
-        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let after_last_invocation = oplog
-            .iter()
-            .rposition(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .map_or(&oplog[..], |last| &oplog[last..]);
-        let newest = after_last_invocation
-            .iter()
-            .rev()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Snapshot(snapshot) => snapshot.filesystem_snapshot.clone(),
-                _ => None,
-            });
-        Ok(newest.filter(|name| {
-            oplog.iter().any(|entry| {
-                matches!(
-                    &entry.entry,
-                    PublicOplogEntry::SnapshotConfirmed(confirmed)
-                        if &confirmed.filesystem_snapshot == name
-                )
-            })
-        }))
-    })
+    poll_some(
+        SNAPSHOT_TIMEOUT,
+        "the newest snapshot to be confirmed",
+        || async {
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            let after_last_invocation = oplog
+                .iter()
+                .rposition(|entry| {
+                    matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                })
+                .map_or(&oplog[..], |last| &oplog[last..]);
+            let newest = after_last_invocation
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Snapshot(snapshot) => snapshot.filesystem_snapshot.clone(),
+                    _ => None,
+                });
+            Ok(newest.filter(|name| {
+                oplog.iter().any(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PublicOplogEntry::SnapshotConfirmed(confirmed)
+                            if &confirmed.filesystem_snapshot == name
+                    )
+                })
+            }))
+        },
+    )
     .await
     .map(|_| ())
 }
