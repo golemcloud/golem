@@ -654,7 +654,7 @@ impl Display for WorkerExecutorError {
                  {agent_id} comes from the pages of another query or of another incarnation \
                  of the agent"
             ),
-            Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
+            Self::InvocationCancelled => write!(f, "Invocation was cancelled"),
             Self::CannotCancelRunningInvocation => {
                 write!(f, "The invocation is running and cannot be cancelled yet")
             }

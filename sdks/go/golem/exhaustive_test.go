@@ -73,7 +73,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// toolerror.go toolErrorToGo, without the optional tool package.
 		{"golem_core_types", "ToolError", "toolerror.go toolErrorToGo", 6},
 		// client.go agentErrorToGo.
-		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 5},
+		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 6},
 		// rpc.go rpcErrorToGo.
 		{"golem_core_types", "RpcError", "rpc.go rpcErrorToGo", 11},
 		// invocation_handle.go invocationStatusFromWit.

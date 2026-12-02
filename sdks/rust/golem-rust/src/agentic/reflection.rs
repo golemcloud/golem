@@ -274,7 +274,8 @@ pub enum GolemReflectError {
     RemoteTool(super::tool_client::ToolError<std::convert::Infallible>),
     ResourceExhausted(String),
     Conflict(String),
-    /// The awaited invocation was cancelled before it started.
+    /// The awaited invocation was cancelled: withdrawn before it started, or ended early because a
+    /// cancel request reached it.
     Cancelled(String),
     /// A cancellation found the invocation already running.
     CannotCancelRunning(String),
@@ -290,6 +291,8 @@ pub enum RemoteAgentError {
     InvalidAgentId(String),
     Custom(Box<TypedSchemaValue>),
     MalformedCustomError(String),
+    /// The remote invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for GolemReflectError {
@@ -347,6 +350,7 @@ impl Display for RemoteAgentError {
             Self::MalformedCustomError(message) => {
                 write!(f, "malformed custom error: {message}")
             }
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -1778,6 +1782,9 @@ pub fn agent_error_to_reflect(error: AgentError) -> GolemReflectError {
         AgentError::CustomError(value) => {
             GolemReflectError::RemoteAgent(decode_custom_error(value))
         }
+        AgentError::Cancelled => {
+            GolemReflectError::Cancelled("the invocation was cancelled".to_string())
+        }
     }
 }
 
@@ -1795,6 +1802,7 @@ pub(crate) fn remote_agent_error(error: AgentError) -> RemoteAgentError {
         AgentError::InvalidType(message) => RemoteAgentError::InvalidType(message),
         AgentError::InvalidAgentId(message) => RemoteAgentError::InvalidAgentId(message),
         AgentError::CustomError(value) => decode_custom_error(value),
+        AgentError::Cancelled => RemoteAgentError::Cancelled,
     }
 }
 

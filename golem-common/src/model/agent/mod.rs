@@ -168,6 +168,8 @@ pub enum AgentError {
     InvalidType(String),
     InvalidAgentId(String),
     CustomError(TypedSchemaValue),
+    /// The invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for AgentError {
@@ -190,6 +192,7 @@ impl Display for AgentError {
                     .unwrap_or_else(|_| "Unprintable error".to_string());
                 write!(f, "{rendered}")
             }
+            AgentError::Cancelled => write!(f, "Cancelled"),
         }
     }
 }

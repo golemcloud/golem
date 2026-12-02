@@ -320,6 +320,9 @@ const (
 	AgentInvalidAgentID
 	// AgentCustomError means the agent reported a custom error.
 	AgentCustomError
+	// AgentCancelled means the invocation ended early because a cancel request
+	// reached it.
+	AgentCancelled
 )
 
 // AgentError is a typed error from invoking an agent. Its Kind lets callers
@@ -341,6 +344,8 @@ func (e *AgentError) Error() string {
 		return "invalid agent id: " + e.Message
 	case AgentCustomError:
 		return "custom error: " + e.Message
+	case AgentCancelled:
+		return "cancelled"
 	default:
 		return e.Message
 	}
@@ -360,6 +365,8 @@ func agentErrorToGo(e types.AgentError) error {
 		return &AgentError{Kind: AgentInvalidAgentID, Message: e.InvalidAgentId()}
 	case types.AgentErrorCustomError:
 		return &AgentError{Kind: AgentCustomError, Message: customErrorMessage(e.CustomError())}
+	case types.AgentErrorCancelled:
+		return &AgentError{Kind: AgentCancelled}
 	default:
 		panic(fmt.Sprintf("golem: unhandled agent-error case %d", e.Tag()))
 	}

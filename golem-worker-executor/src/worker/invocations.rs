@@ -92,7 +92,7 @@ impl InvocationListEntry {
                     InvocationState::Retrying
                 }
                 InvocationEnd::Failed | InvocationEnd::Retrying => InvocationState::Failed,
-                InvocationEnd::Cancelled => InvocationState::Cancelled,
+                InvocationEnd::Withdrawn | InvocationEnd::Cancelled => InvocationState::Cancelled,
                 InvocationEnd::BackgroundFailed { .. } => InvocationState::BackgroundFailed,
             },
             last_change: position.last_change(),
@@ -480,7 +480,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut results = HashMap::new();
         if !status.invocation_results.is_exact_complete()
             && status.invocation_results.might_contain(key)
-            && recent.is_none_or(|position| position.end == InvocationEnd::Cancelled)
+            && recent.is_none_or(|position| position.end == InvocationEnd::Withdrawn)
             && let Some(position) = self
                 .resolve_old_invocation_result_index(&status, key)
                 .await?
@@ -855,7 +855,7 @@ fn keep_latest(
     match results.get(&key) {
         Some(known)
             if known.last_change() >= position.last_change()
-                || position.end == InvocationEnd::Cancelled => {}
+                || position.end == InvocationEnd::Withdrawn => {}
         _ => {
             results.insert(key, position);
         }

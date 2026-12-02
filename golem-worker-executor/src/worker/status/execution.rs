@@ -338,7 +338,10 @@ pub(super) fn is_worker_error_retriable(
     retry_count: u32,
     semantic_retry_state: Option<&RetryPolicyState>,
 ) -> bool {
-    if matches!(error, AgentError::DeterministicTrap(_)) {
+    if matches!(
+        error,
+        AgentError::DeterministicTrap(_) | AgentError::Cancelled
+    ) {
         return false;
     }
     if let Some(state) = semantic_retry_state {
@@ -366,5 +369,6 @@ pub(super) fn is_worker_error_retriable(
         AgentError::ReadOnlyViolation(_) => false,
         AgentError::PermissionDenied(_) => false,
         AgentError::ReentrantCall(_) => false,
+        AgentError::Cancelled => false,
     }
 }
