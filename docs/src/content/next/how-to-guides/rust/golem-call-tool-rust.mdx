@@ -13,22 +13,35 @@ to the consumer manifest:
 bash-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/bash-tool-guest-client" }
 ```
 
-Inside an async agent method, call the built-in `bash` release `0.2.1`:
+Inside an async agent method, call the built-in `bash` release `0.4.0`:
 
 ```rust
 use bash_tool_guest_client::BashClient;
 
-match BashClient::new().run("printf 'hello\\n'".into(), "".into(), 600).await {
-    Ok(result) => println!("{}", result.stdout),
+let client = BashClient::new();
+match client.run("printf 'hello\\n'".into(), "".into(), 600, None).await {
+    Ok(run) => {
+        let collected = run.collect().await;
+        match (collected.result, collected.stdout) {
+            (Ok(result), Ok(stdout)) => println!(
+                "exit {}: {}",
+                result.exit_code,
+                String::from_utf8_lossy(&stdout.unwrap_or_default())
+            ),
+            (Err(error), _) => eprintln!("tool invocation failed: {error}"),
+            (_, Err(failure)) => eprintln!("stdout failed: {failure:?}"),
+        }
+    }
     Err(error) => eprintln!("tool invocation failed: {error}"),
 }
 ```
 
-The script's `exit_code` is part of the result; check it when a nonzero exit should
-fail the agent method. A command with output attachments instead returns a
-`ToolInvocation`; use its collection helper to drain both channels concurrently
-and check the result and output outcomes separately. Use the generated signature
-for MCP structured results rather than assuming the call returns a string.
+Bash streams the script's stdout and stderr while it runs, so `run` returns a
+`ToolInvocation`. Its result holds only `exit_code` and `cwd`; check `exit_code`
+when a nonzero exit should fail the agent method. `collect()` drains both outputs
+concurrently and keeps the result and each output's outcome apart; read the
+outputs yourself to see them as they arrive. Use the generated signature for MCP
+structured results rather than assuming the call returns a string.
 
 ## Call from a definition owned by the application
 

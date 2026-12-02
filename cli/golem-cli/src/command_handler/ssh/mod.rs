@@ -69,8 +69,8 @@ use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
 use reedline::{Color, Reedline, Signal};
 use std::io::{IsTerminal, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -185,6 +185,9 @@ impl Fetch for AgentFetcher {
         };
         let input = ExternalTypedSchemaValue::try_from(*input).ok()?;
         let key = CallKey::fresh();
+        // A helper's output is for the editor, never for the screen.
+        let mut stdout = Vec::new();
+        let mut stderr = tokio::io::sink();
         let call = live::run_live(
             &self.ctx,
             &self.owner,
@@ -193,6 +196,8 @@ impl Fetch for AgentFetcher {
             input,
             &key,
             false,
+            &mut stdout,
+            &mut stderr,
             std::future::pending(),
             std::future::pending(),
         );
@@ -212,7 +217,7 @@ impl Fetch for AgentFetcher {
             .inspect_err(|error| debug!(error = %error, "a helper script failed"))
             .ok()?;
         let result = decode_live_result(response).ok()?;
-        (result.exit_code == 0).then_some(result.stdout)
+        (result.exit_code == 0).then(|| String::from_utf8_lossy(&stdout).into_owned())
     }
 }
 
@@ -414,18 +419,18 @@ impl SshCommandHandler {
         let key = CallKey::fresh();
         // One command: no earlier agent is there to compare its agent with.
         let fingerprint = LiveFingerprint::Known(None);
-        match self
-            .submit(session, script, &key, fingerprint, None)
+        let shown = Shown::new(None, false);
+        let submission = self
+            .submit(session, script, &key, fingerprint, &shown)
             .await
-            .0
-        {
+            .0;
+        let (_, lost) = shown.end();
+        match submission {
             // A stopped script exits with the status the stop gave it.
-            Submission::Completed(result) | Submission::Stopped(result) => {
-                match write_output(&result, false) {
-                    Ok(()) => exit_code(Outcome::Ran(result.exit_code)),
-                    Err(error) => output_lost(result.exit_code, &error),
-                }
-            }
+            Submission::Completed(result) | Submission::Stopped(result) => match lost {
+                None => exit_code(Outcome::Ran(result.exit_code)),
+                Some(error) => output_lost(result.exit_code, &error),
+            },
             Submission::Failed(failure) => {
                 self.report_failure(session, &failure, &key);
                 if matches!(failure, CallFailure::Unknown(_)) {
@@ -622,9 +627,11 @@ impl SshCommandHandler {
             });
             let started = Instant::now();
             let cwd_before = session.cwd.clone();
+            let shown = Shown::new(ticker.as_ref(), styled.is_some());
             let (mut submission, fingerprint) = self
-                .submit(session, &line, &key, live_fingerprint, ticker.as_ref())
+                .submit(session, &line, &key, live_fingerprint, &shown)
                 .await;
+            let (last_byte, lost) = shown.end();
             // Erased before anything else is written.
             drop(ticker);
             // Ctrl+C came for a command that had already finished: its result is there to show.
@@ -648,7 +655,7 @@ impl SshCommandHandler {
             match submission {
                 Submission::Completed(result) | Submission::Stopped(result) => {
                     session.busy.store(false, Ordering::Relaxed);
-                    if let Err(error) = write_output(&result, styled.is_some()) {
+                    if let Some(error) = lost {
                         // Standard output is what failed, so this is said on standard error.
                         set_log_output(Output::Stderr);
                         log_error(format!(
@@ -657,7 +664,7 @@ impl SshCommandHandler {
                         lost_output = true;
                     }
                     if at_terminal {
-                        end_line(&result, colorize);
+                        end_line(last_byte, colorize);
                     }
                     last_status = result.exit_code;
                     session.cwd = result.cwd;
@@ -751,14 +758,14 @@ impl SshCommandHandler {
     /// Submits one script from the remembered directory as a `run` call: a scalar one, or one
     /// through the live session when the tool can stop a command. With the outcome comes the
     /// fingerprint of the agent that answered, when one did; `fingerprint` is where a live call
-    /// gets it. `ticker` is the running line, which is told when Ctrl+C has asked for the stop.
+    /// gets it. The command's output goes to `shown` as it arrives.
     async fn submit(
         &self,
         session: &Session,
         script: &str,
         key: &CallKey,
         fingerprint: LiveFingerprint,
-        ticker: Option<&Ticker>,
+        shown: &Shown<'_>,
     ) -> (Submission, Option<Uuid>) {
         let unbuilt = |reason: String| {
             let failure = CallFailure::Rpc(format!("cannot build the call: {reason}"));
@@ -788,12 +795,12 @@ impl SshCommandHandler {
         // read, which gives up after `STATUS_WAIT`.
         if session.stoppable {
             tokio::join!(
-                self.submit_live(session, command_path, input, key, ticker),
+                self.submit_live(session, command_path, input, key, shown),
                 fingerprint
             )
         } else {
             tokio::join!(
-                self.submit_unstoppable(session, command_path, input, key),
+                self.submit_unstoppable(session, command_path, input, key, shown),
                 fingerprint
             )
         }
@@ -808,8 +815,10 @@ impl SshCommandHandler {
         command_path: Vec<String>,
         input: ExternalTypedSchemaValue,
         key: &CallKey,
+        shown: &Shown<'_>,
     ) -> Submission {
         let (give_up_tx, give_up_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mut stdout, mut stderr) = (shown.stdout(), shown.stderr());
         let call = live::run_live(
             &self.ctx,
             &session.owner,
@@ -818,6 +827,8 @@ impl SshCommandHandler {
             input,
             key,
             false,
+            &mut stdout,
+            &mut stderr,
             std::future::pending(),
             async {
                 let _ = give_up_rx.await;
@@ -856,10 +867,11 @@ impl SshCommandHandler {
         command_path: Vec<String>,
         input: ExternalTypedSchemaValue,
         key: &CallKey,
-        ticker: Option<&Ticker>,
+        shown: &Shown<'_>,
     ) -> Submission {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (give_up_tx, give_up_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mut stdout, mut stderr) = (shown.stdout(), shown.stderr());
         let call = live::run_live(
             &self.ctx,
             &session.owner,
@@ -868,6 +880,8 @@ impl SshCommandHandler {
             input,
             key,
             true,
+            &mut stdout,
+            &mut stderr,
             async {
                 let _ = stop_rx.await;
             },
@@ -885,7 +899,7 @@ impl SshCommandHandler {
             Some(answer) => (answer, false),
             None => {
                 let _ = stop_tx.send(());
-                if let Some(ticker) = ticker {
+                if let Some(ticker) = shown.ticker {
                     ticker.command_stopping();
                 }
                 // The stop reaches only a call that has started. A call that still waits in the
@@ -1246,29 +1260,122 @@ fn error_response(error: &anyhow::Error) -> Option<(u16, String, Vec<String>)> {
     }
 }
 
-/// Writes the script's stdout and stderr to the process's. They are unchanged unless
-/// `dim_stderr` is set, which marks stderr at an interactive prompt.
-fn write_output(result: &BashResult, dim_stderr: bool) -> std::io::Result<()> {
-    let write = || {
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(result.stdout.as_bytes())?;
-        stdout.flush()?;
-        let text = if dim_stderr {
-            dimmed(&result.stderr)
-        } else {
-            result.stderr.as_str().into()
-        };
-        let mut stderr = std::io::stderr().lock();
-        stderr.write_all(text.as_bytes())?;
-        stderr.flush()
-    };
-    match write() {
-        // The reader has gone, as with `| head`: nobody is left to tell.
-        Err(error) if is_closed_pipe(&error) => {
-            end_for_closed_output();
-            Ok(())
+/// Where a command's output goes while it runs: the process's stdout and stderr, unchanged
+/// unless `dim_stderr` marks stderr at an interactive prompt. The first byte erases the running
+/// line, so that nothing is drawn over the output.
+struct Shown<'a> {
+    ticker: Option<&'a Ticker>,
+    dim_stderr: bool,
+    /// The last byte written, on either stream.
+    last: Mutex<Option<u8>>,
+    /// The first write that failed. The rest of the output is dropped.
+    lost: Mutex<Option<std::io::Error>>,
+    /// The reader of the output has gone, as with `| head`: the rest is dropped unreported.
+    closed: AtomicBool,
+}
+
+impl<'a> Shown<'a> {
+    fn new(ticker: Option<&'a Ticker>, dim_stderr: bool) -> Self {
+        Self {
+            ticker,
+            dim_stderr,
+            last: Mutex::new(None),
+            lost: Mutex::new(None),
+            closed: AtomicBool::new(false),
         }
-        written => written,
+    }
+
+    fn stdout(&self) -> ShownStream<'_, 'a> {
+        ShownStream {
+            shown: self,
+            stderr: false,
+        }
+    }
+
+    fn stderr(&self) -> ShownStream<'_, 'a> {
+        ShownStream {
+            shown: self,
+            stderr: true,
+        }
+    }
+
+    /// The last byte written, and the error that lost output, if one did.
+    fn end(self) -> (Option<u8>, Option<std::io::Error>) {
+        (
+            self.last
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+            self.lost
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn write(&self, stderr: bool, chunk: &[u8]) {
+        if chunk.is_empty() || self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(ticker) = self.ticker {
+            ticker.finish();
+        }
+        let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        if lost.is_some() {
+            return;
+        }
+        let written = if stderr {
+            let text = if self.dim_stderr {
+                dimmed(chunk)
+            } else {
+                chunk.into()
+            };
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(&text).and_then(|()| stderr.flush())
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(chunk).and_then(|()| stdout.flush())
+        };
+        match written {
+            Ok(()) => {
+                *self.last.lock().unwrap_or_else(PoisonError::into_inner) = chunk.last().copied();
+            }
+            Err(error) if is_closed_pipe(&error) => {
+                self.closed.store(true, Ordering::Relaxed);
+                end_for_closed_output();
+            }
+            Err(error) => *lost = Some(error),
+        }
+    }
+}
+
+/// One stream of [`Shown`]. A write never fails: a failure is kept for the end of the command,
+/// so that the command still runs to its result.
+struct ShownStream<'s, 'a> {
+    shown: &'s Shown<'a>,
+    stderr: bool,
+}
+
+impl tokio::io::AsyncWrite for ShownStream<'_, '_> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        chunk: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.shown.write(self.stderr, chunk);
+        std::task::Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -1335,14 +1442,9 @@ mod terminal {
 use terminal::{discard_typed_ahead, terminal_gone};
 
 /// Moves to a new line when the output did not end with one, so the prompt starts on its own
-/// line; a dim `⏎` marks where the newline was added.
-fn end_line(result: &BashResult, colorize: bool) {
-    let last = if result.stderr.is_empty() {
-        &result.stdout
-    } else {
-        &result.stderr
-    };
-    if last.is_empty() || last.ends_with('\n') {
+/// line; a dim `⏎` marks where the newline was added. `last` is the last byte written.
+fn end_line(last: Option<u8>, colorize: bool) {
+    if last.is_none_or(|byte| byte == b'\n') {
         return;
     }
     let marker = if colorize {
@@ -1581,8 +1683,6 @@ mod tests {
 
     fn result(exit_code: u8) -> BashResult {
         BashResult {
-            stdout: "out".to_string(),
-            stderr: String::new(),
             exit_code,
             cwd: "/tmp".to_string(),
         }

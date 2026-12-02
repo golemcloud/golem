@@ -12,22 +12,30 @@ tool to the MoonBit component's `dependencies.tools` and configure its runtime
 binding separately. `golem build` automatically generates the client without an
 explicit bridge selection. Add the generated module as a local dependency, then import
 `"bash-tool-guest-client/client" @bash` in the consumer's `moon.pkg`.
-Call the built-in `bash` release `0.2.1` inside an async agent method:
+Call the built-in `bash` release `0.4.0` inside an async agent method:
 
 ```moonbit
 let client = @bash.BashClient::new()
 defer client.drop()
-match client.run("printf 'hello\\n'", "", 600U) {
-  Ok(result) => result.stdout
+match client.run("printf 'hello\\n'", "", 600U, None) {
+  Ok(run) => {
+    let collected = run.collect()
+    match (collected.result, collected.stdout) {
+      (Ok(result), Ok(Some(stdout))) if result.exit_code == 0 =>
+        @utf8.decode_lossy(stdout[:])
+      _ => "bash failed"
+    }
+  }
   Err(_) => "bash failed"
 }
 ```
 
 Handle the actual tool error as appropriate for the agent, and check the script's
-exit code in the successful result. Bash returns stdout and stderr as strings.
-For output attachments, the generated method starts a `TypedToolInvocation`
-synchronously; use its `collect()` helper from async code to drain outputs and
-check result, stdout, and stderr outcomes independently.
+exit code in the successful result. Bash streams the script's stdout and stderr
+while it runs, so the generated method starts a `TypedToolInvocation`
+synchronously; its result holds only `exit_code` and `cwd`. Use its `collect()`
+helper from async code to drain both outputs and check result, stdout, and stderr
+outcomes independently, or read its `stdout` and `stderr` streams as they arrive.
 
 ## Call from a definition owned by the application
 

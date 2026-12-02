@@ -27193,7 +27193,7 @@ async fn start_external_run_of(
             fields: vec![SchemaValue::String(mode.to_string())],
         },
     );
-    start_external_tool_command(executor, context, worker_id, tool, "run", input).await
+    start_external_tool_command(executor, context, worker_id, tool, "run", input, false).await
 }
 
 async fn start_external_tool_command(
@@ -27203,6 +27203,7 @@ async fn start_external_tool_command(
     tool: &str,
     command: &str,
     input: TypedSchemaValue,
+    stderr: bool,
 ) -> anyhow::Result<(
     tokio::sync::mpsc::Sender<golem_api_grpc::proto::golem::worker::InvocationRequest>,
     tonic::Streaming<golem_api_grpc::proto::golem::worker::InvocationResponse>,
@@ -27240,7 +27241,7 @@ async fn start_external_tool_command(
                     input: Some(input.try_into().map_err(anyhow::Error::msg)?),
                     stdin: true,
                     stdout: true,
-                    stderr: false,
+                    stderr,
                     fresh_owner: false,
                     expected_deployment_revision: None,
                 }),
@@ -27967,6 +27968,7 @@ async fn external_tool_stdout_attachment_limit_is_replayed_after_a_restart(
         "capable-streaming",
         "run-capable",
         input,
+        false,
     )
     .await?;
     let durable_stdout_id = local_stream_id_of_external_role(

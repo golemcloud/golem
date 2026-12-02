@@ -2,8 +2,9 @@
 
 This standalone Golem application builds the `bash` component, which the registry provisions as
 the grantable `bash@0.4.0` system tool. It exports two commands. `run` is for finite shell
-execution: a call accepts a starting directory and a script, runs the script in a fresh shell, then
-returns captured stdout, captured stderr, the exit code and the directory the script ended in.
+execution: a call accepts a starting directory and a script, runs the script in a fresh shell,
+streams its stdout and stderr to the call's output streams as the script writes them, then returns
+the exit code and the directory the script ended in.
 `session` is an interactive shell that reads its commands from the call's input stream.
 
 ## Enable and invoke
@@ -75,14 +76,24 @@ Only `bash` is a default tool. Each sibling tool needs its own declaration, bind
 grant. After deploying and creating the owner, invoke:
 
 ```shell
-golem tool invoke --agent 'MyAgent("one")' bash -- run 'printf ready; exit 7'
+golem tool invoke --agent 'MyAgent("one")' --stdout --stderr bash -- run 'printf ready; exit 7'
 ```
 
-The successful RPC contains `stdout: "ready"`, empty stderr, `exit_code: 7` and `cwd: "/"`. To
-continue where a script left off, pass its returned `cwd` as `--cwd` on the next call.
+`ready` arrives on the call's stdout, and the successful RPC contains `exit_code: 7` and
+`cwd: "/"`. `run` declares both output streams as required, so a call that waits for the result
+attaches both. A call started with `--trigger` or `--schedule-at` attaches none, and its output is
+discarded. To continue where a script left off, pass its returned `cwd` as `--cwd` on the next
+call.
 
-`golem ssh` makes the same calls from a command prompt and carries the returned `cwd` for you; with
-`-c` it runs one script, passes its stdout and stderr through and exits with its status:
+An idempotency key belongs to the first call that streams under it. A second call with the same
+key is refused with `attempt-conflict` and does not run the script again. To read the recorded
+`exit_code` and `cwd` after a lost connection or a crash, use
+`golem invocation get --agent 'MyAgent("one")' --tool bash --command run --idempotency-key KEY`.
+The output that streamed is not part of the record.
+
+`golem ssh` makes the same calls from a command prompt and carries the returned `cwd` for you. It
+shows the output as it arrives; with `-c` it runs one script, passes its stdout and stderr through
+and exits with its status:
 
 ```shell
 golem ssh 'MyAgent("one")'
@@ -100,33 +111,36 @@ The component does not depend on it.
 ## Contract
 
 ```text
-run(cwd: string = "", script: string, timeout: u32 = 600, stdin?: stream)
-  -> { stdout: string, stderr: string, exit_code: u8, cwd: string }
+run(cwd: string = "", script: string, timeout: u32 = 600, stdin?: stream, stdout: stream,
+    stderr: stream)
+  -> { exit_code: u8, cwd: string }
 ```
 
 `script` is positional; `cwd` and `timeout` are options. A script still running `timeout` seconds
 after the call started (600 by default, at most 3600; otherwise the declared `invalid-timeout`
 error, before anything runs) is stopped as `timeout(1)` stops a command: TERM to the script and
-everything it started, so its TERM trap runs, and KILL a second later. The call then returns what
-the script wrote, exit code 124 and `bash: the call exceeded its 600 s time limit` on stderr.
+everything it started, so its TERM trap runs, and KILL a second later. The call then writes
+`bash: the call exceeded its 600 s time limit` on stderr and returns exit code 124.
 
 `stdin` is the call's optional input stream. It is not the script's input: a script reads an empty
 input, and data sent on the stream is dropped. A caller that fails or cancels the stream stops the
 script as Ctrl+C stops a command at a terminal: INT to the script and everything it started, so
-its INT trap runs, and KILL a second later. The call then returns what the script wrote and exit
-code 130; the stop adds no line to stderr. Clean EOF and other terminal kinds stop nothing, and
+its INT trap runs, and KILL a second later. The call then returns exit code 130; the stop adds no
+line to stderr. Clean EOF and other terminal kinds stop nothing, and
 without a stream only the time limit stops a script.
 
 Each call creates a fresh shell, as `bash -c`
-does, and completes all owned tasks before returning. Output is collected until completion; it is
-not a live terminal. The shell reads no startup files (`/etc/profile`, `~/.bashrc`). An agent has
+does, and completes all owned tasks before returning. The script's output reaches the call's
+`stdout` and `stderr` streams as the script writes it, byte for byte, but it is not a terminal.
+A writer gets ahead of the tool's stream by at most 64 KiB on each stream, then waits. Golem records
+each stream as the tool writes it, so a script does not wait for the caller: a caller that reads
+late still gets every byte. A caller that closes a stream makes later writes to it fail as writes
+to a closed pipe do: the writer gets SIGPIPE (status 141, or a write error under `trap '' PIPE`). The shell reads no startup files (`/etc/profile`, `~/.bashrc`). An agent has
 no HOME unless its configuration sets one and no passwd entry, so, as in bash, `~` expands to `/`
 and `cd` with no operand fails with `HOME not set`. The shell presents itself as bash on Linux,
 whose behaviour it and its commands follow: `OSTYPE` is `linux-musl` and `MACHTYPE` (and
 `BASH_VERSINFO[5]`) `wasm32-unknown-linux-musl`, so a script that branches on `$OSTYPE` takes its
 Linux path; `HOSTTYPE` is `wasm32`.
-Captured bytes are converted to UTF-8 strings with replacement for invalid sequences. Binary data
-should remain in files or local pipelines rather than the result's text fields.
 
 Only the working directory crosses calls, and only because the caller passes it. `cwd` must be
 an absolute path to an existing directory; otherwise the call returns the declared `invalid-cwd`
@@ -178,8 +192,8 @@ key to 64 characters. A command that is not complete, such as an open quote, loo
 or a line that ends in a backslash, makes the shell write `PS2` and read the next line.
 
 A command reads the input that follows it on `stdin`: `read name` reads the next line, not the shell.
-Commands see no terminal (`test -t 0` is false). Each command's output is written when the command
-ends. History stays in memory: `history` lists it, and the shell writes no history file. There is no
+Commands see no terminal (`test -t 0` is false). Each command's output is written as the command
+writes it, as for `run`. History stays in memory: `history` lists it, and the shell writes no history file. There is no
 job control, no `!` history expansion and no line editing. Background jobs that still run when a
 command ends are stopped, as at the end of a `run` call.
 
@@ -244,10 +258,10 @@ flowchart TD
   A stage runs until it waits or has run a few dozen commands, so a short writer whose output fits
   the pipe finishes before a reader that exits early, as in bash: under `set -o pipefail`,
   `for i in 1 2 3; do echo $i; done | head -n 1` succeeds, while `seq 100000 | head -1` gets SIGPIPE.
-- Bound commands collect stdin, await the RPC, then forward the completed output. Input pumping,
-  output draining and terminal waiting run together; independent local stages can progress. Each
-  attachment is limited to 16 MiB, the host's `max_tool_attachment_bytes`. The call's own output and substitutions are bounded too; see
-  [Limits](#limits).
+- Bound commands collect stdin, then forward their output chunk by chunk while they run. Input
+  pumping, output forwarding and terminal waiting run together; independent local stages can
+  progress. The stdin attachment is limited to 16 MiB, the host's `max_tool_attachment_bytes`.
+  Substitutions are bounded too; see [Limits](#limits).
 
 ## Commands
 
@@ -484,16 +498,15 @@ backwards, as GNU does, so any size works; `sort` and `jq -s` hold all of their 
 [conformance matrix](conformance/README.md) compares them;
 deliberate differences have per-case fixtures.
 
-A bound tool that declares stderr has it read alongside its stdout. When the call ends, the shell
-writes the call's stdout, then its stderr to the command's fd 1 and fd 2, so pipes, `2>`, `2>&1` and
-`2>/dev/null` apply. The stderr is the provider's bytes, followed by any diagnostics about the call
-(`tool error: …`, a denied or missing tool, the 16 MiB per-channel limit). The line about a failed
+A bound tool that declares stderr has it read alongside its stdout. The shell writes each chunk of
+the call's stdout and stderr to the command's fd 1 and fd 2 as it arrives, so pipes, `2>`, `2>&1`
+and `2>/dev/null` apply. Under `2>&1` the two channels interleave in the order their chunks arrive. A write that fails, as to a pipe whose reader has gone, cancels the call.
+The stderr is the provider's bytes, followed by any diagnostics about the call (`tool error: …`, a
+denied or missing tool). The line about a failed
 stdout or stderr stream, or a failed write to stdin, starts with the tool and its subcommand, as in
 `report export: stdout: resource exhausted`. When the call's error repeats the failure text of the
 stream, as after a panic in the tool, the line ends at `failed`, and the text follows once, as the
-call's error. Nothing records how the two
-channels interleaved, so under `2>&1` a sibling's stdout always comes before its stderr, on replay
-too. The SDK's optional-argument encoding correction is a separate integration gate; tests use
+call's error. The SDK's optional-argument encoding correction is a separate integration gate; tests use
 supported sibling argument shapes. See [acceptance evidence](ACCEPTANCE.md).
 
 When a bound command returns the named `golem.tool.ProcessExitStatus` record with exactly one
@@ -595,17 +608,6 @@ pipe. What a call returns is bounded lower, by what Golem can carry (see Output)
   about a dozen, as each repeats its body; deeper fails with the same error (status 1, ending that
   command line) wherever it is matched (`[[ ]]`, `case`, `${x#…}`, pathname expansion), where bash
   matches it. `globstar` walks a tree of any depth.
-- **Output.** A call returns at most 2 MiB of stdout and 2 MiB of stderr, counted as the text it
-  returns: a byte that is not UTF-8 counts as the three bytes of the U+FFFD that replaces it. Golem
-  carries a result to its caller (and to `--lookup`) in one gRPC message of at most 32 MiB, and
-  each page of `golem agent oplog` too. The owner's oplog records a result twice, and a page of 50
-  entries can hold two calls, so a page carries up to four results: at these sizes, half the
-  limit. Past the limit the stream acts as a pipe whose reader has gone: the writer gets SIGPIPE
-  (status 141, or a write error under `trap '' PIPE`), as `bash -c` does when its caller stops
-  reading, and stderr ends with
-  `bash: stdout exceeds the 2 MiB output limit of bash-tool; the rest was discarded`. Output that
-  is not UTF-8 can reach the limit as text before its bytes do; it is then cut at the end, with
-  the same note and no SIGPIPE. Larger output belongs in a file (`> out.txt`).
 - **Embedded utilities.** A command that runs to completion (see Commands) gets at most 64 MiB of
   piped input and keeps at most 64 MiB of each output stream bound for a pipe. Past the output
   limit its writes fail as to a closed pipe. A reader that stops early (`yes | nl | head -1`,

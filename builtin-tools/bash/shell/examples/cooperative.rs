@@ -118,11 +118,13 @@ struct Transcript {
 }
 
 impl SessionOutput for Transcript {
-    async fn stdout(&mut self, bytes: Vec<u8>) {
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         self.stdout.extend(bytes);
+        Ok(())
     }
-    async fn stderr(&mut self, bytes: Vec<u8>) {
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         self.stderr.extend(bytes);
+        Ok(())
     }
 }
 

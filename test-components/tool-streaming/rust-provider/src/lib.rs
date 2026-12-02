@@ -1278,17 +1278,19 @@ struct RawBashInput {
     timeout: u32,
 }
 
+/// The result of `bash run`; the script's output is streamed, not part of it.
 #[derive(FromSchema)]
 struct BashOutput {
-    stdout: String,
-    stderr: String,
     exit_code: u8,
     #[allow(dead_code)]
     cwd: String,
 }
 
 /// Runs `script` with the built-in `bash` tool and returns what the script wrote to stdout.
+/// Bash streams the script's stdout and stderr, so both are read while the call runs.
 async fn run_bash(script: &str) -> String {
+    use futures_concurrency::prelude::*;
+
     let input = RawBashInput {
         script: script.to_string(),
         cwd: String::new(),
@@ -1296,24 +1298,39 @@ async fn run_bash(script: &str) -> String {
     }
     .into_typed_schema_value()
     .expect("encode bash input");
-    let result = ToolRpc::create("bash")
-        .expect("bash tool RPC creation failed")
-        .invoke_and_await(
-            vec!["run".to_string()],
-            golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("bash result");
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let (stderr_target, mut stderr) = tool_host::create_output();
+    let rpc = ToolRpc::create("bash").expect("bash tool RPC creation failed");
+    let run = rpc.invoke_and_await(
+        vec!["run".to_string()],
+        golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
+        None,
+        Some(stdout_target),
+        Some(stderr_target),
+    );
+    let read_stdout = async move {
+        let mut bytes = Vec::new();
+        while let Some(item) = stdout.next().await {
+            bytes.extend(item.expect("bash stdout failed"));
+        }
+        String::from_utf8(bytes).expect("bash stdout is UTF-8")
+    };
+    let read_stderr = async move {
+        let mut bytes = Vec::new();
+        while let Some(item) = stderr.next().await {
+            bytes.extend(item.expect("bash stderr failed"));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let (result, stdout, stderr) = (run, read_stdout, read_stderr).join().await;
+    let result = result.expect("bash result");
     let value = golem_rust::decode_typed_schema_value_owned(
-        result.result.expect("bash returns its output"),
+        result.result.expect("bash returns its result"),
     )
-    .expect("decode bash output");
-    let output = BashOutput::from_value(value.value()).expect("bash output record");
-    assert_eq!(output.exit_code, 0, "bash failed: {}", output.stderr);
-    output.stdout
+    .expect("decode bash result");
+    let output = BashOutput::from_value(value.value()).expect("bash result record");
+    assert_eq!(output.exit_code, 0, "bash failed: {stderr}");
+    stdout
 }
 
 /// Writes `text` to stdout and finishes it.

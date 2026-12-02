@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! One `run` call through the live session, which tells the command's accepted invocation key
-//! before the command runs and lets Ctrl+C stop a command.
+//! before the command runs, writes the command's output as it arrives and lets Ctrl+C stop a
+//! command.
 
 use crate::command_handler::agent::invocation_session::CliSessionRequestProvider;
 use crate::command_handler::tool::{ToolOwner, public_target, public_typed_value};
@@ -82,10 +83,11 @@ impl tokio::io::AsyncRead for OpenInput {
     }
 }
 
-/// Runs one `run` call through the live session and gives its accepted key to `key`. With
-/// `stdin`, the call has an open, empty stdin and `stop` fails it, which asks the tool to stop
-/// the script; without it `stop` does nothing. `give_up` leaves the call running and returns the
-/// transport's `Interrupted` error.
+/// Runs one `run` call through the live session and gives its accepted key to `key`. The
+/// script's stdout and stderr go to `stdout` and `stderr` as they arrive. With `stdin`, the call
+/// has an open, empty stdin and `stop` fails it, which asks the tool to stop the script; without
+/// it `stop` does nothing. `give_up` leaves the call running and returns the transport's
+/// `Interrupted` error.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_live(
     ctx: &Arc<Context>,
@@ -95,6 +97,8 @@ pub(super) async fn run_live(
     input: ExternalTypedSchemaValue,
     key: &CallKey,
     stdin: bool,
+    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
+    stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
     stop: impl Future<Output = ()>,
     give_up: impl Future<Output = ()>,
 ) -> Result<PublicInvocationResult, SessionTransportError> {
@@ -113,8 +117,8 @@ pub(super) async fn run_live(
             target: public_target(owner),
             input: Box::new(input),
             stdin,
-            stdout: false,
-            stderr: false,
+            stdout: true,
+            stderr: true,
             version: INVOCATION_SESSION_VERSION,
         }),
         session_token: None,
@@ -129,6 +133,8 @@ pub(super) async fn run_live(
         initial,
         OPEN_WAIT,
         stdin,
+        stdout,
+        stderr,
         stop,
         give_up,
         |accepted| key.accept(accepted),
@@ -138,11 +144,14 @@ pub(super) async fn run_live(
 
 /// Opens the session for `initial` within `open_wait` and drives the call to its result. A
 /// connection lost after that is the session's to find again, for as long as it takes.
+#[allow(clippy::too_many_arguments)]
 async fn open_and_drive(
     requests: Arc<dyn InvocationSessionRequestProvider>,
     initial: InvocationSessionStateSnapshot,
     open_wait: Duration,
     stdin: bool,
+    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
+    stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
     stop: impl Future<Output = ()>,
     give_up: impl Future<Output = ()>,
     on_accepted: impl FnMut(&InvocationId),
@@ -172,8 +181,8 @@ async fn open_and_drive(
     drive_native_tool_session_with_stop(
         session,
         stdin.then_some(OpenInput),
-        &mut tokio::io::sink(),
-        &mut tokio::io::sink(),
+        stdout,
+        stderr,
         give_up,
         stop,
         on_accepted,
@@ -256,11 +265,14 @@ mod tests {
             session_token: None,
             accepted_invocation: None,
         };
+        let (mut stdout, mut stderr) = (tokio::io::sink(), tokio::io::sink());
         let call = open_and_drive(
             Arc::new(Unreachable(address)),
             initial,
             open_wait,
             true,
+            &mut stdout,
+            &mut stderr,
             std::future::pending(),
             give_up,
             |_| {},

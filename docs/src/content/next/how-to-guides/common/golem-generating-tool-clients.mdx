@@ -66,7 +66,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.2.1"
+      version: "0.4.0"
 
 components:
   my-app:consumer:
@@ -131,17 +131,25 @@ Call the generated client inside an agent method:
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';
 
-const result = await BashClient.newClient().run("printf 'hello\\n'", '', 600);
-if (result.exitCode !== 0) {
-  throw new Error(`bash exited with ${result.exitCode}: ${result.stderr}`);
+const run = BashClient.newClient().run("printf 'hello\\n'", '', 600);
+const { result, stdout, stderr } = await run.collect();
+if (result.status === 'rejected') throw result.reason;
+if (stdout.status === 'rejected') throw stdout.reason;
+if (stderr.status === 'rejected') throw stderr.reason;
+const text = (bytes?: Uint8Array) => new TextDecoder().decode(bytes);
+if (result.value.exitCode !== 0) {
+  throw new Error(`bash exited with ${result.value.exitCode}: ${text(stderr.value)}`);
 }
-return result.stdout;
+return text(stdout.value);
 ```
 
 The generated arguments are positional: `script`, `cwd`, and `timeout` in seconds.
-Pass all three. The empty `cwd` selects the default working directory. Bash returns
-stdout and stderr as strings in the result, not output stream handles. A nonzero
-shell exit code is a result, distinct from a declared tool or RPC failure.
+Pass all three. The empty `cwd` selects the default working directory. Bash
+streams the script's stdout and stderr while it runs, so `run` starts an
+invocation synchronously; its result holds only `exitCode` and `cwd`.
+`collect()` drains both outputs concurrently; read `run.stdout` and `run.stderr`
+to see output as it arrives. A nonzero shell exit code is a result, distinct from
+a declared tool or RPC failure.
 
 Run `golem build --yes` again to compile the consumer, then
 `golem deploy --yes` to deploy the release selection, binding, and consumer.

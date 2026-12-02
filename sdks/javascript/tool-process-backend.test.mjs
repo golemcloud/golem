@@ -403,20 +403,16 @@ test("synchronous inherited output failure preserves a started command and the o
 });
 
 function bashFixture(
-  result = {
-    stdout: "shell output\n",
-    stderr: "diagnostic\n",
-    exit_code: 7,
-    cwd: "/workspace",
-  },
+  result = { exit_code: 7, cwd: "/workspace" },
+  output = { stdout: "shell output\n", stderr: "diagnostic\n" },
 ) {
   const f = fixture();
   f.prepared.input = () => ({
     commandPath: ["run"],
     input: { canonical: true },
     stdin: false,
-    stdout: false,
-    stderr: false,
+    stdout: true,
+    stderr: true,
   });
   f.prepared.renderResult = () => ({
     exitCode: 0,
@@ -426,7 +422,11 @@ function bashFixture(
   f.host.ToolRpc.prototype.asyncInvokeAndAwait = (...args) => {
     f.calls.push(["invoke", ...args]);
     return {
-      collect: () => ({ result: { tag: "ok", val: {} } }),
+      collect: () => ({
+        result: { tag: "ok", val: {} },
+        stdout: { bytes: [...Buffer.from(output.stdout)] },
+        stderr: { bytes: [...Buffer.from(output.stderr)] },
+      }),
       [Symbol.dispose]() {
         f.closed.push("future");
       },
@@ -455,8 +455,9 @@ test("shell execution uses bound Bash's canonical CLI and projects both channels
   assert.equal(result.stdout.toString(), "shell output\n");
   assert.equal(result.stderr.toString(), "diagnostic\n");
   assert.equal(result.error, undefined);
+  assert.equal(f.calls.filter(([name]) => name === "output").length, 2);
   assert.equal(
-    f.calls.some(([name]) => name === "output" || name === "stdin"),
+    f.calls.some(([name]) => name === "stdin"),
     false,
   );
 });
@@ -507,12 +508,13 @@ test("shell routing preserves per-component disabling and unavailable bindings",
 test("malformed Bash results are command failures and do not print their payloads", () => {
   for (const result of [
     null,
-    { stdout: "private", stderr: "", cwd: "/", exitCode: 7 },
-    { stdout: "private", stderr: "", cwd: "/", exit_code: 256 },
-    { stdout: { secret: "private" }, stderr: "", cwd: "/", exit_code: 0 },
-    { stdout: "private", stderr: "", cwd: "/", exit_code: 0, extra: "private" },
+    { cwd: "/", exitCode: 7 },
+    { cwd: "/", exit_code: 256 },
+    { cwd: { secret: "private" }, exit_code: 0 },
+    { cwd: "/", exit_code: 0, extra: "private" },
+    { stdout: "private", stderr: "", cwd: "/", exit_code: 0 },
   ]) {
-    const f = bashFixture(result);
+    const f = bashFixture(result, { stdout: "", stderr: "" });
     const output = f.backend.spawnSync("echo ok", [], { shell: true });
     assert.equal(output.status, 1);
     assert.equal(output.error, undefined);
@@ -522,12 +524,10 @@ test("malformed Bash results are command failures and do not print their payload
 });
 
 test("Bash output obeys independent byte limits, including UTF-8 and nonzero status", () => {
-  const f = bashFixture({
-    stdout: "éé",
-    stderr: "12345",
-    cwd: "/",
-    exit_code: 9,
-  });
+  const f = bashFixture(
+    { cwd: "/", exit_code: 9 },
+    { stdout: "éé", stderr: "12345" },
+  );
   const output = f.backend.spawnSync("echo ok", [], {
     shell: true,
     maxBuffer: 3,
@@ -539,7 +539,7 @@ test("Bash output obeys independent byte limits, including UTF-8 and nonzero sta
 });
 
 test("result projection and tool RPC failures keep their original shell outcome", () => {
-  const f = bashFixture();
+  const f = bashFixture(undefined, { stdout: "", stderr: "" });
   f.prepared.renderResult = () => ({
     exitCode: 1,
     stdout: [],
@@ -1008,18 +1008,13 @@ test(
       commandPath: ["run"],
       input: { canonical: true },
       stdin: false,
-      stdout: false,
-      stderr: false,
+      stdout: true,
+      stderr: true,
     });
     f.prepared.renderResult = () => ({
       exitCode: 0,
       stdout: Buffer.from(
-        JSON.stringify({
-          stdout: "async shell\n",
-          stderr: "shell diagnostic\n",
-          exit_code: 9,
-          cwd: "/workspace/src",
-        }),
+        JSON.stringify({ exit_code: 9, cwd: "/workspace/src" }),
       ),
       stderr: [],
     });
@@ -1028,7 +1023,10 @@ test(
       cwd: "src",
     });
     const observed = observe(child);
-    f.complete({ stdout: undefined, stderr: undefined });
+    f.complete({
+      stdout: { bytes: [...Buffer.from("async shell\n")] },
+      stderr: { bytes: [...Buffer.from("shell diagnostic\n")] },
+    });
     await observed.closed;
     assert.deepEqual(f.calls[0].slice(0, 3), [
       "prepare",

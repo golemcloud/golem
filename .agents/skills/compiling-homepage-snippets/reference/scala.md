@@ -199,7 +199,7 @@ diagnostics, so `-Werror` is unaffected.
 | `openai.{OpenAI, ChatParams, ChatMessage, responseFormat, ResponseParams, FunctionTool, ToolRunParams, RunnerOptions}` | `harness/lib/openai.scala` | hand-written Scala.js facade over the real npm `openai` client (reused from the previous harness, extended) | agents/overview uses `openai.chat.completions.parse(...)` and `message.parsed`; agents/stream uses `openai.responses.create(...)` and `output_text`, as the TS snippets do. `responseFormat[A](name)` is the analogue of `zodResponseFormat`, really implemented from `Schema[A].toJsonSchema`. artifacts/overview uses the client's real automated tool loop `openai.chat.completions.runTools(params, { maxChatCompletions })` and `runner.finalContent()` (openai-node `docs/helpers.md`, "Automated function calls"; `src/resources/chat/completions/completions.ts`, `runTools`); `FunctionTool(...)` only builds the client's `{ type: 'function', function: { name, description, parameters, parse, function, strict } }` object, `ToolRunParams`/`RunnerOptions` the two argument objects. Imported as `_root_.openai.{...}` because the snippets' client value is also called `openai`. |
 | `node.fs` | `harness/lib/node.scala` | facade over `node:fs` (provided by the Golem QuickJS runtime; the approach documented in `golem-skills/skills/scala/golem-file-io-scala`) | `readFileSync` (text and `Uint8Array`), `writeFileSync` (text, and the `Uint8Array` overload artifacts/overview uses for the PNG), `mkdirSync`. Snippets pass `literal(recursive = true)` (`scala.scalajs.js.Dynamic.literal`, imported by the prelude). |
 | `node.sleep` | `harness/lib/node.scala` | facade over `setTimeout` from `node:timers/promises`, returned as a `Future` | the same durable sleep the TS waits snippet imports; the Scala SDK has no sleep API of its own. |
-| `golem.bridge.client.bash.{BashClient, BashResult, BashError}` | `harness/lib/bash.scala` | stub of a generated client; throws at runtime | stands in for the client `golem build` generates for the built-in bash tool (`golem-temp/bridge-sdk/scala/internal/bash-tool-guest-client`). Shape from `cli/golem-cli/src/bridge_gen/scala/tool.rs` (`BashClient()` / `newClient()`, `Future[Either[ToolError[E], A]]`, u8 → `golem.UByte`, u32 → `golem.UInt`), the call in `golem-call-tool-scala` (`run(script, cwd, UInt(600))`) and the result/error types in `builtin-tools/bash/component/src/lib.rs`. |
+| `golem.bridge.client.bash.{BashClient, BashResult, BashRunError}` | `harness/lib/bash.scala` | stub of a generated client; throws at runtime | stands in for the client `golem build` generates for the built-in bash tool (`golem-temp/bridge-sdk/scala/internal/bash-tool-guest-client`). Shape from `cli/golem-cli/src/bridge_gen/scala/tool.rs` (`BashClient()` / `newClient()`; `run` streams stdout and stderr, so it returns `Either[ToolError[BashRunError], golem.tool.ToolInvocation[BashRunError, BashResult]]` synchronously; u8 → `golem.UByte`, u32 → `golem.UInt`), the call in `golem-call-tool-scala` (`run(script, cwd, UInt(600), None)`) and the result/error types in `builtin-tools/bash/component/src/lib.rs` (`BashResult(exitCode, cwd)`). |
 | `golem.bridge.client.crm_find_customer.CrmFindCustomerClient` | `harness/lib/crm.scala` | **stub, clearly labelled stand-in for the generated client**; throws at runtime | tools/publish calls the tool `crm_find_customer` imported from an MCP server (`mcp.imports`); `golem build` would generate this client, which is not available offline. Shape from `cli/golem-cli/src/bridge_gen/scala/tool.rs` (`object …Client` with `apply()`/`newClient()`; package `golem.bridge.client.<snake name>`; leaf method = lower-camel tool name with one parameter per input property and no additional-properties map, since the schema has `additionalProperties: false`; the projected command has stdout, so the method returns `Either[ToolError[E], golem.tool.ToolInvocation[E, R]]` synchronously, consumed with the real SDK `ToolInvocation.collect()` → `CollectedToolInvocation.result: Either[ToolError[E], R]`), from `golem-mcp-import/src/tool.rs` (`R` = record `{ structured, content }`, `structured` typed from the outputSchema; error case `mcp-tool-error` with a string payload), and from the docs' Scala tab (`docs/src/content/v1.6/invoke/mcp.mdx`, "Call the imported tool"). The Scala *names* of the anonymous result/structured/content records and the content type are placeholders (the snippet never names them). The display shows the client's import, as the TypeScript does. |
 | `homepage.orThrow` | `harness/lib/support.scala` | helper | unwraps `Either` results (`PermissionError`, `GolemReflectError`, `ToolError`) or throws, like TS `.unwrap()`; shown undefined in the snippets. |
 
@@ -396,7 +396,9 @@ New in the 7 + 7 + 7 round:
 - tools/overview: the tool returns `Future[String]` (no error enum; TS
   `ok(...)`); the client call unwraps the `Either` with `.map(_.orThrow)`.
 - tools/custom: the generated tool clients return `Either`s, unwrapped
-  with `orThrow`; bash's `exitCode` is a `golem.UByte` (`.value`).
+  with `orThrow`; bash's `run` returns its `ToolInvocation` directly (not
+  in a `Future`), and `collect()` gives the result, stdout and stderr;
+  bash's `exitCode` is a `golem.UByte` (`.value`).
 - tools/requests: the `Authorization` header is split over two lines to
   fit 68 columns.
 - tools/publish: TS destructures `{ name, plan }`; Scala binds
@@ -584,9 +586,10 @@ from `Draft` (the Golem macro derives the schema itself) and removing
   facade only; the facade's shape follows the openai-node docs, not a
   compiled `.d.ts` (no npm install in this harness).
 - `ai`/`aisdk`, the bash client and the crm_find_customer client are type-only and throw at runtime; the
-  generated bash client's exact shape for the current bash release (0.3.0,
-  which adds an optional `stdin` stream) is not checked, only the documented
-  three-argument call.
+  bash stub follows the client generated for bash 0.4.0
+  (`run(script, cwd, timeout, stdin)` returning
+  `Either[ToolError[BashRunError], ToolInvocation[BashRunError, BashResult]]`),
+  but the generated client itself is not compiled.
 - In production `ResearchAgentClient` and `SlackAgentClient` come from the
   guest bridge generator, not from the in-component codegen used here.
 - The `openai` npm module (and `node:timers/promises`) are assumed to be

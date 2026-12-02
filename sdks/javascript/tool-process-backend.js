@@ -336,17 +336,15 @@ function invocation(runtimeProcess, command, args, options) {
       };
 }
 
-function shellOutput(rendered, terminal, modes) {
+function shellOutput(rendered, terminal) {
   if (terminal.tag !== "ok" || rendered.exitCode !== 0) return rendered;
   try {
-    // The host renders typed results with capability redaction. Bash has no
-    // output streams: its four-field result carries both channels and status.
+    // The host renders typed results with capability redaction. Bash streams
+    // both channels; its two-field result carries the status.
     const result = JSON.parse(Buffer.from(rendered.stdout).toString("utf8"));
     if (
       !result ||
-      Object.keys(result).length !== 4 ||
-      typeof result.stdout !== "string" ||
-      typeof result.stderr !== "string" ||
+      Object.keys(result).length !== 2 ||
       typeof result.cwd !== "string" ||
       !Number.isInteger(result.exit_code) ||
       result.exit_code < 0 ||
@@ -355,10 +353,8 @@ function shellOutput(rendered, terminal, modes) {
       throw new TypeError("Invalid BashResult");
     return {
       exitCode: result.exit_code,
-      stdout:
-        modes[1] === "ignore" ? Buffer.alloc(0) : Buffer.from(result.stdout),
-      stderr:
-        modes[2] === "ignore" ? Buffer.alloc(0) : Buffer.from(result.stderr),
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
     };
   } catch {
     // A malformed command result is a command failure, not a failed spawn.
@@ -381,7 +377,7 @@ function project(
 ) {
   const output = request.renderResult(collected.result);
   const rendered = shell
-    ? shellOutput(output, collected.result, modes)
+    ? shellOutput(output, collected.result)
     : output;
   const result = bounded(
     command,
