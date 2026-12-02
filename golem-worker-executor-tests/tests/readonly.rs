@@ -20,23 +20,31 @@
 //! over RPC.
 
 use crate::Tracing;
-use golem_common::model::OwnedAgentId;
-use golem_common::model::PromiseId;
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::caller::Caller;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::schema::SchemaValue;
+use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
+use golem_common::schema::TypedSchemaValue;
+use golem_common::schema::validation::value::validate_value;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{TestDsl, count_agent_invocation_pair_since};
+use golem_test_framework::dsl::{
+    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, count_agent_invocation_pair_since,
+    original_native_method_input, poll_until, within,
+};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::worker::EvictionClass;
-use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, callers,
 };
 use pretty_assertions::assert_eq;
+use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -50,16 +58,30 @@ inherit_test_dep!(Tracing);
 const AGENT_TYPE: &str = "ReadonlyAgent";
 const CALLER_TYPE: &str = "ReadonlyCaller";
 
+/// How often the waits of this file read the oplog again.
+const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long [`wait_for_cache_hit`] repeats a read until the read-only cache serves it.
+const CACHE_HIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the 2 s TTL of `read_only_with_ttl`.
+const TTL_EXPIRY_WAIT: Duration = Duration::from_millis(2500);
+/// How long a worker gets to reach an eviction class or to be unloaded, and how often the test
+/// checks it.
+const EVICTION_TIMEOUT: Duration = Duration::from_secs(5);
+const EVICTION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long the first `slow_read` gets to become the coalescing owner, and how often the test
+/// checks it.
+const COALESCING_OWNER_TIMEOUT: Duration = Duration::from_secs(5);
+const COALESCING_OWNER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the test reads again until the reads see the background work's change.
+const BACKGROUND_CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long `slow_then_read` may take when the target's cache serves its embedded read.
+const CACHED_RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the test reads the target's oplog until a triggered invocation finished.
+const INVOCATION_FINISHED_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn as_u64(value: &SchemaValue) -> u64 {
-    match value {
-        SchemaValue::U64(v) => *v,
-        other => panic!("expected u64, got {other:?}"),
-    }
-}
 
 /// True if the error chain mentions a `ReadOnlyViolation` for the given
 /// agent-method name. We match on the rendered string because the executor
@@ -67,6 +89,67 @@ fn as_u64(value: &SchemaValue) -> u64 {
 fn is_read_only_violation(err: &anyhow::Error, method: &str) -> bool {
     let s = format!("{err:?}");
     s.contains("ReadOnlyViolation") && s.contains(method)
+}
+
+/// The `AgentInvocationStarted` and `AgentInvocationFinished` entries of an oplog after a
+/// baseline index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InvocationCount {
+    started: usize,
+    finished: usize,
+}
+
+impl InvocationCount {
+    fn since(entries: &[PublicOplogEntryWithIndex], before: OplogIndex) -> Self {
+        let (started, finished) = count_agent_invocation_pair_since(entries, before);
+        Self { started, finished }
+    }
+}
+
+/// Runs `call` and counts the `AgentInvocationStarted` and `AgentInvocationFinished` entries
+/// that the worker's oplog gained after its last index before the call.
+async fn starts_during<E: TestDsl + Sync, T>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+    call: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<(T, InvocationCount)> {
+    let before = executor.oplog_max_index(worker_id).await?;
+    let value = call.await?;
+    let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    Ok((value, InvocationCount::since(&entries, before)))
+}
+
+/// Repeats `invoke` until one call adds no `AgentInvocationStarted` entry to the oplog of
+/// `worker_id`, i.e. until the read-only cache serves it.
+async fn wait_for_cache_hit<E, T, F, Fut>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+    mut invoke: F,
+) -> anyhow::Result<()>
+where
+    E: TestDsl + Sync,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    poll_until(
+        CACHE_HIT_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        format!("a read-only cache hit on {worker_id}"),
+        || {
+            let call = invoke();
+            async move {
+                let (_, count) = starts_during(executor, worker_id, call).await?;
+                Ok(if count.started == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "the last call still recorded a new AgentInvocationStarted: {count:?}"
+                    ))
+                })
+            }
+        },
+    )
+    .await
 }
 
 /// Wait until the worker's oplog has a matching number of
@@ -83,21 +166,43 @@ async fn wait_oplog_settled<E: TestDsl + Sync>(
     executor: &E,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(
+        GATE_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "at least one matched Started/Finished pair from initialization",
+        || async {
+            let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            let count = InvocationCount::since(&entries, OplogIndex::INITIAL);
+            Ok(if count.started >= 1 && count.started == count.finished {
+                Ok(())
+            } else {
+                Err(format!("{count:?}"))
+            })
+        },
+    )
+    .await
+}
+
+/// Waits until the oplog of `worker_id` holds exactly one `AgentInvocationStarted` and no
+/// `AgentInvocationFinished` after `before`: one invocation is running.
+async fn wait_until_one_runs<E: TestDsl + Sync>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+    before: OplogIndex,
+    timeout: Duration,
+    interval: Duration,
+    what: &str,
+) -> anyhow::Result<()> {
+    poll_until(timeout, interval, what, || async {
         let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let (started, finished) = count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL);
-        if started >= 1 && started == finished {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            panic!(
-                "agent did not settle within 10s: started={started} finished={finished} \
-                 (expected at least one matched Started/Finished pair from initialization)"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        let count = InvocationCount::since(&entries, before);
+        Ok(if count.started == 1 && count.finished == 0 {
+            Ok(())
+        } else {
+            Err(format!("{count:?}"))
+        })
+    })
+    .await
 }
 
 /// Types of the oplog entries after `since`, in oplog order, without
@@ -131,13 +236,11 @@ async fn t1_read_only_returns_value_on_fresh_agent(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t1-{unique_id}"));
@@ -168,13 +271,11 @@ async fn t2_read_only_caches_until_write(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t2-{unique_id}"));
@@ -191,39 +292,12 @@ async fn t2_read_only_caches_until_write(
 
     // Give the observer task a moment to populate the cache; the observer
     // runs in a detached `tokio::spawn` after invocation completion.
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     Ok(())
-}
-
-/// Polls `get_count` until two back-to-back reads cause the oplog to grow by
-/// zero `AgentInvocationStarted` entries — i.e. the second read was served
-/// from the read-only cache.
-async fn wait_for_cache_hit<E: TestDsl + Sync>(
-    executor: &E,
-    component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    worker_id: &OwnedAgentId,
-) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let before = executor.oplog_max_index(worker_id).await?;
-        let _ = executor
-            .invoke_and_await_agent(component, agent_id, "get_count", data_value!())
-            .await?;
-        let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
-        if started == 0 {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            panic!(
-                "expected a read-only cache hit within 5s; last `get_count` still recorded a new \
-                 AgentInvocationStarted entry"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -239,13 +313,11 @@ async fn t3_read_only_invalidates_after_write(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t3-{unique_id}"));
@@ -257,7 +329,10 @@ async fn t3_read_only_invalidates_after_write(
     let _ = executor
         .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
         .await?;
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     // Mutating call — bumps the read-only cache epoch.
     let after_increment = executor
@@ -266,19 +341,18 @@ async fn t3_read_only_invalidates_after_write(
         .into_typed::<u64>()?;
     assert_eq!(after_increment, 1);
 
-    // Snapshot the oplog and read again; the post-write read must miss the
-    // cache and produce exactly one Started/Finished pair on the oplog.
-    let before = executor.oplog_max_index(&worker_id).await?;
-    let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+    // Read again; the post-write read must miss the cache and produce exactly
+    // one Started/Finished pair on the oplog.
+    let (result, count) = starts_during(&executor, &worker_id, async {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+            .await?
+            .into_typed::<u64>()
+    })
+    .await?;
     assert_eq!(result, 1);
-
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
-    assert_eq!(started, 1, "expected exactly one new Started entry");
-    assert_eq!(finished, 1, "expected exactly one new Finished entry");
+    assert_eq!(count.started, 1, "expected exactly one new Started entry");
+    assert_eq!(count.finished, 1, "expected exactly one new Finished entry");
 
     Ok(())
 }
@@ -306,13 +380,11 @@ async fn t4_read_only_bypasses_queue_during_slow_write(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t4-{unique_id}"));
@@ -325,40 +397,30 @@ async fn t4_read_only_bypasses_queue_during_slow_write(
     let _ = executor
         .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
         .await?;
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     let before_mutation = executor.oplog_max_index(&worker_id).await?;
 
     // Background slow mutation.
-    let mutator = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent_id,
-                    "slow_increment",
-                    data_value!(2000u64),
-                )
-                .await
-        })
-    };
+    let mutator = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "slow_increment",
+        data_value!(2000u64),
+    );
 
-    let mutation_started_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let (started, finished) = count_agent_invocation_pair_since(&entries, before_mutation);
-        if started == 1 && finished == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() <= mutation_started_deadline,
-            "slow_increment did not start within 10s: started={started} finished={finished}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until_one_runs(
+        &executor,
+        &worker_id,
+        before_mutation,
+        GATE_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "slow_increment to start",
+    )
+    .await?;
 
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
@@ -367,9 +429,9 @@ async fn t4_read_only_bypasses_queue_during_slow_write(
     assert_eq!(result, 0, "must return pre-write value");
 
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, _) = count_agent_invocation_pair_since(&entries, before_mutation);
+    let count = InvocationCount::since(&entries, before_mutation);
     assert_eq!(
-        started, 1,
+        count.started, 1,
         "the read-only call must be served from cache without entering the invocation queue"
     );
 
@@ -400,20 +462,7 @@ async fn read_only_misses<E: TestDsl + Sync>(
     method: &str,
 ) -> anyhow::Result<usize> {
     let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-    Ok(entries
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(params)
-                    if matches!(
-                        &params.invocation,
-                        PublicAgentInvocation::AgentMethodInvocation(call)
-                            if call.method_name == method
-                    )
-            )
-        })
-        .count())
+    Ok(entries.method_starts(method).len())
 }
 
 /// Waits until every invocation that started has settled, so nothing runs alongside the next
@@ -422,41 +471,37 @@ async fn wait_until_settled<E: TestDsl + Sync>(
     executor: &E,
     worker_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let count = |settled: bool| {
-            entries
-                .iter()
-                .filter(|entry| match &entry.entry {
-                    PublicOplogEntry::AgentInvocationStarted(_) => !settled,
-                    PublicOplogEntry::AgentInvocationSettled(_) => settled,
-                    _ => false,
-                })
-                .count()
-        };
-        if count(false) == count(true) {
-            return Ok(());
-        }
-        assert!(
-            Instant::now() <= deadline,
-            "the agent did not settle within 10s"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        GATE_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "the agent to settle",
+        || async {
+            let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            let started = entries
+                .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)));
+            let settled = entries
+                .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_)));
+            Ok(if started == settled {
+                Ok(())
+            } else {
+                Err(format!("{started} started, {settled} settled"))
+            })
+        },
+    )
+    .await
 }
 
 async fn read_total<E: TestDsl + Sync>(
     executor: &E,
-    component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
 ) -> anyhow::Result<u64> {
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(
+        GATE_TIMEOUT,
+        "read_total to return",
         executor.invoke_and_await_agent(component, agent_id, "read_total", data_value!()),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("read_total did not return within 10s"))??
+    .await??
     .into_typed::<u64>()
 }
 
@@ -472,12 +517,11 @@ async fn t4_read_only_miss_alongside_a_slow_writer_returns_at_once_and_is_not_ca
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -488,46 +532,26 @@ async fn t4_read_only_miss_alongside_a_slow_writer_returns_at_once_and_is_not_ca
         .into_typed::<PromiseId>()?;
     wait_until_settled(&executor, &worker_id).await?;
 
-    let writer = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        let release = release.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent_id,
-                    "add_when_released",
-                    data_value!(Some(release), 5u64),
-                )
-                .await?
-                .into_typed::<u64>()
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let writer_started = entries.iter().any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(params)
-                    if matches!(
-                        &params.invocation,
-                        PublicAgentInvocation::AgentMethodInvocation(call)
-                            if call.method_name == "add_when_released"
-                    )
-            )
-        });
-        if writer_started {
-            break;
-        }
-        assert!(
-            Instant::now() <= deadline,
-            "add_when_released did not start within 10s"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let writer = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "add_when_released",
+        data_value!(Some(release.clone()), 5u64),
+    );
+    poll_until(
+        GATE_TIMEOUT,
+        OPLOG_POLL_INTERVAL,
+        "add_when_released to start",
+        || async {
+            let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            Ok(if entries.method_starts("add_when_released").is_empty() {
+                Err("no AgentInvocationStarted of add_when_released".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
 
     assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
     assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
@@ -544,7 +568,7 @@ async fn t4_read_only_miss_alongside_a_slow_writer_returns_at_once_and_is_not_ca
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
-    assert_eq!(writer.await??, 5);
+    assert_eq!(writer.await??.into_typed::<u64>()?, 5);
     wait_until_settled(&executor, &worker_id).await?;
     assert_eq!(read_total(&executor, &component, &agent_id).await?, 5);
 
@@ -562,12 +586,11 @@ async fn t4_read_only_miss_without_overlap_is_cached(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -599,12 +622,11 @@ async fn t4_read_only_miss_during_background_work_is_not_cached(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
     executor
         .start_agent(&component.id, agent_id.clone())
@@ -630,17 +652,20 @@ async fn t4_read_only_miss_during_background_work_is_not_cached(
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
     // A cached first read would answer 0 from here on.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if read_total(&executor, &component, &agent_id).await? == 5 {
-            break;
-        }
-        assert!(
-            Instant::now() <= deadline,
-            "the reads did not see the background work's change within 20s"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    poll_until(
+        CALL_TIMEOUT,
+        BACKGROUND_CHANGE_POLL_INTERVAL,
+        "the reads to see the background work's change",
+        || async {
+            let total = read_total(&executor, &component, &agent_id).await?;
+            Ok(if total == 5 {
+                Ok(())
+            } else {
+                Err(format!("read_total returned {total}"))
+            })
+        },
+    )
+    .await?;
 
     Ok(())
 }
@@ -657,12 +682,11 @@ async fn t4_read_only_miss_beside_a_parked_task_of_a_serial_agent_is_cached(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!("BackgroundWork", context.redis_prefix());
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -721,8 +745,6 @@ async fn t5_read_only_bypasses_agent_loading(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
     // Tight memory budget: enough for one agent_sdk_rust worker, not two.
     //
     // Under the measured-headroom admission gate, the first resident worker of a
@@ -744,12 +766,11 @@ async fn t5_read_only_bypasses_agent_loading(
     //   constrained worker still falls inside it.
     const COMPONENT_SIZE_COEFFICIENT: f64 = 2.0;
     let system_memory = {
-        let calibration_context = TestContext::new(last_unique_id);
-        let executor = start(deps, &calibration_context).await?;
-        let component = executor
-            .component_dep(&calibration_context.default_environment_id, agent_sdk_rust)
-            .store()
-            .await?;
+        let ExecutorTest {
+            context: calibration_context,
+            executor,
+            component,
+        } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
         let agent_id = agent_key!(
             AGENT_TYPE,
             format!("t5-calibration-{}", calibration_context.redis_prefix())
@@ -787,29 +808,32 @@ async fn t5_read_only_bypasses_agent_loading(
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, agent_sdk_rust, overrides).await?;
 
     // R: the worker whose read-only cache we want to keep alive across eviction.
     let unique_id = context.redis_prefix();
     let r_agent_id = agent_key!(AGENT_TYPE, format!("t5-r-{unique_id}"));
-    let r_worker_id = tokio::time::timeout(
-        Duration::from_secs(10),
+    let r_worker_id = within(
+        GATE_TIMEOUT,
+        "the first worker to load: the calibrated budget must cover the component's module \
+         charge and startup linear memory",
         executor.start_agent(&component.id, r_agent_id.clone()),
     )
-    .await
-    .expect("first worker failed to load: the calibrated budget does not cover the component's module charge and startup linear memory")?;
+    .await??;
     let r_owned = OwnedAgentId::new(context.default_environment_id, &r_worker_id.agent_id);
 
     // Warm R's read-only cache: cache miss + populate via the detached observer.
     let _ = executor
         .invoke_and_await_agent(&component, &r_agent_id, "get_count", data_value!())
         .await?;
-    wait_for_cache_hit(&executor, &component, &r_agent_id, &r_worker_id).await?;
+    wait_for_cache_hit(&executor, &r_worker_id, || {
+        executor.invoke_and_await_agent(&component, &r_agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     // Sanity-check the memory budget. The test only makes sense in the regime
     // `module + r_req <= budget < module + 2*r_req`, which forces Q's load to
@@ -847,55 +871,54 @@ async fn t5_read_only_bypasses_agent_loading(
     // Trigger Q's instance load. The invocation forces the worker out of
     // `Unloaded`, which acquires memory from `ActiveAgents` and runs
     // `try_free_up_memory` if necessary.
-    let q_result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let q_result = within(
+        GATE_TIMEOUT,
+        format!(
+            "Q startup to complete. Likely cause: memory budget miscalibrated (R never \
+             evicted) — check that `R req = {r_req}` plus the second copy actually exceeds \
+             budget {system_memory}, and that R reached `LoadedIdle` before Q started"
+        ),
         executor.invoke_and_await_agent(&component, &q_agent_id, "get_count", data_value!()),
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "Q startup did not complete within 10s. Likely cause: memory budget miscalibrated \
-             (R never evicted) — check that `R req = {r_req}` plus the second copy actually \
-             exceeds budget {system_memory}, and that R reached `LoadedIdle` before Q started."
-        )
-    })??
+    .await??
     .into_typed::<u64>()?;
     assert_eq!(q_result, 0);
 
     // The production eviction path should have unloaded R while keeping its
     // `Worker` shell (and read-only cache) resident. Poll briefly because
     // unloading is best-effort with respect to scheduling.
-    wait_until(Duration::from_secs(5), || async {
-        !executor.worker_is_loaded(&r_owned).await
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "R was not unloaded by the production memory-pressure path after Q started. \
-             Eviction candidate selection may have changed, or another loaded worker \
-             absorbed the eviction."
-        )
-    })?;
+    poll_until(
+        EVICTION_TIMEOUT,
+        EVICTION_POLL_INTERVAL,
+        "R to be unloaded by the production memory-pressure path after Q started. Eviction \
+         candidate selection may have changed, or another loaded worker absorbed the eviction",
+        || async {
+            Ok(if executor.worker_is_loaded(&r_owned).await {
+                Err("R is still loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     assert!(!executor.worker_is_loaded(&r_owned).await);
     assert!(executor.worker_is_loaded(&q_owned).await);
 
     // Cache-hit invariant: a `get_count` on R after eviction must not produce
     // a new Started/Finished pair on the oplog ...
-    let before = executor.oplog_max_index(&r_worker_id).await?;
-    let result = executor
-        .invoke_and_await_agent(&component, &r_agent_id, "get_count", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+    let (result, count) = starts_during(&executor, &r_worker_id, async {
+        executor
+            .invoke_and_await_agent(&component, &r_agent_id, "get_count", data_value!())
+            .await?
+            .into_typed::<u64>()
+    })
+    .await?;
     assert_eq!(result, 0);
-
-    let entries = executor
-        .get_oplog(&r_worker_id, OplogIndex::INITIAL)
-        .await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
     assert_eq!(
-        started, 0,
+        count.started, 0,
         "post-eviction read-only call must be served from cache (no new Started entry, \
-         got {started} started / {finished} finished)"
+         got {} started / {} finished)",
+        count.started, count.finished
     );
 
     // ... and the wasmtime instance must not have been reloaded.
@@ -912,42 +935,24 @@ async fn t5_read_only_bypasses_agent_loading(
 /// becoming `LoadedIdle` covers instance startup and the initial invocation
 /// settling.
 async fn wait_for_eviction_class(
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    executor: &TestWorkerExecutor,
     owned: &OwnedAgentId,
     expected: EvictionClass,
 ) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if executor.worker_eviction_class(owned).await == Some(expected) {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            anyhow::bail!(
-                "worker {owned} did not reach EvictionClass::{expected:?} within 5s \
-                 (current class: {:?})",
-                executor.worker_eviction_class(owned).await
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// Poll `predicate` every 25ms until it returns `true`, or fail after `timeout`.
-async fn wait_until<F, Fut>(timeout: Duration, mut predicate: F) -> anyhow::Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = Instant::now() + timeout;
-    loop {
-        if predicate().await {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            anyhow::bail!("predicate did not become true within {timeout:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    poll_until(
+        EVICTION_TIMEOUT,
+        EVICTION_POLL_INTERVAL,
+        format!("worker {owned} to reach EvictionClass::{expected:?}"),
+        || async {
+            let current = executor.worker_eviction_class(owned).await;
+            Ok(if current == Some(expected) {
+                Ok(())
+            } else {
+                Err(format!("current class: {current:?}"))
+            })
+        },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -973,15 +978,11 @@ async fn t6_two_callers_never_share_a_cached_result(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::account::AccountId;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t6-{unique_id}"));
@@ -997,134 +998,78 @@ async fn t6_two_callers_never_share_a_cached_result(
         caller_a, caller_b,
         "test bug: callers must differ to exercise per-caller partitioning"
     );
+    let read_as = |caller: &Caller, method: &'static str| {
+        executor.invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            caller.clone(),
+            method,
+            data_value!(),
+        )
+    };
 
     // -- get_count_for: a method that reads the caller ---------------------
 
     // First read as A: cache miss → one Started/Finished pair.
-    let before = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent_as_caller(
-            &component,
-            &agent_id,
-            caller_a.clone(),
-            "get_count_for",
-            data_value!(),
-        )
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started_a, finished_a) = count_agent_invocation_pair_since(&entries, before);
+    let (_, count_a) =
+        starts_during(&executor, &worker_id, read_as(&caller_a, "get_count_for")).await?;
     assert_eq!(
-        started_a, 1,
-        "first read as caller A must miss the cache (got {started_a} started)"
+        count_a.started, 1,
+        "first read as caller A must miss the cache (got {} started)",
+        count_a.started
     );
-    assert_eq!(finished_a, 1);
+    assert_eq!(count_a.finished, 1);
 
     // Wait for the detached observer to populate the cache for caller A.
-    wait_for_caller_cache_hit(
-        &executor,
-        &component,
-        &agent_id,
-        &worker_id,
-        "get_count_for",
-        &caller_a,
-    )
+    wait_for_cache_hit(&executor, &worker_id, || {
+        read_as(&caller_a, "get_count_for")
+    })
     .await?;
 
     // First read as B: must also miss because the cache key is partitioned
     // by the caller digest (see `build_read_only_cache_key`).
-    let before = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent_as_caller(
-            &component,
-            &agent_id,
-            caller_b.clone(),
-            "get_count_for",
-            data_value!(),
-        )
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started_b, finished_b) = count_agent_invocation_pair_since(&entries, before);
+    let (_, count_b) =
+        starts_during(&executor, &worker_id, read_as(&caller_b, "get_count_for")).await?;
     assert_eq!(
-        started_b, 1,
-        "first read as caller B must miss the cache (got {started_b} started)"
+        count_b.started, 1,
+        "first read as caller B must miss the cache (got {} started)",
+        count_b.started
     );
-    assert_eq!(finished_b, 1);
+    assert_eq!(count_b.finished, 1);
 
     // Wait for the cache to populate for caller B.
-    wait_for_caller_cache_hit(
-        &executor,
-        &component,
-        &agent_id,
-        &worker_id,
-        "get_count_for",
-        &caller_b,
-    )
+    wait_for_cache_hit(&executor, &worker_id, || {
+        read_as(&caller_b, "get_count_for")
+    })
     .await?;
 
     // Second read as A must hit the cache (still partitioned, not evicted).
-    let before = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent_as_caller(
-            &component,
-            &agent_id,
-            caller_a.clone(),
-            "get_count_for",
-            data_value!(),
-        )
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started_a2, _) = count_agent_invocation_pair_since(&entries, before);
+    let (_, count_a2) =
+        starts_during(&executor, &worker_id, read_as(&caller_a, "get_count_for")).await?;
     assert_eq!(
-        started_a2, 0,
-        "second read as caller A must hit the cache (got {started_a2} started)"
+        count_a2.started, 0,
+        "second read as caller A must hit the cache (got {} started)",
+        count_a2.started
     );
 
     // -- get_count: a method that never reads the caller ---------------------
 
     // The key still holds the caller, so each caller has its own entry.
     for (label, caller) in [("A", &caller_a), ("B", &caller_b)] {
-        let before = executor.oplog_max_index(&worker_id).await?;
-        let _ = executor
-            .invoke_and_await_agent_as_caller(
-                &component,
-                &agent_id,
-                caller.clone(),
-                "get_count",
-                data_value!(),
-            )
-            .await?;
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
+        let (_, count) = starts_during(&executor, &worker_id, read_as(caller, "get_count")).await?;
         assert_eq!(
-            started, 1,
-            "first `get_count` as caller {label} must miss the cache (got {started} started)"
+            count.started, 1,
+            "first `get_count` as caller {label} must miss the cache (got {} started)",
+            count.started
         );
-        wait_for_caller_cache_hit(
-            &executor,
-            &component,
-            &agent_id,
-            &worker_id,
-            "get_count",
-            caller,
-        )
-        .await?;
+        wait_for_cache_hit(&executor, &worker_id, || read_as(caller, "get_count")).await?;
     }
     for (label, caller) in [("A", &caller_a), ("B", &caller_b)] {
-        let before = executor.oplog_max_index(&worker_id).await?;
-        let _ = executor
-            .invoke_and_await_agent_as_caller(
-                &component,
-                &agent_id,
-                caller.clone(),
-                "get_count",
-                data_value!(),
-            )
-            .await?;
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
+        let (_, count) = starts_during(&executor, &worker_id, read_as(caller, "get_count")).await?;
         assert_eq!(
-            started, 0,
-            "a repeated `get_count` as caller {label} must hit the cache (got {started} started)"
+            count.started, 0,
+            "a repeated `get_count` as caller {label} must hit the cache (got {} started)",
+            count.started
         );
     }
 
@@ -1147,15 +1092,11 @@ async fn t6b_caller_method_public_oplog_input_is_well_formed(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::account::AccountId;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t6b-{unique_id}"));
@@ -1179,7 +1120,7 @@ async fn t6b_caller_method_public_oplog_input_is_well_formed(
     let function_input = method_invocation_input(&entries, "get_count_for")
         .expect("expected an AgentMethodInvocation oplog entry for get_count_for");
 
-    golem_common::schema::validation::value::validate_value(
+    validate_value(
         function_input.graph(),
         function_input.root_type(),
         function_input.value(),
@@ -1188,7 +1129,7 @@ async fn t6b_caller_method_public_oplog_input_is_well_formed(
 
     // `get_count_for` declares no parameter, so the input is an empty record.
     assert_eq!(
-        golem_test_framework::dsl::original_native_method_input(&function_input)?,
+        original_native_method_input(&function_input)?,
         data_value!().into_parts().1,
         "the context must not be part of the public oplog input"
     );
@@ -1201,50 +1142,19 @@ async fn t6b_caller_method_public_oplog_input_is_well_formed(
 fn method_invocation_input(
     entries: &[PublicOplogEntryWithIndex],
     method_name: &str,
-) -> Option<golem_common::schema::TypedSchemaValue> {
-    entries.iter().find_map(|e| match &e.entry {
-        PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
-            PublicAgentInvocation::AgentMethodInvocation(p) if p.method_name == method_name => {
-                Some(p.function_input.clone())
-            }
+) -> Option<TypedSchemaValue> {
+    entries
+        .method_starts(method_name)
+        .first()
+        .and_then(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call) => {
+                    Some(call.function_input.clone())
+                }
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    })
-}
-
-/// Polls until `method` as `caller` is served from the per-caller
-/// read-only cache (no new `AgentInvocationStarted` entries on the oplog).
-async fn wait_for_caller_cache_hit<E: TestDsl + Sync>(
-    executor: &E,
-    component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    worker_id: &OwnedAgentId,
-    method: &str,
-    caller: &golem_common::model::caller::Caller,
-) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let before = executor.oplog_max_index(worker_id).await?;
-        let _ = executor
-            .invoke_and_await_agent_as_caller(
-                component,
-                agent_id,
-                caller.clone(),
-                method,
-                data_value!(),
-            )
-            .await?;
-        let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
-        if started == 0 {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            panic!("expected a per-caller read-only cache hit within 5s for caller {caller:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1260,13 +1170,11 @@ async fn t7_ttl_expires_cache_entry(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t7-{unique_id}"));
@@ -1281,49 +1189,28 @@ async fn t7_ttl_expires_cache_entry(
 
     // Wait until the cache has been populated by polling for a cache hit
     // (a no-Started-entry second call).
-    wait_for_ttl_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "read_only_with_ttl", data_value!())
+    })
+    .await?;
 
-    // Wait beyond the TTL.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(TTL_EXPIRY_WAIT).await;
 
     // After TTL expiry, the next call must miss again — verified via the
     // oplog growing by exactly one Started/Finished pair.
-    let before = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent(&component, &agent_id, "read_only_with_ttl", data_value!())
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, _) = count_agent_invocation_pair_since(&entries, before);
+    let (_, count) = starts_during(
+        &executor,
+        &worker_id,
+        executor.invoke_and_await_agent(&component, &agent_id, "read_only_with_ttl", data_value!()),
+    )
+    .await?;
     assert!(
-        started >= 1,
-        "TTL-expired entry must re-run: expected >= 1 Started entry, got {started}"
+        count.started >= 1,
+        "TTL-expired entry must re-run: expected >= 1 Started entry, got {}",
+        count.started
     );
 
     Ok(())
-}
-
-async fn wait_for_ttl_cache_hit<E: TestDsl + Sync>(
-    executor: &E,
-    component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    worker_id: &OwnedAgentId,
-) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let before = executor.oplog_max_index(worker_id).await?;
-        let _ = executor
-            .invoke_and_await_agent(component, agent_id, "read_only_with_ttl", data_value!())
-            .await?;
-        let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
-        if started == 0 {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            panic!("TTL cache did not populate within 5s");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,13 +1226,11 @@ async fn t8_no_cache_runs_every_time(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t8-{unique_id}"));
@@ -1354,30 +1239,32 @@ async fn t8_no_cache_runs_every_time(
         .await?;
     wait_oplog_settled(&executor, &worker_id).await?;
 
-    let before = executor.oplog_max_index(&worker_id).await?;
+    let ((), count) = starts_during(&executor, &worker_id, async {
+        for _ in 0..2 {
+            let r = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent_id,
+                    "pure_compute",
+                    data_value!(2u32, 3u32),
+                )
+                .await?
+                .into_typed::<u32>()?;
+            assert_eq!(r, (2u32.wrapping_add(3)).wrapping_mul(3));
+        }
+        anyhow::Ok(())
+    })
+    .await?;
 
-    for _ in 0..2 {
-        let r = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id,
-                "pure_compute",
-                data_value!(2u32, 3u32),
-            )
-            .await?
-            .into_typed::<u32>()?;
-        assert_eq!(r, (2u32.wrapping_add(3)).wrapping_mul(3));
-    }
-
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
     assert_eq!(
-        started, 2,
-        "no_cache: expected 2 Started entries, got {started}"
+        count.started, 2,
+        "no_cache: expected 2 Started entries, got {}",
+        count.started
     );
     assert_eq!(
-        finished, 2,
-        "no_cache: expected 2 Finished entries, got {finished}"
+        count.finished, 2,
+        "no_cache: expected 2 Finished entries, got {}",
+        count.finished
     );
 
     Ok(())
@@ -1396,13 +1283,11 @@ async fn t9_bad_write_traps(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t9w-{unique_id}"));
@@ -1432,13 +1317,11 @@ async fn t9_bad_remote_read_traps(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t9r-{unique_id}"));
@@ -1472,13 +1355,11 @@ async fn t10_read_only_oplog_markers_present_when_executed(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t10-{unique_id}"));
@@ -1486,29 +1367,21 @@ async fn t10_read_only_oplog_markers_present_when_executed(
         .start_agent(&component.id, agent_id.clone())
         .await?;
     wait_oplog_settled(&executor, &worker_id).await?;
+    let get_count =
+        || executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!());
 
     // Miss: must produce exactly one Started/Finished pair on the oplog.
-    let before_miss = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (miss_started, miss_finished) = count_agent_invocation_pair_since(&entries, before_miss);
-    assert_eq!(miss_started, 1, "miss must produce one Started entry");
-    assert_eq!(miss_finished, 1, "miss must produce one Finished entry");
+    let (_, miss) = starts_during(&executor, &worker_id, get_count()).await?;
+    assert_eq!(miss.started, 1, "miss must produce one Started entry");
+    assert_eq!(miss.finished, 1, "miss must produce one Finished entry");
 
     // Wait for the cache observer to populate, then verify a subsequent
     // cache-hit invocation writes nothing to the oplog.
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, get_count).await?;
 
-    let before_hit = executor.oplog_max_index(&worker_id).await?;
-    let _ = executor
-        .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
-        .await?;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (hit_started, hit_finished) = count_agent_invocation_pair_since(&entries, before_hit);
-    assert_eq!(hit_started, 0, "hit must NOT produce a Started entry");
-    assert_eq!(hit_finished, 0, "hit must NOT produce a Finished entry");
+    let (_, hit) = starts_during(&executor, &worker_id, get_count()).await?;
+    assert_eq!(hit.started, 0, "hit must NOT produce a Started entry");
+    assert_eq!(hit.finished, 0, "hit must NOT produce a Finished entry");
 
     Ok(())
 }
@@ -1537,13 +1410,11 @@ async fn t11_concurrent_misses_coalesce(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t11-{unique_id}"));
@@ -1554,42 +1425,39 @@ async fn t11_concurrent_misses_coalesce(
 
     const N: usize = 8;
 
-    let before = executor.oplog_max_index(&worker_id).await?;
-
-    let mut handles = Vec::with_capacity(N);
-    for _ in 0..N {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        handles.push(tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
-                .await
-        }));
-    }
-    let mut results = Vec::with_capacity(N);
-    for h in handles {
-        let dv = h.await??.into_typed::<u64>()?;
-        results.push(dv);
-    }
+    let (results, count) = starts_during(&executor, &worker_id, async {
+        let handles = (0..N)
+            .map(|_| {
+                executor.spawn_invoke_and_await(&component, &agent_id, "get_count", data_value!())
+            })
+            .collect::<Vec<_>>();
+        let mut results = Vec::with_capacity(N);
+        for h in handles {
+            results.push(h.await??.into_typed::<u64>()?);
+        }
+        anyhow::Ok(results)
+    })
+    .await?;
 
     for r in &results {
         assert_eq!(*r, 0, "all concurrent reads must return the same value");
     }
-
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
     assert_eq!(
-        started, 1,
-        "expected exactly 1 Started entry (concurrent Await misses coalesce); got {started}"
+        count.started, 1,
+        "expected exactly 1 Started entry (concurrent Await misses coalesce); got {}",
+        count.started
     );
     assert_eq!(
-        finished, 1,
-        "expected exactly 1 Finished entry (concurrent Await misses coalesce); got {finished}"
+        count.finished, 1,
+        "expected exactly 1 Finished entry (concurrent Await misses coalesce); got {}",
+        count.finished
     );
 
     // A subsequent read must also be served from the cache.
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     Ok(())
 }
@@ -1621,13 +1489,11 @@ async fn t11b_coalesced_owner_survives_caller_cancellation(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t11b-{unique_id}"));
@@ -1641,16 +1507,8 @@ async fn t11b_coalesced_owner_survives_caller_cancellation(
     // we abort the caller below the owner future is still pending.
     let slow_ms: u64 = 2_000;
     let before = executor.oplog_max_index(&worker_id).await?;
-    let cancelled = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "slow_read", data_value!(slow_ms))
-                .await
-        })
-    };
+    let cancelled =
+        executor.spawn_invoke_and_await(&component, &agent_id, "slow_read", data_value!(slow_ms));
 
     // Wait deterministically until the first request became the
     // coalescing owner: the oplog must show exactly one new
@@ -1659,21 +1517,15 @@ async fn t11b_coalesced_owner_survives_caller_cancellation(
     // request reached the coalescer and the second call would become the
     // actual owner — the test would still pass, but it would not be
     // exercising the cancellation path.
-    let poll_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let (started, finished) = count_agent_invocation_pair_since(&entries, before);
-        if started == 1 && finished == 0 {
-            break;
-        }
-        if Instant::now() > poll_deadline {
-            panic!(
-                "first slow_read did not become coalescing owner within 5s: \
-                 started={started}, finished={finished}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_one_runs(
+        &executor,
+        &worker_id,
+        before,
+        COALESCING_OWNER_TIMEOUT,
+        COALESCING_OWNER_POLL_INTERVAL,
+        "the first slow_read to become the coalescing owner",
+    )
+    .await?;
     cancelled.abort();
     let _ = cancelled.await;
 
@@ -1683,8 +1535,9 @@ async fn t11b_coalesced_owner_survives_caller_cancellation(
     // running past caller abort. The timeout must comfortably exceed the
     // remaining `slow_ms` sleep, but a hung pending entry would block
     // forever without the cancellation-safe spawned owner.
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let result = within(
+        GATE_TIMEOUT,
+        "the second slow_read to join the pending cache entry",
         executor.invoke_and_await_agent(&component, &agent_id, "slow_read", data_value!(slow_ms)),
     )
     .await?
@@ -1698,20 +1551,25 @@ async fn t11b_coalesced_owner_survives_caller_cancellation(
     // entry as a waiter instead of enqueueing a second invocation. This
     // is the coalescing invariant exercised under cancellation.
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
+    let count = InvocationCount::since(&entries, before);
     assert_eq!(
-        started, 1,
+        count.started, 1,
         "exactly one slow_read invocation must reach the queue; the second \
-         caller must coalesce as a waiter (got {started} Started)"
+         caller must coalesce as a waiter (got {} Started)",
+        count.started
     );
     assert_eq!(
-        finished, 1,
+        count.finished, 1,
         "the spawned owner must complete the queued invocation even after \
-         the original caller is aborted (got {finished} Finished)"
+         the original caller is aborted (got {} Finished)",
+        count.finished
     );
 
     // And the cache must work normally afterwards.
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     Ok(())
 }
@@ -1745,15 +1603,11 @@ async fn t11c_coalescing_does_not_cache_idempotency_replay(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::IdempotencyKey;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let agent_id = agent_key!(AGENT_TYPE, format!("t11c-{unique_id}"));
@@ -1802,7 +1656,10 @@ async fn t11c_coalescing_does_not_cache_idempotency_replay(
     );
 
     // 5. Warm the current-epoch read-only cache with the new value.
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     // 6. Replay the original idempotency key again, this time with a warm
     //    current-epoch cache. The replay must still return the originally
@@ -1826,6 +1683,24 @@ async fn t11c_coalescing_does_not_cache_idempotency_replay(
 // R1 — RPC read-only fast path
 // ---------------------------------------------------------------------------
 
+/// Calls `read_via_rpc` on the caller agent, which reads `get_count` of `target` over RPC.
+async fn read_via_rpc(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    caller_agent_id: &ParsedAgentKey,
+    target: &str,
+) -> anyhow::Result<u64> {
+    executor
+        .invoke_and_await_agent(
+            component,
+            caller_agent_id,
+            "read_via_rpc",
+            data_value!(target.to_string()),
+        )
+        .await?
+        .into_typed::<u64>()
+}
+
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -1835,13 +1710,11 @@ async fn r1_rpc_read_only_uses_cache_fast_path(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let target_str = format!("r1-target-{unique_id}");
@@ -1856,38 +1729,25 @@ async fn r1_rpc_read_only_uses_cache_fast_path(
         .await?;
 
     // First RPC read — populates target cache.
-    let r1 = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller_agent_id,
-            "read_via_rpc",
-            data_value!(target_str.clone()),
-        )
-        .await?
-        .into_typed::<u64>()?;
+    let r1 = read_via_rpc(&executor, &component, &caller_agent_id, &target_str).await?;
     assert_eq!(r1, 0);
 
     // Wait for cache to populate on the target.
-    wait_for_cache_hit(&executor, &component, &target_agent_id, &target_worker_id).await?;
+    wait_for_cache_hit(&executor, &target_worker_id, || {
+        executor.invoke_and_await_agent(&component, &target_agent_id, "get_count", data_value!())
+    })
+    .await?;
 
     // Second RPC read must hit the target's cache: no new Started entry.
-    let before = executor.oplog_max_index(&target_worker_id).await?;
-    let r2 = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller_agent_id,
-            "read_via_rpc",
-            data_value!(target_str.clone()),
-        )
-        .await?
-        .into_typed::<u64>()?;
+    let (r2, count) = starts_during(
+        &executor,
+        &target_worker_id,
+        read_via_rpc(&executor, &component, &caller_agent_id, &target_str),
+    )
+    .await?;
     assert_eq!(r2, 0);
-    let entries = executor
-        .get_oplog(&target_worker_id, OplogIndex::INITIAL)
-        .await?;
-    let (started, _) = count_agent_invocation_pair_since(&entries, before);
     assert_eq!(
-        started, 0,
+        count.started, 0,
         "second RPC read must be served from target cache (no new Started entry)"
     );
 
@@ -1912,13 +1772,11 @@ async fn r2_rpc_read_only_during_slow_target_invocation(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let target_str = format!("r2-target-{unique_id}");
@@ -1935,35 +1793,16 @@ async fn r2_rpc_read_only_during_slow_target_invocation(
     // Warm the target cache as the same caller that reads over RPC later: a cached result is
     // served only to the caller it was computed for. The embedded get_count then hits the cache
     // without the slow_increment enqueue invalidating it.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let before = executor.oplog_max_index(&target_worker_id).await?;
-        let warm = executor
-            .invoke_and_await_agent(
-                &component,
-                &caller_agent_id,
-                "read_via_rpc",
-                data_value!(target_str.clone()),
-            )
-            .await?
-            .into_typed::<u64>()?;
+    wait_for_cache_hit(&executor, &target_worker_id, || async {
+        let warm = read_via_rpc(&executor, &component, &caller_agent_id, &target_str).await?;
         assert_eq!(warm, 0);
-        let entries = executor
-            .get_oplog(&target_worker_id, OplogIndex::INITIAL)
-            .await?;
-        let (started, _) = count_agent_invocation_pair_since(&entries, before);
-        if started == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected an RPC read-only cache hit within 5s for the calling agent"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        anyhow::Ok(())
+    })
+    .await?;
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
+    let result = within(
+        CACHED_RPC_READ_TIMEOUT,
+        "slow_then_read to return the cached read",
         executor.invoke_and_await_agent(
             &component,
             &caller_agent_id,
@@ -2000,13 +1839,11 @@ async fn r3_rpc_parallel_reads_coalesce(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let target_str = format!("r3-target-{unique_id}");
@@ -2021,63 +1858,48 @@ async fn r3_rpc_parallel_reads_coalesce(
         .start_agent(&component.id, caller_agent_id.clone())
         .await?;
 
-    // Snapshot the target's oplog before triggering the parallel batch so we
-    // can count exactly how many Started/Finished pairs landed on it.
-    let before_target = executor.oplog_max_index(&target_worker_id).await?;
+    // Count how many Started/Finished pairs the parallel batch lands on the target's oplog.
+    let (values, count) = starts_during(&executor, &target_worker_id, async {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &caller_agent_id,
+                "parallel_reads",
+                data_value!(target_str.clone(), 8u32),
+            )
+            .await?
+            .into_typed::<Vec<u64>>()
+    })
+    .await?;
 
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller_agent_id,
-            "parallel_reads",
-            data_value!(target_str.clone(), 8u32),
-        )
-        .await?
-        .into_return_value()
-        .expect("expected return value");
-
-    let values = match &result {
-        SchemaValue::List { elements } => elements.iter().map(as_u64).collect::<Vec<_>>(),
-        other => panic!("expected a list, got {other:?}"),
-    };
     assert!(!values.is_empty());
     for v in &values {
         assert_eq!(*v, 0);
     }
-
-    let entries = executor
-        .get_oplog(&target_worker_id, OplogIndex::INITIAL)
-        .await?;
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before_target);
     assert_eq!(
-        started, 1,
+        count.started, 1,
         "expected exactly 1 Started entry on the target (concurrent RPC Await misses coalesce); \
-         got {started}"
+         got {}",
+        count.started
     );
     assert_eq!(
-        finished, 1,
-        "expected exactly 1 Finished entry on the target; got {finished}"
+        count.finished, 1,
+        "expected exactly 1 Finished entry on the target; got {}",
+        count.finished
     );
 
     // A subsequent RPC read must also be served from the target's cache.
-    let before = executor.oplog_max_index(&target_worker_id).await?;
-    let r = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller_agent_id,
-            "read_via_rpc",
-            data_value!(target_str.clone()),
-        )
-        .await?
-        .into_typed::<u64>()?;
+    let (r, count) = starts_during(
+        &executor,
+        &target_worker_id,
+        read_via_rpc(&executor, &component, &caller_agent_id, &target_str),
+    )
+    .await?;
     assert_eq!(r, 0);
-    let entries = executor
-        .get_oplog(&target_worker_id, OplogIndex::INITIAL)
-        .await?;
-    let (started, _) = count_agent_invocation_pair_since(&entries, before);
     assert_eq!(
-        started, 0,
-        "follow-up RPC read must hit the target's read-only cache (got {started} new Started)"
+        count.started, 0,
+        "follow-up RPC read must hit the target's read-only cache (got {} new Started)",
+        count.started
     );
 
     Ok(())
@@ -2096,13 +1918,11 @@ async fn r4_rpc_read_only_method_cannot_make_rpc(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
 
     let unique_id = context.redis_prefix();
     let target_str = format!("r4-target-{unique_id}");
@@ -2139,12 +1959,11 @@ async fn settled_read_only_cache_hit_persists_nothing(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!(
         AGENT_TYPE,
         format!("no-persistence-{}", context.redis_prefix())
@@ -2157,7 +1976,10 @@ async fn settled_read_only_cache_hit_persists_nothing(
     executor
         .invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
         .await?;
-    wait_for_cache_hit(&executor, &component, &agent_id, &worker_id).await?;
+    wait_for_cache_hit(&executor, &worker_id, || {
+        executor.invoke_and_await_agent(&component, &agent_id, "get_count", data_value!())
+    })
+    .await?;
     wait_oplog_settled(&executor, &worker_id).await?;
 
     let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -2181,6 +2003,40 @@ async fn settled_read_only_cache_hit_persists_nothing(
     Ok(())
 }
 
+/// Prints every entry of `history`, and whether it is after `baseline`, for the diagnosis of a
+/// failed comparison of the appended entry types.
+fn print_entries(label: &str, baseline: OplogIndex, history: &[PublicOplogEntryWithIndex]) {
+    eprintln!(
+        "READONLY_ENTRY_BOUNDARY worker={label} baseline={baseline} entries={}",
+        history.len()
+    );
+    for entry in history {
+        match serde_json::to_value(&entry.entry) {
+            Ok(record) => eprintln!(
+                "READONLY_ENTRY worker={label} index={} suffix={} kind={:?} timestamp={:?} key={:?} growth_bytes={:?} function={:?} parent_start={:?} start={:?} invocation_id={:?} method={:?}",
+                entry.oplog_index,
+                entry.oplog_index > baseline,
+                record.get("type"),
+                record.get("timestamp"),
+                record
+                    .get("invocation")
+                    .and_then(|invocation| invocation.get("idempotencyKey")),
+                record.get("delta"),
+                record.get("functionName"),
+                record.get("parentStartIndex"),
+                record.get("startIndex"),
+                record.get("invocationId"),
+                record.get("methodName"),
+            ),
+            Err(_) => eprintln!(
+                "READONLY_ENTRY worker={label} index={} suffix={} diagnostic_serialization_failed=true",
+                entry.oplog_index,
+                entry.oplog_index > baseline,
+            ),
+        }
+    }
+}
+
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -2190,12 +2046,11 @@ async fn coalesced_read_only_followers_persist_no_durable_entries(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let control_agent_id = agent_key!(
         AGENT_TYPE,
         format!("no-followers-control-{}", context.redis_prefix())
@@ -2229,17 +2084,11 @@ async fn coalesced_read_only_followers_persist_no_durable_entries(
     wait_oplog_settled(&executor, &worker_id).await?;
     let before = executor.oplog_max_index(&worker_id).await?;
 
-    let mut calls = Vec::new();
-    for _ in 0..8 {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        calls.push(tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "slow_read", data_value!(500u64))
-                .await
-        }));
-    }
+    let calls = (0..8)
+        .map(|_| {
+            executor.spawn_invoke_and_await(&component, &agent_id, "slow_read", data_value!(500u64))
+        })
+        .collect::<Vec<_>>();
     for call in calls {
         assert_eq!(call.await??.into_typed::<u64>()?, 0);
     }
@@ -2247,45 +2096,14 @@ async fn coalesced_read_only_followers_persist_no_durable_entries(
 
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let appended = entry_types_since(&entries, before);
-    let (started, finished) = count_agent_invocation_pair_since(&entries, before);
-    for (label, baseline, history) in [
-        ("control", control_before, &control_entries),
-        ("coalesced", before, &entries),
-    ] {
-        eprintln!(
-            "READONLY_ENTRY_BOUNDARY worker={label} baseline={baseline} entries={}",
-            history.len()
-        );
-        for entry in history {
-            match serde_json::to_value(&entry.entry) {
-                Ok(record) => eprintln!(
-                    "READONLY_ENTRY worker={label} index={} suffix={} kind={:?} timestamp={:?} key={:?} growth_bytes={:?} function={:?} parent_start={:?} start={:?} invocation_id={:?} method={:?}",
-                    entry.oplog_index,
-                    entry.oplog_index > baseline,
-                    record.get("type"),
-                    record.get("timestamp"),
-                    record
-                        .get("invocation")
-                        .and_then(|invocation| invocation.get("idempotencyKey")),
-                    record.get("delta"),
-                    record.get("functionName"),
-                    record.get("parentStartIndex"),
-                    record.get("startIndex"),
-                    record.get("invocationId"),
-                    record.get("methodName"),
-                ),
-                Err(_) => eprintln!(
-                    "READONLY_ENTRY worker={label} index={} suffix={} diagnostic_serialization_failed=true",
-                    entry.oplog_index,
-                    entry.oplog_index > baseline,
-                ),
-            }
-        }
-    }
+    let count = InvocationCount::since(&entries, before);
+    print_entries("control", control_before, &control_entries);
+    print_entries("coalesced", before, &entries);
     eprintln!(
-        "READONLY_ENTRY_TYPES control={single_invocation_entries:?} coalesced={appended:?} started={started} finished={finished}"
+        "READONLY_ENTRY_TYPES control={single_invocation_entries:?} coalesced={appended:?} started={} finished={}",
+        count.started, count.finished
     );
-    assert_eq!((started, finished), (1, 1));
+    assert_eq!((count.started, count.finished), (1, 1));
     assert_eq!(
         appended, single_invocation_entries,
         "coalesced followers must not persist durable aliases, keys, or queue entries"
@@ -2294,15 +2112,15 @@ async fn coalesced_read_only_followers_persist_no_durable_entries(
     Ok(())
 }
 
-/// The UUID of the invocation that a guest invocation ID names.
-fn invocation_uuid(id: &str) -> uuid::Uuid {
+/// The ID of the invocation that a guest invocation ID names.
+fn invocation_id(id: &str) -> InvocationId {
     let (_, invocation) = id.split_once('.').expect("an invocation ID");
-    invocation.parse().expect("an invocation UUID")
+    InvocationId(invocation.parse().expect("an invocation UUID"))
 }
 
 #[derive(Debug)]
 struct SlowReadRun {
-    invocation: uuid::Uuid,
+    invocation: InvocationId,
     started: OplogIndex,
     finished: OplogIndex,
 }
@@ -2318,7 +2136,7 @@ fn slow_read_runs(entries: &[PublicOplogEntryWithIndex]) -> Vec<SlowReadRun> {
                     && call.method_name == "slow_read"
                 {
                     runs.push(SlowReadRun {
-                        invocation: call.invocation_id.0,
+                        invocation: call.invocation_id,
                         started: entry.oplog_index,
                         finished: OplogIndex::NONE,
                     });
@@ -2337,57 +2155,49 @@ fn slow_read_runs(entries: &[PublicOplogEntryWithIndex]) -> Vec<SlowReadRun> {
     runs
 }
 
-/// The number of `AgentInvocationStarted` entries of the invocation with this UUID.
-fn starts_of_invocation(entries: &[PublicOplogEntryWithIndex], invocation: uuid::Uuid) -> usize {
-    entries
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
-                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.invocation_id.0 == invocation))
-        })
-        .count()
-}
-
-/// The target's oplog once the invocation with this UUID has finished. A trigger returns when
+/// The target's oplog once the invocation `invocation` has finished. A trigger returns when
 /// the target accepts the invocation, before the target runs it.
 async fn oplog_after_invocation_finished(
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    executor: &TestWorkerExecutor,
     target: &OwnedAgentId,
-    invocation: uuid::Uuid,
+    invocation: &InvocationId,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let entries = executor.get_oplog(target, OplogIndex::INITIAL).await?;
-        let started = entries.iter().position(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
-                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.invocation_id.0 == invocation))
-        });
-        if let Some(started) = started
-            && entries[started..]
-                .iter()
-                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        {
-            return Ok(entries);
-        }
-        if Instant::now() > deadline {
-            anyhow::bail!("invocation {invocation} did not finish on {target} within 30s");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    poll_until(
+        SETTLE_TIMEOUT,
+        INVOCATION_FINISHED_POLL_INTERVAL,
+        format!("invocation {invocation} to finish on {target}"),
+        || async {
+            let entries = executor.get_oplog(target, OplogIndex::INITIAL).await?;
+            let started = entries
+                .invocation(invocation)
+                .started
+                .first()
+                .map(|entry| entry.oplog_index);
+            let finished_after_start = started.is_some_and(|started| {
+                entries.iter().any(|entry| {
+                    entry.oplog_index >= started
+                        && matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                })
+            });
+            Ok(if finished_after_start {
+                Ok(entries)
+            } else {
+                Err(format!("started at {started:?}, no Finished after it"))
+            })
+        },
+    )
+    .await
 }
 
 /// After a restart of the executor, the caller rebuilds the handle of the triggered read from
 /// its ID: it awaits the read's own result and then sees it completed.
 async fn assert_triggered_read_is_reachable_after_a_restart(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    component: &golem_common::model::component::ComponentDto,
-    caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
+    executor: TestWorkerExecutor,
+    component: &ComponentDto,
+    caller_agent_id: &ParsedAgentKey,
     id: &str,
-) -> anyhow::Result<()> {
-    let executor = start(deps, context).await?;
+) -> anyhow::Result<TestWorkerExecutor> {
+    let executor = executor.restart(Teardown::Drop).await?;
     let value = executor
         .invoke_and_await_agent(component, caller_agent_id, "await_read", data_value!(id))
         .await?
@@ -2398,7 +2208,7 @@ async fn assert_triggered_read_is_reachable_after_a_restart(
         .await?
         .into_typed::<String>()?;
     assert_eq!(status, "Completed");
-    Ok(())
+    Ok(executor)
 }
 
 /// A trigger of a read-only method gets its own durable invocation on the target even when the
@@ -2413,12 +2223,11 @@ async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let unique_id = context.redis_prefix();
     let target_str = format!("trigger-warm-target-{unique_id}");
     let target_worker_id = executor
@@ -2431,31 +2240,12 @@ async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
 
     // Warm the target's cache for this caller: an awaited read is answered without a new
     // `AgentInvocationStarted`.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let before = executor.oplog_max_index(&target_worker_id).await?;
-        let warm = executor
-            .invoke_and_await_agent(
-                &component,
-                &caller_agent_id,
-                "read_via_rpc",
-                data_value!(target_str.clone()),
-            )
-            .await?
-            .into_typed::<u64>()?;
+    wait_for_cache_hit(&executor, &target_worker_id, || async {
+        let warm = read_via_rpc(&executor, &component, &caller_agent_id, &target_str).await?;
         assert_eq!(warm, 0);
-        let entries = executor
-            .get_oplog(&target_worker_id, OplogIndex::INITIAL)
-            .await?;
-        if count_agent_invocation_pair_since(&entries, before).0 == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected an RPC read-only cache hit within 5s for the calling agent"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        anyhow::Ok(())
+    })
+    .await?;
 
     let id = executor
         .invoke_and_await_agent(
@@ -2466,23 +2256,17 @@ async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
         )
         .await?
         .into_typed::<String>()?;
-    let entries =
-        oplog_after_invocation_finished(&executor, &target_worker_id, invocation_uuid(&id)).await?;
+    let triggered = invocation_id(&id);
+    let entries = oplog_after_invocation_finished(&executor, &target_worker_id, &triggered).await?;
     assert_eq!(
-        starts_of_invocation(&entries, invocation_uuid(&id)),
+        entries.invocation(&triggered).started.len(),
         1,
         "the triggered read runs as its own invocation instead of the cached result"
     );
 
-    drop(executor);
-    assert_triggered_read_is_reachable_after_a_restart(
-        deps,
-        &context,
-        &component,
-        &caller_agent_id,
-        &id,
-    )
-    .await
+    assert_triggered_read_is_reachable_after_a_restart(executor, &component, &caller_agent_id, &id)
+        .await?;
+    Ok(())
 }
 
 /// A trigger of a read-only method gets its own durable invocation on the target even while an
@@ -2497,12 +2281,11 @@ async fn read_only_trigger_beside_an_in_flight_equivalent_call_records_its_own_i
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let unique_id = context.redis_prefix();
     let target_str = format!("trigger-in-flight-target-{unique_id}");
     let target_worker_id = executor
@@ -2523,18 +2306,13 @@ async fn read_only_trigger_beside_an_in_flight_equivalent_call_records_its_own_i
         .await?
         .into_typed::<(u64, String)>()?;
     assert_eq!(awaited, 0);
-    let triggered = invocation_uuid(&id);
-    let entries = oplog_after_invocation_finished(&executor, &target_worker_id, triggered).await?;
+    let triggered = invocation_id(&id);
+    let entries = oplog_after_invocation_finished(&executor, &target_worker_id, &triggered).await?;
     let accepted_at = entries
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::PendingAgentInvocation(pending)
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::PendingAgentInvocation(pending)
                 if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.invocation_id.0 == triggered) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+                    if call.invocation_id == triggered))
         })
         .expect("the triggered read is accepted by the target");
     let awaited_run = slow_read_runs(&entries)
@@ -2546,18 +2324,12 @@ async fn read_only_trigger_beside_an_in_flight_equivalent_call_records_its_own_i
         "the trigger is accepted while the equivalent awaited read is in flight: {awaited_run:?}, accepted at {accepted_at}"
     );
     assert_eq!(
-        starts_of_invocation(&entries, triggered),
+        entries.invocation(&triggered).started.len(),
         1,
         "the triggered read runs as its own invocation instead of joining the awaited one"
     );
 
-    drop(executor);
-    assert_triggered_read_is_reachable_after_a_restart(
-        deps,
-        &context,
-        &component,
-        &caller_agent_id,
-        &id,
-    )
-    .await
+    assert_triggered_read_is_reachable_after_a_restart(executor, &component, &caller_agent_id, &id)
+        .await?;
+    Ok(())
 }

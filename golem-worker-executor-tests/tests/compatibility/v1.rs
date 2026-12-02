@@ -27,12 +27,18 @@ use golem_common::model::caller::Caller;
 use golem_common::model::component::{
     ComponentId, ComponentRevision, InstalledPlugin, PluginPriority,
 };
+use golem_common::model::durable_stream::{
+    DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, StreamError, StreamOffset, StreamTerminal,
+    StreamTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
+};
 use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::json::NormalizedJsonValue;
+use golem_common::model::oplog::payload::OplogPayload;
 use golem_common::model::oplog::{
-    CreateParameters, CreateRequest, CreateRequestKind, OplogEntry, StandaloneToolInvocation,
+    CreateParameters, CreateRequest, CreateRequestKind, OplogEntry, OplogIndex,
+    StandaloneToolInvocation,
 };
 use golem_common::model::tool::{
     CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
@@ -311,15 +317,6 @@ pub(crate) fn backward_compatible<T: BinaryCodec + PartialEq + Debug + 'static>(
 
 #[test]
 fn stream_terminal_oplog_roundtrips() {
-    use golem_common::model::Timestamp;
-    use golem_common::model::durable_stream::{
-        DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, StreamError, StreamOffset, StreamTerminal,
-        StreamTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
-    };
-    use golem_common::model::oplog::payload::OplogPayload;
-    use golem_common::model::oplog::{OplogEntry, OplogIndex};
-    use golem_common::schema::IntoTypedSchemaValue;
-
     let declared = (73u32, "producer rejected input".to_string())
         .into_typed_schema_value()
         .unwrap();

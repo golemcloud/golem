@@ -82,7 +82,7 @@ func Reveal(s *golem_core_types.Secret, expected golem_core_types.SchemaGraph) w
 
 		result5 = witTypes.Ok[golem_core_types.SchemaValueTree, golem_secrets_types.SecretError](result3)
 	case 1:
-		result4 := wasm_lift_1_t993(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result4 := wasm_lift_1_t994(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result5 = witTypes.Err[golem_core_types.SchemaValueTree, golem_secrets_types.SecretError](result4)
 	default:
@@ -140,7 +140,7 @@ func wasm_lift_1_t80(src unsafe.Pointer) golem_core_types.SchemaValueTree {
 }
 
 //go:noinline
-func wasm_lift_1_t993(src unsafe.Pointer) golem_secrets_types.SecretError {
+func wasm_lift_1_t994(src unsafe.Pointer) golem_secrets_types.SecretError {
 	var variant golem_secrets_types.SecretError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
