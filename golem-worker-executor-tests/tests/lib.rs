@@ -80,6 +80,7 @@ mod persistent_storage;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
+pub mod reentrancy;
 pub mod resource_limits;
 pub mod retry_lifecycle;
 pub mod retry_policies;

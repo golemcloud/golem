@@ -1,0 +1,945 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Call trees that come back to an agent they already passed, and the pending bound. Exercises
+//! the `SerialHop` (serial) and `SharedHop` (`serial = false`) agents of the shared
+//! `agent_sdk_rust` component, which report a refused call as `err:reentrant-call`.
+
+use crate::Tracing;
+use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
+use golem_common::schema::{FromSchema, IntoSchema, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_worker_executor_test_utils::{
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start, start_with_overrides,
+};
+use pretty_assertions::assert_eq;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+use test_r::{inherit_test_dep, test, timeout};
+
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(Tracing);
+
+/// One agent on a routed call's path; mirrors the fixture's `Hop`.
+#[derive(Clone, IntoSchema)]
+struct Hop {
+    name: String,
+    shared: bool,
+    before: Option<PromiseId>,
+    after: Option<PromiseId>,
+    awaited: bool,
+    detach: bool,
+}
+
+impl Hop {
+    fn to(agent: &HopAgent) -> Self {
+        Self {
+            name: agent.name.clone(),
+            shared: agent.shared,
+            before: None,
+            after: None,
+            awaited: false,
+            detach: false,
+        }
+    }
+
+    fn before(self, release: &PromiseId) -> Self {
+        Self {
+            before: Some(release.clone()),
+            ..self
+        }
+    }
+
+    fn detached(self) -> Self {
+        Self {
+            detach: true,
+            ..self
+        }
+    }
+}
+
+/// A `SerialHop` or `SharedHop` agent the test started.
+struct HopAgent {
+    name: String,
+    shared: bool,
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+impl HopAgent {
+    async fn start(
+        executor: &TestWorkerExecutor,
+        component: &ComponentDto,
+        context: &TestContext,
+        name: &str,
+        shared: bool,
+    ) -> anyhow::Result<Self> {
+        let name = format!("{}-{name}", context.redis_prefix());
+        let key = if shared {
+            agent_key!("SharedHop", name.clone())
+        } else {
+            agent_key!("SerialHop", name.clone())
+        };
+        let id = executor.start_agent(&component.id, key.clone()).await?;
+        Ok(Self {
+            name,
+            shared,
+            key,
+            id,
+        })
+    }
+}
+
+async fn invoke<T: FromSchema>(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &HopAgent,
+    method: &str,
+    params: TypedSchemaValue,
+) -> anyhow::Result<T> {
+    executor
+        .invoke_and_await_agent(component, &agent.key, method, params)
+        .await?
+        .into_typed::<T>()
+}
+
+/// Routes a call of `amount` from `agent` along `path` and returns its outcome.
+async fn route(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &HopAgent,
+    path: Vec<Hop>,
+    amount: u64,
+    after: Option<PromiseId>,
+) -> anyhow::Result<String> {
+    invoke(
+        executor,
+        component,
+        agent,
+        "route",
+        data_value!(Option::<PromiseId>::None, path, amount, after),
+    )
+    .await
+}
+
+async fn total(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &HopAgent,
+) -> anyhow::Result<u64> {
+    invoke(executor, component, agent, "total", data_value!()).await
+}
+
+async fn outcomes(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &HopAgent,
+) -> anyhow::Result<Vec<String>> {
+    invoke(executor, component, agent, "outcomes", data_value!()).await
+}
+
+async fn create_release(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &HopAgent,
+) -> anyhow::Result<PromiseId> {
+    invoke(executor, component, agent, "create_release", data_value!()).await
+}
+
+/// The `AgentInvocationStarted` entries of `method` in the agent's oplog.
+async fn started(
+    executor: &TestWorkerExecutor,
+    agent: &HopAgent,
+    method: &str,
+) -> anyhow::Result<usize> {
+    let oplog = executor.get_oplog(&agent.id, OplogIndex::INITIAL).await?;
+    Ok(oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == method))
+        })
+        .count())
+}
+
+/// Polls `read` until `done` holds for its value, for at most 60 seconds.
+async fn eventually<T: std::fmt::Debug, F: Future<Output = anyhow::Result<T>>>(
+    what: &str,
+    mut read: impl FnMut() -> F,
+    done: impl Fn(&T) -> bool,
+) -> anyhow::Result<T> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let value = read().await?;
+        if done(&value) {
+            return Ok(value);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{what} did not happen; last value: {value:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn running_bound(bound: usize) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.limits.max_running_invocations_per_agent = NonZeroUsize::new(bound).unwrap();
+        })),
+        ..Default::default()
+    }
+}
+
+/// A→B→A with A serial: B's call back into A is refused with `reentrant-call` at once, and A
+/// never runs it. The same call tree without the hop back into A runs.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_serial_agent_refuses_a_call_back_through_another_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", false).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+
+    let outcome = route(
+        &executor,
+        &component,
+        &a,
+        vec![Hop::to(&b), Hop::to(&a)],
+        1,
+        None,
+    )
+    .await?;
+    assert_eq!(outcome, "err:reentrant-call");
+    assert_eq!(
+        outcomes(&executor, &component, &b).await?,
+        vec!["err:reentrant-call"]
+    );
+    assert_eq!(total(&executor, &component, &a).await?, 0);
+    assert_eq!(started(&executor, &a, "route").await?, 1);
+
+    let outcome = route(&executor, &component, &a, vec![Hop::to(&b)], 1, None).await?;
+    assert_eq!(outcome, "ok:1");
+    assert_eq!(total(&executor, &component, &b).await?, 1);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A→B→A with A not serial: the call back into A runs next to the invocation it descends from
+/// while A has a free running slot, and is refused when A's running bound is full, because it
+/// would wait for that invocation.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_non_serial_agent_runs_a_call_back_only_while_it_has_room(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (bound, expected, added) in [(2, "ok:1", 1), (1, "err:reentrant-call", 0)] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(deps, &context, running_bound(bound)).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+        let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+
+        let outcome = route(
+            &executor,
+            &component,
+            &a,
+            vec![Hop::to(&b), Hop::to(&a)],
+            1,
+            None,
+        )
+        .await?;
+        assert_eq!(outcome, expected, "running bound {bound}");
+        assert_eq!(total(&executor, &component, &a).await?, added);
+        assert_eq!(
+            started(&executor, &a, "route").await?,
+            1 + added as usize,
+            "running bound {bound}"
+        );
+        drop(executor);
+    }
+    Ok(())
+}
+
+/// Fan-out: R calls serial A, and at the same time calls B, which calls A. B's call does not
+/// descend from an invocation of A, so it waits for A's first call instead of being refused.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_from_a_sibling_branch_waits_instead_of_being_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let r = HopAgent::start(&executor, &component, &context, "r", false).await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", false).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+    let release = create_release(&executor, &component, &a).await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &r.key,
+            &key,
+            "fan_out",
+            data_value!(
+                vec![Hop::to(&a).before(&release)],
+                vec![Hop::to(&b), Hop::to(&a)]
+            ),
+        )
+        .await?;
+    eventually(
+        "both calls reach A",
+        || async {
+            let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
+            Ok(oplog
+                .iter()
+                .filter(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                        if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "route"))
+                })
+                .count())
+        },
+        |count| *count == 2,
+    )
+    .await?;
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+
+    let mut fanned: Vec<String> = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &r.key,
+            &key,
+            "fan_out",
+            data_value!(
+                vec![Hop::to(&a).before(&release)],
+                vec![Hop::to(&b), Hop::to(&a)]
+            ),
+        )
+        .await?
+        .into_typed()?;
+    fanned.sort();
+    assert_eq!(fanned, vec!["ok:1", "ok:2"]);
+    assert_eq!(total(&executor, &component, &a).await?, 2);
+    assert_eq!(started(&executor, &a, "route").await?, 2);
+
+    drop(executor);
+    Ok(())
+}
+
+/// X on non-serial A, whose running bound is full, triggers Y on B, and Y calls A. While X runs,
+/// Y's call would wait for X and is refused; once X settled, the same call runs. A serial A
+/// refuses the call from Y even after X settled.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_call_from_a_triggered_descendant_is_refused_only_while_its_ancestor_occupies_the_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, running_bound(1)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+
+    // While X runs: X waits for `release` after it triggered Y.
+    let a = HopAgent::start(&executor, &component, &context, "a-running", true).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b-running", false).await?;
+    let release = create_release(&executor, &component, &a).await?;
+    let key = IdempotencyKey::fresh();
+    let path = vec![Hop::to(&b).detached(), Hop::to(&a)];
+    let params = || {
+        data_value!(
+            Option::<PromiseId>::None,
+            path.clone(),
+            1u64,
+            Some(release.clone())
+        )
+    };
+    executor
+        .invoke_agent_with_key(&component, &a.key, &key, "route", params())
+        .await?;
+    eventually(
+        "Y finishes",
+        || outcomes(&executor, &component, &b),
+        |outcomes| !outcomes.is_empty(),
+    )
+    .await?;
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let x: String = executor
+        .invoke_and_await_agent_with_key(&component, &a.key, &key, "route", params())
+        .await?
+        .into_typed()?;
+    assert_eq!(x, "triggered");
+    assert_eq!(
+        outcomes(&executor, &component, &b).await?,
+        vec!["err:reentrant-call"]
+    );
+    assert_eq!(total(&executor, &component, &a).await?, 0);
+
+    // After X settled: Y waits for `release` before it calls A, and the test completes it only
+    // after `total` ran on A, which with a running bound of 1 starts after X settled.
+    for (shared, expected, added) in [(true, "ok:1", 1), (false, "err:reentrant-call", 0)] {
+        let a = HopAgent::start(
+            &executor,
+            &component,
+            &context,
+            &format!("a-{shared}"),
+            shared,
+        )
+        .await?;
+        let b = HopAgent::start(
+            &executor,
+            &component,
+            &context,
+            &format!("b-{shared}"),
+            false,
+        )
+        .await?;
+        let release = create_release(&executor, &component, &b).await?;
+        let x = route(
+            &executor,
+            &component,
+            &a,
+            vec![Hop::to(&b).before(&release).detached(), Hop::to(&a)],
+            1,
+            None,
+        )
+        .await?;
+        assert_eq!(x, "triggered");
+        assert_eq!(total(&executor, &component, &a).await?, 0);
+        executor
+            .complete_promise(&component.environment_id, &release, vec![1])
+            .await?;
+        let y = eventually(
+            "Y finishes",
+            || outcomes(&executor, &component, &b),
+            |outcomes| !outcomes.is_empty(),
+        )
+        .await?;
+        assert_eq!(y, vec![expected.to_string()], "shared {shared}");
+        assert_eq!(total(&executor, &component, &a).await?, added);
+    }
+
+    drop(executor);
+    Ok(())
+}
+
+/// A non-serial agent that triggers itself 100 times in a chain while outside calls read it:
+/// every call is accepted and runs, and each persisted request lists every chain invocation
+/// before it on the agent. An outside call that ends after the next step began leaves that
+/// step's ancestry alone.
+#[test]
+#[timeout("300s")]
+#[tracing::instrument]
+async fn a_self_trigger_chain_runs_and_persists_its_full_ancestry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+
+    let first: u64 = invoke(&executor, &component, &a, "chain", data_value!(100u64)).await?;
+    assert!(first >= 1);
+    // Reading the total while the chain runs interleaves outside invocations with its steps.
+    eventually(
+        "the chain ends",
+        || total(&executor, &component, &a),
+        |total| *total == 101,
+    )
+    .await?;
+    assert_eq!(
+        outcomes(&executor, &component, &a).await?,
+        Vec::<String>::new()
+    );
+
+    let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
+    let mut chain_ids = Vec::new();
+    let mut listed = Vec::new();
+    for entry in &oplog {
+        if let PublicOplogEntry::PendingAgentInvocation(params) = &entry.entry
+            && let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation
+            && call.method_name == "chain"
+        {
+            chain_ids.push(call.invocation_id.to_string());
+            let here: Vec<_> = params
+                .ancestors
+                .iter()
+                .filter(|ancestors| ancestors.agent_id == a.id.agent_id)
+                .flat_map(|ancestors| ancestors.invocation_ids.iter().map(ToString::to_string))
+                .collect();
+            listed.push(here);
+        }
+    }
+    assert_eq!(chain_ids.len(), 101);
+    for (step, here) in listed.iter().enumerate() {
+        let mut here = here.clone();
+        let mut expected = chain_ids[..step].to_vec();
+        here.sort();
+        expected.sort();
+        assert_eq!(here, expected, "chain step {step}");
+    }
+
+    drop(executor);
+    Ok(())
+}
+
+/// A serial agent that triggers itself is refused; a non-serial one gets a new invocation that
+/// runs next to the caller.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_self_trigger_is_refused_only_on_a_serial_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let serial = HopAgent::start(&executor, &component, &context, "serial", false).await?;
+    let shared = HopAgent::start(&executor, &component, &context, "shared", true).await?;
+
+    let _: u64 = invoke(&executor, &component, &serial, "chain", data_value!(1u64)).await?;
+    assert_eq!(
+        outcomes(&executor, &component, &serial).await?,
+        vec!["err:reentrant-call"]
+    );
+    assert_eq!(total(&executor, &component, &serial).await?, 1);
+    assert_eq!(started(&executor, &serial, "chain").await?, 1);
+
+    let _: u64 = invoke(&executor, &component, &shared, "chain", data_value!(1u64)).await?;
+    eventually(
+        "the triggered call runs",
+        || total(&executor, &component, &shared),
+        |total| *total == 2,
+    )
+    .await?;
+    assert_eq!(
+        outcomes(&executor, &component, &shared).await?,
+        Vec::<String>::new()
+    );
+    assert_eq!(started(&executor, &shared, "chain").await?, 2);
+
+    drop(executor);
+    Ok(())
+}
+
+/// An agent schedules a call on itself and awaits the handle before the call starts. A serial
+/// agent's await would wait for the awaiting invocation and is refused, and the accepted
+/// schedule still runs at its time; a non-serial agent's await waits and gets the result.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_await_on_an_unstarted_self_schedule_is_refused_only_when_it_would_wait_for_itself(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let serial = HopAgent::start(&executor, &component, &context, "serial", false).await?;
+    let shared = HopAgent::start(&executor, &component, &context, "shared", true).await?;
+
+    let outcome: String = invoke(
+        &executor,
+        &component,
+        &serial,
+        "schedule_self_then_await",
+        data_value!(2u64),
+    )
+    .await?;
+    assert_eq!(outcome, "err:reentrant-call");
+    eventually(
+        "the scheduled call runs",
+        || total(&executor, &component, &serial),
+        |total| *total == 1,
+    )
+    .await?;
+
+    let outcome: String = invoke(
+        &executor,
+        &component,
+        &shared,
+        "schedule_self_then_await",
+        data_value!(2u64),
+    )
+    .await?;
+    assert_eq!(outcome, "ok:1");
+    assert_eq!(started(&executor, &shared, "route").await?, 1);
+
+    drop(executor);
+    Ok(())
+}
+
+/// The pending bound: an outside caller past it is refused with `PendingBoundFull` and the
+/// configured `Retry-After`, and its request is not accepted. An agent caller past it never
+/// sees the refusal: it retries with the same key no sooner than `Retry-After`, inline or, when
+/// `Retry-After` is longer than `max_in_function_retry_delay`, through the durable wait that
+/// records the retry time, and the target runs its call once. A scheduled call that becomes due
+/// while the bound is full is not refused and runs.
+#[test]
+#[timeout("300s")]
+#[tracing::instrument]
+async fn the_pending_bound_refuses_outside_callers_and_delays_agent_callers(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const RETRY_AFTER: Duration = Duration::from_secs(3);
+    for durable_wait in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let overrides = TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.limits.max_pending_invocations_per_agent = NonZeroUsize::new(1).unwrap();
+                config.limits.pending_bound_retry_after = RETRY_AFTER;
+                if durable_wait {
+                    config.max_in_function_retry_delay = Duration::from_secs(1);
+                }
+            })),
+            ..Default::default()
+        };
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_rust)
+            .store()
+            .await?;
+        let target = HopAgent::start(&executor, &component, &context, "target", false).await?;
+        let caller = HopAgent::start(&executor, &component, &context, "caller", false).await?;
+        let scheduler =
+            HopAgent::start(&executor, &component, &context, "scheduler", false).await?;
+        let release = create_release(&executor, &component, &target).await?;
+
+        let route_params = |release: Option<PromiseId>, amount: u64| {
+            data_value!(
+                release,
+                Vec::<Hop>::new(),
+                amount,
+                Option::<PromiseId>::None
+            )
+        };
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &target.key,
+                &IdempotencyKey::fresh(),
+                "route",
+                route_params(Some(release.clone()), 1),
+            )
+            .await?;
+        eventually(
+            "the first call starts",
+            || started(&executor, &target, "route"),
+            |started| *started == 1,
+        )
+        .await?;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &target.key,
+                &IdempotencyKey::fresh(),
+                "route",
+                route_params(None, 2),
+            )
+            .await?;
+
+        let refused = executor
+            .invoke_agent_with_key(
+                &component,
+                &target.key,
+                &IdempotencyKey::fresh(),
+                "route",
+                route_params(None, 8),
+            )
+            .await
+            .expect_err("the pending bound is full");
+        let rejection = refused.invocation_error().expect("typed rejection");
+        assert_eq!(
+            rejection.rejection_reason(),
+            Some(InvocationRejectionReason::PendingBoundFull)
+        );
+        assert!(
+            matches!(
+                rejection.worker_error(),
+                Some(WorkerExecutorError::PendingBoundFull { retry_after_seconds, .. })
+                    if *retry_after_seconds == RETRY_AFTER.as_secs()
+            ),
+            "{:?}",
+            rejection.worker_error()
+        );
+
+        let scheduled: String = invoke(
+            &executor,
+            &component,
+            &scheduler,
+            "schedule_route_on",
+            data_value!(Hop::to(&target), 16u64, 1u64),
+        )
+        .await?;
+        assert_eq!(scheduled, "scheduled");
+
+        let call = IdempotencyKey::fresh();
+        let params = || {
+            data_value!(
+                Option::<PromiseId>::None,
+                vec![Hop::to(&target)],
+                4u64,
+                Option::<PromiseId>::None
+            )
+        };
+        let called_at = tokio::time::Instant::now();
+        executor
+            .invoke_agent_with_key(&component, &caller.key, &call, "route", params())
+            .await?;
+        // The schedule becomes due while the bound is still full.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        executor
+            .complete_promise(&component.environment_id, &release, vec![1])
+            .await?;
+        let outcome: String = executor
+            .invoke_and_await_agent_with_key(&component, &caller.key, &call, "route", params())
+            .await?
+            .into_typed()?;
+        let waited = called_at.elapsed();
+
+        assert!(
+            outcome.starts_with("ok:"),
+            "durable wait {durable_wait}: {outcome}"
+        );
+        assert!(
+            waited >= RETRY_AFTER,
+            "the agent caller retried after {waited:?}, before Retry-After"
+        );
+        eventually(
+            "every accepted call runs once",
+            || total(&executor, &component, &target),
+            |total| *total == 23,
+        )
+        .await?;
+        assert_eq!(started(&executor, &target, "route").await?, 4);
+
+        let retries: Vec<_> = executor
+            .get_oplog(&caller.id, OplogIndex::INITIAL)
+            .await?
+            .into_iter()
+            .filter_map(|entry| match entry.entry {
+                PublicOplogEntry::Error(params) => params.retry_at.map(|at| (params.timestamp, at)),
+                _ => None,
+            })
+            .collect();
+        assert!(!retries.is_empty(), "the caller retried the refused call");
+        // `retry_at` is computed before the error entry is written, and the entry's timestamp is
+        // taken when it is written, so a loaded executor can stamp the entry some time after the
+        // decision. The slack is far below `RETRY_AFTER`, so a retry after only the policy's own
+        // delay still fails the check.
+        const STAMP_SLACK: Duration = Duration::from_millis(500);
+        for (failed_at, retry_at) in retries {
+            assert!(
+                retry_at.to_millis() + STAMP_SLACK.as_millis() as u64
+                    >= failed_at.to_millis() + RETRY_AFTER.as_millis() as u64,
+                "durable wait {durable_wait}: the caller retries no sooner than Retry-After \
+                 ({failed_at:?} -> {retry_at:?})"
+            );
+        }
+        drop(executor);
+    }
+    Ok(())
+}
+
+/// Background work of a serial agent that outlives its invocation's result keeps the
+/// invocation's call tree: a cycle from it back into the agent is refused.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_cycle_from_background_work_of_a_serial_agent_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", false).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", false).await?;
+
+    let returned: String = invoke(
+        &executor,
+        &component,
+        &a,
+        "route_in_background",
+        data_value!(vec![Hop::to(&b), Hop::to(&a)]),
+    )
+    .await?;
+    assert_eq!(returned, "returned");
+    let outcomes = eventually(
+        "the background call ends",
+        || outcomes(&executor, &component, &a),
+        |outcomes| !outcomes.is_empty(),
+    )
+    .await?;
+    assert_eq!(outcomes, vec!["err:reentrant-call"]);
+    assert_eq!(total(&executor, &component, &a).await?, 0);
+    assert_eq!(started(&executor, &a, "route").await?, 0);
+
+    drop(executor);
+    Ok(())
+}
+
+/// A call that creates its target runs the constructor with the call's call tree: a constructor
+/// that calls its serial creator back is refused instead of hanging.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_constructor_that_calls_its_serial_creator_back_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let creator = HopAgent::start(&executor, &component, &context, "creator", false).await?;
+    let outcome: String = invoke(
+        &executor,
+        &component,
+        &creator,
+        "create_callback",
+        data_value!(format!("{}-callback", context.redis_prefix())),
+    )
+    .await?;
+    assert_eq!(outcome, "err:reentrant-call");
+
+    drop(executor);
+    Ok(())
+}
+
+/// A non-serial agent's constructor that triggers a call on the agent itself is refused, because
+/// nothing starts while the constructor runs; a schedule from the constructor is accepted and
+/// runs after it.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_constructor_self_call_is_refused_and_its_self_schedule_runs_after_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    for (schedule, expected, bumps) in [(false, "err:reentrant-call", 0u64), (true, "scheduled", 1)]
+    {
+        let key = agent_key!(
+            "SelfCallingConstructor",
+            format!("{}-{schedule}", context.redis_prefix()),
+            schedule
+        );
+        executor.start_agent(&component.id, key.clone()).await?;
+        let outcome: String = executor
+            .invoke_and_await_agent(&component, &key, "constructor_outcome", data_value!())
+            .await?
+            .into_typed()?;
+        assert_eq!(outcome, expected, "schedule {schedule}");
+        let read = || async {
+            executor
+                .invoke_and_await_agent(&component, &key, "bumps", data_value!())
+                .await?
+                .into_typed::<u64>()
+        };
+        let observed = eventually("the scheduled bump runs", read, |n| *n == bumps).await?;
+        assert_eq!(observed, bumps);
+    }
+
+    drop(executor);
+    Ok(())
+}
