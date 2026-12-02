@@ -13,30 +13,24 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::environment_probe::{CALLER, RESOURCE, TOOL, remote_hash_input, remote_tool};
 use golem_client::api::RegistryServiceClient;
 use golem_client::model::{AgentSecretCreation, DeploymentCreation};
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
-use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
-use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
+use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::diff::Deployment as DiffDeployment;
 use golem_common::model::diff::Hashable;
-use golem_common::model::diff::{
-    Deployment as DiffDeployment, EffectiveToolBinding,
-    RemoteToolDeployment as DiffRemoteToolDeployment, ToolMiddlewareBindingInput,
-};
 use golem_common::model::environment::Environment;
 use golem_common::model::environment_tool_grant::{
     EnvironmentToolGrantCreation, EnvironmentToolGrantWithDetails,
 };
-use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::quota::{
     EnforcementAction, ResourceCapacityLimit, ResourceDefinitionCreation, ResourceLimit,
     ResourceName,
 };
-use golem_common::model::tool::{
-    ConfigKeyScope, RemoteToolDeployment, SecretKeyScope, ToolBindingInput, ToolName,
-    ToolProvisionConfig,
-};
+use golem_common::model::tool::ToolName;
 use golem_common::model::tool_release::{ToolReleaseByCoordinates, ToolReleaseReference};
 use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
@@ -44,15 +38,11 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, deployment_from_plan};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
-
-const TOOL: &str = "environment-probe";
-const CALLER: &str = "EnvironmentProbeCaller";
-const RESOURCE: &str = "owner-capacity";
 
 struct ChunkGEnvironmentFixture {
     user: TestUserContext<EnvBasedTestDependencies>,
@@ -427,79 +417,4 @@ async fn invoke_probe(
         secret: secret.clone(),
         reserved: *reserved,
     })
-}
-
-fn caller_binding() -> ToolBindingInput {
-    ToolBindingInput {
-        config_keys_readable: ConfigKeyScope::All,
-        secret_keys_readable: SecretKeyScope::Keys(std::collections::BTreeSet::from([
-            CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        ])),
-        secret_keys_revealable: SecretKeyScope::Keys(std::collections::BTreeSet::from([
-            CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        ])),
-        ..ToolBindingInput::default()
-    }
-}
-
-fn remote_tool(release: &EnvironmentToolGrantWithDetails) -> RemoteToolDeployment {
-    RemoteToolDeployment {
-        name: ToolName::try_from(TOOL).unwrap(),
-        release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-            account: release.release_owner.email.clone(),
-            name: release.release.name.clone(),
-            version: release.release.version.clone(),
-        }),
-        provision: ToolProvisionConfig {
-            config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
-            env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
-            plugins: Vec::new(),
-            files: Vec::new(),
-        },
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::from([(AgentTypeName(CALLER.to_string()), caller_binding())]),
-    }
-}
-
-fn remote_hash_input(release: &EnvironmentToolGrantWithDetails) -> DiffRemoteToolDeployment {
-    DiffRemoteToolDeployment {
-        release_id: release.release.id,
-        version: release.release.version.clone(),
-        source_digest: release.release.source_digest,
-        owner_account_id: release.release_owner.id,
-        owner_account_email: release.release_owner.email.clone(),
-        metadata_version: release.release.metadata_version.clone(),
-        metadata_digest: release.release.metadata_digest,
-        provision: (&ToolProvisionConfig {
-            config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
-            env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
-            plugins: Vec::new(),
-            files: Vec::new(),
-        })
-            .into(),
-        component_bindings: BTreeMap::new(),
-        bindings: BTreeMap::from([(
-            AgentTypeName(CALLER.to_string()),
-            EffectiveToolBinding {
-                parameters: NormalizedJsonValue::new(json!({})),
-                config_keys_readable: ConfigKeyScope::All,
-                secret_keys_readable: caller_binding().secret_keys_readable,
-                secret_keys_revealable: caller_binding().secret_keys_revealable,
-                filesystem_access: Default::default(),
-            },
-        )]),
-        environment_middleware_binding: None,
-        component_middleware_bindings: BTreeMap::new(),
-        agent_middleware_bindings: BTreeMap::from([(
-            AgentTypeName(CALLER.to_string()),
-            ToolMiddlewareBindingInput {
-                config_keys_readable: ConfigKeyScope::All,
-                secret_keys_readable: caller_binding().secret_keys_readable,
-                secret_keys_revealable: caller_binding().secret_keys_revealable,
-                middleware: None,
-                middleware_merge_mode: None,
-            },
-        )]),
-    }
 }

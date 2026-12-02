@@ -16,6 +16,7 @@ mod agent_config;
 mod api;
 mod capabilities;
 mod custom_api;
+mod environment_probe;
 mod fork;
 mod gol40_chunk_g_environment_resolution_acceptance;
 mod invocation_context;
