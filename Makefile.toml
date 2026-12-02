@@ -526,7 +526,8 @@ if eq ${output} internal/wit
 end
 
 # Generation goes to a staging directory, which the Go tool ignores because its name starts
-# with a dot. A failed generation leaves the previous bindings and their record in place.
+# with a dot. Failures before the swap keep the previous bindings and their record.
+# A build failure after the swap leaves the new bindings without a record; the CLI refuses them.
 parent = dirname ${output}
 name = basename ${output}
 staging = set ${parent}/.${name}-staging

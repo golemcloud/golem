@@ -28,7 +28,8 @@ fn main() -> Result<()> {
             binding_inputs(Path::new(sdk))?,
         )
         .context("writing the binding inputs record"),
-        // Exits with status 1 unless the record in `output` matches the current inputs.
+        // Stale bindings are an expected status for the generation task, not an error:
+        // exit 1 without anyhow's "Error:" prefix so a successful regeneration is not misleading.
         [command, sdk, output] if command == "check" => {
             let recorded = fs::read_to_string(Path::new(output).join(".wit-inputs"));
             if recorded.ok() != Some(binding_inputs(Path::new(sdk))?) {

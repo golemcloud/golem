@@ -79,7 +79,7 @@ done
 verify_tags() {
   local tag
   for tag in "${tags[@]}"; do
-    if ! git -C "$repo" cat-file -e "$tag:sdks/go/golem/internal/wit/.wit-inputs" 2>/dev/null; then
+    if [ -z "$(git -C "$repo" ls-tree -r --name-only "$tag" -- sdks/go/golem/internal/wit)" ]; then
       echo "tag $tag points to a commit without the generated bindings" >&2
       return 1
     fi

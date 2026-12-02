@@ -122,8 +122,9 @@ file under `wit/` and of each generator source in `dev-tools`, in the `sha256sum
 (`shasum -a 256 -c internal/wit/.wit-inputs` checks it from `sdks/go/golem`). The task
 skips the generation when `go-bindgen check` finds that record current, so it needs Go only
 when the inputs changed. It generates into `internal/.wit-staging` and replaces
-`internal/wit` only after the fixups succeed, so a failed generation keeps the previous
-bindings and their record. When
+`internal/wit` only after the fixups succeed. A failure before the swap keeps the previous
+bindings and their record. A wasm build failure after the swap leaves the new bindings
+without a record, which the CLI refuses. When
 `GOLEM_GO_PATH` (or `GOLEM_PATH`) points the CLI at this checkout, the CLI build check
 refuses missing or stale bindings, because stale bindings can still compile and give a
 component a wrong memory layout. The CLI integration test tasks depend on the generation,

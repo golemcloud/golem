@@ -41,7 +41,9 @@ WebAssembly. The driver replaces only the generated output directory; hand-writt
 `.wit-inputs` into the output: the SHA-256 of each input `.wit` file and generator source,
 which golem-cli uses to refuse stale bindings. The task skips the generation when
 `go-bindgen check` finds the record current, and it replaces the bindings only after a
-staged generation succeeds.
+staged generation succeeds. A failure before the swap keeps the previous bindings and
+their record. A wasm build failure after the swap leaves the new bindings without a
+record, which golem-cli refuses.
 Run its checks separately with `--manifest-path dev-tools/go-bindgen/Cargo.toml`:
 `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 `cargo make validate-sdk-go` runs these checks because `dev-tools-tests` does not cover
