@@ -21,8 +21,8 @@ use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use std::sync::Arc;
 use test_r::test;
 
-fn range(start: u64, count: u64) -> Option<OplogRange> {
-    Some(OplogRange {
+fn range(start: u64, count: u64) -> Option<OplogReadBatch> {
+    Some(OplogReadBatch {
         start: idx(start),
         count,
     })
@@ -79,7 +79,7 @@ fn the_range_holds_the_retained_entries_and_is_none_when_empty() {
 
 #[test]
 fn a_range_within_keeps_its_start_and_is_cut_to_the_maximum() {
-    let within = |from, last, max| OplogRange::within(idx(from), idx(last), max);
+    let within = |from, last, max| OplogReadBatch::within(idx(from), idx(last), max);
     assert_eq!(within(4, 10, 3), range(4, 3));
     assert_eq!(within(2, 10, 3), range(2, 3));
     assert_eq!(within(8, 10, 3), range(8, 3));
@@ -101,7 +101,7 @@ fn a_range_within_keeps_its_start_and_is_cut_to_the_maximum() {
 fn a_range_ends_before_the_index_after_its_last_entry() {
     assert_eq!(range(4, 7).unwrap().end(), idx(11));
     assert_eq!(range(4, 1).unwrap().end(), idx(5));
-    assert_eq!(OplogRange::CREATE.end(), idx(2));
+    assert_eq!(OplogReadBatch::CREATE.end(), idx(2));
 }
 
 #[test]
@@ -189,8 +189,8 @@ fn the_retained_length_counts_from_the_start_to_the_last_index() {
 #[test]
 fn the_create_entry_is_read_alone_only_when_it_is_below_the_start() {
     assert_eq!(at(1).create_read(), None);
-    assert_eq!(at(2).create_read(), Some(OplogRange::CREATE));
-    assert_eq!(OplogRange::CREATE, range(1, 1).unwrap());
+    assert_eq!(at(2).create_read(), Some(OplogReadBatch::CREATE));
+    assert_eq!(OplogReadBatch::CREATE, range(1, 1).unwrap());
 }
 
 fn checked_agent() -> AgentId {

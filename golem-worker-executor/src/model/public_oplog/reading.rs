@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::services::golem_config::ScanBudget;
-use crate::services::oplog::retention::{OplogRange, OplogRetention};
+use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 use golem_common::model::oplog::{OplogCursor, OplogScan, OplogScanAllowance};
 use golem_service_base::error::worker_executor::StaleCursorReason;
 use std::collections::BTreeMap;
@@ -241,7 +241,7 @@ pub async fn get_public_oplog_entry(
         component_revision,
         oplog_index,
         last_index,
-        OplogRange::within(oplog_index, last_index, 1),
+        OplogReadBatch::within(oplog_index, last_index, 1),
         None,
         claims,
         &mut InProcessChunk,
@@ -326,7 +326,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     last_index: OplogIndex,
-    range: Option<OplogRange>,
+    range: Option<OplogReadBatch>,
     filter: Option<&Query>,
     claims: ClaimVisibility,
     builder: &mut B,
@@ -665,7 +665,7 @@ async fn scan_component_revision(
     let last = start.previous().min(last_oplog_index);
     const BATCH_SIZE: u64 = 256;
     let mut current = retention.start();
-    while let Some(chunk) = OplogRange::within(current, last, BATCH_SIZE) {
+    while let Some(chunk) = OplogReadBatch::within(current, last, BATCH_SIZE) {
         if scan.is_spent() {
             return Ok(None);
         }
@@ -996,7 +996,7 @@ pub fn guest_search_batch(
 ) -> GuestSearchBatch {
     let window_last =
         OplogIndex::from_u64(window_start.as_u64().saturating_add(page_size.get() - 1));
-    match OplogRange::within(start, window_last, page_size.get()) {
+    match OplogReadBatch::within(start, window_last, page_size.get()) {
         Some(window) => GuestSearchBatch::Read {
             start: window.start,
             budget: ScanBudget {
