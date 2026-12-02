@@ -604,6 +604,7 @@ fn handle_create(
             OwnerKind::OplogProcessor => "oplog-processor",
             OwnerKind::StandaloneTool => "standalone-tool",
         },
+        tool_name: params.standalone_tool.map(|tool| tool.tool_name),
     });
 
     metrics.push(gauge_metric(
@@ -1795,6 +1796,60 @@ mod tests {
                 .as_int
                 .as_deref(),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn standalone_tool_resource_names_the_tool_as_its_target() {
+        use crate::config::{ExporterConfig, ServiceNameMode, SignalConfig};
+        use golem_rust::bindings::golem::api::oplog::RawStandaloneToolInvocation;
+
+        let OplogEntry::Create(mut create) = create(10, 64) else {
+            unreachable!()
+        };
+        create.owner_kind = OwnerKind::StandaloneTool;
+        create.agent_type_name = None;
+        create.standalone_tool = Some(RawStandaloneToolInvocation {
+            tool_name: "weather".to_string(),
+            command_path: vec!["forecast".to_string()],
+            invocation_id: Uuid {
+                high_bits: 0,
+                low_bits: 4,
+            },
+            caller: Vec::new(),
+        });
+        let owner = create.agent_id;
+        let mut state = state();
+        process_entries(&mut state, vec![OplogEntry::Create(create)]);
+
+        let attributes = crate::export::build_resource_attributes(
+            &ExporterConfig {
+                endpoint: "http://localhost:4318".to_string(),
+                headers: Vec::new(),
+                service_name_mode: ServiceNameMode::AgentId,
+                signals: SignalConfig {
+                    traces: true,
+                    logs: false,
+                    metrics: false,
+                },
+            },
+            &owner,
+            None,
+            1,
+            state.resource_identity.as_ref(),
+        );
+        let value = |key: &str| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.key == key)
+                .map(|attribute| attribute.value.string_value.as_str())
+        };
+
+        assert_eq!(value("golem.tool.name"), Some("weather"));
+        assert_eq!(
+            value("golem.agent.id"),
+            None,
+            "the owner's agent ID is not a target that `golem invocation` accepts"
         );
     }
 
