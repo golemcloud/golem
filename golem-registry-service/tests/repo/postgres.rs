@@ -501,14 +501,6 @@ async fn test_component_deletion_racing_runtime_derivation_from_descendant(
 }
 
 #[test]
-async fn test_environment_deletion_racing_runtime_derivation_from_descendant(
-    #[dimension(postgres_variant)] deps: &Deps,
-) {
-    crate::repo::common::test_environment_deletion_racing_runtime_derivation_from_descendant(deps)
-        .await;
-}
-
-#[test]
 async fn test_create_and_get_account(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_create_and_get_account(deps).await;
 }
@@ -592,6 +584,16 @@ async fn test_deleted_environment_default_card_is_not_reported_existing(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
     crate::repo::common::test_deleted_environment_default_card_is_not_reported_existing(deps).await;
+}
+
+#[test]
+async fn test_environment_restore_in_grace_period(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_environment_restore_in_grace_period(deps).await;
+}
+
+#[test]
+async fn test_environment_restore_refusals(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_environment_restore_refusals(deps).await;
 }
 
 #[test]
@@ -730,11 +732,23 @@ async fn test_component_upload_attachment_races_collection(db: &PostgresDb) {
         .unwrap();
         let _ = deps
             .environment_repo
-            .delete(EnvironmentRevisionRecord {
-                revision_id: old_env.revision.revision_id + 1,
-                audit: DeletableRevisionAuditFields::deletion(account.0),
-                ..old_env.revision
-            })
+            .delete(
+                EnvironmentRevisionRecord {
+                    revision_id: old_env.revision.revision_id + 1,
+                    audit: DeletableRevisionAuditFields::deletion(account.0),
+                    ..old_env.revision
+                },
+                // The restore deadline and its margin have passed, so only the race decides
+                // whether the old upload is collected.
+                SqlDateTime::now()
+                    .as_utc()
+                    .checked_sub(
+                        golem_registry_service::repo::component::RESTORE_DEADLINE_MARGIN
+                            + Duration::from_secs(60),
+                    )
+                    .unwrap()
+                    .into(),
+            )
             .await
             .unwrap();
 

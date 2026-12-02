@@ -68,6 +68,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::model::auth::audit::{
     AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
 };
+use golem_service_base::repo::SqlDateTime;
 use golem_service_base::storage::blob::BlobStorage;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -494,6 +495,7 @@ fn environment_ext(
     EnvironmentExtRevisionRecord {
         application_id: scoped.application_id,
         application_name,
+        restore_deadline: scoped.restore_deadline,
         revision: scoped.revision,
         owner_account_id,
         owner_account_email,
@@ -502,4 +504,13 @@ fn environment_ext(
         current_deployment_deployment_version: scoped.current_deployment_deployment_version,
         current_deployment_deployment_hash: scoped.current_deployment_deployment_hash,
     }
+}
+
+/// A restore deadline that a test does not reach.
+pub fn deadline_in_grace() -> SqlDateTime {
+    SqlDateTime::now()
+        .as_utc()
+        .checked_add(golem_registry_service::config::DeletionConfig::default().grace_period)
+        .unwrap()
+        .into()
 }

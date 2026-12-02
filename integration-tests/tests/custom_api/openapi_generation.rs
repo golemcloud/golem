@@ -353,7 +353,7 @@ async fn openapi_provider_context_cache_and_failure_corpus(
         golem_common::model::AgentId(json["x-provider-agent"].as_str().unwrap().parse()?);
     let registry = context.user.registry_service_client().await;
     let deployment = registry
-        .get_environment(&context.env_id.0)
+        .get_environment(&context.env_id.0, None)
         .await?
         .current_deployment
         .expect("the provider's environment is deployed");

@@ -82,6 +82,9 @@ max_concurrent_files = 16
 max_uncompressed_archive_size = 1073741824
 max_uncompressed_file_size = 536870912
 
+[advanced.registry_service.deletion]
+grace_period = "30days"
+
 [advanced.registry_service.deployment_events]
 cleanup_interval = "1h"
 retention = "1day"
@@ -968,6 +971,9 @@ username = "golem"
 # max_concurrent_files = 16
 # max_uncompressed_archive_size = 1073741824
 # max_uncompressed_file_size = 536870912
+#
+# [advanced.registry_service.deletion]
+# grace_period = "30days"
 #
 # [advanced.registry_service.deployment_events]
 # cleanup_interval = "1h"

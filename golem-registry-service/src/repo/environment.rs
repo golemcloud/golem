@@ -16,11 +16,10 @@ use super::model::environment::{EnvironmentRepoError, EnvironmentWithDetailsReco
 use crate::repo::card::DbCardRepo;
 use crate::repo::model::BindFields;
 use crate::repo::model::card::CardRecord;
-use crate::repo::model::component::ComponentRevisionRecord;
 pub use crate::repo::model::environment::{
     EnvironmentDefaultCardRef, EnvironmentDefaultCardRefRow, EnvironmentExtRecord,
-    EnvironmentExtRevisionRecord, EnvironmentRevisionRecord, EnvironmentScopedExtRevisionRecord,
-    EnvironmentScopedRecord,
+    EnvironmentExtRevisionRecord, EnvironmentRestoreTargetRecord, EnvironmentRevisionRecord,
+    EnvironmentScopedExtRevisionRecord, EnvironmentScopedRecord,
 };
 use crate::repo::model::environment_plugin_grant::EnvironmentPluginGrantRecord;
 use crate::repo::model::tool_release::{
@@ -33,17 +32,11 @@ use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use golem_common::model::card::{
-    CardId, CardManagedBy, CardManagedByAgentInitial, CardManagedByComponentInitial,
-    CardManagedByEnvironmentDefault,
-};
-use golem_common::model::component::ComponentId;
-use golem_common::model::environment::EnvironmentId;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::repo::{
-    BindingsStack, PoolLabelledTransaction, RepoError, RepoResult, ResultExt,
+    BindingsStack, PoolLabelledTransaction, RepoError, RepoResult, ResultExt, SqlDateTime,
 };
 use indoc::{formatdoc, indoc};
 use sqlx::{Database, Encode, Row, Type};
@@ -192,10 +185,28 @@ pub trait EnvironmentRepo: Send + Sync {
         revision: EnvironmentRevisionRecord,
     ) -> Result<EnvironmentScopedExtRevisionRecord, EnvironmentRepoError>;
 
+    /// Marks the environment deleted. It can be restored until `restore_deadline`.
     async fn delete(
         &self,
         revision: EnvironmentRevisionRecord,
+        restore_deadline: SqlDateTime,
     ) -> Result<RequiresNotificationSignal<EnvironmentScopedExtRevisionRecord>, EnvironmentRepoError>;
+
+    /// The environment, also when it, its application or its account is deleted, with the
+    /// deleted state of the application and the account.
+    async fn get_restore_target(
+        &self,
+        environment_id: Uuid,
+    ) -> Result<Option<EnvironmentRestoreTargetRecord>, EnvironmentRepoError>;
+
+    /// Clears the deletion and the restore deadline of a deleted environment and writes
+    /// `revision` as its next revision. The time of the revision must be before the restore
+    /// deadline. Fails with `EnvironmentViolatesUniqueness` when a live environment of the
+    /// application has the same name.
+    async fn restore(
+        &self,
+        revision: EnvironmentRevisionRecord,
+    ) -> Result<EnvironmentScopedExtRevisionRecord, EnvironmentRepoError>;
 
     async fn list_visible_to_account(
         &self,
@@ -204,6 +215,7 @@ pub trait EnvironmentRepo: Send + Sync {
         account_email: Option<&str>,
         app_name: Option<&str>,
         env_name: Option<&str>,
+        include_deleted: bool,
     ) -> Result<Vec<EnvironmentWithDetailsRecord>, EnvironmentRepoError>;
 }
 
@@ -333,10 +345,32 @@ impl<Repo: EnvironmentRepo> EnvironmentRepo for LoggedEnvironmentRepo<Repo> {
     async fn delete(
         &self,
         revision: EnvironmentRevisionRecord,
+        restore_deadline: SqlDateTime,
     ) -> Result<RequiresNotificationSignal<EnvironmentScopedExtRevisionRecord>, EnvironmentRepoError>
     {
         let span = Self::span_env(revision.environment_id);
-        self.repo.delete(revision).instrument(span).await
+        self.repo
+            .delete(revision, restore_deadline)
+            .instrument(span)
+            .await
+    }
+
+    async fn get_restore_target(
+        &self,
+        environment_id: Uuid,
+    ) -> Result<Option<EnvironmentRestoreTargetRecord>, EnvironmentRepoError> {
+        self.repo
+            .get_restore_target(environment_id)
+            .instrument(Self::span_env(environment_id))
+            .await
+    }
+
+    async fn restore(
+        &self,
+        revision: EnvironmentRevisionRecord,
+    ) -> Result<EnvironmentScopedExtRevisionRecord, EnvironmentRepoError> {
+        let span = Self::span_env(revision.environment_id);
+        self.repo.restore(revision).instrument(span).await
     }
 
     async fn list_visible_to_account(
@@ -346,6 +380,7 @@ impl<Repo: EnvironmentRepo> EnvironmentRepo for LoggedEnvironmentRepo<Repo> {
         account_email: Option<&str>,
         app_name: Option<&str>,
         env_name: Option<&str>,
+        include_deleted: bool,
     ) -> Result<Vec<EnvironmentWithDetailsRecord>, EnvironmentRepoError> {
         self.repo
             .list_visible_to_account(
@@ -354,6 +389,7 @@ impl<Repo: EnvironmentRepo> EnvironmentRepo for LoggedEnvironmentRepo<Repo> {
                 account_email,
                 app_name,
                 env_name,
+                include_deleted,
             )
             .instrument(info_span!(
                 SPAN_NAME,
@@ -460,7 +496,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT
-                        e.application_id,
+                        e.application_id, e.restore_deadline,
                         r.environment_id, r.revision_id, r.name, r.hash,
                         r.created_at, r.created_by, r.deleted,
                         r.compatibility_check, r.tool_compatibility_mode, r.version_check, r.security_overrides,
@@ -506,7 +542,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT
-                        e.name, e.application_id, ap.name AS application_name,
+                        e.name, e.application_id, ap.name AS application_name, e.restore_deadline,
                         r.environment_id, r.revision_id, r.hash,
                         r.created_at, r.created_by, r.deleted,
                         r.compatibility_check, r.tool_compatibility_mode, r.version_check, r.security_overrides,
@@ -559,7 +595,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
             .fetch_all_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT
-                        e.application_id,
+                        e.application_id, e.restore_deadline,
                         r.environment_id, r.revision_id, r.name, r.hash,
                         r.created_at, r.created_by, r.deleted,
                         r.compatibility_check, r.tool_compatibility_mode, r.version_check, r.security_overrides,
@@ -721,6 +757,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                       deleted_at,
                       modified_by,
                       current_revision_id,
+                      restore_deadline,
                       NULL AS current_deployment_revision,
                       NULL AS current_deployment_deployment_revision,
                       NULL AS current_deployment_deployment_version,
@@ -739,6 +776,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
 
             Ok(EnvironmentScopedExtRevisionRecord {
                 application_id,
+                restore_deadline: environment_record.restore_deadline,
                 revision,
                 current_deployment_revision: environment_record.current_deployment_revision,
                 current_deployment_deployment_revision: environment_record.current_deployment_deployment_revision,
@@ -772,6 +810,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                       deleted_at,
                       modified_by,
                       current_revision_id,
+                      restore_deadline,
                       NULL AS current_deployment_revision,
                       NULL AS current_deployment_deployment_revision,
                       NULL AS current_deployment_deployment_version,
@@ -808,6 +847,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
 
             Ok(EnvironmentScopedExtRevisionRecord {
                 application_id,
+                restore_deadline: environment_record.restore_deadline,
                 revision,
                 current_deployment_revision: environment_record.current_deployment_revision,
                 current_deployment_deployment_revision: environment_record.current_deployment_deployment_revision,
@@ -897,6 +937,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                             deleted_at,
                             modified_by,
                             current_revision_id,
+                            restore_deadline,
 
                             -- Current deployment info
                             (
@@ -952,6 +993,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
 
                 Ok(EnvironmentScopedExtRevisionRecord {
                     application_id: environment_record.application_id,
+                    restore_deadline: environment_record.restore_deadline,
                     revision,
                     current_deployment_revision: environment_record.current_deployment_revision,
                     current_deployment_deployment_revision: environment_record
@@ -970,6 +1012,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
     async fn delete(
         &self,
         revision: EnvironmentRevisionRecord,
+        restore_deadline: SqlDateTime,
     ) -> Result<RequiresNotificationSignal<EnvironmentScopedExtRevisionRecord>, EnvironmentRepoError>
     {
         self.with_tx_err("delete", |tx| {
@@ -985,7 +1028,8 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                             updated_at = $2,
                             deleted_at = $2,
                             modified_by = $3,
-                            current_revision_id = $4
+                            current_revision_id = $4,
+                            restore_deadline = $6
                         WHERE environment_id = $5
                         RETURNING
                             environment_id,
@@ -996,6 +1040,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                             deleted_at,
                             modified_by,
                             current_revision_id,
+                            restore_deadline,
 
                             -- Current deployment info
                             (
@@ -1042,122 +1087,11 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                         .bind(&revision.audit.created_at)
                         .bind(revision.audit.created_by)
                         .bind(revision.revision_id)
-                        .bind(revision.environment_id),
+                        .bind(revision.environment_id)
+                        .bind(restore_deadline),
                     )
                     .await?
                     .ok_or(EnvironmentRepoError::ConcurrentModification)?;
-
-                let default_card_id = tx
-                    .fetch_one(
-                        sqlx::query(indoc! { r#"
-                            SELECT environment_default_card_id
-                            FROM environments
-                            WHERE environment_id = $1
-                        "#})
-                        .bind(revision.environment_id),
-                    )
-                    .await?
-                    .try_get::<Option<Uuid>, _>("environment_default_card_id")
-                    .map_err(RepoError::from)?;
-
-                let active_component_revisions: Vec<ComponentRevisionRecord> = tx
-                    .fetch_all_as(
-                        sqlx::query_as(indoc! { r#"
-                            SELECT cr.component_id, cr.revision_id, cr.hash,
-                                   cr.created_at, cr.created_by, cr.deleted,
-                                   cr.size, cr.metadata,
-                                   cr.object_store_key, cr.binary_hash, cr.package_metadata
-                            FROM component_revisions cr
-                            JOIN components c ON c.component_id = cr.component_id
-                            WHERE c.environment_id = $1
-                                AND NOT cr.deleted
-                                AND cr.revision_id > COALESCE(
-                                    (
-                                        SELECT MAX(deleted_cr.revision_id)
-                                        FROM component_revisions deleted_cr
-                                        WHERE deleted_cr.component_id = cr.component_id
-                                            AND deleted_cr.deleted
-                                    ),
-                                    -1
-                                )
-                        "#})
-                        .bind(revision.environment_id),
-                    )
-                    .await?;
-
-                let environment_id = EnvironmentId(revision.environment_id);
-                let mut card_roots = Vec::new();
-                if let Some(default_card_id) = default_card_id {
-                    card_roots.push((
-                        CardId(default_card_id),
-                        CardManagedBy::EnvironmentDefault(CardManagedByEnvironmentDefault {
-                            environment_id,
-                        }),
-                    ));
-                }
-                for component_revision_record in active_component_revisions {
-                    let component_revision = component_revision_record.revision_id.try_into()?;
-                    let component_root = (
-                        component_revision_record
-                            .metadata
-                            .value()
-                            .component_provision_config()
-                            .initial_permissions
-                            .card_id,
-                        CardManagedBy::ComponentInitial(CardManagedByComponentInitial {
-                            component_id: ComponentId(component_revision_record.component_id),
-                            component_revision,
-                        }),
-                    );
-                    if !card_roots.contains(&component_root) {
-                        card_roots.push(component_root);
-                    }
-                    for (agent_type, config) in component_revision_record
-                        .metadata
-                        .value()
-                        .agent_type_provision_configs()
-                    {
-                        let root = (
-                            config.initial_permissions.card_id,
-                            CardManagedBy::AgentInitial(CardManagedByAgentInitial {
-                                component_id: ComponentId(component_revision_record.component_id),
-                                component_revision,
-                                agent_type: agent_type.clone(),
-                            }),
-                        );
-                        if !card_roots.contains(&root) {
-                            card_roots.push(root);
-                        }
-                    }
-                }
-                card_roots.sort_unstable_by_key(|(card_id, _)| *card_id);
-
-                let mut root_index = 0;
-                while root_index < card_roots.len() {
-                    let card_id = card_roots[root_index].0;
-                    let mut next_root_index = root_index + 1;
-                    while next_root_index < card_roots.len()
-                        && card_roots[next_root_index].0 == card_id
-                    {
-                        next_root_index += 1;
-                    }
-
-                    let record =
-                        DbCardRepo::<PostgresPool>::get_for_update_in_tx(tx, card_id).await?;
-                    let managed_by_matches = record
-                        .as_ref()
-                        .and_then(|record| record.managed_by.as_ref())
-                        .is_some_and(|managed_by| {
-                            card_roots[root_index..next_root_index]
-                                .iter()
-                                .any(|(_, expected)| managed_by.value() == expected)
-                        });
-
-                    if managed_by_matches {
-                        DbCardRepo::<PostgresPool>::delete_tree_in_tx(tx, card_id).await?;
-                    }
-                    root_index = next_root_index;
-                }
 
                 // Emit an EnvironmentDeleted invalidation event carrying the
                 // human-readable app_name and env_name so subscribers can perform
@@ -1185,6 +1119,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
 
                 Ok(EnvironmentScopedExtRevisionRecord {
                     application_id: environment_record.application_id,
+                    restore_deadline: environment_record.restore_deadline,
                     revision,
                     current_deployment_revision: environment_record.current_deployment_revision,
                     current_deployment_deployment_revision: environment_record
@@ -1201,6 +1136,127 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
         .map(RequiresSignalExt::requires_notification_signal)
     }
 
+    async fn get_restore_target(
+        &self,
+        environment_id: Uuid,
+    ) -> Result<Option<EnvironmentRestoreTargetRecord>, EnvironmentRepoError> {
+        let result = self
+            .with_ro("get_restore_target")
+            .fetch_optional_as(
+                sqlx::query_as(indoc! { r#"
+                    SELECT
+                        e.name, e.application_id, ap.name AS application_name, e.restore_deadline,
+                        r.environment_id, r.revision_id, r.hash,
+                        r.created_at, r.created_by, r.deleted,
+                        r.compatibility_check, r.tool_compatibility_mode, r.version_check, r.security_overrides,
+
+                        a.account_id as owner_account_id,
+                        a.email as owner_account_email,
+
+                        cdr.revision_id as current_deployment_revision,
+                        dr.revision_id as current_deployment_deployment_revision,
+                        dr.version as current_deployment_deployment_version,
+                        dr.hash as current_deployment_deployment_hash,
+
+                        e.deleted_at AS environment_deleted_at,
+                        ap.deleted_at IS NOT NULL AS application_deleted,
+                        a.deleted_at IS NOT NULL AS account_deleted
+                    FROM accounts a
+                    JOIN applications ap
+                        ON ap.account_id = a.account_id
+                    JOIN environments e
+                        ON e.application_id = ap.application_id
+                    JOIN environment_revisions r
+                        ON r.environment_id = e.environment_id
+                        AND r.revision_id = e.current_revision_id
+
+                    LEFT JOIN current_deployments cd
+                        ON cd.environment_id = e.environment_id
+                    LEFT JOIN current_deployment_revisions cdr
+                        ON cdr.environment_id = cd.environment_id
+                        AND cdr.revision_id = cd.current_revision_id
+                    LEFT JOIN deployment_revisions dr
+                        ON dr.environment_id = cdr.environment_id
+                        AND dr.revision_id = cdr.deployment_revision_id
+
+                    WHERE e.environment_id = $1
+                "# })
+                .bind(environment_id),
+            )
+            .await?;
+
+        Ok(result)
+    }
+
+    async fn restore(
+        &self,
+        revision: EnvironmentRevisionRecord,
+    ) -> Result<EnvironmentScopedExtRevisionRecord, EnvironmentRepoError> {
+        self.with_tx_err("restore", |tx| {
+            async move {
+                let revision: EnvironmentRevisionRecord =
+                    Self::insert_revision(tx, revision).await?;
+
+                // The deleted state and the deadline are checked again here, so that a restore
+                // that races another restore, or that reaches the deadline, changes nothing.
+                let environment_record: EnvironmentScopedRecord = tx
+                    .fetch_optional_as(
+                        sqlx::query_as(indoc! { r#"
+                        UPDATE environments
+                        SET name = $1,
+                            updated_at = $2,
+                            deleted_at = NULL,
+                            restore_deadline = NULL,
+                            modified_by = $3,
+                            current_revision_id = $4
+                        WHERE environment_id = $5
+                            AND deleted_at IS NOT NULL
+                            AND restore_deadline > $2
+                        RETURNING
+                            environment_id,
+                            name,
+                            application_id,
+                            created_at,
+                            updated_at,
+                            deleted_at,
+                            modified_by,
+                            current_revision_id,
+                            restore_deadline,
+                            NULL AS current_deployment_revision,
+                            NULL AS current_deployment_deployment_revision,
+                            NULL AS current_deployment_deployment_version,
+                            NULL AS current_deployment_deployment_hash;
+                    "#})
+                        .bind(&revision.name)
+                        .bind(&revision.audit.created_at)
+                        .bind(revision.audit.created_by)
+                        .bind(revision.revision_id)
+                        .bind(revision.environment_id),
+                    )
+                    .await
+                    .to_error_on_unique_violation(
+                        EnvironmentRepoError::EnvironmentViolatesUniqueness,
+                    )?
+                    .ok_or(EnvironmentRepoError::ConcurrentModification)?;
+
+                Ok(EnvironmentScopedExtRevisionRecord {
+                    application_id: environment_record.application_id,
+                    restore_deadline: environment_record.restore_deadline,
+                    revision,
+                    current_deployment_revision: environment_record.current_deployment_revision,
+                    current_deployment_deployment_revision: environment_record
+                        .current_deployment_deployment_revision,
+                    current_deployment_deployment_version: environment_record
+                        .current_deployment_deployment_version,
+                    current_deployment_deployment_hash: environment_record
+                        .current_deployment_deployment_hash,
+                })
+            }
+            .boxed()
+        })
+        .await
+    }
+
     async fn list_visible_to_account(
         &self,
         _account_id: Uuid,
@@ -1208,6 +1264,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
         account_email: Option<&str>,
         app_name: Option<&str>,
         env_name: Option<&str>,
+        include_deleted: bool,
     ) -> Result<Vec<EnvironmentWithDetailsRecord>, EnvironmentRepoError> {
         let mut binding_stack = BindingsStack::new(1);
 
@@ -1234,6 +1291,8 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
             "".to_string()
         };
 
+        let include_deleted = if include_deleted { "TRUE" } else { "FALSE" };
+
         let query = formatdoc! { r#"
             SELECT
                 -- Environment
@@ -1244,6 +1303,8 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                 r.tool_compatibility_mode AS environment_tool_compatibility_mode,
                 r.version_check AS environment_version_check,
                 r.security_overrides AS environment_security_overrides,
+                r.deleted AS environment_deleted,
+                e.restore_deadline AS environment_restore_deadline,
 
                 -- Current deployment (optional)
                 cdr.revision_id AS current_deployment_revision,
@@ -1271,7 +1332,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
 
             INNER JOIN environments e
                 ON e.application_id = ap.application_id
-                AND e.deleted_at IS NULL
+                AND ({include_deleted} OR e.deleted_at IS NULL)
 
             INNER JOIN environment_revisions r
                 ON r.environment_id = e.environment_id

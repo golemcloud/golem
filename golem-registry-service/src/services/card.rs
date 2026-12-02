@@ -21,6 +21,7 @@ use crate::repo::card::CardRepo;
 use crate::repo::environment::EnvironmentDefaultCardRef;
 use crate::repo::model::card::{CardRecord, CardRepoError};
 use crate::services::decision::{Decisions, account_target};
+use futures::{StreamExt, TryStreamExt};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::authority::{CatalogOperation, Operation, Resource};
@@ -29,10 +30,10 @@ use golem_common::model::card::owner::{
 };
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
-    Card, CardId, CardManagedBy, CardManagedByAgentInitial, CardManagedByEnvironmentDefault,
-    CardManagedByRuntimeDerived, CardResourcePattern, CardVerb, ClassPermissionPattern,
-    ClassPermissionTarget, ComponentResourcePattern, EnvironmentResourcePattern, PermissionPattern,
-    PermissionTarget, PolymorphicCard, StoredCard,
+    Card, CardId, CardManagedBy, CardManagedByAgentInitial, CardManagedByComponentInitial,
+    CardManagedByEnvironmentDefault, CardManagedByRuntimeDerived, CardResourcePattern, CardVerb,
+    ClassPermissionPattern, ClassPermissionTarget, ComponentResourcePattern,
+    EnvironmentResourcePattern, PermissionPattern, PermissionTarget, PolymorphicCard, StoredCard,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
@@ -248,28 +249,36 @@ impl CardService {
         }
     }
 
+    /// The cards of `card_ids` that are live. A hidden card is not live.
     pub async fn existing(&self, card_ids: Vec<CardId>) -> Result<Vec<CardId>, CardError> {
-        let mut result = Vec::new();
-        for card_id in card_ids {
-            match self.materialized_card_unchecked(card_id).await {
-                Ok(card) => result.push(card.card.card_id()),
-                Err(CardError::CardNotFound(_)) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(result)
+        Ok(self
+            .get_cards(card_ids)
+            .await?
+            .cards
+            .iter()
+            .map(StoredCard::card_id)
+            .collect())
     }
 
-    pub async fn get_cards(&self, card_ids: Vec<CardId>) -> Result<Vec<StoredCard>, CardError> {
-        let mut result = Vec::new();
-        for card_id in card_ids {
-            match self.materialized_card_unchecked(card_id).await {
-                Ok(card) => result.push(card.card),
-                Err(CardError::CardNotFound(_)) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(result)
+    /// The live cards of `card_ids`, and the IDs of the hidden ones. A card that is not found is
+    /// in neither list.
+    pub async fn get_cards(&self, card_ids: Vec<CardId>) -> Result<FoundCards, CardError> {
+        let lookups: Vec<CardLookup> = futures::stream::iter(card_ids)
+            .then(|card_id| self.lookup_card(card_id))
+            .try_collect()
+            .await?;
+        let (cards, hidden) = lookups.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut cards, mut hidden), lookup| {
+                match lookup {
+                    CardLookup::Live(card) => cards.push(card.card),
+                    CardLookup::Hidden(card) => hidden.push(card.card.card_id()),
+                    CardLookup::NotFound => {}
+                }
+                (cards, hidden)
+            },
+        );
+        Ok(FoundCards { cards, hidden })
     }
 
     pub async fn list_account_cards(
@@ -317,7 +326,8 @@ impl CardService {
                         .list_initial_permission_card_ids_by_account(account_id)
                         .await?,
                 )
-                .await?,
+                .await?
+                .cards,
             );
         }
 
@@ -343,7 +353,19 @@ impl CardService {
         card_id: CardId,
         auth: &AuthCtx,
     ) -> Result<Vec<CardId>, CardError> {
-        let card = self.materialized_card_unchecked(card_id).await?;
+        // A hidden card can be revoked, so that the revoke stays after a restore. The default
+        // card of a deleted environment is not found: it cannot be revoked in any case.
+        let card = match self.lookup_card(card_id).await? {
+            CardLookup::Live(card) => card,
+            CardLookup::Hidden(card)
+                if !matches!(card.managed_by, Some(CardManagedBy::EnvironmentDefault(_))) =>
+            {
+                card
+            }
+            CardLookup::Hidden(_) | CardLookup::NotFound => {
+                return Err(CardError::CardNotFound(card_id));
+            }
+        };
 
         if matches!(card.managed_by, Some(CardManagedBy::PermissionShare(_))) {
             return Err(CardError::CannotRevokePermissionShareCard);
@@ -394,56 +416,110 @@ impl CardService {
         &self,
         card_id: CardId,
     ) -> Result<CardWithManagedBy, CardError> {
-        let card = self.get_card_unchecked(card_id).await?;
-        let Some(managed_by) = card.managed_by.as_ref() else {
-            return Ok(card);
+        match self.lookup_card(card_id).await? {
+            CardLookup::Live(card) => Ok(card),
+            CardLookup::Hidden(_) | CardLookup::NotFound => Err(CardError::CardNotFound(card_id)),
+        }
+    }
+
+    /// Finds the card and decides whether it is live. A card whose environment, application or
+    /// account is deleted is hidden: its row stays, so a restore shows it again without a write.
+    async fn lookup_card(&self, card_id: CardId) -> Result<CardLookup, CardError> {
+        let card = match self.get_card_unchecked(card_id).await {
+            Ok(card) => card,
+            Err(CardError::CardNotFound(_)) => return Ok(CardLookup::NotFound),
+            Err(error) => return Err(error),
+        };
+        let Some(managed_by) = card.managed_by.clone() else {
+            return Ok(CardLookup::Live(card));
         };
 
-        let CardManagedBy::EnvironmentDefault(managed_by) = managed_by else {
-            if let CardManagedBy::AgentInitial(managed_by) = managed_by {
-                let component = self
-                    .component_service
-                    .get_source_component_revision(
-                        managed_by.component_id,
-                        managed_by.component_revision,
-                        &AuthCtx::System,
-                    )
-                    .await
-                    .map_err(|err| match err {
-                        ComponentError::ComponentNotFound(_) => CardError::CardNotFound(card_id),
-                        other => other.into(),
-                    })?;
+        match managed_by {
+            CardManagedBy::EnvironmentDefault(managed_by) => {
+                let Some(default_card_ref) = self
+                    .environment_service
+                    .default_card_ref_by_environment(managed_by.environment_id)
+                    .await?
+                else {
+                    return Ok(CardLookup::Hidden(card));
+                };
+                if default_card_ref.card_id != card_id {
+                    return Ok(CardLookup::NotFound);
+                }
+                Ok(CardLookup::Live(CardWithManagedBy {
+                    managed_by: Some(CardManagedBy::EnvironmentDefault(
+                        CardManagedByEnvironmentDefault {
+                            environment_id: default_card_ref.environment_id,
+                        },
+                    )),
+                    card: environment_default_card_from_ref(default_card_ref),
+                }))
+            }
+            CardManagedBy::RuntimeDerived(managed_by) => {
+                // A live environment has a default card ref. A card whose environment the
+                // registry does not have stays live.
+                let environment_live = self
+                    .environment_service
+                    .default_card_ref_by_environment(managed_by.environment_id)
+                    .await?
+                    .is_some();
+                let hidden = !environment_live
+                    && self
+                        .environment_service
+                        .exists_including_deleted(managed_by.environment_id)
+                        .await?;
+                Ok(if hidden {
+                    CardLookup::Hidden(card)
+                } else {
+                    CardLookup::Live(card)
+                })
+            }
+            CardManagedBy::AgentInitial(managed_by) => {
+                let Some(component) = self
+                    .live_component_revision(managed_by.component_id, managed_by.component_revision)
+                    .await?
+                else {
+                    return Ok(CardLookup::Hidden(card));
+                };
                 let revision_card_id = component
                     .metadata
                     .agent_type_initial_permission_card(&managed_by.agent_type)
                     .map(|card| card.card_id);
-                if revision_card_id != Some(card_id) {
-                    return Err(CardError::CardNotFound(card_id));
-                }
+                Ok(if revision_card_id == Some(card_id) {
+                    CardLookup::Live(card)
+                } else {
+                    CardLookup::NotFound
+                })
             }
-            return Ok(card);
-        };
-
-        let Some(default_card_ref) = self
-            .environment_service
-            .default_card_ref_by_environment(managed_by.environment_id)
-            .await?
-        else {
-            return Err(CardError::CardNotFound(card_id));
-        };
-
-        if default_card_ref.card_id != card_id {
-            return Err(CardError::CardNotFound(card_id));
-        }
-
-        Ok(CardWithManagedBy {
-            managed_by: Some(CardManagedBy::EnvironmentDefault(
-                CardManagedByEnvironmentDefault {
-                    environment_id: default_card_ref.environment_id,
+            CardManagedBy::ComponentInitial(managed_by) => Ok(
+                match self
+                    .live_component_revision(managed_by.component_id, managed_by.component_revision)
+                    .await?
+                {
+                    Some(_) => CardLookup::Live(card),
+                    None => CardLookup::Hidden(card),
                 },
-            )),
-            card: environment_default_card_from_ref(default_card_ref),
-        })
+            ),
+            _ => Ok(CardLookup::Live(card)),
+        }
+    }
+
+    /// The component revision, or `None` when its environment, application or account is
+    /// deleted.
+    async fn live_component_revision(
+        &self,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+    ) -> Result<Option<golem_service_base::model::component::Component>, CardError> {
+        match self
+            .component_service
+            .get_source_component_revision(component_id, component_revision, &AuthCtx::System)
+            .await
+        {
+            Ok(component) => Ok(Some(component)),
+            Err(ComponentError::ComponentNotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The account that holds the card: its ID and email.
@@ -473,27 +549,22 @@ impl CardService {
                 .target_account(PermissionShareId(managed_by.permission_share_id))
                 .await
                 .map_err(Into::into),
-            Some(CardManagedBy::AgentInitial(managed_by)) => {
-                let component = self
+            Some(CardManagedBy::AgentInitial(CardManagedByAgentInitial {
+                component_id, ..
+            }))
+            | Some(CardManagedBy::ComponentInitial(CardManagedByComponentInitial {
+                component_id,
+                ..
+            })) => {
+                let environment_id = self
                     .component_service
-                    .get_internal_component_revision(
-                        managed_by.component_id,
-                        managed_by.component_revision,
-                        &AuthCtx::System,
-                    )
-                    .await?;
-                Ok((component.account_id, component.account_email))
-            }
-            Some(CardManagedBy::ComponentInitial(managed_by)) => {
-                let component = self
-                    .component_service
-                    .get_internal_component_revision(
-                        managed_by.component_id,
-                        managed_by.component_revision,
-                        &AuthCtx::System,
-                    )
-                    .await?;
-                Ok((component.account_id, component.account_email))
+                    .get_environment_id(*component_id)
+                    .await
+                    .map_err(|error| match error {
+                        ComponentError::ComponentNotFound(_) => CardError::CardNotFound(card_id),
+                        other => other.into(),
+                    })?;
+                self.environment_card_owner(card_id, environment_id).await
             }
             None => Err(CardError::CardOwnerNotFound(card_id)),
         }
@@ -505,12 +576,19 @@ impl CardService {
         card_id: CardId,
         environment_id: EnvironmentId,
     ) -> Result<(AccountId, AccountEmail), CardError> {
-        let card_ref = self
+        // A deleted environment is found too, so that a hidden card of it can be revoked.
+        let environment = self
             .environment_service
-            .default_card_ref_by_environment(environment_id)
-            .await?
-            .ok_or(CardError::CardNotFound(card_id))?;
-        Ok((card_ref.account_id, card_ref.account_email))
+            .get(environment_id, true, &AuthCtx::System)
+            .await
+            .map_err(|error| match error {
+                EnvironmentError::EnvironmentNotFound(_) => CardError::CardNotFound(card_id),
+                other => other.into(),
+            })?;
+        Ok((
+            environment.owner_account_id,
+            environment.owner_account_email,
+        ))
     }
 
     /// Decides `operation` on the card `card_id` of `owner`, from today's account-wide check.
@@ -531,6 +609,18 @@ impl CardService {
             .await
             .map(|_| ())
     }
+}
+
+/// The live cards of a batch lookup, and the IDs of its hidden cards.
+pub struct FoundCards {
+    pub cards: Vec<StoredCard>,
+    pub hidden: Vec<CardId>,
+}
+
+enum CardLookup {
+    Live(CardWithManagedBy),
+    Hidden(CardWithManagedBy),
+    NotFound,
 }
 
 struct CardWithManagedBy {

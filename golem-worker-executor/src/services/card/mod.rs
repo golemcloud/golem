@@ -16,7 +16,7 @@ use async_trait::async_trait;
 
 use golem_common::SafeDisplay;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, ScopeCard, StoredCard};
-use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
+use golem_service_base::clients::registry::{BatchCards, RegistryService, RegistryServiceError};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -240,26 +240,35 @@ impl CardServiceDefault {
         (cached_states, unknown)
     }
 
+    /// Records the fetched cards as live and each other requested card as revoked. A hidden card
+    /// is not recorded: it stays unknown, so a restore makes it live again.
     fn record_fetched_cards(
         state: &mut CardServiceState,
         requested_card_ids: &[CardId],
-        fetched_cards: Vec<StoredCard>,
+        fetched: BatchCards,
     ) -> Vec<CardId> {
-        let fetched_card_ids = fetched_cards
+        let missing = Self::revoked_of_fetch(requested_card_ids, &fetched);
+
+        Self::record_revoked_cards_in_state(state, &missing);
+        Self::record_live_cards_in_state(state, fetched.cards);
+
+        missing
+    }
+
+    /// The requested cards that a fetch reports neither live nor hidden.
+    fn revoked_of_fetch(requested_card_ids: &[CardId], fetched: &BatchCards) -> Vec<CardId> {
+        let known = fetched
+            .cards
             .iter()
             .filter(|card| !Self::card_is_expired(card))
             .map(StoredCard::card_id)
+            .chain(fetched.hidden.iter().copied())
             .collect::<HashSet<_>>();
-        let missing = requested_card_ids
+        requested_card_ids
             .iter()
             .copied()
-            .filter(|card_id| !fetched_card_ids.contains(card_id))
-            .collect::<Vec<_>>();
-
-        Self::record_revoked_cards_in_state(state, &missing);
-        Self::record_live_cards_in_state(state, fetched_cards);
-
-        missing
+            .filter(|card_id| !known.contains(card_id))
+            .collect()
     }
 
     fn card_state(state: &CardServiceState, card_id: CardId) -> Option<CardState> {
@@ -335,12 +344,28 @@ impl CardService for CardServiceDefault {
                 Ok(CardRevokeResult::Revoked(card_ids))
             }
             Err(error @ RegistryServiceError::NotFound(_)) => {
-                self.record_revoked_cards(&[card_id]).await;
-                Ok(CardRevokeResult::AlreadyRevoked(error.to_safe_string()))
+                // The default card of a deleted environment is not found for a revoke, but it is
+                // hidden, not revoked: a restore makes it live again.
+                match self.registry_service.batch_get_cards(vec![card_id]).await {
+                    Ok(cards) if cards.hidden.contains(&card_id) => {
+                        Ok(CardRevokeResult::NotPermitted(error.to_safe_string()))
+                    }
+                    Ok(_) => {
+                        self.record_revoked_cards(&[card_id]).await;
+                        Ok(CardRevokeResult::AlreadyRevoked(error.to_safe_string()))
+                    }
+                    Err(lookup_error) => Err(WorkerExecutorError::runtime(format!(
+                        "Failed confirming the state of permission card {card_id} after a revoke found no card: {}",
+                        lookup_error.to_safe_string()
+                    ))),
+                }
             }
             Err(error @ RegistryServiceError::AlreadyExists(_)) => {
                 match self.registry_service.batch_get_cards(vec![card_id]).await {
-                    Ok(cards) if cards.iter().any(|card| card.card_id() == card_id) => {
+                    Ok(cards)
+                        if cards.hidden.contains(&card_id)
+                            || cards.cards.iter().any(|card| card.card_id() == card_id) =>
+                    {
                         Err(WorkerExecutorError::runtime(format!(
                             "Failed revoking permission card {card_id}: {}",
                             error.to_safe_string()
@@ -445,16 +470,14 @@ impl CardService for CardServiceDefault {
                 // monotonic revocations) plus registry-confirmed removals as
                 // revoked. Anything else is omitted and re-validated on the next
                 // call, so a card is never reported live on stale evidence.
-                let fetched_live_ids = live_cards
-                    .iter()
-                    .filter(|card| !Self::card_is_expired(card))
-                    .map(StoredCard::card_id)
+                let fetched_revoked = Self::revoked_of_fetch(&unknown, &live_cards)
+                    .into_iter()
                     .collect::<HashSet<_>>();
                 let mut result = HashMap::new();
                 for card_id in &card_ids {
                     if let Some(card_state) = Self::card_state(&state, *card_id) {
                         result.insert(*card_id, card_state);
-                    } else if unknown.contains(card_id) && !fetched_live_ids.contains(card_id) {
+                    } else if fetched_revoked.contains(card_id) {
                         result.insert(*card_id, CardState::Revoked);
                     }
                 }

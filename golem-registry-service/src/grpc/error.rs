@@ -508,6 +508,28 @@ impl From<EnvironmentError> for GrpcApiError {
                 code: api::error_code::CONCURRENT_UPDATE.to_string(),
                 cause: None,
             }),
+            EnvironmentError::EnvironmentNotDeleted(_) => Self::AlreadyExists(ErrorBody {
+                error,
+                code: api::error_code::ENVIRONMENT_NOT_DELETED.to_string(),
+                cause: None,
+            }),
+            EnvironmentError::RestoreDeadlinePassed(_) => Self::AlreadyExists(ErrorBody {
+                error,
+                code: api::error_code::ENVIRONMENT_RESTORE_DEADLINE_PASSED.to_string(),
+                cause: None,
+            }),
+            EnvironmentError::ApplicationOfEnvironmentDeleted(_) => {
+                Self::AlreadyExists(ErrorBody {
+                    error,
+                    code: api::error_code::ENVIRONMENT_APPLICATION_DELETED.to_string(),
+                    cause: None,
+                })
+            }
+            EnvironmentError::AccountOfEnvironmentDeleted(_) => Self::AlreadyExists(ErrorBody {
+                error,
+                code: api::error_code::ENVIRONMENT_ACCOUNT_DELETED.to_string(),
+                cause: None,
+            }),
         }
     }
 }

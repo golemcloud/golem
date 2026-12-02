@@ -86,7 +86,7 @@ impl<C: RegistryServiceClient + Send + Sync> CleanupClient for RegistryCleanupAd
     async fn get_env_app_id_and_revision(&self, env_id: &Uuid) -> anyhow::Result<(Uuid, u64)> {
         let env = self
             .inner
-            .get_environment(env_id)
+            .get_environment(env_id, None)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok((env.application_id.0, env.revision.into()))

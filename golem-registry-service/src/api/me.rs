@@ -98,13 +98,21 @@ impl MeApi {
         account_email: Query<Option<AccountEmail>>,
         app_name: Query<Option<ApplicationName>>,
         env_name: Query<Option<EnvironmentName>>,
+        /// Also list deleted environments.
+        include_deleted: Query<Option<bool>>,
     ) -> ApiResult<Json<Page<EnvironmentWithDetails>>> {
         let record = recorded_http_api_request!("list_visible_environments",);
 
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
 
         let response = self
-            .list_visible_environments_internal(account_email.0, app_name.0, env_name.0, auth)
+            .list_visible_environments_internal(
+                account_email.0,
+                app_name.0,
+                env_name.0,
+                include_deleted.0.unwrap_or(false),
+                auth,
+            )
             .instrument(record.span.clone())
             .await;
 
@@ -116,6 +124,7 @@ impl MeApi {
         account_email: Option<AccountEmail>,
         app_name: Option<ApplicationName>,
         env_name: Option<EnvironmentName>,
+        include_deleted: bool,
         auth: AuthCtx,
     ) -> ApiResult<Json<Page<EnvironmentWithDetails>>> {
         let environments = self
@@ -124,6 +133,7 @@ impl MeApi {
                 account_email.as_ref(),
                 app_name.as_ref(),
                 env_name.as_ref(),
+                include_deleted,
                 &auth,
             )
             .await?;

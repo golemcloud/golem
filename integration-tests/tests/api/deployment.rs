@@ -626,7 +626,7 @@ async fn deploy_environment(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
 
     // Can get hash and current revision from environment
     {
-        let fetched_environment = client.get_environment(&env.id.0).await?;
+        let fetched_environment = client.get_environment(&env.id.0, None).await?;
         let Some(current_deployment) = fetched_environment.current_deployment else {
             panic!("expected current_deployment to be Some");
         };
@@ -1101,7 +1101,7 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     }
 
     {
-        let env = client.get_environment(&env.id.0).await?;
+        let env = client.get_environment(&env.id.0, None).await?;
         assert_eq!(
             env.current_deployment,
             Some(EnvironmentCurrentDeploymentView {
@@ -1135,7 +1135,7 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     assert_eq!(rollback_result.version, deployment_1.version);
 
     {
-        let env = client.get_environment(&env.id.0).await?;
+        let env = client.get_environment(&env.id.0, None).await?;
         assert_eq!(
             env.current_deployment,
             Some(EnvironmentCurrentDeploymentView {
@@ -1827,7 +1827,9 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         .find(|release| release.name == tool_name && release.version == "1.3.0")
         .expect("publisher deployment must create search@1.3.0");
 
-    let current_consumer_environment = consumer_client.get_environment(&consumer_env.id.0).await?;
+    let current_consumer_environment = consumer_client
+        .get_environment(&consumer_env.id.0, None)
+        .await?;
     let current_consumer_deployment = current_consumer_environment
         .current_deployment
         .expect("consumer environment must retain its current deployment");

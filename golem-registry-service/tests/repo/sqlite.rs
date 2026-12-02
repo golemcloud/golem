@@ -366,6 +366,16 @@ async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &D
 }
 
 #[test]
+async fn test_environment_restore_in_grace_period(deps: &Deps) {
+    crate::repo::common::test_environment_restore_in_grace_period(deps).await;
+}
+
+#[test]
+async fn test_environment_restore_refusals(deps: &Deps) {
+    crate::repo::common::test_environment_restore_refusals(deps).await;
+}
+
+#[test]
 async fn test_runtime_descendants_of_deleted_environment_default_card_are_not_live(deps: &Deps) {
     crate::repo::common::test_runtime_descendants_of_deleted_environment_default_card_are_not_live(
         deps,

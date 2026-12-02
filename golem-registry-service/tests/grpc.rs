@@ -327,7 +327,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
     ));
 
     assert_eq!(
-        reader.batch_get_cards(vec![card_id]).await.unwrap(),
+        reader.batch_get_cards(vec![card_id]).await.unwrap().cards,
         vec![created]
     );
 
@@ -346,6 +346,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
             .batch_get_cards(vec![missing_parent_card_id])
             .await
             .unwrap()
+            .cards
             .is_empty()
     );
 
@@ -385,6 +386,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
             .batch_get_cards(vec![revoked_parent_card_id])
             .await
             .unwrap()
+            .cards
             .is_empty()
     );
 
@@ -440,6 +442,7 @@ async fn runtime_card_grpc_lifecycle_is_shared_across_executor_clients() {
             .batch_get_cards(expected_revoked.clone())
             .await
             .unwrap()
+            .cards
             .is_empty()
     );
     assert!(matches!(
@@ -475,7 +478,7 @@ async fn revoked_runtime_card_cannot_be_resurrected_by_an_identical_create_retry
     assert_eq!(client.revoke_card(card_id).await.unwrap(), vec![card_id]);
 
     let retry = client.create_runtime_card(card, provenance).await;
-    let cards = client.batch_get_cards(vec![card_id]).await.unwrap();
+    let cards = client.batch_get_cards(vec![card_id]).await.unwrap().cards;
     assert!(
         retry.is_err() && cards.is_empty(),
         "an idempotent retry must not make a revoked deterministic card ID live again: retry={retry:?}, cards={cards:?}"
@@ -506,7 +509,7 @@ async fn runtime_card_creation_rejects_an_expired_parent() {
             runtime_card_provenance(2),
         )
         .await;
-    let cards = client.batch_get_cards(vec![child_id]).await.unwrap();
+    let cards = client.batch_get_cards(vec![child_id]).await.unwrap().cards;
     assert!(
         creation.is_err() && cards.is_empty(),
         "runtime card creation must validate that every parent is live: creation={creation:?}, cards={cards:?}"

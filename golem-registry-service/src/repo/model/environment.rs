@@ -101,6 +101,7 @@ pub struct EnvironmentScopedRecord {
     #[sqlx(flatten)]
     pub audit: AuditFields,
     pub current_revision_id: i64,
+    pub restore_deadline: Option<SqlDateTime>,
 
     pub current_deployment_revision: Option<i64>,
     pub current_deployment_deployment_revision: Option<i64>,
@@ -246,6 +247,7 @@ impl EnvironmentRevisionRecord {
 pub struct EnvironmentExtRevisionRecord {
     pub application_id: Uuid,
     pub application_name: String,
+    pub restore_deadline: Option<SqlDateTime>,
 
     #[sqlx(flatten)]
     pub revision: EnvironmentRevisionRecord,
@@ -259,9 +261,21 @@ pub struct EnvironmentExtRevisionRecord {
     pub current_deployment_deployment_hash: Option<SqlBlake3Hash>,
 }
 
+/// An environment with the deleted state of its application and its account. A restore reads
+/// it, because a restore must not hide a deleted parent.
+#[derive(Debug, Clone, FromRow, PartialEq)]
+pub struct EnvironmentRestoreTargetRecord {
+    #[sqlx(flatten)]
+    pub environment: EnvironmentExtRevisionRecord,
+    pub environment_deleted_at: Option<SqlDateTime>,
+    pub application_deleted: bool,
+    pub account_deleted: bool,
+}
+
 #[derive(Debug, Clone, FromRow, PartialEq)]
 pub struct EnvironmentScopedExtRevisionRecord {
     pub application_id: Uuid,
+    pub restore_deadline: Option<SqlDateTime>,
 
     #[sqlx(flatten)]
     pub revision: EnvironmentRevisionRecord,
@@ -282,6 +296,7 @@ impl EnvironmentScopedExtRevisionRecord {
         EnvironmentExtRevisionRecord {
             application_id: self.application_id,
             application_name: application_name.0,
+            restore_deadline: self.restore_deadline,
             revision: self.revision,
             owner_account_id: owner_account_id.0,
             owner_account_email: owner_account_email.into_inner(),
@@ -311,6 +326,8 @@ impl TryFrom<EnvironmentExtRevisionRecord> for Environment {
             .map_err(anyhow::Error::new)?,
             version_check: value.revision.version_check,
             security_overrides: value.revision.security_overrides,
+            deleted: value.revision.audit.deleted,
+            restore_deadline: value.restore_deadline.map(Into::into),
 
             owner_account_id: AccountId(value.owner_account_id),
             owner_account_email: AccountEmail::new(value.owner_account_email),
@@ -349,6 +366,8 @@ pub struct EnvironmentWithDetailsRecord {
     pub environment_tool_compatibility_mode: String,
     pub environment_version_check: bool,
     pub environment_security_overrides: bool,
+    pub environment_deleted: bool,
+    pub environment_restore_deadline: Option<SqlDateTime>,
 
     pub current_deployment_revision: Option<i64>,
     pub current_deployment_deployment_revision: Option<i64>,
@@ -379,6 +398,8 @@ impl TryFrom<EnvironmentWithDetailsRecord> for EnvironmentWithDetails {
                 .map_err(anyhow::Error::new)?,
                 version_check: value.environment_version_check,
                 security_overrides: value.environment_security_overrides,
+                deleted: value.environment_deleted,
+                restore_deadline: value.environment_restore_deadline.map(Into::into),
                 current_deployment: match (
                     value.current_deployment_revision,
                     value.current_deployment_deployment_revision,

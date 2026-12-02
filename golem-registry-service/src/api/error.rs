@@ -643,6 +643,18 @@ impl From<EnvironmentError> for ApiError {
             EnvironmentError::ConcurrentModification => {
                 Self::conflict(api::error_code::CONCURRENT_UPDATE, error)
             }
+            EnvironmentError::EnvironmentNotDeleted(_) => {
+                Self::conflict(api::error_code::ENVIRONMENT_NOT_DELETED, error)
+            }
+            EnvironmentError::RestoreDeadlinePassed(_) => {
+                Self::conflict(api::error_code::ENVIRONMENT_RESTORE_DEADLINE_PASSED, error)
+            }
+            EnvironmentError::ApplicationOfEnvironmentDeleted(_) => {
+                Self::conflict(api::error_code::ENVIRONMENT_APPLICATION_DELETED, error)
+            }
+            EnvironmentError::AccountOfEnvironmentDeleted(_) => {
+                Self::conflict(api::error_code::ENVIRONMENT_ACCOUNT_DELETED, error)
+            }
             EnvironmentError::Unauthorized(inner) => inner.into(),
             EnvironmentError::LimitExceeded(inner) => inner.into(),
             EnvironmentError::InternalError(_) => Self::InternalError(Json(ErrorBody {

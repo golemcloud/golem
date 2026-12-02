@@ -99,6 +99,14 @@ pub trait RegistryInvalidationHandler: Send + Sync {
     async fn on_event(&self, event: RegistryInvalidationEvent);
 }
 
+/// The answer of [`RegistryService::batch_get_cards`]. A hidden card exists, but its environment
+/// is deleted and can still be restored, so it is neither live nor revoked.
+#[derive(Debug, Clone, Default)]
+pub struct BatchCards {
+    pub cards: Vec<StoredCard>,
+    pub hidden: Vec<CardId>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResourceUsageMetering {
     pub compute: bool,
@@ -231,11 +239,13 @@ pub trait RegistryService: Send + Sync {
         Ok(card_ids)
     }
 
+    /// The live cards of `card_ids`, and the IDs of the requested cards that are hidden. A card
+    /// in neither list does not exist.
     async fn batch_get_cards(
         &self,
         _card_ids: Vec<CardId>,
-    ) -> Result<Vec<StoredCard>, RegistryServiceError> {
-        Ok(Vec::new())
+    ) -> Result<BatchCards, RegistryServiceError> {
+        Ok(BatchCards::default())
     }
 
     async fn create_runtime_card(
@@ -921,7 +931,7 @@ impl RegistryService for GrpcRegistryService {
     async fn batch_get_cards(
         &self,
         card_ids: Vec<CardId>,
-    ) -> Result<Vec<StoredCard>, RegistryServiceError> {
+    ) -> Result<BatchCards, RegistryServiceError> {
         let request_card_ids = card_ids
             .into_iter()
             .map(|id| id.0.into())
@@ -941,20 +951,27 @@ impl RegistryService for GrpcRegistryService {
 
         match response.result {
             None => Err(RegistryServiceError::empty_response()),
-            Some(batch_get_cards_response::Result::Success(payload)) => payload
-                .cards
-                .into_iter()
-                .map(|card| {
-                    golem_common::serialization::deserialize(&card.card).map_err(|err| {
-                        RegistryServiceError::internal_client_error(format!(
-                            "failed to deserialize card {}: {err}",
-                            card.card_id
-                                .map(|id| uuid::Uuid::from(id).to_string())
-                                .unwrap_or_else(|| "<missing>".to_string())
-                        ))
+            Some(batch_get_cards_response::Result::Success(payload)) => Ok(BatchCards {
+                cards: payload
+                    .cards
+                    .into_iter()
+                    .map(|card| {
+                        golem_common::serialization::deserialize(&card.card).map_err(|err| {
+                            RegistryServiceError::internal_client_error(format!(
+                                "failed to deserialize card {}: {err}",
+                                card.card_id
+                                    .map(|id| uuid::Uuid::from(id).to_string())
+                                    .unwrap_or_else(|| "<missing>".to_string())
+                            ))
+                        })
                     })
-                })
-                .collect(),
+                    .collect::<Result<_, _>>()?,
+                hidden: payload
+                    .hidden_card_ids
+                    .into_iter()
+                    .map(|id| CardId(id.into()))
+                    .collect(),
+            }),
             Some(batch_get_cards_response::Result::Error(error)) => Err(error.into()),
         }
     }

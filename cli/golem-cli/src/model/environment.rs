@@ -204,6 +204,8 @@ impl ResolvedEnvironmentIdentity {
                 owner_account_id: summary.account.id,
                 owner_account_email: summary.account.email,
                 current_deployment: summary.environment.current_deployment,
+                deleted: summary.environment.deleted,
+                restore_deadline: summary.environment.restore_deadline,
             },
         }
     }

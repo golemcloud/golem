@@ -21,6 +21,7 @@ use crate::base_model::diff::Hash;
 use crate::base_model::validate_lower_kebab_case_identifier;
 use crate::{declare_revision, declare_structs, declare_transparent_newtypes, newtype_uuid};
 use derive_more::Display;
+use jiff::Timestamp;
 use std::str::FromStr;
 
 newtype_uuid!(
@@ -89,36 +90,6 @@ declare_structs! {
         pub deployment_hash: Hash
     }
 
-    pub struct Environment {
-        pub id: EnvironmentId,
-        pub revision: EnvironmentRevision,
-        pub application_id: ApplicationId,
-        pub application_name: ApplicationName,
-        pub name: EnvironmentName,
-        pub diff_model_version: u32,
-        pub compatibility_check: bool,
-        pub tool_compatibility_mode: crate::schema::tool::compatibility::ToolCompatibilityMode,
-        pub version_check: bool,
-        pub security_overrides: bool,
-
-        pub owner_account_id: AccountId,
-        pub owner_account_email: AccountEmail,
-
-        pub current_deployment: Option<EnvironmentCurrentDeploymentView>,
-    }
-
-    pub struct EnvironmentSummary {
-        pub id: EnvironmentId,
-        pub revision: EnvironmentRevision,
-        pub name: EnvironmentName,
-        pub diff_model_version: u32,
-        pub compatibility_check: bool,
-        pub tool_compatibility_mode: crate::schema::tool::compatibility::ToolCompatibilityMode,
-        pub version_check: bool,
-        pub security_overrides: bool,
-        pub current_deployment: Option<EnvironmentCurrentDeploymentView>,
-    }
-
     /// A cross-tenant, enriched view of an environment used specifically by the
     /// `GET /environments` endpoint.
     ///
@@ -146,5 +117,55 @@ declare_structs! {
         pub environment: EnvironmentSummary,
         pub application: ApplicationSummary,
         pub account: AccountSummary
+    }
+}
+
+crate::declare_datetime_struct! {
+    crate::base_model::environment::Environment,
+    [],
+    [],
+    [],
+    pub struct Environment {
+        pub id: EnvironmentId,
+        pub revision: EnvironmentRevision,
+        pub application_id: ApplicationId,
+        pub application_name: ApplicationName,
+        pub name: EnvironmentName,
+        pub diff_model_version: u32,
+        pub compatibility_check: bool,
+        pub tool_compatibility_mode: crate::schema::tool::compatibility::ToolCompatibilityMode,
+        pub version_check: bool,
+        pub security_overrides: bool,
+        /// Whether the environment is deleted. A deleted environment can be restored until its
+        /// restore deadline.
+        pub deleted: bool,
+        pub restore_deadline: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
+
+        pub owner_account_id: AccountId,
+        pub owner_account_email: AccountEmail,
+
+        pub current_deployment: Option<EnvironmentCurrentDeploymentView>,
+    }
+}
+
+crate::declare_datetime_struct! {
+    crate::base_model::environment::EnvironmentSummary,
+    [],
+    [],
+    [],
+    pub struct EnvironmentSummary {
+        pub id: EnvironmentId,
+        pub revision: EnvironmentRevision,
+        pub name: EnvironmentName,
+        pub diff_model_version: u32,
+        pub compatibility_check: bool,
+        pub tool_compatibility_mode: crate::schema::tool::compatibility::ToolCompatibilityMode,
+        pub version_check: bool,
+        pub security_overrides: bool,
+        /// Whether the environment is deleted. A deleted environment can be restored until its
+        /// restore deadline.
+        pub deleted: bool,
+        pub restore_deadline: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
+        pub current_deployment: Option<EnvironmentCurrentDeploymentView>,
     }
 }

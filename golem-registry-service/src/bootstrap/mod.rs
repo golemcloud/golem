@@ -373,6 +373,7 @@ impl Services {
             builtin_plugin_owner_account_id,
             registry_change_notifier.clone(),
             decisions.clone(),
+            config.deletion.grace_period,
         ));
 
         let permission_share_service = Arc::new(PermissionShareService::new(

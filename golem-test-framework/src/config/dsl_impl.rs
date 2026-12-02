@@ -215,7 +215,7 @@ impl NameResolutionCache {
         self.env_names
             .get_or_insert_simple(id, async || {
                 let env = client
-                    .get_environment(&id.0)
+                    .get_environment(&id.0, None)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(env.name)

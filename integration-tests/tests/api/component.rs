@@ -49,12 +49,15 @@ use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use test_r::{inherit_test_dep, test};
 use tokio::fs::File;
 
 inherit_test_dep!(EnvBasedTestDependencies);
+
+/// Longer than two runs of the upload cleanup sweep, which runs every 5 seconds.
+const UPLOAD_SURVIVAL_CHECK: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[test]
 async fn component_upload_deduplication_is_account_scoped(
@@ -149,20 +152,29 @@ async fn component_upload_deduplication_is_account_scoped(
         .into_iter()
         .find(|key| !owner_objects.contains(key))
         .expect("the first environment's unshared upload exists before deletion");
+    let kept_objects = owner_objects
+        .iter()
+        .cloned()
+        .chain([sentinel_key])
+        .collect::<BTreeSet<_>>();
+    let owner_object_set = || async {
+        anyhow::Ok(
+            blobs
+                .list_dir(owner_namespace.clone(), root)
+                .await?
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        )
+    };
     client
         .delete_environment(&first.id.0, first.revision.into())
         .await?;
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while blobs
-            .list_dir(owner_namespace.clone(), root)
-            .await?
-            .contains(&sentinel_key)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
+    assert_eq!(
+        owner_object_set().await?,
+        kept_objects,
+        "the cleanup sweep keeps the uploads of an environment in its grace period"
+    );
     let registry = deps.registry_service();
     let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
         host: registry.grpc_host().to_string(),
@@ -191,25 +203,17 @@ async fn component_upload_deduplication_is_account_scoped(
         .invoke_and_await_agent(&reused, &agent, "increment", golem_common::data_value!())
         .await?;
     assert_eq!(result.into_return_value(), Some(SchemaValue::U32(1)));
-    assert_eq!(
-        blobs.list_dir(owner_namespace.clone(), root).await?,
-        owner_objects
-    );
+    assert_eq!(owner_object_set().await?, kept_objects);
 
     client
         .delete_environment(&second.id.0, second.revision.into())
         .await?;
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while !blobs
-            .list_dir(owner_namespace.clone(), root)
-            .await?
-            .is_empty()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
+    assert_eq!(
+        owner_object_set().await?,
+        kept_objects,
+        "the cleanup sweep keeps an upload while every environment that references it is in its grace period"
+    );
     assert_eq!(
         blobs.list_dir(separate_namespace, root).await?,
         separate_objects

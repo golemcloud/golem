@@ -360,6 +360,49 @@ mod tests {
         Ok(())
     }
 
+    /// A restore in the grace period makes the environment live again, and its existing agent
+    /// continues with the state that it had before the delete.
+    #[test]
+    #[tracing::instrument]
+    #[timeout("2m")]
+    async fn restored_environment_runs_its_existing_agent_with_its_state(
+        #[dimension(db)] deps: &EnvBasedTestDependencies,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        let user = deps.user().await?;
+        let registry_client = user.registry_service_client().await;
+        let (_, env) = user.app_and_env().await?;
+        let component = user
+            .component(&env.id, "it_agent_counters_release")
+            .name("it:agent-counters")
+            .store()
+            .await?;
+        let agent = agent_key!("Counter", "env-restore-existing");
+        user.invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+
+        registry_client
+            .delete_environment(&env.id.0, env.revision.into())
+            .await?;
+        // Allow the invalidation event to propagate to the executor.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let restored = registry_client
+            .restore_environment(&env.id.0, u64::from(env.revision) + 1)
+            .await?;
+
+        assert!(!restored.deleted);
+        let result = user
+            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+        assert_eq!(
+            result.into_return_value(),
+            Some(golem_common::schema::SchemaValue::U32(2)),
+            "the agent keeps the state from before the delete"
+        );
+
+        Ok(())
+    }
+
     /// Invoking a method on a non-existing agent whose environment has been deleted
     /// should also return a 404.
     #[test]
