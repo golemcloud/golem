@@ -59,7 +59,7 @@ interface oplog {
         right: state-node-index,
     }
 
-    record environment-plugin-grant-id {
+    record plugin-installation-id {
         uuid: uuid,
     }
 
@@ -76,7 +76,8 @@ interface oplog {
     }
 
     record plugin-installation-description {
-        environment-plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
+        installation-name: string,
         plugin-priority: s32,
         plugin-name: string,
         plugin-version: string,
@@ -354,11 +355,6 @@ interface oplog {
     record oplog-region {
         start: oplog-index,
         end: oplog-index
-    }
-
-    record jump-parameters {
-        timestamp: datetime,
-        jump: oplog-region
     }
 
     /// Parameters for a set-retry-policy oplog entry.
@@ -982,7 +978,7 @@ interface oplog {
         parent: option<agent-id>,
         component-size: u64,
         initial-total-linear-memory-size: u64,
-        initial-active-plugins: list<environment-plugin-grant-id>,
+        initial-active-plugins: list<plugin-installation-id>,
         local-agent-config: list<raw-local-agent-config-entry>,
         instance-id: uuid,
         /// Whether the agent is a never-live sandbox. A marked agent reports the
@@ -1237,7 +1233,8 @@ interface oplog {
         description: raw-update-description,
         update-attempt-index: option<oplog-index>,
         /// Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
-        /// caller of an invocation. `enrich-oplog-entries` gives it as a `public-caller`.
+        /// caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+        /// it as a `public-caller`.
         requester: list<u8>,
     }
 
@@ -1245,7 +1242,7 @@ interface oplog {
         timestamp: datetime,
         target-revision: component-revision,
         new-component-size: u64,
-        new-active-plugins: list<environment-plugin-grant-id>,
+        new-active-plugins: list<plugin-installation-id>,
         snapshot-assisted-details: option<snapshot-assisted-update-details>,
         /// The entries of the durable calls that the target revision's initializer made, if any
         bootstrap: option<oplog-region>,
@@ -1270,12 +1267,12 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1297,13 +1294,23 @@ interface oplog {
 
     record raw-oplog-processor-checkpoint-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
         source-component-revision: component-revision,
         target-agent-id: agent-id,
         confirmed-up-to: oplog-index,
         sending-up-to: oplog-index,
         last-batch-start: oplog-index,
         delivery: option<list<u8>>,
+    }
+
+    record raw-secret-stand-in-created-parameters {
+        timestamp: datetime,
+        mapping: list<u8>,
+    }
+
+    record secret-stand-in-created-parameters {
+        timestamp: datetime,
+        secret: string,
     }
 
     variant oplog-entry {
@@ -1330,11 +1337,6 @@ interface oplog {
         error(raw-error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),
@@ -1422,7 +1424,8 @@ interface oplog {
         /// The agent released a host resource and its span closed; the release is not a durable call
         span-closed(raw-span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
-        filesystem-ordering-point(raw-filesystem-ordering-point-parameters)
+        filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
+        secret-stand-in-created(raw-secret-stand-in-created-parameters)
     }
 
     variant public-oplog-entry {
@@ -1449,11 +1452,6 @@ interface oplog {
         error(error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),
@@ -1541,7 +1539,8 @@ interface oplog {
         /// The agent released a host resource and its span closed; the release is not a durable call
         span-closed(span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
-        filesystem-ordering-point(filesystem-ordering-point-parameters)
+        filesystem-ordering-point(filesystem-ordering-point-parameters),
+        secret-stand-in-created(secret-stand-in-created-parameters)
     }
 
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads

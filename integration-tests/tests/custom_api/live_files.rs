@@ -621,7 +621,7 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
 
 #[test]
 #[timeout("180s")]
-async fn mounted_live_stream_completion_and_disconnect_release_mutation(
+async fn mounted_live_stream_does_not_block_mutation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let context = context(deps).await?;
@@ -660,46 +660,30 @@ async fn mounted_live_stream_completion_and_disconnect_release_mutation(
         let first = response.chunk().await?.unwrap();
         assert_eq!(first.as_ref(), &expected[..first.len()]);
         let parsed = agent_key!("LiveFiles", name.as_str());
-        let mut mutation = Box::pin(context.user.invoke_and_await_agent(
-            &component,
-            &parsed,
-            "replace",
-            data_value!("/public/large.bin", b"after".to_vec()),
-        ));
-        tokio::select! {
-            result = &mut mutation => panic!("mutation passed an active file read: {result:?}"),
-            admitted = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let oplog = context.user.get_oplog(&agent(&context, &name).await?, OplogIndex::INITIAL).await?;
-                    if oplog.iter().any(|entry| matches!(&entry.entry,
-                        PublicOplogEntry::PendingAgentInvocation(pending)
-                            if matches!(pending.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))) {
-                        break anyhow::Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }) => admitted??,
-        }
-        let early_mutation = tokio::time::timeout(Duration::from_millis(200), &mut mutation).await;
+        // A file read runs beside the agent's invocations, so a mutation does not wait for a
+        // response that is still being read.
         assert!(
-            early_mutation.is_err(),
-            "mutation completed while the response was held (disconnect={disconnect}): {early_mutation:?}"
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                context.user.invoke_and_await_agent(
+                    &component,
+                    &parsed,
+                    "replace",
+                    data_value!("/public/large.bin", b"after".to_vec()),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!(
+                "the mutation waited for the held response (disconnect={disconnect})"
+            ))??
+            .into_typed::<bool>()?
         );
+        // The held response reads the file as it is, so its rest is not checked.
         if disconnect {
             drop(response);
         } else {
-            let mut offset = first.len();
-            while let Some(chunk) = response.chunk().await? {
-                assert_eq!(chunk.as_ref(), &expected[offset..offset + chunk.len()]);
-                offset += chunk.len();
-            }
-            assert_eq!(offset, 32 * 1024 * 1024);
+            while let Ok(Some(_)) = response.chunk().await {}
         }
-        assert!(
-            tokio::time::timeout(Duration::from_secs(20), mutation)
-                .await??
-                .into_typed::<bool>()?
-        );
         let response = client.get(url).send().await?;
         assert_eq!(response.bytes().await?, b"after".as_slice());
         assert_eq!(effects(&context, &name).await?, (1, 1));

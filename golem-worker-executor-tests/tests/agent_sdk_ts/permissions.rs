@@ -64,6 +64,9 @@ inherit_test_dep!(
 const CALLER: &str = "PermissionCaller";
 const CALLEE: &str = "PermissionCallee";
 const NO_AUTHORITY: &str = "PermissionNoAuthority";
+/// The `serial: false` agent of `non-serial.ts`. Like the callee, it reads `SCOPE_ENV` only with
+/// a lent scope card.
+pub(crate) const OVERLAP: &str = "TsOverlap";
 
 /// Runtime-created cards and revocations. Other cards are live as in [`TestCardService`].
 #[derive(Default)]
@@ -184,6 +187,16 @@ struct LocalCardTransferProxy {
 
 #[async_trait]
 impl WorkerProxy for LocalCardTransferProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        self.inner.invocation_handle(request).await
+    }
+
     async fn prepare(
         &self,
         target: &ResolvedTarget,
@@ -260,6 +273,7 @@ impl WorkerProxy for LocalCardTransferProxy {
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
         self.inner
             .invoke_agent(
@@ -279,6 +293,7 @@ impl WorkerProxy for LocalCardTransferProxy {
                 environment_id,
                 auth_ctx,
                 scope_card,
+                requires_own_record,
             )
             .await
     }
@@ -390,19 +405,6 @@ impl WorkerProxy for LocalCardTransferProxy {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &golem_common::model::OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::agent::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
@@ -497,13 +499,13 @@ fn connect_local_card_transfer_delivery(
     ));
 }
 
-struct Scenario {
-    executor: TestWorkerExecutor,
-    component: ComponentDto,
-    caller: ParsedAgentKey,
+pub(crate) struct Scenario {
+    pub(crate) executor: TestWorkerExecutor,
+    pub(crate) component: ComponentDto,
+    pub(crate) caller: ParsedAgentKey,
 }
 
-async fn start_scenario(
+pub(crate) async fn start_scenario(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     agent_sdk_ts: &PrecompiledComponent,
@@ -557,6 +559,11 @@ async fn start_scenario(
             vec![("SCOPE_ENV".to_string(), "visible".to_string())],
         )
         .without_default_host_permissions(NO_AUTHORITY)
+        .without_default_host_permissions(OVERLAP)
+        .with_env(
+            OVERLAP,
+            vec![("SCOPE_ENV".to_string(), "visible".to_string())],
+        )
         .store()
         .await?;
 

@@ -85,7 +85,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             agent_type_provision_config
                                 .into_iter()
                                 .flat_map(|c| c.plugins)
-                                .map(|installation| installation.environment_plugin_grant_id),
+                                .map(|installation| installation.installation_id),
                         ),
                         start_outcome::success_details_of(&reference),
                         bootstrap,
@@ -479,6 +479,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
 
+        // A snapshot-only recovery cursor may already have published liveness.
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .recovery_snapshot_load = true;
         let load_result = invoke_observed_and_traced(lowered, store, instance, None, None).await;
         store.as_context_mut().data().set_suspended();
 
@@ -708,6 +715,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn end_call_snapshotting_function(&mut self) {
         if self.state.snapshotting_mode {
             self.state.snapshotting_mode = false;
+            self.state.recovery_snapshot_load = false;
         } else {
             warn!(
                 "end_call_snapshotting_function called without a matching begin_call_snapshotting_function"
@@ -729,9 +737,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<
-            golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-        >,
+        new_active_plugins: HashSet<golem_common::base_model::component::PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {

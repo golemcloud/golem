@@ -287,6 +287,14 @@ export * as Snapshot from "./Snapshot.js"
 export * as Tracing from "./Tracing.js"
 
 /**
+ * Progress and artifact updates that an A2A handler streams.
+ *
+ * @since 2.0.0
+ * @category modules
+ */
+export * as TaskUpdate from "./TaskUpdate.js"
+
+/**
  * Effect-native tool definitions, clients, and guest runtime.
  *
  * @since 1.6.0

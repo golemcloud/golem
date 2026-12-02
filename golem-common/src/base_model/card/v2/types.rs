@@ -164,7 +164,7 @@ impl Limit {
         if grants
             .iter()
             .chain(&except)
-            .any(|grant| grant.recipient != Recipient::Any)
+            .any(|grant| *grant.recipient() != Recipient::Any)
         {
             return Err(LimitError::Recipient);
         }

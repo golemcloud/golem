@@ -445,6 +445,7 @@ pub(crate) async fn persist_installed_child_card<Ctx: WorkerCtx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_service_base::error::worker_executor::OplogFailure;
     use test_r::test;
 
     #[test]
@@ -456,8 +457,7 @@ mod tests {
 
         let Some(WorkerExecutorError::OplogFailed {
             agent_id: failed,
-            details,
-            ..
+            failure: OplogFailure::Failed { details },
         }) = error.downcast_ref::<WorkerExecutorError>()
         else {
             panic!("expected an unreadable oplog, got {error:?}");

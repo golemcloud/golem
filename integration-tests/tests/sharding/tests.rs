@@ -1487,6 +1487,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
             )
             .await?;
         installations.push(PluginInstallation {
+            installation_name: name.to_string(),
             environment_plugin_grant_id: grant.id,
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), url)]),
@@ -1657,11 +1658,11 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
         create
             .initial_active_plugins
             .iter()
-            .map(|plugin| plugin.environment_plugin_grant_id)
+            .map(|plugin| plugin.installation_name.as_str())
             .collect::<HashSet<_>>(),
         HashSet::from([
-            installations[0].environment_plugin_grant_id,
-            installations[1].environment_plugin_grant_id,
+            installations[0].installation_name.as_str(),
+            installations[1].installation_name.as_str(),
         ])
     );
     assert_eq!(invocation_count(&tool_batches.lock().unwrap()), 0);
@@ -1671,7 +1672,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     // Its remaining batches must still use the descriptors pinned at acceptance.
     let uninstall = |installation: &PluginInstallation| {
         PluginInstallationAction::Uninstall(PluginUninstallation {
-            environment_plugin_grant_id: installation.environment_plugin_grant_id,
+            installation_name: installation.installation_name.clone(),
         })
     };
     let mut update = empty_update(provider.revision);

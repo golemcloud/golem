@@ -29,7 +29,7 @@ import type { SnapshotPart } from './snapshot';
 import { decodeSnapshotDatabases, SnapshotDatabases } from './internal/databaseSnapshot';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { ToolRegistry } from './internal/registry/toolRegistry';
-import { currentInvocationContext, type EndableInvocationContext } from './caller';
+import { currentInvocationContext } from './caller';
 import { validateLegacySnapshotPrincipal } from './internal/legacySnapshotPrincipal';
 import {
   encodeDeclaredToolErrorPayload,
@@ -47,11 +47,9 @@ import './schema/effect';
 
 export { Uuid } from './uuid';
 export { InvocationId } from './invocationId';
-export type {
-  InvocationMetadata,
-  ScheduledInvocationReceipt,
-  CancelableScheduledInvocationReceipt,
-} from './invocationId';
+export type { InvocationMetadata } from './invocationId';
+export { Invocation } from './bridge/agent';
+export type { InvocationAwaitOptions, InvocationStatus } from './bridge/agent';
 export { Datetime } from './datetime';
 export { ComponentId, AccountId, EnvironmentId } from './ids';
 export { AgentId } from './agentId';
@@ -71,7 +69,6 @@ export {
 } from './caller';
 export type { AccountAuthentication, InvocationContext, Principal, PrincipalKind } from './caller';
 export { AgentClassName } from './agentClassName';
-export { CancellationToken } from 'golem:agent/host@2.0.0';
 export { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 export * from './durableStreams';
 export * from './webhook';
@@ -312,24 +309,13 @@ async function initialize(agentTypeName: string, input: SchemaValueTree): Promis
     );
   }
 
-  const context = currentInvocationContext();
-  let initiateResult;
-  try {
-    initiateResult = await initiator.initiate(input, context);
-  } finally {
-    context.end();
-  }
+  const initiateResult = await initiator.initiate(input, currentInvocationContext());
 
   if (initiateResult.tag === 'ok') {
     initializedAgent = { agent: initiateResult.val };
   } else {
     throw initiateResult.val;
   }
-}
-
-/** Whether an encoded result holds a stream, whose producer runs after the call returns. */
-function returnsStream(tree: SchemaValueTree | undefined): boolean {
-  return tree?.valueNodes.some((node) => node.tag === 'stream-value') ?? false;
 }
 
 async function invokeAgent(
@@ -339,13 +325,7 @@ async function invokeAgent(
   if (!initializedAgent) {
     throw createCustomError(`Failed to invoke method ${methodName}: agent is not initialized`);
   }
-  const context = currentInvocationContext();
-  let result;
-  try {
-    result = await initializedAgent.agent.invoke(methodName, input, context);
-  } finally {
-    context.end(result?.tag === 'ok' && returnsStream(result.val));
-  }
+  const result = await initializedAgent.agent.invoke(methodName, input, currentInvocationContext());
 
   if (result.tag === 'ok') {
     return result.val;
@@ -380,8 +360,6 @@ async function invokeTool(
   stdout: ToolOutputWriter | undefined,
   stderr: ToolOutputWriter | undefined,
 ): Promise<InvocationResult> {
-  let invocation: EndableInvocationContext | undefined;
-  let toolResult: InvocationResult | undefined;
   let inputAdapter: ToolInputStreamAdapter | undefined;
   let stdoutAdapter: ToolOutputStreamAdapter | undefined;
   let stderrAdapter: ToolOutputStreamAdapter | undefined;
@@ -406,8 +384,7 @@ async function invokeTool(
     const body = resolved.command.body;
     if (!body) throw { tag: 'invalid-command-path', val: [...commandPath] } satisfies ToolError;
 
-    invocation = currentInvocationContext();
-    const invocationContext = invocation;
+    const invocationContext = currentInvocationContext();
     const context: Record<string, unknown> = {
       get caller() {
         return invocationContext.caller;
@@ -447,7 +424,6 @@ async function invokeTool(
     outputFinishes = [stdoutAdapter?.finish(), stderrAdapter?.finish()];
     await Promise.all(outputFinishes);
     const result = await projectToolOutcome(body, outcome);
-    toolResult = result;
     await disposeInput();
     return result;
   } catch (error) {
@@ -459,7 +435,6 @@ async function invokeTool(
     await Promise.allSettled(outputFinishes);
     throw error;
   } finally {
-    invocation?.end(returnsStream(toolResult?.result?.value));
     for (const writer of [stdout, stderr]) {
       try {
         (writer as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.();
@@ -982,20 +957,14 @@ async function load(
     throw `Invalid agent'${agentTypeName}'. Valid agents are ${AgentInitiatorRegistry.agentTypeNames().join(', ')}`;
   }
 
-  const context = currentInvocationContext();
-  let initiateResult;
-  try {
-    initiateResult = await initiator.loadSnapshot(
-      agentParameters,
-      context,
-      agentSnapshot,
-      agentSnapshotMimeType,
-      databases,
-      userParts,
-    );
-  } finally {
-    context.end();
-  }
+  const initiateResult = await initiator.loadSnapshot(
+    agentParameters,
+    currentInvocationContext(),
+    agentSnapshot,
+    agentSnapshotMimeType,
+    databases,
+    userParts,
+  );
 
   if (initiateResult.tag === 'ok') {
     initializedAgent = { agent: initiateResult.val };

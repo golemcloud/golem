@@ -144,14 +144,13 @@ func wasm_lift_1_t993(src unsafe.Pointer) golem_secrets_types.SecretError {
 	var variant golem_secrets_types.SecretError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
+
+		variant = golem_secrets_types.MakeSecretErrorEgressAuth(uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))))
+
+	case 1:
 		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 
 		variant = golem_secrets_types.MakeSecretErrorUnavailable(value0)
-
-	case 1:
-		result := wasm_lift_1_t987(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = golem_secrets_types.MakeSecretErrorVersionNotFound(result)
 
 	case 2:
 		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
@@ -859,13 +858,6 @@ func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
 	}
 
 	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t987(src unsafe.Pointer) golem_secrets_types.SecretVersion {
-	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-
-	return golem_secrets_types.SecretVersion{Bytes: value0}
 }
 
 //go:noinline

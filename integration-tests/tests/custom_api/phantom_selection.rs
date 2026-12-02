@@ -694,14 +694,24 @@ async fn selected_stream_roots_forks_receipts_and_links(
     assert_eq!(generated.status(), StatusCode::CREATED);
     let location = header(&generated, "location");
     assert!(location.ends_with(&format!("?instance={generated_root}")));
-    let manifest = agent
-        .client
-        .get(agent.base_url.join(&location)?)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+    // The session lists its slots only once the agent prepares the queued invocation.
+    let manifest = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let manifest = agent
+                .client
+                .get(agent.base_url.join(&location)?)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            if !manifest["streams"].as_array().unwrap().is_empty() {
+                return Ok::<_, anyhow::Error>(manifest);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     assert!(
         manifest["streams"]
             .as_array()

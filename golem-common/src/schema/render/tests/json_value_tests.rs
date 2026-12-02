@@ -766,8 +766,9 @@ fn multimodal_variant_list_round_trips_through_json() {
 fn secret_value() -> SchemaValue {
     SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: None,
-        version: 0,
         resolved_at: JiffTimestamp::new(0, 0).unwrap(),
         category: None,
     })
@@ -797,10 +798,14 @@ fn to_json_value_emits_canonical_capability_form() {
     };
     let mut expected = serde_json::Map::new();
     expected.insert("secretId".to_string(), json!(secret.secret_id.to_string()));
+    expected.insert(
+        "environmentId".to_string(),
+        json!(secret.environment_id.uuid.to_string()),
+    );
+    expected.insert("owner".to_string(), json!({"kind": "environment"}));
     if let Some(config_key) = secret.config_key {
         expected.insert("configKey".to_string(), json!(config_key));
     }
-    expected.insert("version".to_string(), json!(secret.version));
     expected.insert(
         "resolvedAt".to_string(),
         json!(secret.resolved_at.to_string()),

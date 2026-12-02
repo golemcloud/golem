@@ -27,8 +27,7 @@ pub(super) fn calculate_latest_worker_status(
     terminal_failure_index: &mut Option<OplogIndex>,
 ) -> LatestWorkerStatus {
     for (idx, entry) in entries {
-        // Errors are counted in skipped regions too (but not in deleted ones), so retained
-        // retry state survives a Jump.
+        // Retained errors still count when replay skips their region.
         // This must happen before the skipped-region continue below.
         if !deleted_regions.is_in_deleted_region(*idx)
             && let OplogEntry::Error {
@@ -158,9 +157,6 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::Suspend { .. } => {
                 current_status = AgentStatus::Suspended;
             }
-            OplogEntry::Jump { .. } => {
-                current_status = AgentStatus::Running;
-            }
             OplogEntry::Interrupted { .. } => {
                 current_status = AgentStatus::Interrupted;
             }
@@ -216,6 +212,7 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::Snapshot { .. } => {}
             OplogEntry::SnapshotConfirmed { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
+            OplogEntry::SecretStandInCreated { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}
