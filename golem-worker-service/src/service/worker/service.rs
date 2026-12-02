@@ -491,7 +491,7 @@ pub enum RequestOrigin {
     /// caller chain and the attributed invocation, both from the executor's attribution, never
     /// from a field that the client sets.
     Invocation {
-        caller: Caller,
+        caller: Box<Caller>,
         invocation: InvocationTarget,
     },
 }
@@ -559,11 +559,11 @@ impl AgentAccess {
 
     /// The same access, made from `origin`: for an invocation, decided for its caller and
     /// attributed to it.
-    fn from_origin(self, origin: &RequestOrigin) -> Self {
+    fn with_origin(self, origin: &RequestOrigin) -> Self {
         match origin {
             RequestOrigin::EntryPoint => self,
             RequestOrigin::Invocation { caller, invocation } => Self {
-                caller: Some(caller.clone()),
+                caller: Some(caller.as_ref().clone()),
                 invocation: Some(invocation.clone()),
                 ..self
             },
@@ -2027,7 +2027,7 @@ impl WorkerService {
                     AgentVerb::Delete,
                     AgentResourcePattern::Empty,
                 )
-                .from_origin(&origin),
+                .with_origin(&origin),
                 surface,
             )
             .await?;
@@ -2095,7 +2095,7 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .from_origin(&origin),
+                    .with_origin(&origin),
                 surface,
             )
             .await?;
@@ -2986,7 +2986,7 @@ impl WorkerService {
     ) -> WorkerResult<()> {
         let revert = |resource| {
             AgentAccess::agent(CatalogOperation::RevertAgent, AgentVerb::Revert, resource)
-                .from_origin(&origin)
+                .with_origin(&origin)
         };
         self.require_agent_address(
             agent_id,
