@@ -485,6 +485,7 @@ async fn agent_config_defaults_are_resolved_only_when_config_is_supplied() {
         type_name: agent_type_name.clone(),
         description: String::new(),
         source_language: String::new(),
+        serial: true,
         schema: SchemaGraph::empty(),
         constructor: AgentConstructorSchema {
             name: None,

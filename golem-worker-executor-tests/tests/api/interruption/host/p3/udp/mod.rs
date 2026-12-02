@@ -2,12 +2,12 @@ mod completion;
 
 use super::*;
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{
     AgentError, OplogEntry, PublicAgentInvocation, PublicDurableFunctionType,
     PublicOplogEntryWithIndex,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
 use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
@@ -165,8 +165,8 @@ fn receive_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no invented terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no invented terminal or revert: {entry:?}")
             }
             _ => {}
         }
@@ -435,7 +435,7 @@ async fn pending_receive(
         let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
         let stopped_raw = read_stored().await?;
         ensure!(stopped_raw.range(..=prefix_last).eq(prefix.iter()), "the full committed UDP prefix must survive stop");
-        ensure!(stopped_raw.values().all(|entry| !matches!(entry, OplogEntry::Jump { .. })));
+        ensure!(stopped_raw.values().all(|entry| !matches!(entry, OplogEntry::Revert { .. })));
         assert_invocation(&stopped, &stored_key, 0)?;
         ensure!(
             self::receive_start(&stopped, 0)? == receive_start,

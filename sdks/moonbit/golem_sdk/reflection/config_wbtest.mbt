@@ -9,6 +9,7 @@ fn configured_reflected_type() -> AgentType {
     description: "",
     source_language: "moonbit",
     mode: Durable,
+    serial: true,
     constructor_input: string_schema,
     methods: [],
     config: [
@@ -158,6 +159,7 @@ test "reflected config preserves absent and native option defaults" {
       methods: [],
       dependencies: [],
       mode: @common.AgentMode::DURABLE,
+      serial: true,
       http_mount: None,
       snapshotting: @common.Snapshotting::Disabled,
       config,

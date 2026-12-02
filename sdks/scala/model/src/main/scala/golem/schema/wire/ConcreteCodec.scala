@@ -329,6 +329,12 @@ object ConcreteCodec {
     scalar[java.util.UUID](WitSchemaTypeBody.UuidType)(WitSchemaValueNode.UuidValue.apply) {
       case WitSchemaValueNode.UuidValue(value) => value
     }
+  val json: ConcreteCodec[zio.blocks.schema.json.Json] =
+    scalar[zio.blocks.schema.json.Json](WitSchemaTypeBody.JsonType)(value =>
+      WitSchemaValueNode.JsonValue(NativeJson.encode(value).fold(e => throw SchemaEncodeError(e), identity))
+    ) { case WitSchemaValueNode.JsonValue(text) =>
+      NativeJson.parse(text).fold(e => throw SchemaDecodeError(e), identity)
+    }
   val instant: ConcreteCodec[java.time.Instant] = scalar[java.time.Instant](WitSchemaTypeBody.DatetimeType)(value =>
     WitSchemaValueNode.DatetimeValue(Datetime(value.getEpochSecond, value.getNano))
   ) {
@@ -429,21 +435,36 @@ object ConcreteCodec {
 
   final case class Case[A](name: String, payload: Option[ConcreteCodec[Any]], get: A => Any, make: Any => A)
 
-  def variant[A](id: String, name: String, cases: Vector[Case[A]], ordinal: A => Int): ConcreteCodec[A] =
+  def variant[A](
+    id: String,
+    name: String,
+    cases: Vector[Case[A]],
+    ordinal: A => Int,
+    modifiers: Seq[zio.blocks.schema.Modifier] = Nil,
+    rules: Vector[DiscriminatorRule] = Vector.empty
+  ): ConcreteCodec[A] =
     new ConcreteCodec[A] {
-      private val isEnum                        = cases.forall(_.payload.isEmpty)
+      private val kind   = golem.schema.SumAnnotations.kind(modifiers, cases.forall(_.payload.isEmpty))
+      private val isEnum = kind == "enum"
+      require(kind != "union" || cases.forall(_.payload.isDefined), "A Union case requires a body")
+      require(kind != "union" || rules.length == cases.length, "Each Union case requires a discriminator rule")
       def write(value: A, out: WireValues): Int = {
         val index = ordinal(value)
         val c     = cases(index)
         out.add(
-          if (isEnum) WitSchemaValueNode.EnumValue(index)
+          if (kind == "union")
+            WitSchemaValueNode.UnionValue(WitUnionValuePayload(c.name, c.payload.get.write(c.get(value), out)))
+          else if (isEnum) WitSchemaValueNode.EnumValue(index)
           else WitSchemaValueNode.VariantValue(WitVariantValuePayload(index, c.payload.map(_.write(c.get(value), out))))
         )
       }
       def read(in: WireValuesReader, index: Int): A = in.at(index) {
+        case WitSchemaValueNode.UnionValue(WitUnionValuePayload(tag, body)) if kind == "union" =>
+          val c = cases.find(_.name == tag).getOrElse(throw SchemaDecodeError(s"unknown Union tag '$tag'"))
+          c.make(c.payload.get.read(in, body))
         case WitSchemaValueNode.EnumValue(c) if isEnum && c >= 0 && c < cases.length => cases(c).make(())
         case WitSchemaValueNode.VariantValue(WitVariantValuePayload(c, value))
-            if !isEnum && c >= 0 && c < cases.length =>
+            if kind == "variant" && c >= 0 && c < cases.length =>
           (cases(c).payload, value) match {
             case (None, None)               => cases(c).make(())
             case (Some(codec), Some(child)) => cases(c).make(codec.read(in, child))
@@ -452,7 +473,10 @@ object ConcreteCodec {
       }
       def describe(out: WireTypes): Int = out.named(id, name) {
         out.add(
-          if (isEnum) WitSchemaTypeBody.EnumType(cases.map(_.name))
+          if (kind == "union") WitSchemaTypeBody.UnionType(WitUnionSpec(cases.zip(rules).map { (c, rule) =>
+            WitUnionBranch(c.name, c.payload.get.describe(out), rule, MetadataEnvelope.empty)
+          }))
+          else if (isEnum) WitSchemaTypeBody.EnumType(cases.map(_.name))
           else
             WitSchemaTypeBody.VariantType(
               cases.map(c => WitVariantCaseType(c.name, c.payload.map(_.describe(out)), MetadataEnvelope.empty))

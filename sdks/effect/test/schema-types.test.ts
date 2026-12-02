@@ -167,13 +167,11 @@ function structural(value: SchemaValue): unknown {
   }
 }
 
-const Delivery = Schema.Union([
-  Schema.Null.annotate({ [WitTypes.variantCaseNameAnnotationKey]: "disabled" }),
-  Schema.Struct({ address: Schema.String }).annotate({
-    [WitTypes.variantCaseNameAnnotationKey]: "mail",
-  }),
-  WitTypes.Uint32.annotate({ [WitTypes.variantCaseNameAnnotationKey]: "retry" }),
-])
+const Delivery = WitTypes.Variant({
+  disabled: undefined,
+  mail: Schema.Struct({ address: Schema.String }),
+  retry: WitTypes.Uint32,
+})
 const DeliveryUnion = WitTypes.DiscriminatedUnion([
   {
     tag: "mail",
@@ -206,6 +204,24 @@ const authored: Record<string, Schema.Codec<any, any>> = {
   char: WitTypes.Char,
   string: Schema.String,
   variant: Delivery,
+  "unit-variant": WitTypes.Variant({ disabled: undefined, enabled: undefined }),
+  "payload-variant": WitTypes.Variant({
+    none: undefined,
+    scalar: WitTypes.Int32,
+    record: Schema.Struct({ value: WitTypes.Int32 }),
+    emptyRecord: Schema.Struct({}),
+    emptyTuple: Schema.Tuple([]),
+    tuple: Schema.Tuple([WitTypes.Int32]),
+    pair: Schema.Tuple([WitTypes.Int32, Schema.String]),
+    other: WitTypes.Int32,
+  }),
+  "nested-union": WitTypes.DiscriminatedUnion([
+    {
+      tag: "mail",
+      schema: Schema.Struct({ kind: Schema.String, delivery: Delivery }),
+      discriminator: { tag: "field-equals", val: { fieldName: "kind", literal: "mail" } },
+    },
+  ]),
   "record-union": DeliveryUnion,
   enum: Schema.Enum({ disabled: "disabled", enabled: "enabled" }),
   flags: WitTypes.Flags(["read", "write", "execute"]),
@@ -253,6 +269,16 @@ const authored: Record<string, Schema.Codec<any, any>> = {
 }
 
 const nativeValues: Record<string, unknown> = {
+  "unit-variant/second": { _tag: "enabled" },
+  "payload-variant/none": { _tag: "none" },
+  "payload-variant/scalar": { _tag: "scalar", value: 3 },
+  "payload-variant/record": { _tag: "record", value: { value: 5 } },
+  "payload-variant/empty-record": { _tag: "emptyRecord", value: {} },
+  "payload-variant/empty-tuple": { _tag: "emptyTuple", value: [] },
+  "payload-variant/tuple": { _tag: "tuple", value: [7] },
+  "payload-variant/pair": { _tag: "pair", value: [-2, "retained"] },
+  "payload-variant/other": { _tag: "other", value: 3 },
+  "nested-union/variant": { kind: "mail", delivery: { _tag: "retry", value: 13 } },
   "bool/false": false,
   "s8/min": -128,
   "s16/max": 32767,
@@ -267,15 +293,19 @@ const nativeValues: Record<string, unknown> = {
   "char/unicode": "中",
   "string/yaml-boolean-looking": "true",
   "string/empty": "",
-  "variant/unit": null,
-  "variant/record": { address: "ops@example.test" },
-  "variant/zero": 0,
+  "variant/unit": { _tag: "disabled" },
+  "variant/record": { _tag: "mail", value: { address: "ops@example.test" } },
+  "variant/zero": { _tag: "retry", value: 0 },
   "union/mail": { kind: "mail", address: "ops@example.test" },
   "union/queue": { kind: "queue", queueName: "jobs" },
   "enum/second": "enabled",
   "flags/asymmetric": [true, false, true],
   "tuple/absent-first-slot": [Option.none(), "retained"],
-  "list/optional-slots": [Option.some(null), Option.none(), Option.some(7)],
+  "list/optional-slots": [
+    Option.some({ _tag: "disabled" }),
+    Option.none(),
+    Option.some({ _tag: "retry", value: 7 }),
+  ],
   "list/empty": [],
   "optional-list/absent": Option.none(),
   "optional-list/present-empty": Option.some([]),
@@ -296,7 +326,7 @@ const nativeValues: Record<string, unknown> = {
   "union/field-absent": {},
   "record/nested-sums": {
     displayName: "nested",
-    delivery: 9,
+    delivery: { _tag: "retry", value: 9 },
     fallback: Option.some({ kind: "queue", queueName: "backup" }),
   },
 }

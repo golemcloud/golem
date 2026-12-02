@@ -287,6 +287,11 @@ declare module 'golem:agent/common@2.0.0' {
     methods: AgentMethod[];
     dependencies: AgentDependency[];
     mode: AgentMode;
+    /**
+     * Whether the agent starts an invocation only while it is idle. A serial agent runs one
+     * invocation at a time; a non-serial agent admits invocations while others wait.
+     */
+    serial: boolean;
     httpMount?: HttpMountDetails;
     snapshotting: Snapshotting;
     config: AgentConfigDeclaration[];

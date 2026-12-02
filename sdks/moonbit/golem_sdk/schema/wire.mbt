@@ -519,6 +519,17 @@ pub fn wire_variant(
 }
 
 ///|
+pub fn wire_union(
+  tree : WireReader,
+  index : Int32,
+) -> @types.UnionValuePayload raise WireError {
+  match wire_node(tree, index) {
+    @types.SchemaValueNode::UnionValue(value) => value
+    _ => raise WireError::Invalid("expected union value")
+  }
+}
+
+///|
 pub impl IntoWire for String with fn append_wire(self, encoder) {
   encoder.push(@types.SchemaValueNode::StringValue(wire_text(self, "string")))
 }
@@ -841,6 +852,25 @@ pub impl FromWire for Bytes with fn read_wire(tree, index) {
 ///|
 pub impl IntoWire for Uuid with fn append_wire(self, encoder) {
   encoder.push(@types.SchemaValueNode::UuidValue(self.to_wit()))
+}
+
+///|
+pub impl IntoWire for Json with fn append_wire(self, encoder) {
+  validate_json_depth(self) catch {
+    error => raise WireError::Invalid(repr(error))
+  }
+  encoder.push(@types.SchemaValueNode::JsonValue(self.stringify()))
+}
+
+///|
+pub impl FromWire for Json with fn read_wire(tree, index) {
+  match wire_node(tree, index) {
+    @types.SchemaValueNode::JsonValue(text) =>
+      parse_json_value(text) catch {
+        error => raise WireError::Invalid(repr(error))
+      }
+    _ => raise WireError::Invalid("expected JSON value")
+  }
 }
 
 ///|

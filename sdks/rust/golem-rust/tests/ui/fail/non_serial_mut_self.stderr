@@ -1,0 +1,5 @@
+error: method `increment` takes `&mut self`, but the agent sets `serial = false`, so its invocations can overlap and share the agent value. Take `&self` and keep the state the method changes in a `Cell`, a `RefCell` or an async mutex, or remove `serial = false` to run one invocation at a time.
+ --> tests/ui/fail/non_serial_mut_self.rs:9:18
+  |
+9 |     fn increment(&mut self) -> u32;
+  |                  ^^^^^^^^^

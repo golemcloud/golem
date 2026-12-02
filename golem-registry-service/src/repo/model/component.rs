@@ -195,13 +195,14 @@ impl ComponentRevisionRecord {
                     )
                 })
                 .collect(),
-            plugins_by_grant_id: provision
+            plugins_by_installation_name: provision
                 .plugins
                 .iter()
                 .map(|plugin| {
                     (
-                        plugin.environment_plugin_grant_id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: plugin.priority.0,
                             name: plugin.plugin_name.clone(),
                             version: plugin.plugin_version.clone(),
@@ -261,13 +262,14 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: config
+                            plugins_by_installation_name: config
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
+                                        plugin.installation_name.clone(),
                                         diff::PluginInstallation {
+                                            installation_name: plugin.installation_name.clone(),
                                             priority: plugin.priority.0,
                                             name: plugin.plugin_name.clone(),
                                             version: plugin.plugin_version.clone(),
@@ -325,14 +327,15 @@ impl ComponentRevisionRecord {
                                 )
                             })
                             .collect(),
-                        plugins_by_grant_id: metadata
+                        plugins_by_installation_name: metadata
                             .provision
                             .plugins
                             .iter()
                             .map(|plugin| {
                                 (
-                                    plugin.environment_plugin_grant_id.0,
+                                    plugin.installation_name.clone(),
                                     diff::PluginInstallation {
+                                        installation_name: plugin.installation_name.clone(),
                                         priority: plugin.priority.0,
                                         name: plugin.plugin_name.clone(),
                                         version: plugin.plugin_version.clone(),
@@ -404,14 +407,15 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: metadata
+                            plugins_by_installation_name: metadata
                                 .provision
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
+                                        plugin.installation_name.clone(),
                                         diff::PluginInstallation {
+                                            installation_name: plugin.installation_name.clone(),
                                             priority: plugin.priority.0,
                                             name: plugin.plugin_name.clone(),
                                             version: plugin.plugin_version.clone(),

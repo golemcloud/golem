@@ -13,7 +13,13 @@
 // limitations under the License.
 
 use super::*;
-use crate::worker::invocation::{ReturnRecorded, record_result_at_return};
+use crate::durable_host::replay_state::InvocationOverlap;
+use crate::worker::RecoveredInvocation;
+use crate::worker::invocation::{
+    BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
+    Stepped, Waited, record_invocation_outcome, record_result_at_return, run_busy_period,
+};
+use golem_common::model::agent::AgentInvocationKind;
 use std::future::Future;
 use std::pin::Pin;
 use wasmtime::StoreContextMut;
@@ -26,6 +32,10 @@ struct ReplayRecorder {
 }
 
 impl<Ctx: WorkerCtx> ReturnRecorder<Ctx> for ReplayRecorder {
+    fn uses_streams(&self) -> bool {
+        self.uses_streams
+    }
+
     fn record<'a>(
         &'a mut self,
         store: &'a mut StoreContextMut<'_, Ctx>,
@@ -42,581 +52,979 @@ impl<Ctx: WorkerCtx> ReturnRecorder<Ctx> for ReplayRecorder {
     }
 }
 
+/// A replayed invocation that began, with what replay needs at its end.
+struct BegunReplay<Ctx: WorkerCtx> {
+    oplog_index: OplogIndex,
+    idempotency_key: golem_common::model::InvocationId,
+    full_function_name: String,
+    kind: AgentInvocationKind,
+    worker: Arc<Worker<Ctx>>,
+    uses_streams: bool,
+    recorded_local_failure: Option<OplogIndex>,
+    /// The spans of its invocation context, which replay removes at its end.
+    span_ids: Vec<SpanId>,
+    recorder: ReplayRecorder,
+    span: tracing::Span,
+}
+
+/// A replayed invocation in flight in the busy period of the agent.
+struct ReplayInFlight<Ctx: WorkerCtx> {
+    in_flight: InFlightInvocation,
+    replay: BegunReplay<Ctx>,
+    /// Whether the agent was live when the invocation began, for the invocation metrics.
+    live_at_start: bool,
+}
+
+impl<Ctx: WorkerCtx> ReplayInFlight<Ctx> {
+    /// The invocation, for the invocation loop to continue as a live invocation.
+    fn into_recovered(self) -> RecoveredInvocation {
+        let Self {
+            in_flight,
+            mut replay,
+            ..
+        } = self;
+        RecoveredInvocation::new(
+            in_flight,
+            replay.full_function_name,
+            replay.idempotency_key,
+            replay.kind,
+            replay.uses_streams,
+            replay.recorder.outcome.take(),
+            replay.span_ids,
+            replay.span,
+        )
+    }
+}
+
+/// What replay does next in one turn of its loop.
+enum ReplayNext {
+    /// Begins the invocation of the consumed `AgentInvocationStarted`.
+    Begin(Box<replay_state::AgentInvocationStartedEntry>),
+    /// Takes the step of the invocation of the busy period at this index.
+    Step(usize, Result<Waited, GuestCallSettlementError>),
+}
+
+/// How replay goes on after a replayed invocation ended.
+enum ReplayedOutcome {
+    /// It replays the next invocation.
+    Next,
+    /// It ends with this result.
+    Stop(Result<Option<RetryDecision>, WorkerExecutorError>),
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Replays the recorded invocations of the start. A failure says
     /// whether the replay after an application snapshot diverged from the oplog with a typed
     /// divergence while the start still replayed it.
+    ///
+    /// While the cursor replays in the overlapping mode, the invocations that record their
+    /// result at the export's return replay in the busy period of the agent: replay starts each
+    /// at its recorded `AgentInvocationStarted` and leaves its export running, and one run of
+    /// the event loop drives every invocation in flight until one of them reaches its next
+    /// phase, or the next recorded `AgentInvocationStarted` is at the cursor's head
+    /// ([`run_busy_period`]). The entries between belong to the work that consumes them.
     pub(in crate::durable_host) async fn replay(
         store: &mut Store<Ctx>,
         instance: &Instance,
         refresh_replay_target: bool,
-    ) -> Result<Option<RetryDecision>, ReplayFailure> {
+    ) -> Result<PreparedInstance, ReplayFailure> {
         let mut diverged = false;
         let mut provenance = None;
         let result = async {
-        let mut number_of_replayed_functions = 0;
+            let mut number_of_replayed_functions = 0;
 
-        // A published cursor has already consumed its historical prefix. Snapshot loading can
-        // append a memory baseline after publication; that live hint must not reopen replay.
-        if refresh_replay_target && !store.as_context().data().durable_ctx().is_live() {
-            let worker = store.as_context().data().durable_ctx().public_state.worker();
-            // Repaired status covers committed history, not buffered appends. Publish the
-            // snapshot-assisted update's full prefix before sampling both target and index.
-            worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
-            let status = worker.get_repaired_status().await?;
-            let new_target = status.oplog_idx;
-            store.as_context().data().durable_ctx().state.replay_state
-                .install_entity_replay_progress(&status, new_target).await?;
+            // A published cursor has already consumed its historical prefix. Snapshot loading
+            // can append a memory baseline after publication; that live hint must not reopen
+            // replay.
+            if refresh_replay_target && !store.as_context().data().durable_ctx().is_live() {
+                let worker = store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .public_state
+                    .worker();
+                // Repaired status covers committed history, not buffered appends. Publish the
+                // snapshot-assisted update's full prefix before sampling both target and index.
+                worker
+                    .commit_oplog_and_update_state(CommitLevel::Always)
+                    .await?;
+                let status = worker.get_repaired_status().await?;
+                let new_target = status.oplog_idx;
+                store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .state
+                    .replay_state
+                    .install_entity_replay_progress(&status, new_target)
+                    .await?;
 
-            store
+                store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .state
+                    .replay_state
+                    .set_replay_target(new_target)
+                    .await?;
+            }
+
+            let agent_mode = store.as_context().data().agent_mode();
+            let replay_state = store
                 .as_context()
                 .data()
                 .durable_ctx()
                 .state
                 .replay_state
-                .set_replay_target(new_target)
-                .await?;
-        }
+                .clone();
+            let mut busy: Vec<ReplayInFlight<Ctx>> = Vec::new();
 
-        let agent_mode = store.as_context().data().agent_mode();
+            let resume_result = loop {
+                let cont = {
+                    let context = store.as_context();
+                    let durable_ctx = context.data().durable_ctx();
+                    durable_ctx.state.is_replay()
+                        && should_replay_invocation(
+                            agent_mode,
+                            durable_ctx.owner_context(),
+                            number_of_replayed_functions,
+                        )
+                };
+                // On a durable agent, replay hands the invocations still in flight at the replay
+                // tail over to the invocation loop, once no filesystem call holds a lease.
+                let filesystem = store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .filesystem_generation_handle();
+                let hands_over = !cont
+                    && !busy.is_empty()
+                    && agent_mode == AgentMode::Durable
+                    && store.as_context().data().durable_ctx().is_live();
+                if (!cont && busy.is_empty()) || (hands_over && !filesystem.has_calls()) {
+                    store
+                        .as_context_mut()
+                        .data_mut()
+                        .durable_ctx_mut()
+                        .process_pending_replay_events()
+                        .await?;
+                    break Ok(PreparedInstance::Ready(
+                        busy.drain(..).map(ReplayInFlight::into_recovered).collect(),
+                    ));
+                }
 
-        let resume_result = loop {
-            let context = store.as_context();
-            let durable_ctx = context.data().durable_ctx();
-            let cont = durable_ctx.state.is_replay() && should_replay_invocation(
-                agent_mode,
-                durable_ctx.owner_context(),
-                number_of_replayed_functions,
-            );
-
-            if cont {
-                let oplog_entry = store
-                    .as_context_mut()
-                    .data_mut()
-                    .durable_ctx_mut()
-                    .state
-                    .replay_state
-                    .get_oplog_entry_agent_invocation_started()
-                    .await;
-
-                match oplog_entry {
-                    Err(error) => break Err(error),
-                    Ok(None) => {
-                        let mut store_context = store.as_context_mut();
-                        let durable_ctx = store_context.data_mut().durable_ctx_mut();
-                        durable_ctx.switch_to_live().await?;
-                        break Ok(None);
-                    }
-                    Ok(Some(replay_state::AgentInvocationStartedEntry {
-                        oplog_index,
-                        idempotency_key,
-                        invocation_payload,
-                        invocation_context,
-                        wallet_pin,
-                    })) => {
-                        let agent_invocation = AgentInvocation::from_parts(
-                            idempotency_key,
-                            invocation_payload,
-                            invocation_context.clone(),
-                        );
-                        if agent_mode == AgentMode::Ephemeral
-                            && !matches!(agent_invocation, AgentInvocation::AgentInitialization { .. })
-                        {
-                            break Err(WorkerExecutorError::unexpected_oplog_entry(oplog_index, format!("{:?}", agent_invocation.kind()), "AgentInitialization for ephemeral initialization replay",
-                            ));
-                        }
-                        let scope_card = agent_invocation.scope_card().cloned();
-                        let recorded_scope_card_id = wallet_pin.scope_card_id;
-                        let payload_scope_card_id =
-                            scope_card.as_ref().map(|card| card.scope_card_id);
-                        if payload_scope_card_id != recorded_scope_card_id {
-                            break Err(WorkerExecutorError::unexpected_oplog_entry(oplog_index,
-                                "matching invocation scope-card payload and wallet pin",
-                                format!(
-                                    "payload scope-card ID {payload_scope_card_id:?}, recorded scope-card ID {recorded_scope_card_id:?}"
-                                ),
-                            ));
-                        }
-
-                        store
-                            .as_context_mut()
-                            .data_mut()
-                            .durable_ctx_mut()
-                            .install_invocation_scope_card(scope_card, Vec::new(), None)
-                            .await;
-
-                        let preparation = async {
+                let overlapping =
+                    replay_state.invocation_overlap().await == InvocationOverlap::Overlapping;
+                let next = if busy.is_empty() && !overlapping {
+                    match replay_state
+                        .get_oplog_entry_agent_invocation_started()
+                        .await
+                    {
+                        Err(error) => break Err(error),
+                        Ok(None) => {
                             store
-                                .as_context_mut()
-                                .data_mut()
-                                .durable_ctx_mut()
-                                .process_pending_replay_events()
-                                .await?;
-
-                            let component_metadata = store
-                                .as_context()
-                                .data()
-                                .component_metadata()
-                                .metadata
-                                .clone();
-                            let worker = store.as_context().data().get_public_state().worker();
-                            let agent_id = store.as_context().data().parsed_agent_id();
-                            let uses_streams = invocation_uses_streams(
-                                &agent_invocation,
-                                &component_metadata,
-                                agent_id.as_ref(),
-                            ) || worker.prepared_stream_session(&idempotency_key).await?.is_some();
-                            let execution_input = worker
-                                .rehydrate_durable_streaming_input(&agent_invocation)
-                                .await?;
-                            let lowered = lower_invocation(
-                                agent_invocation,
-                                &component_metadata,
-                                store.as_context().data().durable_ctx().owner_context(),
-                                execution_input,
-                            )?;
-                            Ok::<_, WorkerExecutorError>((worker, uses_streams, lowered))
-                        }
-                        .await;
-                        let (worker, uses_streams, lowered) = match preparation {
-                            Ok(preparation) => preparation,
-                            Err(error) => {
-                                store
-                                    .as_context_mut()
-                                    .data_mut()
-                                    .durable_ctx_mut()
-                                    .clear_invocation_scope_card()
-                                    .await;
-                                break Err(error);
-                            }
-                        };
-                        let full_function_name = lowered.display_name.clone();
-                        let stream_session = uses_streams.then_some(&idempotency_key);
-                        if lowered.records_result_at_return()
-                            && let Err(error) = store
-                                .as_context_mut()
-                                .data_mut()
-                                .durable_ctx_mut()
-                                .open_invocation_anchor(oplog_index, idempotency_key)
-                                .await
-                        {
-                            store
-                                .as_context_mut()
-                                .data_mut()
-                                .durable_ctx_mut()
-                                .clear_invocation_scope_card()
-                                .await;
-                            break Err(error);
-                        }
-                        let mut recorder = ReplayRecorder {
-                            uses_streams,
-                            outcome: None,
-                        };
-
-                        debug!("Replaying function {}", &full_function_name);
-                        debug!(
-                            "Replay state: {:?}",
-                            store.as_context().data().durable_ctx().state.replay_state
-                        );
-                        let span = span!(
-                            Level::INFO,
-                            "replaying",
-                            function = full_function_name.as_str()
-                        );
-                        store
-                            .as_context_mut()
-                            .data_mut()
-                            .set_current_idempotency_key(idempotency_key)
-                            .await;
-
-                        let (local_span_ids, inherited_span_ids) = invocation_context.span_ids();
-                        store
-                            .as_context_mut()
-                            .data_mut()
-                            .set_current_invocation_context(invocation_context)
-                            .await?;
-                        store
-                            .as_context_mut()
-                            .data_mut()
-                            .durable_ctx_mut()
-                            .state
-                            .set_loop_invocation_start_index(oplog_index);
-                        // An invocation retained only through its start has no recorded body.
-                        // Publish live before pure guest code or logging runs, without waiting
-                        // for a durable host call to observe the exhausted replay cursor.
-                        if store.as_context().data().durable_ctx().state.replay_state.at_replay_tail()
-                            && let Err(error) = store
                                 .as_context_mut()
                                 .data_mut()
                                 .durable_ctx_mut()
                                 .switch_to_live()
+                                .await?;
+                            break Ok(PreparedInstance::Ready(Vec::new()));
+                        }
+                        Ok(Some(entry)) => ReplayNext::Begin(Box::new(entry)),
+                    }
+                } else {
+                    let wake: Pin<
+                        Box<dyn Future<Output = Result<bool, WorkerExecutorError>> + Send>,
+                    > = if cont {
+                        let replay_state = replay_state.clone();
+                        // With other invocations in flight, the next one starts at the first
+                        // guest block after its `AgentInvocationStarted` reached the head, as
+                        // the live start waited for one before recording it.
+                        let gate = store
+                            .as_context()
+                            .data()
+                            .durable_ctx()
+                            .runtime_suspension
+                            .clone()
+                            .filter(|_| !busy.is_empty());
+                        Box::pin(async move {
+                            let at_head = replay_state
+                                .wait_for_agent_invocation_started_at_head()
+                                .await?;
+                            if at_head && let Some(runtime) = gate {
+                                runtime.next_guest_block().await;
+                            }
+                            Ok(at_head)
+                        })
+                    } else if hands_over {
+                        let drained = filesystem.calls_drained();
+                        Box::pin(async move {
+                            drained.await;
+                            Ok(false)
+                        })
+                    } else {
+                        Box::pin(std::future::pending())
+                    };
+                    let mut in_flight = busy
+                        .iter_mut()
+                        .map(|invocation| &mut invocation.in_flight)
+                        .collect::<Vec<_>>();
+                    let stop =
+                        run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await;
+                    match stop {
+                        Ok(BusyStop::Woken(Ok(true))) => {
+                            match replay_state
+                                .get_oplog_entry_agent_invocation_started()
                                 .await
+                            {
+                                Ok(Some(entry)) => ReplayNext::Begin(Box::new(entry)),
+                                Ok(None) => continue,
+                                Err(error) => break Err(error),
+                            }
+                        }
+                        Ok(BusyStop::Woken(Ok(false))) => {
+                            if !store.as_context().data().durable_ctx().is_live() {
+                                store
+                                    .as_context_mut()
+                                    .data_mut()
+                                    .durable_ctx_mut()
+                                    .switch_to_live()
+                                    .await?;
+                            }
+                            if busy.is_empty() {
+                                break Ok(PreparedInstance::Ready(Vec::new()));
+                            }
+                            continue;
+                        }
+                        Ok(BusyStop::Woken(Err(error))) => break Err(error),
+                        Ok(BusyStop::Waited(index, waited)) => ReplayNext::Step(index, Ok(waited)),
+                        Ok(BusyStop::Drained(index)) => {
+                            ReplayNext::Step(index, Ok(Waited::Drained))
+                        }
+                        // A failed run stops the invocation whose code trapped, as live.
+                        Err(error) if !busy.is_empty() => {
+                            let index = store
+                                .as_context()
+                                .data()
+                                .durable_ctx()
+                                .attribution
+                                .trapped_among(busy.iter().map(|invocation| {
+                                    InvocationKey::Invocation(invocation.replay.idempotency_key)
+                                }));
+                            ReplayNext::Step(index, Err(error))
+                        }
+                        Err(GuestCallSettlementError::Infrastructure(error)) => break Err(error),
+                        Err(
+                            GuestCallSettlementError::Trap(error)
+                            | GuestCallSettlementError::Interrupted(error),
+                        ) => break Err(WorkerExecutorError::runtime(format!("{error:#}"))),
+                    }
+                };
+
+                let (replay, result) = match next {
+                    ReplayNext::Step(index, waited) => {
+                        let ReplayInFlight {
+                            in_flight,
+                            mut replay,
+                            live_at_start,
+                        } = busy.remove(index);
+                        let span = replay.span.clone();
+                        match in_flight
+                            .step(&mut store.as_context_mut(), waited, &mut replay.recorder)
+                            .instrument(span)
+                            .await
                         {
-                            store.as_context_mut().data_mut().durable_ctx_mut()
-                                .clear_invocation_scope_card().await;
-                            break Err(error);
-                        }
-                        let recorded_local_failure = store.as_context().data().durable_ctx()
-                            .state.replay_state.recorded_local_failure_of_invocation(oplog_index);
-                        let invoke_result = invoke_observed_and_traced(
-                            lowered,
-                            store,
-                            instance,
-                            stream_session,
-                            Some(&mut recorder),
-                        )
-                        .instrument(span)
-                        .await;
-
-                        // Invocation-owned spans are closed by AgentInvocationFinished in the
-                        // oplog processor; removing their resident context records no transition.
-                        for span_id in local_span_ids {
-                            store.as_context_mut().data_mut().remove_span(&span_id)?;
-                        }
-                        for span_id in inherited_span_ids {
-                            store.as_context_mut().data_mut().remove_span(&span_id)?;
-                        }
-
-                        let recorded_success = match recorder.outcome.take() {
-                            Some(
-                                ReturnRecorded::Succeeded(Err(error))
-                                | ReturnRecorded::MethodFailed(Err(
-                                    crate::worker::MethodFailureSettlementError::Invocation(error)
-                                    | crate::worker::MethodFailureSettlementError::Recovery(error),
-                                )),
-                            ) => break Err(error),
-                            Some(ReturnRecorded::Succeeded(Ok(())))
-                                if matches!(invoke_result, Ok(InvokeResult::Succeeded { .. })) =>
-                            {
-                                Some(true)
-                            }
-                            Some(ReturnRecorded::MethodFailed(Ok(())))
-                                if matches!(invoke_result, Ok(InvokeResult::MethodFailed { .. })) =>
-                            {
-                                Some(false)
-                            }
-                            // The result was recorded at the export's return and the drain of the
-                            // background work failed: the failure is handled below.
-                            Some(_) => None,
-                            None => None,
-                        };
-                        match invoke_result {
-                            Ok(InvokeResult::MethodFailed { .. }) if recorded_success == Some(false) => {
-                                number_of_replayed_functions += 1;
+                            Stepped::Waiting(in_flight) => {
+                                busy.insert(
+                                    index,
+                                    ReplayInFlight {
+                                        in_flight,
+                                        replay,
+                                        live_at_start,
+                                    },
+                                );
                                 continue;
                             }
-                            Ok(InvokeResult::Succeeded {
-                                result: invocation_result,
-                                consumed_fuel,
-                            }) => {
-                                let component_revision =
-                                    store.as_context().data().component_metadata().revision;
-                                let mut output = AgentInvocationOutput {
-                                    result: *invocation_result,
-                                    consumed_fuel: Some(consumed_fuel),
-                                    invocation_status: None,
-                                    component_revision: Some(component_revision),
-                                    agent_id: None,
-                                    idempotency_key: None,
-                                    oplog_index: None,
-                                    agent_fingerprint: None,
-                                    background_failure: None,
-                                };
-                                if recorded_success != Some(true)
-                                    && let Err(err) = store
-                                        .as_context_mut()
-                                        .data_mut()
-                                        .on_agent_invocation_success(
-                                            &full_function_name,
-                                            consumed_fuel,
-                                            &mut output,
-                                            ResultRecordedAt::Settlement,
-                                        )
-                                        .await
-                                {
-                                    break Err(err);
-                                }
-                                // An invocation that was interrupted by a crash reaches its end
-                                // here, in live mode, instead of in the invocation loop, so its
-                                // durable Stream Session must be finished here as well;
-                                // otherwise resumed session clients never observe completion.
-                                if uses_streams
-                                    && store.as_context().data().durable_ctx().is_live()
-                                {
-                                    let worker = worker.clone();
-                                    let attribution = store.as_context().data().durable_ctx().attribution.clone();
-                                    let invocation_key = store.as_context().data().durable_ctx().invocation_key();
-                                    let result = store.run_concurrent(async move |_accessor| {
-                                        attribution.scoped(Some(invocation_key), worker.complete_durable_streaming_session(&idempotency_key)).await
-                                    }).await;
-                                    if let Err(error) = result.map_err(|error| WorkerExecutorError::runtime(error.to_string())).and_then(|result| result) {
-                                        error!(%error, "Failed to complete durable streaming session");
-                                        break Err(error);
-                                    }
-                                }
-                                if store.as_context().data().durable_ctx().is_live() {
-                                    worker.reset_infrastructure_recovery_backoff();
-                                }
-                                number_of_replayed_functions += 1;
-                                continue;
-                            }
-                            Ok(InvokeResult::MethodFailed { error, .. }) => {
-                                if let Err(
-                                    crate::worker::MethodFailureSettlementError::Invocation(error)
-                                    | crate::worker::MethodFailureSettlementError::Recovery(error)
-                                ) = Self::on_agent_method_failure(store, &full_function_name, error, uses_streams, ResultRecordedAt::Settlement).await {
-                                    break Err(error);
-                                }
-                                number_of_replayed_functions += 1;
-                                continue;
-                            }
-                            Ok(ref result) if recorded_local_failure.is_some()
-                                && (result.is_snapshot_replay_divergence()
-                                    || matches!(result, InvokeResult::Exited { .. })) =>
-                            {
-                                break Err(WorkerExecutorError::unexpected_oplog_entry(
-                                    recorded_local_failure.unwrap_or(oplog_index),
-                                    "invocation-local method failure",
-                                    format!("{result:?}"),
-                                ));
-                            }
-                            _ => {
-                                let owner_failure = store
-                                    .as_context()
-                                    .data()
-                                    .durable_ctx()
-                                    .selected_tool_owner_failure();
-                                if let Some(error) = selected_recovery_error(
-                                    owner_failure.as_ref(),
-                                    store.as_context().data().agent_mode(),
-                                    &invoke_result,
-                                ) {
-                                    break Err(error.clone());
-                                }
-                                let details = format!("{invoke_result:?}");
-                                let snapshot_divergence = match &invoke_result {
-                                    Ok(result) => result.is_snapshot_replay_divergence(),
-                                    Err(WorkerExecutorError::UnexpectedOplogEntry { .. }) => true,
-                                    Err(_) => false,
-                                };
-                                // A divergence at a recorded entry keeps its structure, so that the
-                                // start records its index and steps on the failed update.
-                                let divergence_error = match &invoke_result {
-                                    Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) => {
-                                        Some(error.clone())
-                                    }
-                                    _ => None,
-                                };
-                                let trap_type = match invoke_result {
-                                    Ok(invoke_result) => invoke_result.as_trap_type::<Ctx>(),
-                                    Err(error) => {
-                                        // A rejected periodic snapshot is reported with its own
-                                        // index, so only a divergence that ends the replay
-                                        // names the snapshot that the replay started from.
-                                        let error = if snapshot_divergence
-                                            && Self::rejects_diverged_record(store, &error)
-                                        {
-                                            error
-                                        } else {
-                                            Self::with_replay_start(store, error)
-                                        };
-                                        Some(TrapType::from_worker_executor_error::<Ctx>(
-                                            error,
-                                            OplogIndex::INITIAL,
-                                            store.as_context().data().agent_mode(),
-                                        ))
-                                    }
-                                }
-;
-                                let decision = match trap_type {
-                                    // A recorded invocation that fails while its entries are still
-                                    // being replayed after an automatic snapshot load most likely
-                                    // diverged from the recorded execution because the guest state
-                                    // restored from the snapshot differs from the original one. The
-                                    // recorded oplog is authoritative, so instead of committing the
-                                    // failure the snapshot is rejected and the worker starts again
-                                    // without it, from an earlier usable periodic record or from
-                                    // its authoritative baseline.
-                                    Some(TrapType::Error { error, .. })
-                                        if snapshot_divergence
-                                            && Self::rejects_diverged_record(
-                                                store,
-                                                &WorkerExecutorError::runtime(error.message()),
-                                            ) =>
-                                    {
-                                        Some(Self::abandon_diverged_automatic_snapshot(
-                                            store,
-                                            &error.message(),
-                                            true,
-                                        ))
-                                    }
-                                    Some(trap_type)
-                                        if store.as_context().data().durable_ctx().state.snapshot_replay_purpose
-                                            != SnapshotReplayPurpose::None
-                                            && !store.as_context().data().durable_ctx().is_live()
-                                            && !store.as_context().data().durable_ctx().state.authoritative_replay_failure.load(Ordering::Acquire) =>
-                                    {
-                                        // Speculative reconstruction failures, after a snapshot or
-                                        // in the replay for a pending automatic update, must not
-                                        // append an authoritative invocation Error for already
-                                        // recorded work: the start decides what the failure means.
-                                        // The failure of the replay says whether it diverged.
-                                        diverged = snapshot_divergence;
-                                        match trap_type {
-                                            // A trap that every invocation retries, such as an
-                                            // out-of-memory under the memory admission, keeps its
-                                            // retry: it says nothing about the replay.
-                                            TrapType::Error { .. } if let Some(retry) = Self::speculative_retry(&trap_type) => Some(retry),
-                                            TrapType::Error { error, provenance: failed, .. } => {
-                                                provenance = Some(failed);
-                                                break Err(divergence_error.unwrap_or_else(|| WorkerExecutorError::InvocationFailed {
-                                                    error,
-                                                    stderr: store.as_context().data().get_public_state().event_service().get_last_invocation_errors(),
-                                                }))
-                                            }
-                                            TrapType::Interrupt(kind) => {
-                                                // `on_invocation_failure` is skipped on this path,
-                                                // so a lost shard is recorded here: its `None`
-                                                // decision alone would stop the agent as an
-                                                // ordinary one, left cached to restart in place.
-                                                worker.retire_if_shard_lost(&WorkerExecutorError::Interrupted { kind });
-                                                Self::fixed_decision_for_trap_type(&TrapType::Interrupt(kind))
-                                            }
-                                            TrapType::Exit => {
-                                                provenance = Some(FailureProvenance::Lifecycle);
-                                                break Err(WorkerExecutorError::runtime("Process exited during a speculative replay"))
-                                            }
-                                        }
-                                    }
-                                    Some(trap_type) => {
-                                        let decision = match store
-                                            .as_context_mut()
-                                            .data_mut()
-                                            .on_invocation_failure(&full_function_name, &trap_type)
-                                            .await
-                                        {
-                                            InvocationFailureDecision::Retry(decision) => decision,
-                                            InvocationFailureDecision::Rejected => RetryDecision::None,
-                                            // The start retries the replay when the storage
-                                            // answers again.
-                                            InvocationFailureDecision::Infrastructure(error) => {
-                                                break Err(error);
-                                            }
-                                        };
-
-                                        if decision == RetryDecision::None {
-                                            // Like the invocation loop, permanently fail the
-                                            // durable Stream Session of an invocation that was
-                                            // interrupted by a crash and cannot be retried.
-                                            // A fresh interrupt is authoritative even before live
-                                            // publication; already-finished sessions stay unchanged.
-                                            // Not for a lost shard, however the loss
-                                            // reached the trap: the shard's new owner resumes that
-                                            // invocation.
-                                            let shard_lost = matches!(
-                                                trap_type,
-                                                TrapType::Interrupt(InterruptKind::ShardLost)
-                                            );
-                                            if uses_streams
-                                                && !shard_lost
-                                                && (matches!(trap_type, TrapType::Interrupt(_))
-                                                    || store.as_context().data().durable_ctx().is_live()
-                                                    || store.as_context().data().durable_ctx().state.authoritative_replay_failure.load(Ordering::Acquire))
-                                            {
-                                                // A refused write means the shard has moved:
-                                                // record it before the startup result is published.
-                                                if let Err(error) = worker
-                                                    .fail_durable_streaming_session(
-                                                        &idempotency_key,
-                                                        details,
-                                                    )
-                                                    .await
-                                                {
-                                                    worker.retire_if_shard_lost(&error);
-                                                }
-                                            }
-                                            // Cannot retry so we need to fail
-                                            match trap_type {
-                                                TrapType::Interrupt(_interrupt_kind) => {
-                                                    // In case of an interrupt, we return with RetryDecision::None
-                                                    // as it is not an error.
-                                                }
-                                                TrapType::Exit => {
-                                                    provenance = Some(FailureProvenance::Lifecycle);
-                                                    break Err(
-                                                        WorkerExecutorError::PreviousInvocationExited,
-                                                    );
-                                                }
-                                                TrapType::Error { error, provenance: failed, .. } => {
-                                                    provenance = Some(failed);
-                                                    let stderr = store
-                                                        .as_context()
-                                                        .data()
-                                                        .get_public_state()
-                                                        .event_service()
-                                                        .get_last_invocation_errors();
-                                                    break Err(
-                                                        WorkerExecutorError::PreviousInvocationFailed {
-                                                            error,
-                                                            stderr,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-
-                                        Some(decision)
-                                    }
-                                    None => None,
-                                };
-
-                                break Ok(decision);
+                            Stepped::Ended(result) => {
+                                record_invocation_outcome(live_at_start, &result);
+                                (replay, result)
                             }
                         }
                     }
+                    ReplayNext::Begin(entry) => {
+                        let (mut replay, lowered) = match Self::begin_replayed_invocation(
+                            store,
+                            *entry,
+                            agent_mode,
+                            !busy.is_empty(),
+                        )
+                        .await
+                        {
+                            Ok(begun) => begun,
+                            Err(error) => break Err(error),
+                        };
+                        let span = replay.span.clone();
+                        let live_at_start = store.as_context().data().durable_ctx().is_live();
+                        let stream_session = replay.uses_streams.then_some(replay.idempotency_key);
+                        // The read of the start can consume a `SuccessfulUpdate` that changes
+                        // the mode, so the invocation runs in the mode after its start.
+                        let overlapping = replay_state.invocation_overlap().await
+                            == InvocationOverlap::Overlapping;
+                        if overlapping && lowered.runs_in_busy_period(stream_session.as_ref()) {
+                            match InFlightInvocation::start_replayed(
+                                lowered,
+                                &mut store.as_context_mut(),
+                                instance,
+                                replay.uses_streams,
+                            )
+                            .instrument(span)
+                            .await
+                            {
+                                Stepped::Waiting(in_flight) => {
+                                    busy.push(ReplayInFlight {
+                                        in_flight,
+                                        replay,
+                                        live_at_start,
+                                    });
+                                    continue;
+                                }
+                                Stepped::Ended(result) => {
+                                    record_invocation_outcome(live_at_start, &result);
+                                    (replay, result)
+                                }
+                            }
+                        } else {
+                            let result = invoke_observed_and_traced(
+                                lowered,
+                                store,
+                                instance,
+                                stream_session.as_ref(),
+                                Some(&mut replay.recorder),
+                            )
+                            .instrument(span)
+                            .await;
+                            (replay, result)
+                        }
+                    }
+                };
+                match Self::replayed_invocation_outcome(
+                    store,
+                    replay,
+                    result,
+                    &mut diverged,
+                    &mut provenance,
+                )
+                .await
+                {
+                    ReplayedOutcome::Next => number_of_replayed_functions += 1,
+                    ReplayedOutcome::Stop(result) => {
+                        break result.map(PreparedInstance::from_decision);
+                    }
                 }
-            } else {
+            };
+
+            record_number_of_replayed_functions(number_of_replayed_functions);
+
+            if matches!(resume_result, Ok(PreparedInstance::Ready(_))) {
+                tool::durability::finish_producer_disposals(
+                    store.as_context_mut().data_mut().durable_ctx_mut(),
+                )
+                .await?;
                 store
                     .as_context_mut()
                     .data_mut()
                     .durable_ctx_mut()
-                    .process_pending_replay_events()
-                    .await?;
-                break Ok(None);
+                    .state
+                    .snapshot_replay_purpose = SnapshotReplayPurpose::None;
             }
-        };
 
-        record_number_of_replayed_functions(number_of_replayed_functions);
-
-        if matches!(resume_result, Ok(None)) {
-            tool::durability::finish_producer_disposals(
-                store.as_context_mut().data_mut().durable_ctx_mut(),
-            ).await?;
-            store
-                .as_context_mut()
-                .data_mut()
-                .durable_ctx_mut()
-                .state
-                .snapshot_replay_purpose = SnapshotReplayPurpose::None;
+            resume_result
         }
-
-        resume_result
-        }.await;
-        store.data().set_suspended();
+        .await;
+        // The Store keeps running the invocations that replay hands over.
+        if !matches!(&result, Ok(PreparedInstance::Ready(recovered)) if !recovered.is_empty()) {
+            store.data().set_suspended();
+        }
         // Result validation can consume the final recorded entry before detecting a mismatch.
         // Its typed replay error, rather than the resulting live cursor, identifies divergence.
         if let Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) = &result
             && Self::rejects_diverged_record(store, error)
         {
-            return Ok(Some(Self::abandon_diverged_automatic_snapshot(
-                store, error, true,
-            )));
+            return Ok(PreparedInstance::Retry(
+                Self::abandon_diverged_automatic_snapshot(store, error, true),
+            ));
         }
         result.map_err(|error| ReplayFailure {
             error: Self::with_replay_start(store, error),
             diverged,
             provenance,
         })
+    }
+
+    /// Begins the replayed invocation of the consumed `AgentInvocationStarted` `entry`: checks
+    /// the entry, installs the invocation's scope card, lowers the invocation, opens its replay
+    /// anchor when it records its result at the export's return, and sets its idempotency key,
+    /// context and start index. `others_in_flight` says whether other invocations of the busy
+    /// period are in flight; their entries keep their own scope card and anchor.
+    async fn begin_replayed_invocation(
+        store: &mut Store<Ctx>,
+        entry: replay_state::AgentInvocationStartedEntry,
+        agent_mode: AgentMode,
+        others_in_flight: bool,
+    ) -> Result<(BegunReplay<Ctx>, LoweredInvocation), WorkerExecutorError> {
+        let replay_state::AgentInvocationStartedEntry {
+            oplog_index,
+            idempotency_key,
+            invocation_payload,
+            invocation_context,
+            wallet_pin,
+        } = entry;
+        let agent_invocation = AgentInvocation::from_parts(
+            idempotency_key,
+            invocation_payload,
+            invocation_context.clone(),
+        );
+        let kind = agent_invocation.kind();
+        if agent_mode == AgentMode::Ephemeral
+            && !matches!(
+                agent_invocation,
+                AgentInvocation::AgentInitialization { .. }
+            )
+        {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                oplog_index,
+                format!("{:?}", agent_invocation.kind()),
+                "AgentInitialization for ephemeral initialization replay",
+            ));
+        }
+        let scope_card = agent_invocation.scope_card().cloned();
+        let recorded_scope_card_id = wallet_pin.scope_card_id;
+        let payload_scope_card_id = scope_card.as_ref().map(|card| card.scope_card_id);
+        if payload_scope_card_id != recorded_scope_card_id {
+            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                oplog_index,
+                "matching invocation scope-card payload and wallet pin",
+                format!(
+                    "payload scope-card ID {payload_scope_card_id:?}, recorded scope-card ID {recorded_scope_card_id:?}"
+                ),
+            ));
+        }
+
+        if others_in_flight {
+            store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .focus_agent_level();
+        }
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .install_invocation_scope_card(scope_card, Vec::new(), None)
+            .await;
+
+        let preparation = async {
+            store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .process_pending_replay_events()
+                .await?;
+
+            let component_metadata = store
+                .as_context()
+                .data()
+                .component_metadata()
+                .metadata
+                .clone();
+            let worker = store.as_context().data().get_public_state().worker();
+            let agent_id = store.as_context().data().parsed_agent_id();
+            let uses_streams =
+                invocation_uses_streams(&agent_invocation, &component_metadata, agent_id.as_ref())
+                    || worker
+                        .prepared_stream_session(&idempotency_key)
+                        .await?
+                        .is_some();
+            let execution_input = worker
+                .rehydrate_durable_streaming_input(&agent_invocation)
+                .await?;
+            let lowered = lower_invocation(
+                agent_invocation,
+                &component_metadata,
+                store.as_context().data().durable_ctx().owner_context(),
+                execution_input,
+            )?;
+            Ok::<_, WorkerExecutorError>((worker, uses_streams, lowered))
+        }
+        .await;
+        let (worker, uses_streams, lowered) = match preparation {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                store
+                    .as_context_mut()
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .clear_invocation_scope_card()
+                    .await;
+                return Err(error);
+            }
+        };
+        let full_function_name = lowered.display_name.clone();
+        let records_at_return = lowered.records_result_at_return();
+        if records_at_return
+            && let Err(error) = store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .open_invocation_anchor(oplog_index, idempotency_key)
+                .await
+        {
+            store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .clear_invocation_scope_card()
+                .await;
+            return Err(error);
+        }
+
+        debug!("Replaying function {}", &full_function_name);
+        debug!(
+            "Replay state: {:?}",
+            store.as_context().data().durable_ctx().state.replay_state
+        );
+        let span = span!(
+            Level::INFO,
+            "replaying",
+            function = full_function_name.as_str()
+        );
+        store
+            .as_context_mut()
+            .data_mut()
+            .set_current_idempotency_key(idempotency_key)
+            .await;
+
+        let (local_span_ids, inherited_span_ids) = invocation_context.span_ids();
+        store
+            .as_context_mut()
+            .data_mut()
+            .set_current_invocation_context(invocation_context)
+            .await?;
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .set_loop_invocation_start_index(oplog_index);
+        // An invocation retained only through its start has no recorded body. Publish live
+        // before pure guest code or logging runs, without waiting for a durable host call to
+        // observe the exhausted replay cursor.
+        if store
+            .as_context()
+            .data()
+            .durable_ctx()
+            .state
+            .replay_state
+            .at_replay_tail()
+            && let Err(error) = store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .switch_to_live()
+                .await
+        {
+            store
+                .as_context_mut()
+                .data_mut()
+                .durable_ctx_mut()
+                .clear_invocation_scope_card()
+                .await;
+            return Err(error);
+        }
+        let recorded_local_failure = store
+            .as_context()
+            .data()
+            .durable_ctx()
+            .state
+            .replay_state
+            .recorded_local_failure_of_invocation(oplog_index);
+        Ok((
+            BegunReplay {
+                oplog_index,
+                idempotency_key,
+                full_function_name,
+                kind,
+                worker,
+                uses_streams,
+                recorded_local_failure,
+                span_ids: local_span_ids
+                    .into_iter()
+                    .chain(inherited_span_ids)
+                    .collect(),
+                recorder: ReplayRecorder {
+                    uses_streams,
+                    outcome: None,
+                },
+                span,
+            },
+            lowered,
+        ))
+    }
+
+    /// Handles the end of the replayed invocation `replay` with `invoke_result`: settles a
+    /// result that was not recorded at the export's return, and decides what a failure means
+    /// for the replay.
+    async fn replayed_invocation_outcome(
+        store: &mut Store<Ctx>,
+        mut replay: BegunReplay<Ctx>,
+        invoke_result: Result<InvokeResult, WorkerExecutorError>,
+        diverged: &mut bool,
+        provenance: &mut Option<FailureProvenance>,
+    ) -> ReplayedOutcome {
+        // Invocation-owned spans are closed by AgentInvocationFinished in the oplog processor;
+        // removing their resident context records no transition.
+        for span_id in &replay.span_ids {
+            if let Err(error) = store.as_context_mut().data_mut().remove_span(span_id) {
+                return ReplayedOutcome::Stop(Err(error));
+            }
+        }
+        let recorded = replay.recorder.outcome.take();
+        let BegunReplay {
+            oplog_index,
+            idempotency_key,
+            full_function_name,
+            worker,
+            uses_streams,
+            recorded_local_failure,
+            ..
+        } = &replay;
+        let (oplog_index, idempotency_key, uses_streams) =
+            (*oplog_index, *idempotency_key, *uses_streams);
+
+        let recorded_success = match recorded {
+            Some(
+                ReturnRecorded::Succeeded(Err(error))
+                | ReturnRecorded::MethodFailed(Err(
+                    crate::worker::MethodFailureSettlementError::Invocation(error)
+                    | crate::worker::MethodFailureSettlementError::Recovery(error),
+                )),
+            ) => return ReplayedOutcome::Stop(Err(error)),
+            Some(ReturnRecorded::Succeeded(Ok(())))
+                if matches!(invoke_result, Ok(InvokeResult::Succeeded { .. })) =>
+            {
+                Some(true)
+            }
+            Some(ReturnRecorded::MethodFailed(Ok(())))
+                if matches!(invoke_result, Ok(InvokeResult::MethodFailed { .. })) =>
+            {
+                Some(false)
+            }
+            // The result was recorded at the export's return and the drain of the background
+            // work failed: the failure is handled below.
+            Some(_) => None,
+            None => None,
+        };
+        match invoke_result {
+            Ok(InvokeResult::MethodFailed { .. }) if recorded_success == Some(false) => {
+                ReplayedOutcome::Next
+            }
+            Ok(InvokeResult::Succeeded {
+                result: invocation_result,
+                consumed_fuel,
+            }) => {
+                let component_revision = store.as_context().data().component_metadata().revision;
+                let mut output = AgentInvocationOutput {
+                    result: *invocation_result,
+                    consumed_fuel: Some(consumed_fuel),
+                    invocation_status: None,
+                    component_revision: Some(component_revision),
+                    agent_id: None,
+                    idempotency_key: None,
+                    oplog_index: None,
+                    agent_fingerprint: None,
+                    background_failure: None,
+                };
+                if recorded_success != Some(true)
+                    && let Err(err) = store
+                        .as_context_mut()
+                        .data_mut()
+                        .on_agent_invocation_success(
+                            full_function_name,
+                            consumed_fuel,
+                            &mut output,
+                            ResultRecordedAt::Settlement,
+                        )
+                        .await
+                {
+                    return ReplayedOutcome::Stop(Err(err));
+                }
+                // An invocation that was interrupted by a crash reaches its end here, in live
+                // mode, instead of in the invocation loop, so its durable Stream Session must be
+                // finished here as well; otherwise resumed session clients never observe
+                // completion.
+                if uses_streams && store.as_context().data().durable_ctx().is_live() {
+                    let worker = worker.clone();
+                    let attribution = store.as_context().data().durable_ctx().attribution.clone();
+                    let invocation_key = store.as_context().data().durable_ctx().invocation_key();
+                    let result = store
+                        .run_concurrent(async move |_accessor| {
+                            attribution
+                                .scoped(
+                                    Some(invocation_key),
+                                    worker.complete_durable_streaming_session(&idempotency_key),
+                                )
+                                .await
+                        })
+                        .await;
+                    if let Err(error) = result
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
+                        .and_then(|result| result)
+                    {
+                        error!(%error, "Failed to complete durable streaming session");
+                        return ReplayedOutcome::Stop(Err(error));
+                    }
+                }
+                if store.as_context().data().durable_ctx().is_live() {
+                    worker.reset_infrastructure_recovery_backoff();
+                }
+                ReplayedOutcome::Next
+            }
+            Ok(InvokeResult::MethodFailed { error, .. }) => {
+                if let Err(
+                    crate::worker::MethodFailureSettlementError::Invocation(error)
+                    | crate::worker::MethodFailureSettlementError::Recovery(error),
+                ) = Self::on_agent_method_failure(
+                    store,
+                    full_function_name,
+                    error,
+                    uses_streams,
+                    ResultRecordedAt::Settlement,
+                )
+                .await
+                {
+                    return ReplayedOutcome::Stop(Err(error));
+                }
+                ReplayedOutcome::Next
+            }
+            Ok(ref result)
+                if recorded_local_failure.is_some()
+                    && (result.is_snapshot_replay_divergence()
+                        || matches!(result, InvokeResult::Exited { .. })) =>
+            {
+                ReplayedOutcome::Stop(Err(WorkerExecutorError::unexpected_oplog_entry(
+                    recorded_local_failure.unwrap_or(oplog_index),
+                    "invocation-local method failure",
+                    format!("{result:?}"),
+                )))
+            }
+            _ => ReplayedOutcome::Stop(
+                Self::replayed_invocation_failure(
+                    store,
+                    &replay,
+                    invoke_result,
+                    diverged,
+                    provenance,
+                )
+                .await,
+            ),
+        }
+    }
+
+    /// Decides what the failure of the replayed invocation `replay` with `invoke_result` means
+    /// for the replay: the retry decision of the start, or the error it fails with.
+    async fn replayed_invocation_failure(
+        store: &mut Store<Ctx>,
+        replay: &BegunReplay<Ctx>,
+        invoke_result: Result<InvokeResult, WorkerExecutorError>,
+        diverged: &mut bool,
+        provenance: &mut Option<FailureProvenance>,
+    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+        let BegunReplay {
+            idempotency_key,
+            full_function_name,
+            worker,
+            uses_streams,
+            ..
+        } = replay;
+        let owner_failure = store
+            .as_context()
+            .data()
+            .durable_ctx()
+            .selected_tool_owner_failure();
+        if let Some(error) = selected_recovery_error(
+            owner_failure.as_ref(),
+            store.as_context().data().agent_mode(),
+            &invoke_result,
+        ) {
+            return Err(error.clone());
+        }
+        let details = format!("{invoke_result:?}");
+        let snapshot_divergence = match &invoke_result {
+            Ok(result) => result.is_snapshot_replay_divergence(),
+            Err(WorkerExecutorError::UnexpectedOplogEntry { .. }) => true,
+            Err(_) => false,
+        };
+        // A divergence at a recorded entry keeps its structure, so that the start records its
+        // index and steps on the failed update.
+        let divergence_error = match &invoke_result {
+            Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) => Some(error.clone()),
+            _ => None,
+        };
+        let trap_type = match invoke_result {
+            Ok(invoke_result) => invoke_result.as_trap_type::<Ctx>(),
+            Err(error) => {
+                // A rejected periodic snapshot is reported with its own index, so only a
+                // divergence that ends the replay names the snapshot that the replay started
+                // from.
+                let error = if snapshot_divergence && Self::rejects_diverged_record(store, &error) {
+                    error
+                } else {
+                    Self::with_replay_start(store, error)
+                };
+                Some(TrapType::from_worker_executor_error::<Ctx>(
+                    error,
+                    OplogIndex::INITIAL,
+                    store.as_context().data().agent_mode(),
+                ))
+            }
+        };
+        let decision = match trap_type {
+            // A recorded invocation that fails while its entries are still being replayed after
+            // an automatic snapshot load most likely diverged from the recorded execution
+            // because the guest state restored from the snapshot differs from the original one.
+            // The recorded oplog is authoritative, so instead of committing the failure the
+            // snapshot is rejected and the worker starts again without it, from an earlier
+            // usable periodic record or from its authoritative baseline.
+            Some(TrapType::Error { error, .. })
+                if snapshot_divergence
+                    && Self::rejects_diverged_record(
+                        store,
+                        &WorkerExecutorError::runtime(error.message()),
+                    ) =>
+            {
+                Some(Self::abandon_diverged_automatic_snapshot(
+                    store,
+                    &error.message(),
+                    true,
+                ))
+            }
+            Some(trap_type)
+                if store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .state
+                    .snapshot_replay_purpose
+                    != SnapshotReplayPurpose::None
+                    && !store.as_context().data().durable_ctx().is_live()
+                    && !store
+                        .as_context()
+                        .data()
+                        .durable_ctx()
+                        .state
+                        .authoritative_replay_failure
+                        .load(Ordering::Acquire) =>
+            {
+                // Speculative reconstruction failures, after a snapshot or in the replay for a
+                // pending automatic update, must not append an authoritative invocation Error
+                // for already recorded work: the start decides what the failure means. The
+                // failure of the replay says whether it diverged.
+                *diverged = snapshot_divergence;
+                match trap_type {
+                    // A trap that every invocation retries, such as an out-of-memory under the
+                    // memory admission, keeps its retry: it says nothing about the replay.
+                    TrapType::Error { .. }
+                        if let Some(retry) = Self::speculative_retry(&trap_type) =>
+                    {
+                        Some(retry)
+                    }
+                    TrapType::Error {
+                        error,
+                        provenance: failed,
+                        ..
+                    } => {
+                        *provenance = Some(failed);
+                        return Err(divergence_error.unwrap_or_else(|| {
+                            WorkerExecutorError::InvocationFailed {
+                                error,
+                                stderr: store
+                                    .as_context()
+                                    .data()
+                                    .get_public_state()
+                                    .event_service()
+                                    .get_last_invocation_errors(),
+                            }
+                        }));
+                    }
+                    TrapType::Interrupt(kind) => {
+                        // `on_invocation_failure` is skipped on this path, so a lost shard is
+                        // recorded here: its `None` decision alone would stop the agent as an
+                        // ordinary one, left cached to restart in place.
+                        worker.retire_if_shard_lost(&WorkerExecutorError::Interrupted { kind });
+                        Self::fixed_decision_for_trap_type(&TrapType::Interrupt(kind))
+                    }
+                    TrapType::Exit => {
+                        *provenance = Some(FailureProvenance::Lifecycle);
+                        return Err(WorkerExecutorError::runtime(
+                            "Process exited during a speculative replay",
+                        ));
+                    }
+                }
+            }
+            Some(trap_type) => {
+                let streaming_session = uses_streams.then_some((idempotency_key, details));
+                let decision = match store
+                    .as_context_mut()
+                    .data_mut()
+                    .on_invocation_failure(full_function_name, &trap_type, streaming_session)
+                    .await
+                {
+                    InvocationFailureDecision::Retry(decision) => decision,
+                    InvocationFailureDecision::Rejected => RetryDecision::None,
+                    // The start retries the replay when the storage answers again.
+                    InvocationFailureDecision::Infrastructure(error) => {
+                        return Err(error);
+                    }
+                };
+
+                if decision == RetryDecision::None {
+                    // Cannot retry so we need to fail
+                    match trap_type {
+                        TrapType::Interrupt(_interrupt_kind) => {
+                            // In case of an interrupt, we return with RetryDecision::None as it
+                            // is not an error.
+                        }
+                        TrapType::Exit => {
+                            *provenance = Some(FailureProvenance::Lifecycle);
+                            return Err(WorkerExecutorError::PreviousInvocationExited);
+                        }
+                        TrapType::Error {
+                            error,
+                            provenance: failed,
+                            ..
+                        } => {
+                            *provenance = Some(failed);
+                            let stderr = store
+                                .as_context()
+                                .data()
+                                .get_public_state()
+                                .event_service()
+                                .get_last_invocation_errors();
+                            return Err(WorkerExecutorError::PreviousInvocationFailed {
+                                error,
+                                stderr,
+                            });
+                        }
+                    }
+                }
+
+                Some(decision)
+            }
+            None => None,
+        };
+
+        Ok(decision)
     }
 
     /// Records where the recovery replay started on a divergence at a recorded entry that does
@@ -723,7 +1131,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         latest_worker_status: &AgentStatusRecord,
-    ) -> Option<LastError> {
+    ) -> Result<Option<LastError>, crate::services::oplog::UnreadableOplog> {
         last_error(this, owned_agent_id, agent_mode, latest_worker_status).await
     }
 
@@ -731,7 +1139,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut Store<Ctx>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         debug!("Starting prepare_instance");
         let start = Instant::now();
         store.as_context_mut().data_mut().set_running();
@@ -745,7 +1153,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                 .map_err(|failure| failure.error);
             record_resume_worker(start.elapsed());
 
-            if replay_decision == Ok(None) {
+            if matches!(replay_decision, Ok(PreparedInstance::Ready(_))) {
                 // Moving to the end of the oplog
                 store
                     .as_context_mut()
@@ -753,12 +1161,9 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                     .durable_ctx_mut()
                     .switch_to_live()
                     .await?;
-
-                // The invocation loop committed this start's `Restart` before instantiation.
-                Ok(None)
-            } else {
-                replay_decision
             }
+            // The invocation loop committed this start's `Restart` before instantiation.
+            replay_decision
         } else {
             let pending_update = store
                 .as_context_mut()
@@ -780,7 +1185,9 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             ));
                         }
 
-                        Self::finalize_pending_snapshot_update(instance, store).await
+                        Self::finalize_pending_snapshot_update(instance, store)
+                            .await
+                            .map(PreparedInstance::from_decision)
                     }
                     UpdateDescription::Automatic { .. }
                     | UpdateDescription::SnapshotAssistedAutomatic { .. } => {
@@ -842,7 +1249,9 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                                                 .durable_ctx()
                                                 .start_action(Some(&pending.reference), raw)
                                         };
-                                        Self::perform_start_action(store, action).await
+                                        Self::perform_start_action(store, action)
+                                            .await
+                                            .map(PreparedInstance::from_decision)
                                     }
                                     None => Err(failure.into_error()),
                                 }
@@ -864,13 +1273,15 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             .data()
                             .durable_ctx()
                             .start_action(None, start_outcome::RawStartError::Load(&failure));
-                        Self::perform_start_action(store, action).await
+                        Self::perform_start_action(store, action)
+                            .await
+                            .map(PreparedInstance::from_decision)
                     }
                 },
             }
         };
         match prepare_result {
-            Ok(None) => {
+            Ok(PreparedInstance::Ready(recovered)) => {
                 store
                     .as_context()
                     .data()
@@ -878,8 +1289,10 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                     .worker()
                     .settle_exclusions_after_prepare()
                     .await?;
-                store.as_context_mut().data_mut().set_suspended();
-                Ok(None)
+                if recovered.is_empty() {
+                    store.as_context_mut().data_mut().set_suspended();
+                }
+                Ok(PreparedInstance::Ready(recovered))
             }
             Ok(other) => Ok(other),
             Err(error) => Err(prepare_failure(agent_id, error)),

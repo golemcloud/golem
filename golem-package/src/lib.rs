@@ -140,6 +140,7 @@ pub struct ManifestInitialCardBound {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginInstallation {
+    pub installation_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     pub name: String,

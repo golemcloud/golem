@@ -35,8 +35,7 @@ import {
   variantCase,
   VariantCaseType,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
-import { buildUnionVariantCodec, matchesSchemaType } from './union';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { registerSchemaWalker } from './adapter';
 import { RecursionRegistry } from './recursion';
 
@@ -61,9 +60,8 @@ function isNullAst(node: Ast): boolean {
 }
 
 /**
- * Unwrap `Refinement` (`.from`) and `Transformation` (`.from`, the encoded side)
- * nodes to the underlying structural AST. We walk the *encoded* form so the
- * wire shape (not the decoded domain type) is what we encode/decode.
+ * Unwrap refinements to their structural AST. Transformations require a
+ * bidirectional adapter and cannot be discarded when encoding native outputs.
  *
  * `Suspend` (recursion) is intentionally NOT unwrapped here — resolving it
  * eagerly would infinite-loop on a recursive schema. It is handled in
@@ -75,7 +73,9 @@ function unwrap(ast: Ast): Ast {
     if (cur && cur._tag === 'Refinement' && cur.from) {
       cur = cur.from;
     } else if (cur && cur._tag === 'Transformation' && cur.from) {
-      cur = cur.from;
+      throw new TypeError(
+        'Effect Schema transformations are not supported by the TypeScript adapter; use the Effect SDK for bidirectional transformations',
+      );
     } else {
       return cur;
     }
@@ -283,18 +283,18 @@ function walkTypeLiteral(ast: Ast, reg: RecursionRegistry): SchemaCodec {
   return {
     graph: { defs, root: t.record(fields) },
     toValue: (value) =>
-      v.record(fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name]))),
+      v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
     fromValue: (sv) => {
       const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-      const out: Record<string, unknown> = {};
+      const entries: [string, unknown][] = [];
       fieldCodecs.forEach((f, i) => {
         const decoded = f.codec.fromValue(recFields[i]);
-        if (!f.optional || decoded !== undefined) out[f.name] = decoded;
+        if (!f.optional || decoded !== undefined) entries.push([f.name, decoded]);
       });
-      return out;
+      return Object.fromEntries(entries);
     },
     // Expose per-field codecs so the config surface can flatten nested config.
-    fields: fieldCodecs.map((f) => ({ name: f.name, codec: f.codec })),
+    fields: fieldCodecs,
   };
 }
 
@@ -377,17 +377,7 @@ function walkUnion(ast: Ast, reg: RecursionRegistry): SchemaCodec {
     return walkTaggedVariant(unwrapped, reg);
   }
 
-  // Plain (non-tagged) union → WIT `variant` with auto-named cases
-  // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates structurally
-  // over the compiled member types (Effect members are AST nodes, not Standard
-  // Schema values).
-  if (types.length === 0) throw new Error('Effect Schema.Union(...) has no members');
-  const memberCodecs = types.map((m) => walkAst(m, reg));
-  return buildUnionVariantCodec(
-    memberCodecs,
-    (value) => memberCodecs.findIndex((c) => matchesSchemaType(c.graph.defs, c.graph.root, value)),
-    'Effect Schema.Union',
-  );
+  throw new TypeError('A sum requires explicit names or rules; use s.variant or s.union');
 }
 
 /** Required string-literal `_tag` value of a `TypeLiteral`, if present. */
@@ -417,21 +407,26 @@ function walkTaggedVariant(members: Ast[], reg: RecursionRegistry): SchemaCodec 
   const variantCases: VariantCaseType[] = cases.map((c) =>
     variantCase(c.tag, c.payload?.graph.root),
   );
+  const isEnum = cases.every((c) => c.payload === undefined);
+  if (tagToIdx.size !== cases.length) throw new TypeError('Duplicate tagged sum case');
 
   return {
-    graph: { defs, root: t.variant(variantCases) },
+    graph: { defs, root: isEnum ? t.enum(cases.map((c) => c.tag)) : t.variant(variantCases) },
     toValue: (value) => {
       const obj = value as Record<string, unknown> & { _tag: string };
-      const i = tagToIdx.get(obj._tag);
+      const i = tagToIdx.get(readDeclaredField(obj, '_tag') as string);
       if (i === undefined)
         throw new Error(`Effect tagged union: unknown _tag '${String(obj._tag)}'`);
       const c = cases[i];
+      if (isEnum) return v.enum(i);
       if (!c.payload) return v.variant(i, undefined);
-      const { _tag, ...rest } = obj;
-      void _tag;
-      return v.variant(i, c.payload.toValue(rest));
+      return v.variant(i, c.payload.toValue(obj));
     },
     fromValue: (sv) => {
+      if (isEnum) {
+        if (sv.tag !== 'enum' || !cases[sv.caseIndex]) throw new TypeError('Unknown enum case');
+        return { _tag: cases[sv.caseIndex].tag };
+      }
       const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
       const c = cases[vv.caseIndex];
       if (!c.payload || vv.payload === undefined) return { _tag: c.tag };

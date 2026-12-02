@@ -1,8 +1,9 @@
 use golem_rust::agentic::{
-    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, BaseAgent, DirectAgentInput,
-    EnrichedAgentMethod, EnrichedParameterSchema, ExtendedAgentConstructor, ExtendedAgentType,
-    InvocationContext, ResolvedAgent, Schema, SnapshotData, SnapshotRestoreContext, custom_error,
-    get_agent_id, get_agent_type_by_name, register_agent_initiator, register_agent_type,
+    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, DirectAgentInput,
+    EnrichedAgentMethod, EnrichedParameterSchema, ExclusiveAgent, ExtendedAgentConstructor,
+    ExtendedAgentType, InvocationContext, ResolvedAgent, Schema, SnapshotData,
+    SnapshotRestoreContext, custom_error, get_agent_id, get_agent_type_by_name,
+    register_agent_initiator, register_agent_type,
 };
 use golem_rust::golem_agentic::golem::agent::common::{
     AgentError, AgentMode, AgentType, AgentTypeKind, Snapshotting,
@@ -40,10 +41,10 @@ impl MethodFailure {
     }
 }
 
-// The Rust macro encodes Result as a declared value. Use the SDK's BaseAgent
+// The Rust macro encodes Result as a declared value. Use the SDK's ExclusiveAgent
 // error channel explicitly to distinguish it from a declared Result and a trap.
 #[golem_rust::async_trait::async_trait(?Send)]
-impl BaseAgent for MethodFailure {
+impl ExclusiveAgent for MethodFailure {
     fn get_agent_id(&self) -> golem_rust::AgentId {
         get_agent_id()
     }
@@ -55,6 +56,13 @@ impl BaseAgent for MethodFailure {
         _context: InvocationContext,
     ) -> Result<AgentInvocationResult, AgentError> {
         let mut input = DirectAgentInput::new(input).map_err(custom_error)?;
+        if method_name == "fail_input" {
+            let stream = input.take::<AgentStream<u32>>().map_err(custom_error)?;
+            input.finish().map_err(custom_error)?;
+            drop(stream);
+            self.fail();
+            return Err(custom_error("method gave up with an input stream"));
+        }
         if method_name == "fail_after_http" || method_name == "fail_stream_after_http" {
             let url = input.take::<String>().map_err(custom_error)?;
             input.finish().map_err(custom_error)?;
@@ -120,7 +128,7 @@ impl AgentInitiator for Initiator {
         if name == "fail-constructor" {
             return Err(custom_error("constructor gave up"));
         }
-        Ok(ResolvedAgent::new(Box::new(MethodFailure::new(self.0))))
+        Ok(ResolvedAgent::exclusive(MethodFailure::new(self.0)))
     }
 
     async fn restore(
@@ -160,6 +168,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     },
                     methods: [
                         "fail",
+                        "fail_input",
                         "fail_after_http",
                         "fail_stream_after_http",
                         "value",
@@ -173,9 +182,14 @@ golem_rust::ctor::__support::ctor_parse!(
                         description: String::new(),
                         prompt_hint: None,
                         http_endpoint: vec![],
-                        input_schema: if name == "fail_after_http"
-                            || name == "fail_stream_after_http"
-                        {
+                        input_schema: if name == "fail_input" {
+                            vec![(
+                                "input".into(),
+                                EnrichedParameterSchema::Value(
+                                    <AgentStream<u32>>::get_type().get_schema_graph().unwrap(),
+                                ),
+                            )]
+                        } else if name == "fail_after_http" || name == "fail_stream_after_http" {
                             vec![(
                                 "url".into(),
                                 EnrichedParameterSchema::Value(
@@ -205,6 +219,7 @@ golem_rust::ctor::__support::ctor_parse!(
                     sorted_method_indices: vec![],
                     dependencies: vec![],
                     mode,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled,
                     config: vec![],

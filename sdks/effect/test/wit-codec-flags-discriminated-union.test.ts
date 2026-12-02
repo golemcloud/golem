@@ -1,11 +1,61 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Result, Schema } from "effect"
-import { compile, UnsupportedSchemaError } from "../src/WitCodec.js"
+import { compile, toWitCodec, UnsupportedSchemaError } from "../src/WitCodec.js"
 import { DiscriminatedUnion, Flags } from "../src/WitTypes.js"
 
 const run = Effect.runPromise
 
 describe("public flags and discriminated-union schemas", () => {
+  it("preserves prototype-declared tagged-variant payloads", async () => {
+    const schema = Schema.Union([
+      Schema.Struct({ _tag: Schema.Literal("Ready"), name: Schema.String }),
+      Schema.Struct({ _tag: Schema.Literal("Empty") }),
+    ])
+    class Input {
+      get _tag() {
+        return "Ready" as const
+      }
+      get name() {
+        return "Alice"
+      }
+      get unrelated() {
+        throw new Error("undeclared getter")
+      }
+    }
+    const ordinary = await run(toWitCodec(schema))
+    const compiled = await run(compile(schema))
+    const encoded = await run(Schema.encodeEffect(ordinary.codec)(new Input()))
+    const decoded = await run(Schema.decodeEffect(ordinary.codec)(encoded))
+    const direct = await run(compiled.decode(await run(compiled.encode(new Input()))))
+    for (const output of [decoded, direct])
+      expect(output).toStrictEqual({ _tag: "Ready", name: "Alice" })
+  })
+
+  it("preserves declared __proto__ fields on ordinary and direct record paths", async () => {
+    for (const [schema, input] of [
+      [
+        Schema.Struct({ ["__proto__"]: Schema.Struct({ key: Schema.String }) }),
+        { ["__proto__"]: { key: "own" } },
+      ],
+      [
+        Schema.Struct({ ["__proto__"]: Schema.UndefinedOr(Schema.String) }),
+        { ["__proto__"]: undefined },
+      ],
+      [Schema.Struct({ ["__proto__"]: Schema.optionalKey(Schema.String) }), {}],
+    ] as const) {
+      const ordinary = await run(toWitCodec(schema))
+      const compiled = await run(compile(schema))
+      const encoded = await run(Schema.encodeEffect(ordinary.codec)(input as never))
+      const decoded = await run(Schema.decodeEffect(ordinary.codec)(encoded))
+      const direct = await run(compiled.decode(await run(compiled.encode(input as never))))
+      for (const output of [decoded, direct]) {
+        expect(output).toEqual(input)
+        expect(Object.hasOwn(output, "__proto__")).toBe(Object.hasOwn(input, "__proto__"))
+        expect(Object.getPrototypeOf(output)).toBe(Object.prototype)
+      }
+    }
+  })
+
   it("compiles and round-trips flags through the public wire codec", async () => {
     const compiled = await run(compile(Flags(["read", "write"])))
     expect(compiled.graph.root.body).toMatchObject({ tag: "flags", names: ["read", "write"] })
