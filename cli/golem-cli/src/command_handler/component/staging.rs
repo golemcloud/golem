@@ -600,12 +600,25 @@ impl<'a> ComponentStager<'a> {
         let files = self.changed_agent_manifest_files().await?;
         let sources = files
             .into_iter()
-            .map(|file| file.source.as_url().to_string())
+            .map(|file| file.source.into_url())
             .collect::<BTreeSet<_>>();
         let mut agent_file_bytes = 0;
         for source in sources {
+            let key = if source.scheme() == "file" {
+                let path = source
+                    .to_file_path()
+                    .map_err(|_| anyhow!("Invalid local initial-file URL: {source}"))?;
+                url::Url::from_file_path(&path).map_err(|_| {
+                    anyhow!(
+                        "Failed to convert local IFS file path to URL: {}",
+                        path.display()
+                    )
+                })?
+            } else {
+                source.clone()
+            };
             agent_file_bytes += file_sizes
-                .get(&source)
+                .get(key.as_str())
                 .ok_or_else(|| anyhow!("Missing hashed file size for source {source}"))?;
         }
         Ok(Some(ComponentUploadSize {
@@ -1775,7 +1788,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let properties = ComponentDeployProperties {
+        let mut properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
             config_schema: Default::default(),
@@ -1933,11 +1946,75 @@ mod tests {
         assert_eq!(UploadSizes::default().total_bytes, 0);
         std::fs::remove_dir_all(files)?;
         assert!(
-            ComponentStager::new(client, &properties, HashMap::new(), None)?
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
                 .upload_size(None, &file_sizes)
                 .await
                 .is_err()
         );
+
+        let local_file = dir.path().join("ü-a.txt");
+        let canonical_source = url::Url::from_file_path(&local_file).unwrap().to_string();
+        properties.component_files.clear();
+        for (source, expected_entries) in [
+            (canonical_source.clone(), 1),
+            (canonical_source.replace("%C3%BC", "%c3%bc"), 2),
+            (canonical_source.replace("-a.txt", "%2Da.txt"), 2),
+            (format!("{canonical_source}?download=1"), 2),
+            (format!("{canonical_source}#fragment"), 2),
+        ] {
+            std::fs::write(&local_file, [3; 23])?;
+            properties.agent_type_configs = BTreeMap::from([(
+                AgentTypeName("First".into()),
+                AgentTypeManifestProvisionConfig {
+                    files: [
+                        (source.as_str(), "/first"),
+                        (source.as_str(), "/duplicate"),
+                        (canonical_source.as_str(), "/canonical"),
+                    ]
+                    .into_iter()
+                    .map(|(source, target)| ProvisionFile {
+                        source: dir.path().join("golem.yaml"),
+                        file: app_raw::InitialComponentFile {
+                            source_path: source.into(),
+                            target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                            permissions: Some(AgentFilePermissions::ReadOnly),
+                        },
+                    })
+                    .collect(),
+                    ..Default::default()
+                },
+            )]);
+            let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+            let manager = IfsFileManager::new(client.clone());
+            manager
+                .collect_file_hashes(
+                    "First",
+                    &stager
+                        .manifest_files_for_agent(&AgentTypeName("First".into()))
+                        .await?,
+                )
+                .await?;
+            let file_sizes = manager.into_file_sizes();
+            assert_eq!(file_sizes, BTreeMap::from([(canonical_source.clone(), 23)]));
+            std::fs::remove_file(&local_file)?;
+            assert_eq!(
+                stager
+                    .upload_size(None, &file_sizes)
+                    .await
+                    .with_context(|| format!("Upload sizes for {source}"))?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    agent_file_bytes: 23 * expected_entries,
+                })
+            );
+            std::fs::write(&local_file, [3; 23])?;
+            let archive = stager.all_files().await?.unwrap();
+            let reader = async_zip::tokio::read::seek::ZipFileReader::with_tokio(
+                tokio::io::BufReader::new(archive.open_archive().await?),
+            )
+            .await?;
+            assert_eq!(reader.file().entries().len() as u64, expected_entries);
+        }
         Ok(())
     }
 
