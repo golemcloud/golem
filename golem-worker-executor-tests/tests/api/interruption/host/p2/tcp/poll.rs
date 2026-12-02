@@ -1,17 +1,24 @@
 use super::*;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::oplog::{AgentError, OplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
 use golem_test_framework::oplog::OplogView;
-use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
-use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
-use golem_worker_executor::worker::Worker;
-use golem_worker_executor_test_utils::callers;
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, MonthlyCapacity};
+use std::collections::BTreeMap;
 use test_r::test;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
 
-use crate::api::interruption::support::{FUEL_BUDGET, Resource, check_accounting};
+use crate::api::interruption::support::{
+    QUIET_WINDOW, QuotaHarness, QuotaSetup, QuotaTarget, Resource, UsageFlushes, check_accounting,
+    ensure_closed_window_stops_accruing, ensure_ephemeral_stop_error, ensure_stored_prefix,
+};
+
+const METHOD: &str = "tcp_input_block_p2";
+const POLL_FUNCTION: &str = "io::poll::poll";
 
 macro_rules! pending_case {
     ($name:ident, Storage, $mode:ident) => {
@@ -76,6 +83,36 @@ async fn repeated_monthly_stop_preserves_replayed_connect_and_repaired_input_pol
     .await
 }
 
+/// A P2 blocking read whose input poll is open while a monthly quota stop arrives.
+struct PendingPoll {
+    quota: QuotaHarness,
+    component: ComponentDto,
+    name: ParsedAgentKey,
+    key: IdempotencyKey,
+    target: QuotaTarget,
+    flushes: UsageFlushes,
+    listener: TcpListener,
+    port: u16,
+    invocation: JoinHandle<anyhow::Result<AgentResult>>,
+    connections: u32,
+}
+
+/// The state of the window when the input poll is open and the peer has sent nothing.
+struct OpenInputPoll {
+    peer: TcpStream,
+    poll_start: OplogIndex,
+    initial: MonthlyCapacity,
+    prefix: BTreeMap<OplogIndex, OplogEntry>,
+    raw: broadcast::Receiver<InterruptKind>,
+    account: Arc<AtomicResourceEntry>,
+}
+
+/// What the first stop left in the oplog.
+struct StoppedPoll {
+    stopped: Vec<PublicOplogEntryWithIndex>,
+    retained_raw: BTreeMap<OplogIndex, OplogEntry>,
+}
+
 async fn pending_block(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -87,57 +124,15 @@ async fn pending_block(
     let mut policy = resource.policy();
     policy.available_durable_storage_byte_seconds = 1;
     policy.available_ephemeral_storage_byte_seconds = 1;
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = resource.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::managed(resource)
+        .policy(policy)
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(&component.id, agent_key!("Networking", "p2-block-seed"))
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .idle_seed(&component, agent_key!("Networking", "p2-block-seed"))
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed idle teardown")?;
-    // Refund the seed Store before the target borrows the full account budget.
-    if resource == Resource::Compute {
-        limits.run_batch_for_test().await;
-    }
     let durable = mode == AgentMode::Durable;
     let name = if durable {
         agent_key!("Networking", "monthly-p2-block")
@@ -145,138 +140,184 @@ async fn pending_block(
         agent_key!("EphemeralNetworking", "monthly-p2-block")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "tcp_input_block_p2",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "tcp_input_block_p2",
-        ),
-    )
-    .await?;
-    let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();
-    let _usage_source = (resource != Resource::Memory).then(|| {
-        let source: Arc<dyn ResourceUsageFlusher> = Arc::new(ObservedUsageFlusher {
-            owner: Arc::downgrade(&worker),
-            send: flushed,
-        });
-        worker
-            .owner_runtime_resources()
-            .register_resource_usage_flusher(Arc::downgrade(&source));
-        source
-    });
-    let mut capacity_updates = if resource != Resource::Memory {
-        let mut updates = limits
-            .subscribe_capacity_updates_for_test(context.account_id)
-            .await?;
-        updates.borrow_and_update();
-        Some(updates)
-    } else {
-        None
-    };
-    let oplog = worker.all().oplog_service();
-    let read_stored = async || {
-        let last = oplog.get_last_index(&owned, mode).await?;
-        oplog
-            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64())
-            .await
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
+        .await?;
+    let flushes = quota.observe_usage(&target).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let mut invocation = tokio::spawn({
-        let executor = executor.clone();
+    let invocation = tokio::spawn({
+        let executor = quota.executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "tcp_input_block_p2",
-                    data_value!(port),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(port))
                 .await
         }
     });
-    let result = async {
-        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
-            .await
-            .context("first TCP connection")??;
-        let mut connections = 1;
-        let poll_start = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                let polls = poll_starts(&entries);
-                if polls.len() == 2 {
-                    ensure!(
-                        entries.call(polls[0]).terminal_count() == 1,
-                        "connect poll must finish"
-                    );
-                    ensure!(
-                        entries.call(polls[1]).terminal_count() == 0,
-                        "input poll must remain open"
-                    );
-                    ensure!(
-                        count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1)
-                    );
-                    return Ok::<_, anyhow::Error>(polls[1]);
-                }
-                ensure!(
-                    !invocation.is_finished(),
-                    "guest returned before input poll: {entries:#?}"
-                );
-                tokio::task::yield_now().await;
+    let mut scenario = PendingPoll {
+        quota,
+        component,
+        name,
+        key,
+        target,
+        flushes,
+        listener,
+        port,
+        invocation,
+        connections: 0,
+    };
+
+    let result = scenario.run(repeat_stop).await;
+    // On a failed parked-wait assertion the peer is dropped before stopping the Worker.
+    let PendingPoll {
+        quota,
+        target,
+        flushes,
+        listener,
+        mut invocation,
+        ..
+    } = scenario;
+    drop(listener);
+    if result.is_err() {
+        target.abandon(&quota.executor, &mut invocation).await;
+    }
+    drop((flushes, target, seed));
+    drop(quota);
+    result
+}
+
+impl PendingPoll {
+    async fn run(&mut self, repeat_stop: bool) -> anyhow::Result<()> {
+        let open = self.reach_open_input_poll().await?;
+        let OpenInputPoll {
+            peer,
+            poll_start,
+            initial,
+            prefix,
+            raw,
+            account,
+        } = open;
+        let mut peer = peer;
+        let stopped = self
+            .stop_on_quota(&mut peer, &prefix, raw, poll_start, initial, &account)
+            .await?;
+        self.check_settled_accounting(poll_start, initial).await?;
+
+        if self.target.durable() {
+            let mut grant = self.quota.policy.clone();
+            if self.quota.resource == Resource::Storage {
+                grant.available_durable_storage_byte_seconds = u64::MAX;
             }
-        })
-        .await
-        .context("open input IoPollPoll")??;
-        let initial = worker.owner_runtime_resources().with_monthly_capacity(mode, |capacity| capacity);
-        let mut next_flush = async || {
-            loop {
-                let revision = flushes.recv().await.context("owner usage flusher closed")?;
-                if revision == initial.policy_revision {
-                    return Ok::<_, anyhow::Error>(());
-                }
+            self.quota
+                .grant_and_resume(grant.clone(), &self.target.owned)
+                .await?;
+            let mut losses = 1;
+            let mut retained_raw = stopped.retained_raw.clone();
+            if repeat_stop {
+                retained_raw = self
+                    .repeat_stop_on_reconnect(&stopped, retained_raw, poll_start, grant)
+                    .await?;
+                losses += 1;
             }
-        };
-        if resource != Resource::Memory {
-            tokio::time::timeout(Duration::from_secs(10), next_flush())
-                .await.context("initial owner usage flush")??;
+            self.recover_and_reconnect(&stopped, &retained_raw, poll_start, losses)
+                .await?;
         }
-        let prefix = read_stored().await?;
-        let prefix_last = *prefix.last_key_value().context("committed input-poll prefix is empty")?.0;
-        let mut raw = worker.raw_interrupt_for_test();
-        let account = limits.initialize_account(context.account_id).await?;
+        drop(peer);
+        Ok(())
+    }
+
+    /// Runs the guest until its connect poll finished and its input poll is open, with no data
+    /// from the peer.
+    async fn reach_open_input_poll(&mut self) -> anyhow::Result<OpenInputPoll> {
+        let (peer, _) = within(
+            SETTLE_TIMEOUT,
+            "first TCP connection",
+            self.listener.accept(),
+        )
+        .await??;
+        self.connections = 1;
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let invocation = &self.invocation;
+        let poll_start = spin_until(GATE_TIMEOUT, "open input IoPollPoll", move || async move {
+            let entries = executor.committed_oplog(owned).await?;
+            let polls = poll_starts(&entries);
+            if polls.len() == 2 {
+                ensure!(
+                    entries.call(polls[0]).terminal_count() == 1,
+                    "connect poll must finish"
+                );
+                ensure!(
+                    entries.call(polls[1]).terminal_count() == 0,
+                    "input poll must remain open"
+                );
+                ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
+                return Ok(Ok(polls[1]));
+            }
+            ensure!(
+                !invocation.is_finished(),
+                "guest returned before input poll: {entries:#?}"
+            );
+            Ok(Err(format!("{} poll starts", polls.len())))
+        })
+        .await?;
+        let mode = self.target.mode;
+        let initial = self
+            .target
+            .worker
+            .owner_runtime_resources()
+            .with_monthly_capacity(mode, |capacity| capacity);
+        if self.quota.resource != Resource::Memory {
+            within(
+                GATE_TIMEOUT,
+                "initial owner usage flush",
+                self.flushes.next(initial.policy_revision),
+            )
+            .await??;
+        }
+        let prefix = self.target.stored_oplog().await?;
+        ensure!(!prefix.is_empty(), "committed input-poll prefix is empty");
+        let raw = self.target.worker.raw_interrupt_for_test();
+        let account = self
+            .quota
+            .limits
+            .initialize_account(self.quota.context.account_id)
+            .await?;
         ensure!(initial.exhaustion.is_none(), "{initial:?}");
-        ensure!(worker.is_loaded().await);
-        ensure!(!invocation.is_finished());
+        ensure!(self.target.worker.is_loaded().await);
+        ensure!(!self.invocation.is_finished());
         info!(
-            ?resource, ?mode, %poll_start, ?initial, connections,
+            resource = ?self.quota.resource, ?mode, %poll_start, ?initial, connections = self.connections,
             "P2 input poll Start committed; peer has sent no data"
         );
+        Ok(OpenInputPoll {
+            peer,
+            poll_start,
+            initial,
+            prefix,
+            raw,
+            account,
+        })
+    }
+
+    /// Exhausts the quota and checks that the stop retired the open input poll: the socket
+    /// closes, the window unloads, and the stopped oplog keeps the prefix with no poll terminal.
+    async fn stop_on_quota(
+        &mut self,
+        peer: &mut TcpStream,
+        prefix: &BTreeMap<OplogIndex, OplogEntry>,
+        mut raw: broadcast::Receiver<InterruptKind>,
+        poll_start: OplogIndex,
+        initial: MonthlyCapacity,
+        account: &AtomicResourceEntry,
+    ) -> anyhow::Result<StoppedPoll> {
+        let resource = self.quota.resource;
+        let mode = self.target.mode;
+        let durable = self.target.durable();
+        let worker = self.target.worker.clone();
 
         if resource == Resource::Compute {
             ensure!(initial.fuel_generation.is_some());
@@ -285,39 +326,29 @@ async fn pending_block(
                 account.monthly_capacity_is_exhausted_for_test(mode),
                 "Store must prepay the remaining fuel"
             );
-            next_flush().await?;
-            tokio::time::timeout(Duration::from_secs(10), next_flush())
-                .await.context("next owner usage flush")??;
-            ensure!(!capacity_updates.as_ref().unwrap().has_changed()?);
-            drop(capacity_updates.take());
-            ensure!(!invocation.is_finished());
+            self.flushes.next(initial.policy_revision).await?;
+            within(
+                GATE_TIMEOUT,
+                "next owner usage flush",
+                self.flushes.next(initial.policy_revision),
+            )
+            .await??;
+            self.flushes.expect_no_capacity_update()?;
+            ensure!(!self.invocation.is_finished());
         }
         let refresh = if resource == Resource::Storage {
-            allocate_storage(&owned).await?;
+            allocate_storage(&self.target.owned).await?;
             // Keep the original revision: actual timer delivery, not a policy update,
             // triggers this storage check. The existing whole-test bound includes cadence.
-            next_flush().await?;
-            ensure!(!capacity_updates.as_ref().unwrap().has_changed()?);
-            drop(capacity_updates.take());
+            self.flushes.next(initial.policy_revision).await?;
+            self.flushes.expect_no_capacity_update()?;
             None
         } else {
-            let mut exhausted = policy.clone();
-            if resource == Resource::Memory {
-                exhausted.available_memory_gb_seconds = 0;
-            } else {
-                exhausted.available_fuel = 0;
-            }
-            registry.set_policy(exhausted);
-            Some(applied_refresh(&limits, &registry, context.account_id).await?)
+            Some(self.quota.exhaust().await?)
         };
         // A usage flush can already be queued and does not acknowledge a capacity check.
         // Storage-only enforcement uses the normal 30-second monthly monitor cadence.
-        let signal_timeout = if resource == Resource::Storage {
-            Duration::from_secs(45)
-        } else {
-            Duration::from_secs(10)
-        };
-        let signal = tokio::time::timeout(signal_timeout, raw.recv()).await??;
+        let signal = within(self.quota.signal_timeout(), "suspend signal", raw.recv()).await??;
         ensure!(matches!(signal, InterruptKind::Suspend(_)));
         if resource == Resource::Storage {
             let other = if durable {
@@ -329,308 +360,303 @@ async fn pending_block(
         }
         // Nothing is sent or closed by the peer to make the input poll ready.
         let mut byte = [0];
-        let closed = tokio::time::timeout(Duration::from_secs(10), peer.read(&mut byte)).await;
+        let closed = tokio::time::timeout(GATE_TIMEOUT, peer.read(&mut byte)).await;
         ensure!(
             closed.is_ok(),
             "socket still open: signal={signal:?}, loaded={}, finished={}",
             worker.is_loaded().await,
-            invocation.is_finished()
+            self.invocation.is_finished()
         );
         ensure!(closed.unwrap()? == 0);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("physical window closure")?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
+        self.target.wait_unloaded("physical window closure").await?;
+        self.target.settle_stops().await?;
         if let Some(refresh) = refresh {
             refresh.await?;
         }
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let mut retained_raw = read_stored().await?;
-        ensure!(retained_raw.range(..=prefix_last).eq(prefix.iter()), "the complete committed input-poll prefix must survive stop");
-        ensure!(retained_raw.values().all(|entry| !matches!(entry, OplogEntry::Revert { .. })));
+
+        let stopped = self
+            .quota
+            .executor
+            .get_oplog(&self.target.owned, OplogIndex::INITIAL)
+            .await?;
+        let retained_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &retained_raw,
+            prefix,
+            "the complete committed input-poll prefix must survive stop",
+        )?;
+        ensure!(
+            retained_raw
+                .values()
+                .all(|entry| !matches!(entry, OplogEntry::Revert { .. }))
+        );
         ensure!(
             stopped.call(poll_start).terminal_count() == 0,
             "interruption cannot invent a poll terminal"
         );
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        let errors: Vec<_> = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Error { error, .. } => Some(error),
-                _ => None,
-            })
-            .collect();
-        let suspends = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-            .count();
+        let history = self.target.raw_history().await?;
+        let errors = history.errors();
         if durable {
             ensure!(errors.is_empty(), "{errors:?}");
-            ensure!(suspends == 1);
+            ensure!(history.suspends() == 1);
             ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
-            ensure!(!invocation.is_finished());
+            ensure!(!self.invocation.is_finished());
         } else {
-            ensure!(suspends == 0);
-            match resource {
-                Resource::Compute => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralFuelExhausted(_)]),
-                        "{errors:?}"
-                    );
-                }
-                _ => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)]
-                            if reason.reason == resource.reason(false)),
-                        "{errors:?}"
-                    );
-                }
-            }
+            ensure!(history.suspends() == 0);
+            ensure_ephemeral_stop_error(resource, &errors)?;
             ensure!(
-                tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-                    .await??
-                    .is_err()
+                within(
+                    GATE_TIMEOUT,
+                    "ephemeral invocation failure",
+                    &mut self.invocation
+                )
+                .await??
+                .is_err()
             );
         }
-        limits.run_batch_for_test().await;
-        let settled = registry.applied_updates();
+        Ok(StoppedPoll {
+            stopped,
+            retained_raw,
+        })
+    }
+
+    /// The closed window is charged at its revision and stops accruing.
+    async fn check_settled_accounting(
+        &self,
+        poll_start: OplogIndex,
+        initial: MonthlyCapacity,
+    ) -> anyhow::Result<()> {
+        let quota = &self.quota;
+        quota.limits.run_batch_for_test().await;
+        let settled = quota.registry.applied_updates();
         check_accounting(
             &settled,
-            resource,
-            durable,
+            quota.resource,
+            self.target.durable(),
             initial.policy_revision,
             initial.period,
         )?;
         let settled_count = settled.len();
-        limits.run_batch_for_test().await;
-        if resource == Resource::Storage { assert_storage_deleted(&owned)?; }
-        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
-        for update in &registry.applied_updates()[settled_count..] {
-            ensure!(
-                update.fuel_delta == 0
-                    && update.memory_gb_seconds_delta == 0
-                    && update.memory_byte_nanoseconds_remainder == 0
-                    && update.durable_storage_byte_seconds_delta == 0
-                    && update.durable_storage_byte_nanoseconds_remainder == 0
-                    && update.ephemeral_storage_byte_seconds_delta == 0
-                    && update.ephemeral_storage_byte_nanoseconds_remainder == 0,
-                "closed window must stop accruing: {update:?}"
-            );
+        quota.limits.run_batch_for_test().await;
+        if quota.resource == Resource::Storage {
+            assert_storage_deleted(&self.target.owned)?;
         }
+        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
+        ensure_closed_window_stops_accruing(&quota.registry.applied_updates()[settled_count..])?;
         info!(
-            ?resource, ?mode, %poll_start, connections,
+            resource = ?quota.resource, mode = ?self.target.mode, %poll_start, connections = self.connections,
             "Monthly stop retired P2 input poll before peer release, with no poll terminal"
         );
+        Ok(())
+    }
 
-        if durable {
-            let mut grant = policy;
-            if resource == Resource::Storage {
-                grant.available_durable_storage_byte_seconds = u64::MAX;
-            }
-            registry.set_policy(grant.clone());
-            applied_refresh(&limits, &registry, context.account_id)
-                .await?
-                .await?;
-            executor.resume(&owned, false).await?;
-            let mut losses = 1;
-            if repeat_stop {
-                // The repaired poll of the lost connection is ready at once, the read reports
-                // the loss, and the fixture reconnects. The input poll of the new connection is
-                // pending when the second stop comes.
-                let (mut replay_peer, _) =
-                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
-                        .await
-                        .context("fixture reconnect after the visible loss")??;
-                connections += 1;
-                let replay_revision = registry.current_limits().monthly_policy_revision;
-                let mut replay_signal = worker.raw_interrupt_for_test();
-                let connect_start = poll_starts(&stopped)[0];
-                let second_poll = tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        executor.commit_oplog(&id).await?;
-                        let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                        let polls = poll_starts(&entries);
-                        if polls.len() == 4 && entries.call(polls[3]).terminal_count() == 0 {
-                            return Ok::<_, anyhow::Error>(polls[3]);
-                        }
-                        ensure!(!invocation.is_finished(), "guest returned before the second input poll");
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .context("input poll of the reconnected connection")??;
-                let reconstructed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                ensure!(reconstructed.call(connect_start).terminal_count() == 1);
-                ensure!(
-                    reconstructed.call(poll_start).terminal_count() == 1,
-                    "replay repairs the original input poll"
-                );
-                ensure!(!invocation.is_finished());
-                let mut exhausted = grant.clone();
-                exhausted.available_memory_gb_seconds = 0;
-                registry.set_policy(exhausted);
-                let refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-                let signal = tokio::time::timeout(Duration::from_secs(10), replay_signal.recv()).await??;
-                ensure!(matches!(signal, InterruptKind::Suspend(_)));
-                let mut byte = [0];
-                ensure!(tokio::time::timeout(Duration::from_secs(10), replay_peer.read(&mut byte)).await?? == 0);
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while worker.is_loaded().await {
-                        tokio::task::yield_now().await;
-                    }
-                }).await.context("reconstructed input physical unload")?;
-                tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-                tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-                refresh.await?;
-                ensure!(!invocation.is_finished());
-                let replay_stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                let replay_raw = read_stored().await?;
-                let retained_last = *retained_raw.last_key_value().unwrap().0;
-                ensure!(replay_raw.range(..=retained_last).eq(retained_raw.iter()), "the full first stopped prefix must survive the repeated stop");
-                retained_raw = replay_raw;
-                let polls = poll_starts(&replay_stopped);
-                ensure!(polls.len() == 4 && polls[..2] == poll_starts(&stopped)[..]);
-                ensure!(replay_stopped.call(connect_start).terminal_count() == 1);
-                ensure!(replay_stopped.call(poll_start).terminal_count() == 1);
-                ensure!(replay_stopped.call(second_poll).terminal_count() == 0);
-                ensure!(count_agent_invocation_pair_since(&replay_stopped, OplogIndex::INITIAL) == (2, 1));
-                let raw = worker.oplog().read_exact(
-                    OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64(),
-                ).await?;
-                ensure!(raw.values().filter(|entry| matches!(entry, OplogEntry::Suspend { .. })).count() == 2);
-                ensure!(raw.values().all(|entry| !matches!(entry, OplogEntry::Error { .. } | OplogEntry::Cancelled { .. })));
-                limits.run_batch_for_test().await;
-                check_accounting(
-                    &registry.applied_updates(), Resource::Memory, true,
-                    replay_revision, grant.period,
-                )?;
-                info!(%poll_start, %second_poll, connections,
-                    "Repeated monthly stop retired the reconnected input; original terminals preserved");
-                registry.set_policy(grant);
-                applied_refresh(&limits, &registry, context.account_id).await?.await?;
-                executor.resume(&owned, false).await?;
-                losses += 1;
-            }
-            // The repaired input poll is ready, the read reports the lost connection, and the
-            // fixture reconnects.
-            let (mut resumed_peer, _) =
-                tokio::time::timeout(Duration::from_secs(10), listener.accept())
-                    .await
-                    .context("fixture reconnect after the visible loss")??;
-            connections += 1;
-            resumed_peer.write_all(b"x").await?;
-            let resumed = tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-                .await
-                .context("retained invocation continuation")???
-                .into_typed::<Result<(u32, Vec<u8>), String>>()?;
-            ensure!(
-                resumed == Ok((losses, b"x".to_vec())),
-                "reconstructed P2 block returned {resumed:?}"
-            );
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            let recovered_raw = read_stored().await?;
-            let retained_last = *retained_raw.last_key_value().unwrap().0;
-            ensure!(recovered_raw.range(..=retained_last).eq(retained_raw.iter()), "the full stopped prefix must survive ordinary P2 reconstruction");
-            let polls = poll_starts(&recovered);
-            ensure!(
-                polls.len() == 2 + 2 * losses as usize && polls[..2] == poll_starts(&stopped)[..],
-                "repair must retain the original Start; each reconnect adds a connect and an input poll"
-            );
-            ensure!(recovered.call(poll_start).terminal_count() == 1);
-            ensure!(recovered.iter().all(|e| !matches!(
-                &e.entry, PublicOplogEntry::Cancelled(c) if c.start_index == poll_start
-            )));
-            ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
-            let cached = executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "tcp_input_block_p2",
-                    data_value!(port),
-                )
-                .await?
-                .into_typed::<Result<(u32, Vec<u8>), String>>()?;
-            ensure!(cached == Ok((losses, b"x".to_vec())));
-            ensure!(
-                count_agent_invocation_pair_since(
-                    &executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
-                    OplogIndex::INITIAL,
-                ) == (2, 2)
-            );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err(),
-                "same-key lookup cannot reconnect"
-            );
-            let fresh = executor.invoke_and_await_agent(
-                &component,
-                &name,
-                "tcp_input_block_p2",
-                data_value!(port),
-            );
-            let fresh_peer = async {
-                let (mut peer, _) = listener.accept().await?;
-                peer.write_all(b"y").await?;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (fresh, _) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::try_join!(fresh, fresh_peer)
-            })
-            .await??;
-            ensure!(fresh.into_typed::<Result<(u32, Vec<u8>), String>>()? == Ok((0, b"y".to_vec())));
-            connections += 1;
-            info!(
-                ?resource, %poll_start, connections,
-                "Original poll repaired; loss visible; fixture reconnected; cached lookup did not connect; fresh invocation succeeded"
-            );
-        }
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    // On a failed parked-wait assertion the peer is dropped before stopping the Worker.
-    // The deadline is a fixture bound, never evidence that interruption succeeded.
-    drop(listener);
-    if result.is_err() {
-        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
+    /// After the resume, the repaired poll of the lost connection is ready at once, the read
+    /// reports the loss, and the fixture reconnects. A second memory stop arrives while the
+    /// input poll of the new connection is pending. Returns the stored oplog after that stop.
+    async fn repeat_stop_on_reconnect(
+        &mut self,
+        stopped: &StoppedPoll,
+        retained_raw: BTreeMap<OplogIndex, OplogEntry>,
+        poll_start: OplogIndex,
+        grant: MonthlyResourcePolicy,
+    ) -> anyhow::Result<BTreeMap<OplogIndex, OplogEntry>> {
+        let (mut replay_peer, _) = within(
+            GATE_TIMEOUT,
+            "fixture reconnect after the visible loss",
+            self.listener.accept(),
         )
-        .await;
-        let _ =
-            tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await;
-        if !invocation.is_finished() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
-        }
+        .await??;
+        self.connections += 1;
+        let quota = &self.quota;
+        let replay_revision = quota.registry.current_limits().monthly_policy_revision;
+        let mut replay_signal = self.target.worker.raw_interrupt_for_test();
+        let connect_start = poll_starts(&stopped.stopped)[0];
+        let executor = &quota.executor;
+        let owned = &self.target.owned;
+        let invocation = &self.invocation;
+        let second_poll = spin_until(
+            GATE_TIMEOUT,
+            "input poll of the reconnected connection",
+            move || async move {
+                let entries = executor.committed_oplog(owned).await?;
+                let polls = poll_starts(&entries);
+                if polls.len() == 4 && entries.call(polls[3]).terminal_count() == 0 {
+                    return Ok(Ok(polls[3]));
+                }
+                ensure!(
+                    !invocation.is_finished(),
+                    "guest returned before the second input poll"
+                );
+                Ok(Err(format!("{} poll starts", polls.len())))
+            },
+        )
+        .await?;
+        let reconstructed = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(reconstructed.call(connect_start).terminal_count() == 1);
+        ensure!(
+            reconstructed.call(poll_start).terminal_count() == 1,
+            "replay repairs the original input poll"
+        );
+        ensure!(!self.invocation.is_finished());
+
+        let mut exhausted = grant.clone();
+        exhausted.available_memory_gb_seconds = 0;
+        let refresh = quota.set_policy(exhausted).await?;
+        let signal = within(GATE_TIMEOUT, "second suspend signal", replay_signal.recv()).await??;
+        ensure!(matches!(signal, InterruptKind::Suspend(_)));
+        let mut byte = [0];
+        ensure!(
+            within(
+                GATE_TIMEOUT,
+                "reconnected peer closure",
+                replay_peer.read(&mut byte)
+            )
+            .await??
+                == 0
+        );
+        self.target
+            .wait_unloaded("reconstructed input physical unload")
+            .await?;
+        self.target.settle_stops().await?;
+        refresh.await?;
+        ensure!(!self.invocation.is_finished());
+
+        let replay_stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        let replay_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &replay_raw,
+            &retained_raw,
+            "the full first stopped prefix must survive the repeated stop",
+        )?;
+        let polls = poll_starts(&replay_stopped);
+        ensure!(polls.len() == 4 && polls[..2] == poll_starts(&stopped.stopped)[..]);
+        ensure!(replay_stopped.call(connect_start).terminal_count() == 1);
+        ensure!(replay_stopped.call(poll_start).terminal_count() == 1);
+        ensure!(replay_stopped.call(second_poll).terminal_count() == 0);
+        ensure!(count_agent_invocation_pair_since(&replay_stopped, OplogIndex::INITIAL) == (2, 1));
+        let history = self.target.raw_history().await?;
+        ensure!(history.suspends() == 2);
+        ensure!(
+            history.count(|entry| matches!(
+                entry,
+                OplogEntry::Error { .. } | OplogEntry::Cancelled { .. }
+            )) == 0
+        );
+        quota.limits.run_batch_for_test().await;
+        check_accounting(
+            &quota.registry.applied_updates(),
+            Resource::Memory,
+            true,
+            replay_revision,
+            grant.period,
+        )?;
+        info!(%poll_start, %second_poll, connections = self.connections,
+            "Repeated monthly stop retired the reconnected input; original terminals preserved");
+        quota.grant_and_resume(grant, owned).await?;
+        drop(replay_peer);
+        Ok(replay_raw)
     }
-    result
+
+    /// The repaired input poll is ready, the read reports the lost connection, and the fixture
+    /// reconnects. The retained invocation completes once, a same-key lookup returns its
+    /// result without connecting, and a fresh invocation succeeds.
+    async fn recover_and_reconnect(
+        &mut self,
+        stopped: &StoppedPoll,
+        retained_raw: &BTreeMap<OplogIndex, OplogEntry>,
+        poll_start: OplogIndex,
+        losses: u32,
+    ) -> anyhow::Result<()> {
+        let (mut resumed_peer, _) = within(
+            GATE_TIMEOUT,
+            "fixture reconnect after the visible loss",
+            self.listener.accept(),
+        )
+        .await??;
+        self.connections += 1;
+        resumed_peer.write_all(b"x").await?;
+        let resumed = within(
+            GATE_TIMEOUT,
+            "retained invocation continuation",
+            &mut self.invocation,
+        )
+        .await???
+        .into_typed::<Result<(u32, Vec<u8>), String>>()?;
+        ensure!(
+            resumed == Ok((losses, b"x".to_vec())),
+            "reconstructed P2 block returned {resumed:?}"
+        );
+
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        let recovered_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &recovered_raw,
+            retained_raw,
+            "the full stopped prefix must survive ordinary P2 reconstruction",
+        )?;
+        let polls = poll_starts(&recovered);
+        ensure!(
+            polls.len() == 2 + 2 * losses as usize
+                && polls[..2] == poll_starts(&stopped.stopped)[..],
+            "repair must retain the original Start; each reconnect adds a connect and an input poll"
+        );
+        ensure!(recovered.call(poll_start).terminal_count() == 1);
+        ensure!(recovered.call(poll_start).cancellations.is_empty());
+        ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
+
+        let port = self.port;
+        let cached = executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                &self.key,
+                METHOD,
+                data_value!(port),
+            )
+            .await?
+            .into_typed::<Result<(u32, Vec<u8>), String>>()?;
+        ensure!(cached == Ok((losses, b"x".to_vec())));
+        ensure!(
+            count_agent_invocation_pair_since(
+                &executor.get_oplog(owned, OplogIndex::INITIAL).await?,
+                OplogIndex::INITIAL,
+            ) == (2, 2)
+        );
+        ensure!(
+            tokio::time::timeout(QUIET_WINDOW, self.listener.accept())
+                .await
+                .is_err(),
+            "same-key lookup cannot reconnect"
+        );
+
+        let fresh =
+            executor.invoke_and_await_agent(&self.component, &self.name, METHOD, data_value!(port));
+        let listener = &self.listener;
+        let fresh_peer = async {
+            let (mut peer, _) = listener.accept().await?;
+            peer.write_all(b"y").await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (fresh, _) = within(GATE_TIMEOUT, "fresh invocation", async {
+            tokio::try_join!(fresh, fresh_peer)
+        })
+        .await??;
+        ensure!(fresh.into_typed::<Result<(u32, Vec<u8>), String>>()? == Ok((0, b"y".to_vec())));
+        self.connections += 1;
+        info!(
+            resource = ?self.quota.resource, %poll_start, connections = self.connections,
+            "Original poll repaired; loss visible; fixture reconnected; cached lookup did not connect; fresh invocation succeeded"
+        );
+        Ok(())
+    }
 }
 
 fn poll_starts(entries: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == "io::poll::poll" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(POLL_FUNCTION)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
