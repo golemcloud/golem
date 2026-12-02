@@ -60,6 +60,7 @@ pub struct DeployableManifest {
 pub struct DeployQuickDiff {
     pub environment: ResolvedEnvironmentIdentity,
     pub deployable_manifest: DeployableManifest,
+    pub file_sizes: BTreeMap<ComponentName, BTreeMap<String, u64>>,
     pub diffable_local_deployment: diff::Deployment,
     pub local_deployment_hash: diff::Hash,
     pub tool_publication_plan: ToolPublicationPlan,
@@ -97,6 +98,7 @@ pub enum DeployDiffKind {
 pub struct DeployDiff {
     pub environment: ResolvedEnvironmentIdentity,
     pub deployable_manifest: DeployableManifest,
+    pub file_sizes: BTreeMap<ComponentName, BTreeMap<String, u64>>,
     pub diffable_local_deployment: diff::Deployment,
     pub local_deployment_hash: diff::Hash,
     #[allow(unused)] // NOTE: for debug logs

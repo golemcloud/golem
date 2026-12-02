@@ -1463,9 +1463,13 @@ impl AppCommandHandler {
                     .components
                     .get(name)
                     .and_then(|component| component.as_value());
-                if let Some(size) = stager.upload_size(current).await.with_context(|| {
-                    format!("Failed to calculate upload sizes for component {name}")
-                })? {
+                if let Some(size) = stager
+                    .upload_size(current, &deploy_diff.file_sizes[&component_name])
+                    .await
+                    .with_context(|| {
+                        format!("Failed to calculate upload sizes for component {name}")
+                    })?
+                {
                     component_upload_sizes.insert(name.clone(), size);
                 }
             }
@@ -1701,10 +1705,11 @@ impl AppCommandHandler {
             .map(|(index, import)| resolve_mcp_import_env_vars(import, index))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let mut file_sizes = BTreeMap::new();
         let diffable_local_components = {
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
             for (component_name, component_deploy_properties) in &components {
-                let diffable_component = self
+                let (diffable_component, component_file_sizes) = self
                     .ctx
                     .component_handler()
                     .diffable_local_component(
@@ -1713,6 +1718,7 @@ impl AppCommandHandler {
                         component_deploy_properties,
                     )
                     .await?;
+                file_sizes.insert(component_name.clone(), component_file_sizes);
                 diffable_components.insert(component_name.0.clone(), diffable_component.into());
             }
             diffable_components
@@ -1819,6 +1825,7 @@ impl AppCommandHandler {
                 environment_tool_middleware_bindings: dynamic_environment_bindings,
                 agent_tool_middleware_bindings: dynamic_agent_bindings,
             },
+            file_sizes,
             diffable_local_deployment,
             local_deployment_hash,
             tool_publication_plan,
@@ -2009,6 +2016,7 @@ impl AppCommandHandler {
         Ok(DeployDiff {
             environment: deploy_quick_diff.environment,
             deployable_manifest: deploy_quick_diff.deployable_manifest,
+            file_sizes: deploy_quick_diff.file_sizes,
             diffable_local_deployment: deploy_quick_diff.diffable_local_deployment,
             local_deployment_hash: deploy_quick_diff.local_deployment_hash,
             current_deployment,

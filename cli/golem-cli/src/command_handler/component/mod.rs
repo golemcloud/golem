@@ -2157,7 +2157,7 @@ impl ComponentCommandHandler {
         environment: &ResolvedEnvironmentIdentity,
         component_name: &ComponentName,
         properties: &ComponentDeployProperties,
-    ) -> anyhow::Result<diff::Component> {
+    ) -> anyhow::Result<(diff::Component, BTreeMap<String, u64>)> {
         let component_binary_hash = {
             log_action(
                 "Calculating hash",
@@ -2538,7 +2538,7 @@ impl ComponentCommandHandler {
             );
         }
 
-        Ok(diff::Component {
+        let component = diff::Component {
             wasm_hash: component_binary_hash.into(),
             package_metadata: properties.package_metadata.clone(),
             agent_types: properties
@@ -2576,7 +2576,8 @@ impl ComponentCommandHandler {
             agent_type_provision_configs,
             tool_deployment_configs,
             tool_middleware_deployment_configs,
-        })
+        };
+        Ok((component, ifs_manager.into_file_sizes()))
     }
 
     pub async fn create_staged_component(

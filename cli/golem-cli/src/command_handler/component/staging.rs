@@ -561,6 +561,7 @@ impl<'a> ComponentStager<'a> {
     pub async fn upload_size(
         &self,
         current: Option<&diff::Component>,
+        file_sizes: &BTreeMap<String, u64>,
     ) -> anyhow::Result<Option<ComponentUploadSize>> {
         let mut files_changed = false;
         if let ComponentDiff::Diff { diff } = &self.diff {
@@ -597,18 +598,19 @@ impl<'a> ComponentStager<'a> {
             0
         };
         let files = self.changed_agent_manifest_files().await?;
-        let unique_files = files
+        let sources = files
             .into_iter()
-            .map(|file| (file.source.as_url().to_string(), file))
-            .collect::<BTreeMap<_, _>>()
-            .into_values()
-            .collect::<Vec<_>>();
-        let loaded = IfsFileManager::new(self.file_download_client.clone())
-            .load_initial_files(&unique_files)
-            .await?;
+            .map(|file| file.source.as_url().to_string())
+            .collect::<BTreeSet<_>>();
+        let mut agent_file_bytes = 0;
+        for source in sources {
+            agent_file_bytes += file_sizes
+                .get(&source)
+                .ok_or_else(|| anyhow!("Missing hashed file size for source {source}"))?;
+        }
         Ok(Some(ComponentUploadSize {
             wasm_bytes,
-            agent_file_bytes: loaded.iter().map(|file| file.size).sum(),
+            agent_file_bytes,
         }))
     }
 
@@ -1796,8 +1798,17 @@ mod tests {
             tool_middleware_provision_configs: BTreeMap::new(),
         };
         let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        for name in properties.agent_type_configs.keys() {
+            manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+        }
+        let file_sizes = manager.into_file_sizes();
+        std::fs::write(files.join("a.txt"), [2; 31])?;
         let created = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
-            .upload_size(None)
+            .upload_size(None, &file_sizes)
             .await?
             .unwrap();
         assert_eq!(
@@ -1825,7 +1836,7 @@ mod tests {
             };
             let size =
                 ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                    .upload_size(None)
+                    .upload_size(None, &file_sizes)
                     .await?;
             assert_eq!(size.as_ref().map(|size| size.wasm_bytes), expected);
             if let Some(size) = size {
@@ -1882,7 +1893,7 @@ mod tests {
             };
             let size =
                 ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                    .upload_size(None)
+                    .upload_size(None, &file_sizes)
                     .await?
                     .unwrap();
             assert_eq!(
@@ -1906,7 +1917,7 @@ mod tests {
         };
         assert_eq!(
             ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                .upload_size(None)
+                .upload_size(None, &file_sizes)
                 .await?,
             Some(ComponentUploadSize::default())
         );
@@ -1915,7 +1926,7 @@ mod tests {
         let wrapped = diff::DiffForHashOf::ValueDiff { diff: change };
         assert_eq!(
             ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                .upload_size(None)
+                .upload_size(None, &file_sizes)
                 .await?,
             None
         );
@@ -1923,10 +1934,112 @@ mod tests {
         std::fs::remove_dir_all(files)?;
         assert!(
             ComponentStager::new(client, &properties, HashMap::new(), None)?
-                .upload_size(None)
+                .upload_size(None, &file_sizes)
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn upload_sizes_reuse_remote_hash_pass_without_loading_contents() -> anyhow::Result<()> {
+        use crate::model::app::ProvisionFile;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let chunks = if uri.path() == "/empty" {
+                        vec![]
+                    } else {
+                        vec![Ok::<_, std::io::Error>("hello"), Ok(" world!")]
+                    };
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let dir = tempfile::tempdir()?;
+        let wasm_path = dir.path().join("component.wasm");
+        std::fs::write(&wasm_path, [0; 137])?;
+        let provision = AgentTypeManifestProvisionConfig {
+            files: ["/first", "/second", "/empty"]
+                .into_iter()
+                .map(|target| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: format!(
+                            "{base}/{}",
+                            if target == "/empty" {
+                                "empty"
+                            } else {
+                                "shared"
+                            }
+                        )
+                        .as_str()
+                        .into(),
+                        target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let properties = ComponentDeployProperties {
+            wasm_path,
+            package_metadata: None,
+            config_schema: Default::default(),
+            component_config: vec![],
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::from([
+                (AgentTypeName("First".into()), provision.clone()),
+                (AgentTypeName("Second".into()), provision),
+            ]),
+            tool_deployment_configs: BTreeMap::new(),
+            tool_middleware_provision_configs: BTreeMap::new(),
+        };
+        let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        for name in properties.agent_type_configs.keys() {
+            let hashes = manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+            assert_eq!(hashes[0].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[1].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[2].hash, blake3::hash(b""));
+        }
+        let file_sizes = manager.into_file_sizes();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            file_sizes,
+            BTreeMap::from([(format!("{base}/shared"), 12), (format!("{base}/empty"), 0)])
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                stager.upload_size(None, &file_sizes).await?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    agent_file_bytes: 12,
+                })
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+        let _archive = stager.all_files().await?.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
         Ok(())
     }
 
