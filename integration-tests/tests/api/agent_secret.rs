@@ -19,8 +19,7 @@ use golem_client::api::{
 };
 use golem_client::model::{AgentSecretCreation, AgentSecretDto, AgentSecretUpdate};
 use golem_common::model::agent_secret::{
-    AgentSecretOwner, AgentSecretPath, AgentSecretReadMode, AgentSecretRevision,
-    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+    AgentSecretPath, AgentSecretRevision, CanonicalAgentSecretPath,
 };
 use golem_common::model::api::error_code;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
@@ -28,12 +27,9 @@ use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
 use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_service_base::clients::registry::{
-    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
-};
-use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::assert_eq;
 use pretty_assertions::assert_matches;
 use reqwest::{Response, StatusCode};
@@ -41,10 +37,6 @@ use serde_json::{Value, json};
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
-
-fn external(value: SchemaValue) -> ExternalSchemaValue {
-    ExternalSchemaValue::try_from(value).unwrap()
-}
 
 const SECRET_MARKERS: [&str; 6] = [
     "private-api-secret-original",
@@ -86,31 +78,6 @@ fn assert_no_secret_value(value: &Value) {
         }
         _ => {}
     }
-}
-
-pub(super) async fn read_secret_value(
-    deps: &EnvBasedTestDependencies,
-    secret: &AgentSecretDto,
-) -> anyhow::Result<Option<SchemaValue>> {
-    let registry_service = deps.registry_service();
-    let client = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
-        host: registry_service.grpc_host(),
-        port: registry_service.grpc_port(),
-        client_config: GrpcClientConfig::default(),
-        invalidation_event_subscriber: Default::default(),
-    });
-    let revision = client
-        .get_agent_secret_revision(
-            secret.environment_id,
-            AgentSecretOwner::Environment,
-            secret.id,
-            secret.path.clone(),
-            AgentSecretRevisionSelector::Fixed(secret.revision),
-            AgentSecretReadMode::Live,
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Expected the agent secret revision to exist"))?;
-    Ok(revision.secret_value)
 }
 
 #[test]

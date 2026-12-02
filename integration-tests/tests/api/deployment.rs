@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::agent_secret::read_secret_value;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceClientLive, RegistryServiceDeleteComponentError,
     RegistryServiceDeployEnvironmentError, RegistryServiceGetToolReleaseError,
@@ -93,6 +92,7 @@ use golem_test_framework::dsl::{
 use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::lookup_keyed_agent;
 use integration_tests::registry::ManualDeployEnv;
+use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -283,10 +283,6 @@ async fn assert_echo_stream(
     assert!(!streamed.output_closed);
     assert_eq!(streamed.completion, "ok");
     Ok(())
-}
-
-fn external(value: SchemaValue) -> ExternalSchemaValue {
-    ExternalSchemaValue::try_from(value).unwrap()
 }
 
 fn assert_secret_type_is_string(secret_type: &SchemaGraph) {

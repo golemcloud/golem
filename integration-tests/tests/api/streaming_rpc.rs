@@ -63,6 +63,7 @@ use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::{agent_type_id, cross_executor_agents, keyed_agent_id};
 use integration_tests::invocation_session::ReattachingSession;
 use integration_tests::public_session::PublicInvocationSocket;
+use integration_tests::rpc::RpcCallOutcome;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
@@ -1413,18 +1414,6 @@ async fn internal_invocation_handle_scheduled_rpc_cross_executor(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, FromSchema)]
-enum GuestRpcOutcome {
-    Ok,
-    Denied { details: String },
-    NotFound { details: String },
-    ProtocolError { details: String },
-    RemoteInternalError { details: String },
-    Conflict { details: String },
-    Cancelled { details: String },
-    CannotCancelRunning { details: String },
-}
-
 /// The answer of one handle operation of the `HandleProbe` fixture agent.
 #[derive(Debug, Clone, PartialEq, FromSchema)]
 enum HandleAnswer {
@@ -1432,7 +1421,7 @@ enum HandleAnswer {
     Value { value: u64 },
     Unit,
     Cancel { withdrawn: bool },
-    Error { error: GuestRpcOutcome },
+    Error { error: RpcCallOutcome },
 }
 
 const HANDLE_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1532,7 +1521,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         matches!(
             refused,
             HandleAnswer::Error {
-                error: GuestRpcOutcome::CannotCancelRunning { .. }
+                error: RpcCallOutcome::CannotCancelRunning { .. }
             }
         ),
         "{refused:?}"
@@ -1558,7 +1547,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         matches!(
             cancelled,
             HandleAnswer::Error {
-                error: GuestRpcOutcome::Cancelled { .. }
+                error: RpcCallOutcome::Cancelled { .. }
             }
         ),
         "{cancelled:?}"
@@ -1623,7 +1612,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
             matches!(
                 answer,
                 HandleAnswer::Error {
-                    error: GuestRpcOutcome::NotFound { .. }
+                    error: RpcCallOutcome::NotFound { .. }
                 }
             ),
             "{method} after the remote target is deleted: {answer:?}"

@@ -21,6 +21,8 @@ pub mod mcp_client;
 pub mod oplog_processors;
 pub mod public_session;
 pub mod registry;
+pub mod rpc;
+pub mod secrets;
 
 #[cfg(test)]
 test_r::enable!();
