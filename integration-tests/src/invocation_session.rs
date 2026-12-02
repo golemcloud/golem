@@ -25,7 +25,7 @@ use golem_api_grpc::proto::golem::worker::{
     InvocationSessionResult, OutputStreamItem, ResumeAttach, ResumeOperation,
     StreamConsumerCancelled, StreamCursor, StreamDirection, StreamEnd, StreamMappingRole,
     StreamTerminal, StreamTerminalAuthor, invocation_request, invocation_response,
-    invocation_session_completion, stream_terminal,
+    invocation_session_completion, invocation_session_result, stream_terminal,
 };
 use golem_client::model::ComponentDto;
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
@@ -33,7 +33,7 @@ use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_schema::proto::golem::common::Uuid;
-use golem_schema::proto::golem::schema::SchemaValue as ProtoValue;
+use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::config::TestDependencies;
 use golem_test_framework::dsl::invocation_session::{
@@ -148,6 +148,41 @@ impl SessionCheckpoint {
                 last_observed_offset: output.cursor.clone(),
             })
             .collect()
+    }
+
+    /// The durable stream that the stream reference `value` names, through the session's
+    /// stream mappings.
+    pub fn stream_id_of(&self, value: &ProtoValue) -> anyhow::Result<StreamId> {
+        let Some(schema_value::Value::StreamReference(reference)) = &value.value else {
+            bail!("expected a stream reference: {value:?}");
+        };
+        let id = self
+            .mappings
+            .get(&reference.stream_id)
+            .and_then(|mapping| mapping.handle.as_ref())
+            .and_then(|handle| handle.stream_id)
+            .context("the stream reference has no mapping")?;
+        Ok(stream_id(id))
+    }
+
+    /// The durable streams of the method result: one for each element of a tuple result, or
+    /// the one stream of any other result.
+    pub fn result_streams(&self) -> anyhow::Result<Vec<StreamId>> {
+        let Some(invocation_session_result::Result::MethodResult(value)) = self
+            .result
+            .as_ref()
+            .and_then(|result| result.result.as_ref())
+        else {
+            bail!("expected a method result, got {:?}", self.result);
+        };
+        match &value.value {
+            Some(schema_value::Value::TupleValue(tuple)) => tuple
+                .elements
+                .iter()
+                .map(|value| self.stream_id_of(value))
+                .collect(),
+            _ => Ok(vec![self.stream_id_of(value)?]),
+        }
     }
 
     pub fn item_count(&self) -> usize {
