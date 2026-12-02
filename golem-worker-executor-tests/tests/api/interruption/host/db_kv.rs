@@ -2,8 +2,11 @@ use super::*;
 use anyhow::{Context as _, ensure};
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::oplog::{AgentError, OplogEntry};
+use golem_common::model::oplog::OplogEntry;
 use golem_common::model::{RdbmsPoolKey, TransactionId};
+use golem_common::schema::TypedSchemaValue;
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor::services::rdbms::ignite::IgniteType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
@@ -12,11 +15,14 @@ use golem_worker_executor::services::rdbms::{
     DbResult, DbResultStream, DbTransaction, Rdbms, RdbmsError, RdbmsService, RdbmsStatus,
     RdbmsTransactionStatus,
 };
-use golem_worker_executor::services::{HasOplog, UsesAllDeps};
-use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::start_with_resource_limits_and_overrides;
 use test_r::test;
 use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::api::interruption::support::{
+    ACCRUAL_SETTLE, QuotaHarness, QuotaSetup, QuotaTarget, Resource, ensure_ephemeral_stop_error,
+    raw_history, stop_when_idle,
+};
 
 const ADDRESS: &str = "postgres://completion:completion@localhost/completion";
 const IDLE: usize = 0;
@@ -87,9 +93,12 @@ impl ProviderGate {
     }
 
     async fn wait_pending(&self) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), self.pending.notified())
-            .await
-            .context("provider did not report its first Poll::Pending")?;
+        within(
+            GATE_TIMEOUT,
+            "provider did not report its first Poll::Pending",
+            self.pending.notified(),
+        )
+        .await?;
         ensure!(self.state.load(Ordering::SeqCst) == PENDING);
         Ok(())
     }
@@ -443,18 +452,19 @@ case!(
     Durable
 );
 
-fn terminals(
-    entries: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-    start: OplogIndex,
-) -> usize {
-    entries
-        .iter()
-        .filter(|e| match &e.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-            _ => false,
-        })
-        .count()
+/// A provider call that a memory quota stop meets after the provider entered it.
+struct CompletionStop {
+    quota: QuotaHarness,
+    state: Arc<ProviderState>,
+    operation: Operation,
+    method: &'static str,
+    component: ComponentDto,
+    name: ParsedAgentKey,
+    key: IdempotencyKey,
+    input: TypedSchemaValue,
+    target: QuotaTarget,
+    invocation: AbortOnDropHandle<anyhow::Result<AgentResult>>,
+    refreshes: Vec<AbortOnDropHandle<()>>,
 }
 
 async fn completion_stop(
@@ -464,72 +474,40 @@ async fn completion_stop(
     operation: Operation,
     mode: AgentMode,
 ) -> anyhow::Result<()> {
-    let policy = support::Resource::Memory.policy();
-    let metering = support::Resource::Memory.metering();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let shutdown = CancellationToken::new();
-    let _shutdown = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
     let state = Arc::new(ProviderState::default());
     let release_providers = ReleaseProviders(state.clone());
-    let context = TestContext::new(last_unique_id);
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(move |config| {
-            config.resource_usage_metering = metering
-        })),
-        wrap_key_value_service: Some(Arc::new({
-            let state = state.clone();
-            move |inner| {
-                Arc::new(GatedKv {
-                    inner,
-                    state: state.clone(),
-                })
-            }
-        })),
-        wrap_rdbms_service: Some(Arc::new({
-            let state = state.clone();
-            move |inner| {
-                Arc::new(ScriptedService {
-                    inner,
-                    postgres: Arc::new(ScriptedPostgres {
+    let quota = QuotaSetup::metering_only(Resource::Memory)
+        .overrides(TestExecutorOverrides {
+            wrap_key_value_service: Some(Arc::new({
+                let state = state.clone();
+                move |inner| {
+                    Arc::new(GatedKv {
+                        inner,
                         state: state.clone(),
-                    }),
-                })
-            }
-        })),
-        ..Default::default()
-    };
-    let executor =
-        start_with_resource_limits_and_overrides(deps, &context, limits.clone(), overrides).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
+                    })
+                }
+            })),
+            wrap_rdbms_service: Some(Arc::new({
+                let state = state.clone();
+                move |inner| {
+                    Arc::new(ScriptedService {
+                        inner,
+                        postgres: Arc::new(ScriptedPostgres {
+                            state: state.clone(),
+                        }),
+                    })
+                }
+            })),
+            ..Default::default()
+        })
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("DbKvCompletion", "completion-seed"),
-        )
+    let component = quota.store(fixture).await?;
+    let seed = quota
+        .seed_agent(&component, agent_key!("DbKvCompletion", "completion-seed"))
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    limits.run_batch_for_test().await;
+    stop_when_idle(&seed, "seed idle teardown").await?;
+    quota.limits.run_batch_for_test().await;
 
     let durable = mode == AgentMode::Durable;
     let name = if durable {
@@ -543,35 +521,16 @@ async fn completion_stop(
         Operation::Execute => "execute_twice",
         Operation::Commit => "commit",
     };
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        method,
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(&executor, component.id, &name, durable, &key, method),
-    )
-    .await?;
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, method)
+        .await?;
     let input = if operation == Operation::Keyvalue {
         data_value!(format!("{}-completion", component.id))
     } else {
         data_value!(ADDRESS)
     };
-    let mut invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
-        let executor = executor.clone();
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
+        let executor = quota.executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
@@ -582,116 +541,36 @@ async fn completion_stop(
                 .await
         }
     }));
-    let mut refreshes = Vec::new();
-    let result = async {
-        state.call.wait_pending().await?;
-        executor.commit_oplog(&id).await?;
-        let before = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        ensure!(count_agent_invocation_pair_since(&before, OplogIndex::INITIAL) == (2, 1));
-        let start = if operation == Operation::Commit {
-            let entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
-            ensure!(!entries.values().any(|e| matches!(e, OplogEntry::CommittedRemoteTransaction { .. })));
-            entries.values().find_map(|e| match e { OplogEntry::PreCommitRemoteTransaction { begin_index, .. } => Some(*begin_index), _ => None }).context("entered commit must follow committed pre-marker")?
-        } else {
-            let boundary = if operation == Operation::Keyvalue { "keyvalue::eventual::set" } else { "rdbms::postgres::db-connection::execute" };
-            let starts: Vec<_> = before.iter().filter_map(|e| match &e.entry { PublicOplogEntry::Start(call) if call.function_name == boundary => Some(e.oplog_index), _ => None }).collect();
-            ensure!(starts.len() == 1, "expected one provider Start: {before:#?}");
-            starts[0]
-        };
-        ensure!(terminals(&before, start) == 0);
-        limits.initialize_account(context.account_id).await?;
-        let mut raw = worker.raw_interrupt_for_test();
-        let mut exhausted = policy.clone();
-        exhausted.available_memory_gb_seconds = 0;
-        registry.set_policy(exhausted);
-        refreshes.push(tokio_util::task::AbortOnDropHandle::new(
-            applied_refresh(&limits, &registry, context.account_id).await?,
-        ));
-        let kind = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
-        ensure!(matches!(kind, InterruptKind::Suspend(_)));
-        let baseline = registry.applied_updates().len();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        refreshes.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
-            let limits = limits.clone();
-            async move { limits.run_batch_for_test().await }
-        })));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !registry.applied_updates()[baseline..].iter().any(|u|
-                u.memory_gb_seconds_delta > 0 || u.memory_byte_nanoseconds_remainder > 0)
-            {
-                tokio::task::yield_now().await;
-            }
-        }).await.context("held account interval did not submit memory byte-time")?;
-        ensure!(state.call.state.load(Ordering::SeqCst) == PENDING, "accepted stop dropped or returned provider work");
-        ensure!(!invocation.is_finished() && worker.is_loaded().await);
-        ensure!(registry.applied_updates()[baseline..].iter().any(|u| u.memory_gb_seconds_delta > 0 || u.memory_byte_nanoseconds_remainder > 0), "held account interval must keep accruing memory byte-time");
-        let held = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        ensure!(terminals(&held, start) == 0 && count_agent_invocation_pair_since(&held, OplogIndex::INITIAL) == (2, 1));
-        ensure!(!held.iter().any(|e| matches!(e.entry, PublicOplogEntry::Cancelled(_))));
-        state.call.release.add_permits(1);
-        if operation == Operation::Commit {
-            state.cleanup.wait_pending().await?;
-            ensure!(state.call.state.load(Ordering::SeqCst) == RETURNED);
-            let entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
-            ensure!(entries.values().any(|e| matches!(e, OplogEntry::CommittedRemoteTransaction { begin_index, .. } if *begin_index == start)));
-            ensure!(entries.values().filter(|e| matches!(e, OplogEntry::End { start_index, .. } if *start_index == start)).count() == 1);
-            ensure!(!invocation.is_finished());
-            ensure!(state.effects() == ["tx-statement", "pre-commit", "commit"]);
-            state.cleanup.release.add_permits(1);
-        }
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await { tokio::task::yield_now().await; }
-        }).await.context("physical completion-only release")?;
-        worker.join_accepted_stops_for_test().await?;
-        worker.retained_cleanup_for_test().await?;
-        ensure!(state.call.state.load(Ordering::SeqCst) == RETURNED);
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        ensure!(terminals(&stopped, start) == 1, "provider completion must retain its real End: {stopped:#?}");
-        ensure!(!stopped.iter().any(|e| matches!(e.entry, PublicOplogEntry::Cancelled(_))));
-        let expected: Vec<String> = if operation == Operation::Commit { ["tx-statement", "pre-commit", "commit", "cleanup"].into_iter().map(str::to_string).collect() } else { vec!["first".to_string()] };
-        ensure!(state.effects() == expected, "post-completion successor ran before stop: effects={:?}, starts={:?}", state.effects(), state.starts());
-        ensure!(state.starts() == if operation == Operation::Commit { vec!["tx-statement", "commit", "cleanup"] } else { vec!["first"] });
-        let entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
-        let errors: Vec<_> = entries.values().filter_map(|e| match e { OplogEntry::Error { error, .. } => Some(error), _ => None }).collect();
-        if durable {
-            ensure!(errors.is_empty(), "{errors:?}");
-            ensure!(!invocation.is_finished());
-        } else {
-            ensure!(matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)] if reason.reason == "monthly memory exhausted"), "{errors:?}");
-            ensure!(tokio::time::timeout(Duration::from_secs(10), &mut invocation).await??.is_err());
-        }
-        for refresh in refreshes.drain(..) {
-            tokio::time::timeout(Duration::from_secs(10), refresh).await
-                .context("Registry refresh did not settle after physical release")??;
-        }
-        limits.run_batch_for_test().await;
-        let settled = registry.applied_updates().len();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        limits.run_batch_for_test().await;
-        ensure!(registry.applied_updates()[settled..].iter().all(|u| u.memory_gb_seconds_delta == 0 && u.memory_byte_nanoseconds_remainder == 0));
-        registry.set_policy(policy);
-        applied_refresh(&limits, &registry, context.account_id).await?.await?;
-        if durable {
-            executor.resume(&owned, false).await?;
-            tokio::time::timeout(Duration::from_secs(10), &mut invocation).await.context("ordinary same-key reconstruction")???;
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(terminals(&recovered, start) == 1 && count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
-            let after = state.effects();
-            ensure!(after == if operation == Operation::Commit { expected } else { vec!["first".to_string(), "second".to_string()] }, "completed history repeated a provider effect: {after:?}");
-            executor.invoke_and_await_agent_with_key(&component, &name, &key, method, input.clone()).await?;
-            ensure!(state.effects() == after, "same-key lookup executed provider work");
-        } else {
-            executor.invoke_and_await_agent(&component, &agent_key!("EphemeralDbKvCompletion", "completion-probe"), method, input.clone()).await?;
-            ensure!(state.effects() == ["first", "first", "second"]);
-        }
-        Ok::<_, anyhow::Error>(())
-    }.await;
+    let mut scenario = CompletionStop {
+        quota,
+        state,
+        operation,
+        method,
+        component,
+        name,
+        key,
+        input,
+        target,
+        invocation,
+        refreshes: Vec::new(),
+    };
+    let result = scenario.run().await;
     drop(release_providers);
+    let CompletionStop {
+        quota,
+        target,
+        invocation,
+        refreshes,
+        ..
+    } = scenario;
     let refresh_cleanup = async {
         for refresh in refreshes {
-            tokio::time::timeout(Duration::from_secs(10), refresh)
-                .await
-                .context("test refresh cleanup did not settle after provider release")??;
+            within(
+                GATE_TIMEOUT,
+                "test refresh cleanup did not settle after provider release",
+                refresh,
+            )
+            .await??;
         }
         Ok::<_, anyhow::Error>(())
     }
@@ -700,11 +579,295 @@ async fn completion_stop(
         invocation.abort();
         let _ = invocation.await;
     }
+    drop((target, seed));
+    drop(quota);
     match (result, refresh_cleanup) {
         (Err(error), Err(cleanup)) => {
             Err(error.context(format!("test cleanup also failed: {cleanup}")))
         }
         (Err(error), Ok(())) => Err(error),
         (Ok(()), cleanup) => cleanup,
+    }
+}
+
+impl CompletionStop {
+    async fn run(&mut self) -> anyhow::Result<()> {
+        let start = self.stop_while_provider_pending().await?;
+        let expected = self.release_and_check_stopped(start).await?;
+        self.check_settled_accounting().await?;
+        if self.target.durable() {
+            self.recover_durable(start, expected).await
+        } else {
+            self.retry_ephemeral().await
+        }
+    }
+
+    /// Holds the provider call pending, exhausts the memory quota and checks that the accepted
+    /// stop keeps the provider work, the open Start and the accruing account interval. Returns
+    /// the index of the provider call's Start.
+    async fn stop_while_provider_pending(&mut self) -> anyhow::Result<OplogIndex> {
+        let quota = &self.quota;
+        let state = &self.state;
+        let operation = self.operation;
+        let worker = &self.target.worker;
+        let owned = &self.target.owned;
+        state.call.wait_pending().await?;
+        let before = quota.executor.committed_oplog(owned).await?;
+        ensure!(count_agent_invocation_pair_since(&before, OplogIndex::INITIAL) == (2, 1));
+        let start = if operation == Operation::Commit {
+            let entries = raw_history(worker).await?.entries;
+            ensure!(
+                !entries
+                    .values()
+                    .any(|e| matches!(e, OplogEntry::CommittedRemoteTransaction { .. }))
+            );
+            entries
+                .values()
+                .find_map(|e| match e {
+                    OplogEntry::PreCommitRemoteTransaction { begin_index, .. } => {
+                        Some(*begin_index)
+                    }
+                    _ => None,
+                })
+                .context("entered commit must follow committed pre-marker")?
+        } else {
+            let boundary = if operation == Operation::Keyvalue {
+                "keyvalue::eventual::set"
+            } else {
+                "rdbms::postgres::db-connection::execute"
+            };
+            let starts: Vec<_> = before
+                .starts_of(boundary)
+                .into_iter()
+                .map(|e| e.oplog_index)
+                .collect();
+            ensure!(
+                starts.len() == 1,
+                "expected one provider Start: {before:#?}"
+            );
+            starts[0]
+        };
+        ensure!(before.call(start).terminal_count() == 0);
+        quota
+            .limits
+            .initialize_account(quota.context.account_id)
+            .await?;
+        let mut raw = worker.raw_interrupt_for_test();
+        self.refreshes
+            .push(AbortOnDropHandle::new(quota.exhaust().await?));
+        let kind = within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??;
+        ensure!(matches!(kind, InterruptKind::Suspend(_)));
+        let registry = &quota.registry;
+        let baseline = registry.applied_updates().len();
+        tokio::time::sleep(ACCRUAL_SETTLE).await;
+        self.refreshes.push(AbortOnDropHandle::new(tokio::spawn({
+            let limits = quota.limits.clone();
+            async move { limits.run_batch_for_test().await }
+        })));
+        spin_until(
+            GATE_TIMEOUT,
+            "held account interval did not submit memory byte-time",
+            move || async move {
+                Ok(
+                    if registry.applied_updates()[baseline..].iter().any(|u| {
+                        u.memory_gb_seconds_delta > 0 || u.memory_byte_nanoseconds_remainder > 0
+                    }) {
+                        Ok(())
+                    } else {
+                        Err("no memory byte-time since the stop".to_string())
+                    },
+                )
+            },
+        )
+        .await?;
+        ensure!(
+            state.call.state.load(Ordering::SeqCst) == PENDING,
+            "accepted stop dropped or returned provider work"
+        );
+        ensure!(!self.invocation.is_finished() && worker.is_loaded().await);
+        ensure!(
+            registry.applied_updates()[baseline..]
+                .iter()
+                .any(|u| u.memory_gb_seconds_delta > 0 || u.memory_byte_nanoseconds_remainder > 0),
+            "held account interval must keep accruing memory byte-time"
+        );
+        let held = quota.executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(
+            held.call(start).terminal_count() == 0
+                && count_agent_invocation_pair_since(&held, OplogIndex::INITIAL) == (2, 1)
+        );
+        OplogRules::of(&held)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
+        Ok(start)
+    }
+
+    /// Releases the provider and checks that the stop recorded its real End before the
+    /// physical release, with no successor effect. Returns the provider effects so far.
+    async fn release_and_check_stopped(
+        &mut self,
+        start: OplogIndex,
+    ) -> anyhow::Result<Vec<String>> {
+        let state = &self.state;
+        let operation = self.operation;
+        let worker = &self.target.worker;
+        let owned = &self.target.owned;
+        state.call.release.add_permits(1);
+        if operation == Operation::Commit {
+            state.cleanup.wait_pending().await?;
+            ensure!(state.call.state.load(Ordering::SeqCst) == RETURNED);
+            let entries = raw_history(worker).await?.entries;
+            ensure!(entries.values().any(|e| matches!(e, OplogEntry::CommittedRemoteTransaction { begin_index, .. } if *begin_index == start)));
+            ensure!(entries.values().filter(|e| matches!(e, OplogEntry::End { start_index, .. } if *start_index == start)).count() == 1);
+            ensure!(!self.invocation.is_finished());
+            ensure!(state.effects() == ["tx-statement", "pre-commit", "commit"]);
+            state.cleanup.release.add_permits(1);
+        }
+        self.target
+            .wait_unloaded("physical completion-only release")
+            .await?;
+        worker.join_accepted_stops_for_test().await?;
+        worker.retained_cleanup_for_test().await?;
+        ensure!(state.call.state.load(Ordering::SeqCst) == RETURNED);
+        let stopped = self
+            .quota
+            .executor
+            .get_oplog(owned, OplogIndex::INITIAL)
+            .await?;
+        ensure!(
+            stopped.call(start).terminal_count() == 1,
+            "provider completion must retain its real End: {stopped:#?}"
+        );
+        OplogRules::of(&stopped)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
+        let expected: Vec<String> = if operation == Operation::Commit {
+            ["tx-statement", "pre-commit", "commit", "cleanup"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            vec!["first".to_string()]
+        };
+        ensure!(
+            state.effects() == expected,
+            "post-completion successor ran before stop: effects={:?}, starts={:?}",
+            state.effects(),
+            state.starts()
+        );
+        ensure!(
+            state.starts()
+                == if operation == Operation::Commit {
+                    vec!["tx-statement", "commit", "cleanup"]
+                } else {
+                    vec!["first"]
+                }
+        );
+        let history = self.target.raw_history().await?;
+        let errors = history.errors();
+        if self.target.durable() {
+            ensure!(errors.is_empty(), "{errors:?}");
+            ensure!(!self.invocation.is_finished());
+        } else {
+            ensure_ephemeral_stop_error(Resource::Memory, &errors)?;
+            ensure!(
+                within(
+                    GATE_TIMEOUT,
+                    "ephemeral invocation failure",
+                    &mut self.invocation
+                )
+                .await??
+                .is_err()
+            );
+        }
+        Ok(expected)
+    }
+
+    /// The held refreshes settle, the closed window stops accruing memory, and the start
+    /// policy is restored.
+    async fn check_settled_accounting(&mut self) -> anyhow::Result<()> {
+        let quota = &self.quota;
+        for refresh in self.refreshes.drain(..) {
+            within(
+                GATE_TIMEOUT,
+                "Registry refresh did not settle after physical release",
+                refresh,
+            )
+            .await??;
+        }
+        quota.limits.run_batch_for_test().await;
+        let settled = quota.registry.applied_updates().len();
+        tokio::time::sleep(ACCRUAL_SETTLE).await;
+        quota.limits.run_batch_for_test().await;
+        ensure!(quota.registry.applied_updates()[settled..].iter().all(|u| u.memory_gb_seconds_delta == 0 && u.memory_byte_nanoseconds_remainder == 0));
+        quota.set_policy(quota.policy.clone()).await?.await?;
+        Ok(())
+    }
+
+    /// The same-key reconstruction completes the invocation without repeating the completed
+    /// provider effect, and a same-key lookup runs no provider work.
+    async fn recover_durable(
+        &mut self,
+        start: OplogIndex,
+        expected: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let state = &self.state;
+        executor.resume(owned, false).await?;
+        within(
+            GATE_TIMEOUT,
+            "ordinary same-key reconstruction",
+            &mut self.invocation,
+        )
+        .await???;
+        let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(
+            recovered.call(start).terminal_count() == 1
+                && count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2)
+        );
+        let after = state.effects();
+        ensure!(
+            after
+                == if self.operation == Operation::Commit {
+                    expected
+                } else {
+                    vec!["first".to_string(), "second".to_string()]
+                },
+            "completed history repeated a provider effect: {after:?}"
+        );
+        executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                &self.key,
+                self.method,
+                self.input.clone(),
+            )
+            .await?;
+        ensure!(
+            state.effects() == after,
+            "same-key lookup executed provider work"
+        );
+        Ok(())
+    }
+
+    /// A fresh ephemeral instance runs both provider effects.
+    async fn retry_ephemeral(&mut self) -> anyhow::Result<()> {
+        self.quota
+            .executor
+            .invoke_and_await_agent(
+                &self.component,
+                &agent_key!("EphemeralDbKvCompletion", "completion-probe"),
+                self.method,
+                self.input.clone(),
+            )
+            .await?;
+        ensure!(self.state.effects() == ["first", "first", "second"]);
+        Ok(())
     }
 }

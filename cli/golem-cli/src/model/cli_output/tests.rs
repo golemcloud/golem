@@ -6091,16 +6091,34 @@ fn arb_invocation_outcome() -> BoxedStrategy<golem_client::model::InvocationOutc
     .boxed()
 }
 
+fn arb_public_caller() -> BoxedStrategy<golem_common::model::caller::PublicCaller> {
+    let callers: Vec<_> = sample_public_oplog_entries()
+        .into_iter()
+        .filter_map(|entry| {
+            if let golem_common::model::oplog::PublicOplogEntry::AgentInvocationStarted(params) =
+                entry
+            {
+                params.invocation.caller().cloned()
+            } else {
+                None
+            }
+        })
+        .collect();
+    proptest::sample::select(callers).boxed()
+}
+
 fn arb_invocation_get_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             arb_invocation_summary(),
             proptest::option::of(arb_invocation_outcome()),
+            proptest::option::of(arb_public_caller()),
         )
-            .prop_map(|(summary, result)| {
+            .prop_map(|(summary, result, caller)| {
                 crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
                     summary,
                     result,
+                    caller,
                 })
             }),
     )
@@ -6112,8 +6130,15 @@ fn arb_invocation_get_matches_result() -> OutputDocumentStrategy {
             (
                 arb_invocation_summary(),
                 proptest::option::of(arb_invocation_outcome()),
+                proptest::option::of(arb_public_caller()),
             )
-                .prop_map(|(summary, result)| golem_client::model::Invocation { summary, result }),
+                .prop_map(|(summary, result, caller)| {
+                    crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
+                        summary,
+                        result,
+                        caller,
+                    })
+                }),
             2..4,
         )
         .prop_map(|invocations| crate::model::invocation::InvocationGetMatchesView { invocations }),

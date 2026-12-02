@@ -13,16 +13,33 @@
 // limitations under the License.
 
 use super::assert_json_content_type;
-use crate::custom_api::http_test_context::{HttpTestContext, make_test_context};
-use golem_common::base_model::agent::AgentTypeName;
+use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
+use golem_client::api::{RegistryServiceClient, WorkerClient, WorkerClientLive, WorkerError};
+use golem_client::model::GetOplogResponse;
+use golem_common::agent_key;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::caller::{Pair, PublicCaller, PublicPrincipal};
 use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentSecurity, TestSessionHeaderAgentSecurity,
 };
-use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
+use golem_common::model::oplog::{
+    OplogInclude, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicOplogPageEntry,
+};
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
+use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogView;
+use integration_tests::agents::lookup_keyed_agent;
 use pretty_assertions::assert_eq;
-use serde_json::json;
-use test_r::{define_matrix_dimension, test_dep};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use test_r::define_matrix_dimension;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -35,52 +52,48 @@ inherit_test_dep!(
     EnvBasedTestDependencies
 );
 
+const TEST_SESSION_HEADER: &str = "x-golem-test-session";
+const BOB_SESSION: &str = "{ \"subject\": \"bob\", \"email\": \"bob@golem.cloud\"}";
+
 async fn build_test_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
-    make_test_context(
-        deps,
-        vec![(
-            AgentTypeName("PrincipalAgent".to_string()),
+    HttpTestContext::builder("golem_it_agent_sdk_ts", "golem-it:agent-sdk-ts")
+        .agent_with(
+            "PrincipalAgent",
             HttpApiDeploymentAgentOptions {
                 security: Some(HttpApiDeploymentAgentSecurity::TestSessionHeader(
                     TestSessionHeaderAgentSecurity {
-                        header_name: "x-golem-test-session".to_string(),
+                        header_name: TEST_SESSION_HEADER.to_string(),
                     },
                 )),
             },
-        )],
-        "golem_it_agent_sdk_ts",
-        "golem-it:agent-sdk-ts",
-    )
-    .await
-    .unwrap()
+        )
+        .build(deps)
+        .await
+        .unwrap()
 }
 
-#[test_dep(scope = PerWorker)]
-async fn test_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "postgres")]
-async fn test_context_postgres(
-    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "sqlite")]
-async fn test_context_sqlite(
-    #[tagged_as("sqlite")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    build_test_context(deps).await
-}
+per_database_test_context!(HttpTestContext, build_test_context);
 
 /// An anonymous caller has no reference.
-fn assert_anonymous(value: &serde_json::Value) {
+fn assert_anonymous(value: &Value) {
     assert_eq!(value["kind"], "anonymous");
-    assert!(
-        value.get("ref").is_none_or(serde_json::Value::is_null),
-        "{value}"
-    );
+    assert!(value.get("ref").is_none_or(Value::is_null), "{value}");
+}
+
+/// The JSON body of a GET of `path` with the test session `session`, if any. Checks the JSON
+/// content type, not the status.
+async fn principal(
+    agent: &HttpTestContext,
+    path: &str,
+    session: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut request = agent.get(path);
+    if let Some(session) = session {
+        request = request.header(TEST_SESSION_HEADER, session);
+    }
+    let response = request.send().await?;
+    assert_json_content_type(&response);
+    Ok(response.json().await?)
 }
 
 define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
@@ -89,19 +102,14 @@ define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
 #[tracing::instrument]
 async fn principal_auto_injection(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/principal-agent/test-agent/echo-principal")?,
-        )
+        .get("/principal-agent/test-agent/echo-principal")
         .send()
         .await?;
 
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_json_content_type(&response);
 
-    let body: serde_json::Value = response.json().await?;
+    let body: Value = response.json().await?;
     assert_anonymous(&body["value"]);
 
     Ok(())
@@ -112,18 +120,12 @@ async fn principal_auto_injection(#[dimension(db)] agent: &HttpTestContext) -> a
 async fn principal_auto_injection_middle_segment(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/principal-agent/test-agent/echo-principal-mid/foo-value/1")?,
-        )
-        .send()
-        .await?;
-
-    assert_json_content_type(&response);
-    let body: serde_json::Value = response.json().await?;
+    let body = principal(
+        agent,
+        "/principal-agent/test-agent/echo-principal-mid/foo-value/1",
+        None,
+    )
+    .await?;
 
     assert_anonymous(&body["value"]);
     assert_eq!(body["foo"], "foo-value");
@@ -137,18 +139,12 @@ async fn principal_auto_injection_middle_segment(
 async fn principal_auto_injection_last_segment(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/principal-agent/test-agent/echo-principal-last/foo-value/2")?,
-        )
-        .send()
-        .await?;
-
-    assert_json_content_type(&response);
-    let body: serde_json::Value = response.json().await?;
+    let body = principal(
+        agent,
+        "/principal-agent/test-agent/echo-principal-last/foo-value/2",
+        None,
+    )
+    .await?;
 
     assert_anonymous(&body["value"]);
     assert_eq!(body["foo"], "foo-value");
@@ -162,19 +158,12 @@ async fn principal_auto_injection_last_segment(
 async fn default_test_header_oidc_principal(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/principal-agent/test-agent/authed-principal")?,
-        )
-        .header("x-golem-test-session", "{}")
-        .send()
-        .await?;
-
-    assert_json_content_type(&response);
-    let body: serde_json::Value = response.json().await?;
+    let body = principal(
+        agent,
+        "/principal-agent/test-agent/authed-principal",
+        Some("{}"),
+    )
+    .await?;
     // The pair is the session's issuer and subject, never the email or the name.
     assert_eq!(
         body,
@@ -194,22 +183,12 @@ async fn default_test_header_oidc_principal(
 async fn test_header_oidc_principal_with_overrides(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join("/principal-agent/test-agent/authed-principal")?,
-        )
-        .header(
-            "x-golem-test-session",
-            "{ \"subject\": \"bob\", \"email\": \"bob@golem.cloud\"}",
-        )
-        .send()
-        .await?;
-
-    assert_json_content_type(&response);
-    let body: serde_json::Value = response.json().await?;
+    let body = principal(
+        agent,
+        "/principal-agent/test-agent/authed-principal",
+        Some(BOB_SESSION),
+    )
+    .await?;
     // The email of the session never takes part in the pair.
     assert_eq!(
         body,
@@ -225,19 +204,16 @@ async fn test_header_oidc_principal_with_overrides(
 }
 
 /// The callers of the `authedPrincipal` starts in an oplog.
-fn authed_principal_callers(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-) -> Vec<golem_common::model::caller::PublicCaller> {
-    use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
-    use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
+fn authed_principal_callers(oplog: &[PublicOplogEntryWithIndex]) -> Vec<PublicCaller> {
     oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
+        .method_starts("authedPrincipal")
+        .into_iter()
+        .map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 invocation: PublicAgentInvocation::AgentMethodInvocation(params),
                 ..
-            }) if params.method_name == "authedPrincipal" => Some(params.caller.clone()),
-            _ => None,
+            }) => params.caller.clone(),
+            other => unreachable!("method_starts returned {other:?}"),
         })
         .collect()
 }
@@ -245,15 +221,10 @@ fn authed_principal_callers(
 /// Shares a permission of the owner of `agent` with `target`.
 async fn share_with(
     agent: &HttpTestContext,
-    target: &golem_test_framework::config::dsl_impl::TestUserContext<EnvBasedTestDependencies>,
+    target: &TestUserContext<EnvBasedTestDependencies>,
     name: &str,
     permission: String,
 ) -> anyhow::Result<()> {
-    use golem_client::api::RegistryServiceClient;
-    use golem_common::model::permission_share::{
-        PermissionShareCreation, PermissionShareData, PermissionShareName,
-    };
-    use golem_test_framework::config::TestDependencies;
     let client = agent
         .user
         .deps
@@ -278,58 +249,60 @@ async fn share_with(
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-async fn public_oplog_shows_claims_only_on_request_to_an_oplog_reader(
-    #[dimension(db)] agent: &HttpTestContext,
-) -> anyhow::Result<()> {
-    use golem_client::api::{AgentClient, WorkerClient, WorkerError};
-    use golem_common::model::caller::{Pair, PublicPrincipal};
-    use golem_common::model::oplog::{OplogInclude, OplogIndex};
-    use golem_test_framework::config::TestDependencies;
-    use golem_test_framework::dsl::TestDsl;
-
+/// Calls `authedPrincipal` as bob on an agent of its own, and returns the ID of that agent.
+async fn bob_called_agent(agent: &HttpTestContext) -> anyhow::Result<OwnedAgentId> {
     // A key of its own: the other tests of this context call the same method on `test-agent`
     // with other callers.
     let agent_name = format!("oplog-claims-{}", uuid::Uuid::new_v4());
     let response = agent
-        .client
-        .get(
-            agent
-                .base_url
-                .join(&format!("/principal-agent/{agent_name}/authed-principal"))?,
-        )
-        .header(
-            "x-golem-test-session",
-            "{ \"subject\": \"bob\", \"email\": \"bob@golem.cloud\"}",
-        )
+        .get(&format!("/principal-agent/{agent_name}/authed-principal"))
+        .header(TEST_SESSION_HEADER, BOB_SESSION)
         .send()
         .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
 
     // The agent that the route created, found by its key.
-    let key = golem_common::agent_key!("PrincipalAgent", agent_name.clone());
-    let reference = agent
+    let component = agent
         .user
-        .deps
-        .worker_service()
-        .agent_http_client(&agent.user.token)
-        .await
-        .lookup_agent(
-            &agent.env_id.0,
-            "PrincipalAgent",
-            &golem_client::model::AgentKeyRequest {
-                parameters: golem_common::schema::ExternalSchemaValue::try_from(
-                    key.parameters.value().clone(),
-                )
-                .map_err(anyhow::Error::msg)?,
-            },
-        )
+        .get_latest_component_revision(&agent.component_id)
         .await?;
-    let agent_id = golem_common::model::OwnedAgentId::new(
-        agent.env_id,
-        &golem_common::model::AgentId(reference.agent_id),
-    );
+    lookup_keyed_agent(
+        &agent.user,
+        &component,
+        &agent_key!("PrincipalAgent", agent_name),
+    )
+    .await
+}
+
+/// The first page of the oplog of `agent_id` that `client` reads with the claims.
+async fn claims_oplog(
+    client: &WorkerClientLive,
+    agent: &HttpTestContext,
+    agent_id: &OwnedAgentId,
+) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
+    client
+        .get_oplog(
+            &agent.env_id.0,
+            &agent_id.agent_id.0,
+            Some(1),
+            100,
+            None,
+            None,
+            Some(&OplogInclude::Claims),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+}
+
+#[test]
+#[tracing::instrument]
+async fn owner_reads_claims_only_on_request(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let agent_id = bob_called_agent(agent).await?;
     let bob = Pair::new("http://test-idp.com", "bob");
 
     // The owner reads the oplog: bob in both roles, without claims.
@@ -360,9 +333,20 @@ async fn public_oplog_shows_claims_only_on_request_to_an_oplog_reader(
         }
     }
 
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn oplog_rejects_an_unknown_include(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let agent_id = bob_called_agent(agent).await?;
+
     // Another value of `include` is refused.
-    let deps = &agent.user.deps;
-    let owner_client = deps
+    let owner_client = agent
+        .user
+        .deps
         .worker_service()
         .worker_http_client(&agent.user.token)
         .await;
@@ -384,7 +368,18 @@ async fn public_oplog_shows_claims_only_on_request_to_an_oplog_reader(
         .bearer_auth(agent.user.token.secret())
         .send()
         .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn claims_need_the_oplog_read_permission(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let agent_id = bob_called_agent(agent).await?;
+    let deps = &agent.user.deps;
 
     // An account that may see the application but not the oplog gets no claims.
     let viewer = deps.user().await?;
@@ -404,21 +399,7 @@ async fn public_oplog_shows_claims_only_on_request_to_an_oplog_reader(
         .worker_service()
         .worker_http_client(&viewer.token)
         .await;
-    let result = viewer_client
-        .get_oplog(
-            &agent.env_id.0,
-            &agent_id.agent_id.0,
-            Some(1),
-            100,
-            None,
-            None,
-            Some(&OplogInclude::Claims),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let result = claims_oplog(&viewer_client, agent, &agent_id).await;
     // A denial on an agent named by its ID is the answer of an unknown ID, whatever the verb
     // (5.3 Rule 21).
     assert!(
@@ -450,27 +431,13 @@ async fn public_oplog_shows_claims_only_on_request_to_an_oplog_reader(
         .worker_service()
         .worker_http_client(&reader.token)
         .await;
-    let page = reader_client
-        .get_oplog(
-            &agent.env_id.0,
-            &agent_id.agent_id.0,
-            Some(1),
-            100,
-            None,
-            None,
-            Some(&OplogInclude::Claims),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+    let page = claims_oplog(&reader_client, agent, &agent_id).await?;
     let entries = page
         .entries
         .into_iter()
         .filter_map(|entry| match entry {
-            golem_common::model::oplog::PublicOplogPageEntry::Included(entry) => Some(entry),
-            golem_common::model::oplog::PublicOplogPageEntry::Omitted(_) => None,
+            PublicOplogPageEntry::Included(entry) => Some(entry),
+            PublicOplogPageEntry::Omitted(_) => None,
         })
         .collect::<Vec<_>>();
     let callers = authed_principal_callers(&entries);

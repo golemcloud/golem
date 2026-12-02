@@ -58,10 +58,11 @@ pub struct OwnershipContext {
   // private fields
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) struct RawCustomToolError {
   name : String
   payload : @schema_model.TypedSchemaValue
-} derive(Eq, @debug.Debug)
+}
 
 pub struct RawInvocationResult {
   // private fields
@@ -85,9 +86,10 @@ pub struct RawTypedSchemaValue {
 pub fn RawTypedSchemaValue::drop(Self) -> Result[Unit, String]
 pub fn RawTypedSchemaValue::schema_graph(Self) -> Result[@types.SchemaGraph, String]
 
+#derive(Eq, @debug.Debug)
 pub struct ResourceAcquisitionToken {
   // private fields
-} derive(Eq, @debug.Debug)
+}
 
 pub struct ResourceCandidate {
   // private fields
@@ -97,13 +99,15 @@ pub struct ResourceCarrierOwnership {
   // private fields
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ResourceKind {
   Secret
   QuotaToken
   PermissionCard
   SchemaValueStream
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolInvokeError[E] {
   InvalidToolName(String)
   InvalidCommandPath(Array[String])
@@ -117,7 +121,7 @@ pub(all) enum ToolInvokeError[E] {
   InternalError(String)
   Cancelled
   ResourceExhausted(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn[E, M] ToolInvokeError::map_tool(Self[E], (E) -> M) -> Self[M]
 
 pub(all) struct ToolMiddleware {
