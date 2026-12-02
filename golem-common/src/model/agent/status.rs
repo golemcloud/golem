@@ -938,8 +938,6 @@ pub struct UsableAutomaticSnapshot {
     pub bootstrap: Option<OplogRegion>,
 }
 
-/// Contains status information about a worker according to a given oplog index.
-///
 /// Whether a webhook accepts requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
 pub enum WebhookState {
@@ -997,6 +995,8 @@ pub struct QueuedWebhookDelivery {
     pub request_bytes: u64,
 }
 
+/// Contains status information about a worker according to a given oplog index.
+///
 /// This status is just cached information, all fields must be computable by the oplog alone.
 /// By having an associated oplog_idx, the cached information can be used together with the
 /// tail of the oplog to determine the actual status of the worker.
