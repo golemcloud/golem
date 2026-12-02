@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, InvocationFreshnessDisposition};
 use golem_common::schema::multimodal::{StandardPart, TaskUpdate};
-use golem_worker_executor_test_utils::{id_target, start_target_id};
 use pretty_assertions::assert_eq;
 use test_r::test;
 
@@ -55,6 +55,8 @@ fn expected_updates() -> Vec<TaskUpdate> {
     updates
 }
 
+/// What the caller observed of the update stream, over both sessions.
+#[derive(Default)]
 struct ObservedUpdates {
     updates: Vec<TaskUpdate>,
     offsets: BTreeSet<Vec<u8>>,
@@ -147,88 +149,35 @@ async fn task_updates_across_a_restart(
     fixture: &PrecompiledComponent,
     agent_type: &str,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!(agent_type, "task-updates");
     let worker = executor.start_agent(&component.id, agent).await?;
     let metadata = executor.get_worker_metadata(&worker).await?;
-    let idempotency_key = IdempotencyKey::fresh();
-    let (_, input) = data_value!(PROGRESS_UPDATES, UPDATE_DELAY_MS).into_parts();
-    let start_request = InvocationRequest {
-        request: Some(invocation_request::Request::Start(InvocationStart {
-            allow_streams: true,
-            target: Some(id_target(&worker)),
-            method_name: Some("updates".to_string()),
-            input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-            request_key: Some(
-                InvocationRequestKey::external(
-                    executor.idempotency_scope(),
-                    Some(&idempotency_key),
-                )
-                .into(),
-            ),
-            idempotency_key: Some(idempotency_key.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            environment_id: Some(component.environment_id.into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
-            attempt_id: Some(uuid::Uuid::new_v4().into()),
-            expected_callee_fingerprint: Some(metadata.fingerprint.0.into()),
-            caller: Some(callers::anonymous().into()),
-            ..Default::default()
-        })),
-    };
-    let Some(invocation_request::Request::Start(start_frame)) = start_request.request.clone()
-    else {
-        unreachable!()
-    };
+    let start = executor
+        .invocation(&component, "updates")
+        .on_agent(&worker)
+        .input(data_value!(PROGRESS_UPDATES, UPDATE_DELAY_MS))?
+        .with_request_key()
+        .allow_streams()
+        .mode(AgentInvocationMode::Await)
+        .freshness(InvocationFreshnessDisposition::MayExist)
+        .fresh_attempt()
+        .expect_fingerprint(metadata.fingerprint.0)
+        .build()?;
 
     // Read the first updates, then restart the executor while the producer still runs.
-    let mut state = InvocationSessionState::default();
-    state
-        .validate_trusted_request(&start_request)
-        .map_err(anyhow::Error::msg)?;
-    let (requests, receiver) = mpsc::channel(1);
-    requests.send(start_request).await?;
-    let mut responses = executor
-        .client
-        .clone()
-        .invoke_agent_session(ReceiverStream::new(receiver))
-        .await?
-        .into_inner();
-    let first = responses
-        .message()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("the session ended before acceptance"))?;
-    state
-        .validate_response(&first)
-        .map_err(anyhow::Error::msg)?;
-    let Some(invocation_response::Response::Accepted(accepted)) = first.response else {
-        anyhow::bail!("expected acceptance, got {first:?}");
-    };
-    let accepted = await_session_readiness(&mut responses, Some(&mut state), accepted).await?;
-    let mut observed = ObservedUpdates {
-        updates: vec![],
-        offsets: BTreeSet::new(),
-        cursor: None,
-        ended: false,
-        finished: false,
-    };
+    let mut session = executor.open_session(start.clone()).await?;
+    let accepted = session.accepted().await?;
+    let mut observed = ObservedUpdates::default();
     while observed.updates.len() < UPDATES_BEFORE_RESTART {
-        let response = responses
+        let response = session
             .message()
             .await?
             .ok_or_else(|| anyhow::anyhow!("the session ended before the restart"))?;
-        state
-            .validate_response(&response)
-            .map_err(anyhow::Error::msg)?;
         observed.observe(response)?;
     }
     assert!(
@@ -236,48 +185,20 @@ async fn task_updates_across_a_restart(
         "the producer must still run at the restart"
     );
     executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(requests);
-    drop(responses);
-    drop(executor);
+    drop(session);
+    let executor = executor.restart(Teardown::Drop).await?;
 
-    // Take the invocation over on a new executor from the last observed update.
-    let executor = start(deps, &context).await?;
-    let resume_request = InvocationRequest {
-        request: Some(invocation_request::Request::ResumeAttach(ResumeAttach {
-            idempotency_key: accepted.idempotency_key,
-            agent_id: start_target_id(&start_frame),
-            environment_id: start_frame.environment_id,
-            attachment_id: accepted.attachment_id,
-            attempt_id: Some(uuid::Uuid::new_v4().into()),
-            expected_callee_fingerprint: start_frame.expected_callee_fingerprint,
-            expected_epoch: accepted.epoch,
-            operation: ResumeOperation::Takeover as i32,
-            cursors: observed.cursor.clone().into_iter().collect(),
-            auth_ctx: start_frame.auth_ctx.clone(),
-            caller: start_frame.caller.clone(),
-        })),
-    };
-    let mut state = InvocationSessionState::default();
-    state
-        .validate_trusted_request(&resume_request)
-        .map_err(anyhow::Error::msg)?;
-    let (requests, receiver) = mpsc::channel(1);
-    requests.send(resume_request).await?;
-    let mut responses = executor
-        .client
-        .clone()
-        .invoke_agent_session(ReceiverStream::new(receiver))
-        .await?
-        .into_inner();
-    while let Some(response) = responses.message().await? {
-        state
-            .validate_response(&response)
-            .map_err(anyhow::Error::msg)?;
+    // Take the invocation over on the new executor from the last observed update.
+    let mut resume = resume_attach(&start, &accepted);
+    resume.operation = ResumeOperation::Takeover as i32;
+    resume.cursors = observed.cursor.clone().into_iter().collect();
+    let mut session = executor.resume_session(resume).await?;
+    while let Some(response) = session.message().await? {
         observed.observe(response)?;
     }
-    drop(requests);
 
-    assert!(state.is_complete());
+    // Every update arrives once, in order, and the invocation succeeds.
+    assert!(session.is_complete());
     assert!(observed.ended, "the update stream must end once");
     assert!(observed.finished, "the invocation must succeed");
     assert_eq!(

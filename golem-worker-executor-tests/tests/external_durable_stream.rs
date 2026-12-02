@@ -24,24 +24,29 @@ use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::host_functions::{
-    HostFunctionName, host_request_from_typed_schema_value,
-};
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::host_functions::host_request_from_typed_schema_value;
 use golem_common::model::oplog::payload::{
     HostRequestDurableStreamAppend, HostRequestDurableStreamWriterNew,
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentEvent, IdempotencyKey, OwnedAgentId};
-use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::schema_value::SecretOwner;
+use golem_common::schema::{
+    IntoTypedSchemaValue, NamedFieldType, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload,
+    TypedSchemaValue,
+};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, poll_until};
+use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::snapshot_recovery_events::SNAPSHOT_RECOVERY_TIMEOUT;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
@@ -141,13 +146,10 @@ async fn read(
     headers: HeaderMap,
 ) -> Response {
     let first = peer.reads.fetch_add(1, Ordering::SeqCst) == 0;
-    peer.read_authorization.lock().unwrap().push(
-        headers
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string(),
-    );
+    peer.read_authorization
+        .lock()
+        .unwrap()
+        .push(authorization(&headers));
     if headers
         .get("authorization")
         .is_some_and(|value| value == "Bearer test-ds-secret")
@@ -203,13 +205,10 @@ async fn append(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    peer.append_authorization.lock().unwrap().push(
-        headers
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string(),
-    );
+    peer.append_authorization
+        .lock()
+        .unwrap()
+        .push(authorization(&headers));
     if headers
         .get("authorization")
         .is_some_and(|value| value == "Bearer test-ds-secret")
@@ -267,6 +266,38 @@ async fn append(
         response = response.header("stream-closed", "true");
     }
     response.body(Body::empty()).unwrap()
+}
+
+/// The `authorization` header of a request, or an empty string when it has none.
+fn authorization(headers: &HeaderMap) -> String {
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// An environment secret of `environment_id` at the path `bearer`, at its initial revision,
+/// that holds `value`.
+fn bearer_secret(environment_id: EnvironmentId, value: &str) -> anyhow::Result<AgentSecret> {
+    let (secret_type, secret_value) = value.to_string().into_typed_schema_value()?.into_parts();
+    Ok(AgentSecret {
+        id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
+        environment_id,
+        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type,
+        secret_value: Some(secret_value),
+    })
+}
+
+/// Moves `secret` to its next revision, which holds `value`.
+fn rotate(secret: &mut AgentSecret, value: &str) -> anyhow::Result<()> {
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(value.to_string().into_typed_schema_value()?.into_parts().1);
+    Ok(())
 }
 
 /// The JSON items that the server answers to a read from offset `-1`, with their lexemes kept.
@@ -910,6 +941,53 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
     Ok(())
 }
 
+/// The owner of the foreign environment of
+/// [`foreign_stream_auth_uses_current_owner_and_replays_without_lookups`], in `application`.
+fn foreign_owner(application: &str) -> EnvironmentOwnerPattern {
+    EnvironmentOwnerPattern::Environment {
+        account: "test@golem".into(),
+        application: application.try_into().unwrap(),
+        environment: "foreign-env".try_into().unwrap(),
+    }
+}
+
+/// The input of `consume_authenticated_json`: the stream `url`, and a reference to the secret
+/// `secret_id` of `environment` at the path `bearer`. No `IntoSchema` type describes a secret
+/// reference, so the schema value is built here.
+fn authenticated_read_input(
+    url: &str,
+    secret_id: AgentSecretId,
+    environment: EnvironmentId,
+) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        SchemaGraph::anonymous(SchemaType::record(vec![
+            NamedFieldType {
+                name: "url".into(),
+                body: SchemaType::string(),
+                metadata: Default::default(),
+            },
+            NamedFieldType {
+                name: "auth".into(),
+                body: SchemaType::secret(Default::default()),
+                metadata: Default::default(),
+            },
+        ])),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::String(url.to_string()),
+                SchemaValue::Secret(SecretValuePayload {
+                    secret_id: secret_id.0,
+                    environment_id: environment.0.into(),
+                    owner: SecretOwner::Environment,
+                    config_key: Some(vec!["bearer".into()]),
+                    resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                    category: None,
+                }),
+            ],
+        },
+    )
+}
+
 #[test]
 #[timeout("120s")]
 async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
@@ -918,37 +996,23 @@ async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::card::owner::EnvironmentOwnerPattern;
-    use golem_common::model::card::parse_polymorphic_permission;
-    use golem_common::model::environment::EnvironmentId;
-    use golem_common::schema::{NamedFieldType, SecretValuePayload, TypedSchemaValue};
-
     let server = Server::start(false).await?;
     let context = TestContext::new(last_unique_id);
     let secrets = Arc::new(TestEnvironmentStateService::default());
     let foreign = EnvironmentId::new();
-    let secret_id = AgentSecretId::new();
-    secrets.set_agent_secret(AgentSecret {
-        id: secret_id,
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: foreign,
-        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("test-ds-secret".into())),
-    });
-    let owner = |application: &str| EnvironmentOwnerPattern::Environment {
-        account: "test@golem".into(),
-        application: application.try_into().unwrap(),
-        environment: "foreign-env".try_into().unwrap(),
-    };
-    secrets.set_environment_owner(foreign, owner("foreign-app"));
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(secrets.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let secret = bearer_secret(foreign, "test-ds-secret")?;
+    let secret_id = secret.id;
+    secrets.set_agent_secret(secret);
+    secrets.set_environment_owner(foreign, foreign_owner("foreign-app"));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            environment_state_service: Some(secrets.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, fixture)
         .update_agent_provision_config("ExternalDurableStreams", |config| {
@@ -974,53 +1038,24 @@ async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
         .store()
         .await?;
     let agent = agent_key!("ExternalDurableStreams", "foreign-auth");
-    let input = || {
-        TypedSchemaValue::new(
-            SchemaGraph::anonymous(SchemaType::record(vec![
-                NamedFieldType {
-                    name: "url".into(),
-                    body: SchemaType::string(),
-                    metadata: Default::default(),
-                },
-                NamedFieldType {
-                    name: "auth".into(),
-                    body: SchemaType::secret(Default::default()),
-                    metadata: Default::default(),
-                },
-            ])),
-            SchemaValue::Record {
-                fields: vec![
-                    SchemaValue::String(server.url.clone()),
-                    SchemaValue::Secret(SecretValuePayload {
-                        secret_id: secret_id.0,
-                        environment_id: foreign.0.into(),
-                        owner: golem_common::schema::schema_value::SecretOwner::Environment,
-                        config_key: Some(vec!["bearer".into()]),
-                        resolved_at: jiff::Timestamp::UNIX_EPOCH,
-                        category: None,
-                    }),
-                ],
-            },
-        )
-    };
+    let input = || authenticated_read_input(&server.url, secret_id, foreign);
+
     let output = executor
         .invoke_and_await_agent(&component, &agent, "consume_authenticated_json", input())
         .await?
         .into_typed::<Result<Vec<String>, String>>()?;
-    assert_eq!(
-        output,
-        Ok(vec![
-            "[7,3]".into(),
-            "9007199254740993".into(),
-            r#"{"a":false}"#.into()
-        ])
-    );
+    // The current owner of the foreign environment may reveal the secret, so the read
+    // authenticates.
+    assert_eq!(output, Ok(json_lexemes()));
     assert_eq!(secrets.agent_secret_revision_calls(), 2);
-    secrets.set_environment_owner(foreign, owner("renamed-app"));
+
+    secrets.set_environment_owner(foreign, foreign_owner("renamed-app"));
     let denied = executor
         .invoke_and_await_agent(&component, &agent, "consume_authenticated_json", input())
         .await?
         .into_typed::<Result<Vec<String>, String>>()?;
+    // After the rename, the agent may not reveal the secret of the current owner, and the
+    // denial comes before the secret material is fetched.
     assert_eq!(
         denied,
         Err("DurableStreamErrorKind::PermissionDenied: Durable stream access denied".into())
@@ -1031,9 +1066,9 @@ async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
         "deny before material fetch"
     );
     assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 1);
+
     let owners_before_restart = secrets.environment_owner_calls();
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let replay = executor
         .invoke_and_await_agent(
             &component,
@@ -1043,6 +1078,8 @@ async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
         )
         .await?
         .into_typed::<Result<Vec<String>, String>>()?;
+    // The completed replay of both reads looks up no owner, fetches no secret and sends no
+    // request.
     assert_eq!(replay, Ok(vec![]));
     assert_eq!(secrets.environment_owner_calls(), owners_before_restart);
     assert_eq!(secrets.agent_secret_revision_calls(), 2);
@@ -1050,85 +1087,99 @@ async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
     Ok(())
 }
 
-#[test]
-#[timeout("120s")]
-async fn snapshot_loaded_reader_repairs_with_the_recorded_operation_revision(
-    last_unique_id: &LastUniqueId,
+/// An `AuthenticatedDurableStreams` agent whose reader was loaded from a snapshot and whose
+/// in-flight read was repaired after a secret rotation and a restart.
+struct SnapshotRepair {
+    server: Server,
+    context: TestContext,
+    secrets: Arc<TestEnvironmentStateService>,
+    /// The secret at the revision that the executor holds now.
+    secret: AgentSecret,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    worker: OwnedAgentId,
+    /// The URL that the snapshot-loaded reader reads.
+    url: String,
+    /// The number of secret revision lookups before the restart.
+    before_restart: usize,
+}
+
+/// Opens a reader whose snapshot is taken after the open, holds its next read at the server,
+/// rotates the secret (and, with `replace_identity`, replaces its ID), restarts the executor
+/// without snapshots, and repeats the read by its key. Checks that the repair fetches the
+/// revision that the operation recorded before the snapshot, and sends its credential.
+async fn repair_in_flight_read_after_rotation(
     deps: &WorkerExecutorTestDependencies,
-    _tracing: &Tracing,
-    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
-) -> anyhow::Result<()> {
-    for replace_identity in [false, true] {
-        let server = Server::start(false).await?;
-        let context = TestContext::new(last_unique_id);
-        let secrets = Arc::new(TestEnvironmentStateService::default());
-        let mut secret = AgentSecret {
-            id: AgentSecretId::new(),
-            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-            destinations: vec![],
-            environment_id: context.default_environment_id,
-            path: CanonicalAgentSecretPath(vec!["bearer".into()]),
-            revision: AgentSecretRevision::INITIAL,
-            secret_type: SchemaGraph::anonymous(SchemaType::string()),
-            secret_value: Some(SchemaValue::String("snapshot-old-credential".into())),
-        };
-        secrets.set_agent_secret(secret.clone());
-        let overrides = TestExecutorOverrides {
-            environment_state_service: Some(secrets.clone()),
-            configure: Some(Arc::new(|config| {
-                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
-            })),
-            ..Default::default()
-        };
-        let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-rotation-repair");
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        let initial = executor
-            .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
-            .await?;
-        let url = format!("{}?hold_once=true&load_writer=true", server.url);
-        executor
-            .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url.clone()))
-            .await?;
-        let snapshot = executor
-            .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
-            .await?;
-        let key = IdempotencyKey::fresh();
-        executor
-            .invoke_agent_with_key(&component, &agent, &key, "read_open_reader", data_value!())
-            .await?;
-        server.peer.accepted.notified().await;
-        executor.commit_oplog(&worker.agent_id).await?;
-        secret.revision = secret.revision.next()?;
-        secret.secret_value = Some(SchemaValue::String("snapshot-new-credential".into()));
-        if replace_identity {
-            secret.id = AgentSecretId::new();
-        }
-        secrets.set_agent_secret(secret.clone());
-        let before_restart = secrets.agent_secret_revision_lookups().len();
-        drop(executor);
-        server.peer.release.notify_one();
-        let mut recovery_overrides = overrides;
-        recovery_overrides.configure = Some(Arc::new(|config| {
-            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
-        }));
-        let executor = start_with_overrides(deps, &context, recovery_overrides.clone()).await?;
-        let mut events = executor.capture_output(&worker).await?;
-        let repaired = executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "read_open_reader",
-                data_value!(),
-            )
-            .await;
-        if replace_identity {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    last_unique_id: &LastUniqueId,
+    fixture: &PrecompiledComponent,
+    replace_identity: bool,
+) -> anyhow::Result<SnapshotRepair> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let mut secret = bearer_secret(context.default_environment_id, "snapshot-old-credential")?;
+    secrets.set_agent_secret(secret.clone());
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(secrets.clone()),
+        configure: Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-rotation-repair");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let initial = executor
+        .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
+    let url = format!("{}?hold_once=true&load_writer=true", server.url);
+    executor
+        .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url.clone()))
+        .await?;
+    let snapshot = executor
+        .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
+        .await?;
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "read_open_reader", data_value!())
+        .await?;
+    server.peer.accepted.notified().await;
+    executor.commit_oplog(&worker.agent_id).await?;
+    rotate(&mut secret, "snapshot-new-credential")?;
+    if replace_identity {
+        secret.id = AgentSecretId::new();
+    }
+    secrets.set_agent_secret(secret.clone());
+    let before_restart = secrets.agent_secret_revision_lookups().len();
+    // The held read is released only after the executor is gone, and the new executor takes no
+    // snapshots, so the repair starts from the snapshot taken after the open.
+    drop(executor);
+    server.peer.release.notify_one();
+    let mut recovery_overrides = overrides;
+    recovery_overrides.configure = Some(Arc::new(|config| {
+        config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+    }));
+    let executor = start_with_overrides(deps, &context, recovery_overrides).await?;
+    let mut events = executor.capture_output(&worker).await?;
+    let repaired = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "read_open_reader",
+            data_value!(),
+        )
+        .await;
+    if replace_identity {
+        within(
+            SNAPSHOT_RECOVERY_TIMEOUT,
+            "the rejection of the snapshot's different secret identity",
+            async {
                 while let Some(event) = events.recv().await {
                     if let Ok(AgentEvent::SnapshotRecoveryFailed {
                         snapshot_index,
@@ -1142,160 +1193,402 @@ async fn snapshot_loaded_reader_repairs_with_the_recorded_operation_revision(
                     }
                 }
                 panic!("Missing rejection of the snapshot's different secret identity");
-            })
-            .await?;
-        }
-        let repaired = repaired?.into_typed::<Result<Vec<String>, String>>()?;
-        assert_eq!(
-            repaired,
-            Ok(vec![
-                "[7,3]".into(),
-                "9007199254740993".into(),
-                r#"{"a":false}"#.into()
-            ])
-        );
-        assert_eq!(
-            &secrets.agent_secret_revision_lookups()[before_restart..],
-            &[(
-                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            },
+        )
+        .await?;
+    }
+    let repaired = repaired?.into_typed::<Result<Vec<String>, String>>()?;
+
+    // The repair answers the read with the revision that the operation recorded before the
+    // snapshot: the snapshot load fetches nothing, and both sends carry the old credential.
+    assert_eq!(repaired, Ok(json_lexemes()));
+    assert_eq!(
+        &secrets.agent_secret_revision_lookups()[before_restart..],
+        &[(
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretReadMode::Historical
+        )],
+        "snapshot load must not fetch; repair uses the pre-snapshot operation descriptor"
+    );
+    assert_eq!(
+        *server.peer.read_authorization.lock().unwrap(),
+        vec![
+            "Bearer snapshot-old-credential",
+            "Bearer snapshot-old-credential",
+        ]
+    );
+    Ok(SnapshotRepair {
+        server,
+        context,
+        secrets,
+        secret,
+        executor,
+        component,
+        agent,
+        worker,
+        url,
+        before_restart,
+    })
+}
+
+/// Removes the owner of the environment, so the next read is refused, then restores the secret
+/// and fails the next owner lookup once. Checks that the refusal fetches and sends nothing, that
+/// the outage happens during the selection before the read's `Start`, and that the later
+/// selection reads the current revision and sends the new credential.
+async fn refused_selection_allows_later_authorized_selection(
+    repair: &SnapshotRepair,
+) -> anyhow::Result<()> {
+    let SnapshotRepair {
+        server,
+        context,
+        secrets,
+        secret,
+        executor,
+        component,
+        agent,
+        worker,
+        ..
+    } = repair;
+    let before_restart = repair.before_restart;
+    secrets.remove_environment_owner(context.default_environment_id);
+    let denied = executor
+        .invoke_and_await_agent(component, agent, "read_open_reader", data_value!())
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    // Without an owner the read is refused after one lookup, and sends nothing.
+    assert_eq!(
+        denied,
+        Err("DurableStreamErrorKind::PermissionDenied: Durable stream access denied".into())
+    );
+    assert_eq!(
+        secrets.agent_secret_revision_lookups().len(),
+        before_restart + 1
+    );
+    assert_eq!(server.peer.read_authorization.lock().unwrap().len(), 2);
+
+    secrets.set_agent_secret(secret.clone());
+    let before_selection = executor
+        .get_oplog(worker, OplogIndex::INITIAL)
+        .await?
+        .last()
+        .expect("the completed read has an oplog")
+        .oplog_index;
+    let owners_before = secrets.environment_owner_calls();
+    secrets.fail_next_environment_owner_lookups(1);
+    let fresh_key = IdempotencyKey::fresh();
+    let fresh = executor
+        .invoke_and_await_agent_with_key(
+            component,
+            agent,
+            &fresh_key,
+            "read_open_reader",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    let suffix: Vec<_> = executor
+        .get_oplog(worker, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.oplog_index > before_selection)
+        .collect();
+
+    // The read succeeds after the injected owner-lookup outage.
+    assert!(fresh.is_ok(), "{fresh:?}");
+    assert!(secrets.environment_owner_calls() >= owners_before + 2);
+
+    // The outage happens during the selection, which writes no `Start`, before the read's
+    // `Start`.
+    let starts = suffix.starts_of(READER_READ);
+    assert_eq!(starts.len(), 1, "selection failure writes no Start");
+    let retry_error = suffix
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::Error(_)))
+        .expect("the injected owner-lookup outage must record a retry error");
+    assert!(
+        retry_error < starts[0].oplog_index,
+        "the outage must occur during selection, before Start, not during send authorization"
+    );
+
+    // The later selection reads the current revision and sends the new credential.
+    assert_eq!(
+        &secrets.agent_secret_revision_lookups()[before_restart + 1..],
+        &[
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL.next()?),
                 AgentSecretReadMode::Historical
-            )],
-            "snapshot load must not fetch; repair uses the pre-snapshot operation descriptor"
-        );
-        assert_eq!(
-            *server.peer.read_authorization.lock().unwrap(),
-            vec![
-                "Bearer snapshot-old-credential",
-                "Bearer snapshot-old-credential",
-            ]
-        );
+            ),
+        ],
+        "a refused deferred selection must allow a later authorized selection"
+    );
+    assert_eq!(
+        server
+            .peer
+            .read_authorization
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "Bearer snapshot-new-credential"
+    );
+    Ok(())
+}
+
+/// Rotates the secret again and restarts the executor. Checks that the agent restores its
+/// reader and writer from the snapshot without an owner lookup, a secret fetch or a send.
+async fn snapshot_load_after_rotation_makes_no_lookups(
+    repair: SnapshotRepair,
+) -> anyhow::Result<()> {
+    let SnapshotRepair {
+        server,
+        secrets,
+        mut secret,
+        executor,
+        component,
+        agent,
+        worker,
+        url,
+        ..
+    } = repair;
+    rotate(&mut secret, "snapshot-later-credential")?;
+    secrets.set_agent_secret(secret);
+    let owners_before = secrets.environment_owner_calls();
+    let fetches_before = secrets.agent_secret_revision_calls();
+    let sends_before = server.peer.read_authorization.lock().unwrap().len();
+    executor.commit_oplog(&worker.agent_id).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let restored = executor
+        .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(restored, Some(url), "the snapshot restores the open reader");
+    let load_observations = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "snapshot_load_observations",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<String>>()?;
+
+    // The snapshot load constructs the reader and writer without an owner lookup, a secret
+    // fetch or a send.
+    assert_eq!(load_observations, vec!["reader and writer constructed"]);
+    assert_eq!(secrets.environment_owner_calls(), owners_before);
+    assert_eq!(secrets.agent_secret_revision_calls(), fetches_before);
+    assert_eq!(
+        server.peer.read_authorization.lock().unwrap().len(),
+        sends_before
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn snapshot_loaded_reader_repairs_with_the_recorded_operation_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for replace_identity in [false, true] {
+        let repair =
+            repair_in_flight_read_after_rotation(deps, last_unique_id, fixture, replace_identity)
+                .await?;
         if !replace_identity {
-            secrets.remove_environment_owner(context.default_environment_id);
-            let denied = executor
-                .invoke_and_await_agent(&component, &agent, "read_open_reader", data_value!())
-                .await?
-                .into_typed::<Result<Vec<String>, String>>()?;
-            assert_eq!(
-                denied,
-                Err(
-                    "DurableStreamErrorKind::PermissionDenied: Durable stream access denied".into()
-                )
-            );
-            assert_eq!(
-                secrets.agent_secret_revision_lookups().len(),
-                before_restart + 1
-            );
-            assert_eq!(server.peer.read_authorization.lock().unwrap().len(), 2);
-
-            secrets.set_agent_secret(secret.clone());
-            let before_selection = executor
-                .get_oplog(&worker, OplogIndex::INITIAL)
-                .await?
-                .last()
-                .expect("the completed read has an oplog")
-                .oplog_index;
-            let owners_before = secrets.environment_owner_calls();
-            secrets.fail_next_environment_owner_lookups(1);
-            let fresh_key = IdempotencyKey::fresh();
-            let fresh = executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent,
-                    &fresh_key,
-                    "read_open_reader",
-                    data_value!(),
-                )
-                .await?
-                .into_typed::<Result<Vec<String>, String>>()?;
-            assert!(fresh.is_ok(), "{fresh:?}");
-            assert!(secrets.environment_owner_calls() >= owners_before + 2);
-            let suffix: Vec<_> = executor
-                .get_oplog(&worker, OplogIndex::INITIAL)
-                .await?
-                .into_iter()
-                .filter(|entry| entry.oplog_index > before_selection)
-                .collect();
-            let starts: Vec<_> = suffix
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start)
-                        if start.function_name
-                            == HostFunctionName::GolemAgentDurableStreamReaderRead.to_string() =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(starts.len(), 1, "selection failure writes no Start");
-            let retry_error = suffix
-                .iter()
-                .find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Error(_) => Some(entry.oplog_index),
-                    _ => None,
-                })
-                .expect("the injected owner-lookup outage must record a retry error");
-            assert!(
-                retry_error < starts[0],
-                "the outage must occur during selection, before Start, not during send authorization"
-            );
-            assert_eq!(
-                &secrets.agent_secret_revision_lookups()[before_restart + 1..],
-                &[
-                    (
-                        AgentSecretRevisionSelector::Current,
-                        AgentSecretReadMode::Live
-                    ),
-                    (
-                        AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL.next()?),
-                        AgentSecretReadMode::Historical
-                    ),
-                ],
-                "a refused deferred selection must allow a later authorized selection"
-            );
-            assert_eq!(
-                server
-                    .peer
-                    .read_authorization
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .unwrap(),
-                "Bearer snapshot-new-credential"
-            );
-
-            secret.revision = secret.revision.next()?;
-            secret.secret_value = Some(SchemaValue::String("snapshot-later-credential".into()));
-            secrets.set_agent_secret(secret);
-            let owners_before = secrets.environment_owner_calls();
-            let fetches_before = secrets.agent_secret_revision_calls();
-            let sends_before = server.peer.read_authorization.lock().unwrap().len();
-            executor.commit_oplog(&worker.agent_id).await?;
-            drop(executor);
-            let executor = start_with_overrides(deps, &context, recovery_overrides).await?;
-            let restored = executor
-                .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
-                .await?
-                .into_typed::<Option<String>>()?;
-            assert_eq!(restored, Some(url));
-            let load_observations = executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent,
-                    "snapshot_load_observations",
-                    data_value!(),
-                )
-                .await?
-                .into_typed::<Vec<String>>()?;
-            assert_eq!(load_observations, vec!["reader and writer constructed"]);
-            assert_eq!(secrets.environment_owner_calls(), owners_before);
-            assert_eq!(secrets.agent_secret_revision_calls(), fetches_before);
-            assert_eq!(
-                server.peer.read_authorization.lock().unwrap().len(),
-                sends_before
-            );
+            refused_selection_allows_later_authorized_selection(&repair).await?;
+            snapshot_load_after_rotation_makes_no_lookups(repair).await?;
         }
     }
+    Ok(())
+}
+
+/// One run of [`snapshot_load_stream_constructors_authorize_only_in_live_manual_updates`].
+#[derive(Clone, Copy, Debug)]
+struct SnapshotLoadCase {
+    /// Loads the snapshot in a live manual update instead of a recovery after a restart.
+    manual_update: bool,
+    /// Denies the agent the `reveal` of the secret.
+    deny: bool,
+    /// Snapshots every second invocation, so the recovery replays an invocation after the
+    /// snapshot.
+    replaying_suffix: bool,
+}
+
+/// Opens a reader and a writer whose snapshot load constructs them again, and loads the
+/// snapshot as `case` says. Checks that only a live manual update authorizes the constructors,
+/// and that no load sends a request.
+async fn snapshot_load_case(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    fixture: &PrecompiledComponent,
+    case: SnapshotLoadCase,
+) -> anyhow::Result<()> {
+    let SnapshotLoadCase {
+        manual_update,
+        deny,
+        replaying_suffix,
+    } = case;
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    secrets.set_agent_secret(bearer_secret(
+        context.default_environment_id,
+        "snapshot-load-credential",
+    )?);
+    let snapshot_every = if replaying_suffix { 2 } else { 1 };
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            environment_state_service: Some(secrets.clone()),
+            configure: Some(Arc::new(move |config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation {
+                    count: snapshot_every,
+                };
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .update_agent_provision_config("AuthenticatedDurableStreams", |config| {
+            if deny {
+                config.initial_permissions.lower_bound.negative.push(
+                    parse_polymorphic_permission("secret(?env) @ * : reveal : bearer").unwrap(),
+                );
+            }
+        })
+        .store()
+        .await?;
+    let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-load-authorization");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let initial = if replaying_suffix {
+        OplogIndex::INITIAL
+    } else {
+        executor
+            .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+            .await?
+    };
+    let url = format!(
+        "{}?load_writer=true&load_operations={}",
+        server.url, !manual_update
+    );
+    executor
+        .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url))
+        .await?;
+    let snapshot = executor
+        .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
+        .await?;
+    if replaying_suffix {
+        executor
+            .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+            .await?;
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        // An invocation follows the snapshot and no later snapshot covers it, so the recovery
+        // replays it.
+        assert!(
+            history
+                .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_)))
+                .is_some_and(|index| index > snapshot),
+            "{case:?}: an invocation starts after the snapshot"
+        );
+        assert!(
+            history
+                .snapshot_indexes()
+                .iter()
+                .all(|index| *index <= snapshot),
+            "{case:?}: no snapshot after {snapshot}"
+        );
+    }
+    let owners_before = secrets.environment_owner_calls();
+    let fetches_before = secrets.agent_secret_revision_lookups().len();
+    let executor = if manual_update {
+        let target = executor
+            .update_component_with(&component.id, component.revision, None, None, Vec::new())
+            .await?;
+        executor
+            .manual_update_worker(&worker, target.revision, false)
+            .await?;
+        executor
+            .wait_for_component_revision(&worker, target.revision, SETTLE_TIMEOUT)
+            .await?;
+        executor
+    } else {
+        executor.restart(Teardown::Drop).await?
+    };
+    let observations = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "snapshot_load_observations",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<String>>()?;
+
+    // Every load constructs the reader and the writer.
+    assert_eq!(
+        observations.first().map(String::as_str),
+        Some("reader and writer constructed"),
+        "{case:?}"
+    );
+    if manual_update {
+        // A live manual update authorizes both constructors, and fetches the current revision
+        // for each unless the reveal is denied.
+        assert_eq!(observations.len(), 1, "{case:?}");
+        assert_eq!(
+            secrets.environment_owner_calls(),
+            owners_before + 3,
+            "live load admits the config handle, then checks both constructors"
+        );
+        let expected = if deny {
+            vec![]
+        } else {
+            vec![
+                (
+                    AgentSecretRevisionSelector::Current,
+                    AgentSecretReadMode::Live
+                );
+                2
+            ]
+        };
+        assert_eq!(
+            &secrets.agent_secret_revision_lookups()[fetches_before..],
+            &expected,
+            "{case:?}"
+        );
+    } else {
+        // A recovery constructs streams that refuse operations, and authorizes nothing.
+        assert_eq!(observations.len(), 3, "{case:?}");
+        assert!(
+            observations[1].starts_with("read: Err(") && observations[1].contains("InvalidRequest"),
+            "{observations:?}"
+        );
+        assert!(
+            observations[2].starts_with("append: Err(")
+                && observations[2].contains("InvalidRequest"),
+            "{observations:?}"
+        );
+        assert_eq!(
+            secrets.environment_owner_calls(),
+            owners_before + usize::from(!replaying_suffix),
+            "only a live snapshot-only load admits the config handle; recovery constructors never look up ownership"
+        );
+        assert_eq!(
+            secrets.agent_secret_revision_lookups().len(),
+            fetches_before,
+            "{case:?}"
+        );
+    }
+    // No load sends a request.
+    assert!(server.peer.read_authorization.lock().unwrap().is_empty());
+    assert!(server.peer.append_authorization.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -1307,159 +1600,29 @@ async fn snapshot_load_stream_constructors_authorize_only_in_live_manual_updates
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for (manual_update, deny, replaying_suffix) in [
-        (false, false, true),
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
+    for case in [
+        SnapshotLoadCase {
+            manual_update: false,
+            deny: false,
+            replaying_suffix: true,
+        },
+        SnapshotLoadCase {
+            manual_update: false,
+            deny: false,
+            replaying_suffix: false,
+        },
+        SnapshotLoadCase {
+            manual_update: true,
+            deny: false,
+            replaying_suffix: false,
+        },
+        SnapshotLoadCase {
+            manual_update: true,
+            deny: true,
+            replaying_suffix: false,
+        },
     ] {
-        let server = Server::start(false).await?;
-        let context = TestContext::new(last_unique_id);
-        let secrets = Arc::new(TestEnvironmentStateService::default());
-        secrets.set_agent_secret(AgentSecret {
-            id: AgentSecretId::new(),
-            owner: AgentSecretOwner::Environment,
-            destinations: vec![],
-            environment_id: context.default_environment_id,
-            path: CanonicalAgentSecretPath(vec!["bearer".into()]),
-            revision: AgentSecretRevision::INITIAL,
-            secret_type: SchemaGraph::anonymous(SchemaType::string()),
-            secret_value: Some(SchemaValue::String("snapshot-load-credential".into())),
-        });
-        let overrides = TestExecutorOverrides {
-            environment_state_service: Some(secrets.clone()),
-            configure: Some(Arc::new(move |config| {
-                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation {
-                    count: if replaying_suffix { 2 } else { 1 },
-                };
-            })),
-            ..Default::default()
-        };
-        let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .update_agent_provision_config("AuthenticatedDurableStreams", |config| {
-                if deny {
-                    config.initial_permissions.lower_bound.negative.push(
-                        parse_polymorphic_permission("secret(?env) @ * : reveal : bearer").unwrap(),
-                    );
-                }
-            })
-            .store()
-            .await?;
-        let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-load-authorization");
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
-        let initial = if replaying_suffix {
-            OplogIndex::INITIAL
-        } else {
-            executor
-                .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
-                .await?
-        };
-        let url = format!(
-            "{}?load_writer=true&load_operations={}",
-            server.url, !manual_update
-        );
-        executor
-            .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url))
-            .await?;
-        let snapshot = executor
-            .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
-            .await?;
-        if replaying_suffix {
-            executor
-                .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
-                .await?;
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert!(history.iter().any(|entry| {
-                entry.oplog_index > snapshot
-                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
-            }));
-            assert!(history.iter().all(|entry| {
-                entry.oplog_index <= snapshot
-                    || !matches!(entry.entry, PublicOplogEntry::Snapshot(_))
-            }));
-        }
-        let owners_before = secrets.environment_owner_calls();
-        let fetches_before = secrets.agent_secret_revision_lookups().len();
-        let executor = if manual_update {
-            let target = executor
-                .update_component_with(&component.id, component.revision, None, None, Vec::new())
-                .await?;
-            executor
-                .manual_update_worker(&worker, target.revision, false)
-                .await?;
-            executor
-                .wait_for_component_revision(
-                    &worker,
-                    target.revision,
-                    std::time::Duration::from_secs(30),
-                )
-                .await?;
-            executor
-        } else {
-            drop(executor);
-            start_with_overrides(deps, &context, overrides).await?
-        };
-        let observations = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent,
-                "snapshot_load_observations",
-                data_value!(),
-            )
-            .await?
-            .into_typed::<Vec<String>>()?;
-        assert_eq!(
-            observations.first().map(String::as_str),
-            Some("reader and writer constructed")
-        );
-        if manual_update {
-            assert_eq!(observations.len(), 1);
-            assert_eq!(
-                secrets.environment_owner_calls(),
-                owners_before + 3,
-                "live load admits the config handle, then checks both constructors"
-            );
-            let expected = if deny {
-                vec![]
-            } else {
-                vec![
-                    (
-                        AgentSecretRevisionSelector::Current,
-                        AgentSecretReadMode::Live
-                    );
-                    2
-                ]
-            };
-            assert_eq!(
-                &secrets.agent_secret_revision_lookups()[fetches_before..],
-                &expected
-            );
-        } else {
-            assert_eq!(observations.len(), 3);
-            assert!(
-                observations[1].starts_with("read: Err(")
-                    && observations[1].contains("InvalidRequest"),
-                "{observations:?}"
-            );
-            assert!(
-                observations[2].starts_with("append: Err(")
-                    && observations[2].contains("InvalidRequest"),
-                "{observations:?}"
-            );
-            assert_eq!(
-                secrets.environment_owner_calls(),
-                owners_before + usize::from(!replaying_suffix),
-                "only a live snapshot-only load admits the config handle; recovery constructors never look up ownership"
-            );
-            assert_eq!(
-                secrets.agent_secret_revision_lookups().len(),
-                fetches_before
-            );
-        }
-        assert!(server.peer.read_authorization.lock().unwrap().is_empty());
-        assert!(server.peer.append_authorization.lock().unwrap().is_empty());
+        snapshot_load_case(deps, last_unique_id, fixture, case).await?;
     }
     Ok(())
 }
@@ -1475,16 +1638,7 @@ async fn in_flight_authenticated_append_retains_revision_after_rotation_and_rest
     let server = Server::start(true).await?;
     let context = TestContext::new(last_unique_id);
     let secrets = Arc::new(TestEnvironmentStateService::default());
-    let mut secret = AgentSecret {
-        id: AgentSecretId::new(),
-        owner: AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("old-stream-credential".into())),
-    };
+    let mut secret = bearer_secret(context.default_environment_id, "old-stream-credential")?;
     secrets.set_agent_secret(secret.clone());
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(secrets.clone()),
@@ -1504,10 +1658,10 @@ async fn in_flight_authenticated_append_retains_revision_after_rotation_and_rest
         .await?;
     server.peer.accepted.notified().await;
     executor.commit_oplog(&worker.agent_id).await?;
-    secret.revision = secret.revision.next()?;
-    secret.secret_value = Some(SchemaValue::String("new-stream-credential".into()));
+    rotate(&mut secret, "new-stream-credential")?;
     secrets.set_agent_secret(secret);
     let before_restart = secrets.agent_secret_revision_lookups().len();
+    // The held append is released only after the executor is gone, so the restart repairs it.
     drop(executor);
     server.peer.release.notify_one();
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -1515,19 +1669,25 @@ async fn in_flight_authenticated_append_retains_revision_after_rotation_and_rest
         .invoke_and_await_agent_with_key(&component, &agent, &key, "append", input.clone())
         .await?
         .into_typed::<Result<Option<String>, String>>()?;
+    let repair_lookups = secrets.agent_secret_revision_lookups()[before_restart..].to_vec();
+    let fresh = executor
+        .invoke_and_await_agent(&component, &agent, "append", input)
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+
+    // The repair fetches the revision that the in-flight append recorded, not the current one.
     assert!(repaired.is_ok(), "{repaired:?}");
     assert_eq!(
-        &secrets.agent_secret_revision_lookups()[before_restart..],
+        repair_lookups,
         &[(
             AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
             AgentSecretReadMode::Historical
         ),],
         "repair must not select the current revision"
     );
-    let fresh = executor
-        .invoke_and_await_agent(&component, &agent, "append", input)
-        .await?
-        .into_typed::<Result<Option<String>, String>>()?;
+
+    // The repair resends the old credential, the fresh append sends the new one, and the
+    // server deduplicates the repaired append.
     assert!(fresh.is_ok(), "{fresh:?}");
     assert_eq!(
         *server.peer.append_authorization.lock().unwrap(),

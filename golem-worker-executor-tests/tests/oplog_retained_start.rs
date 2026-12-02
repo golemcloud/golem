@@ -19,23 +19,27 @@
 use crate::Tracing;
 
 use futures::{StreamExt, TryStreamExt};
-use golem_common::model::agent::{ParsedAgentKey, RevertLastInvocations, RevertWorkerTarget};
+use golem_common::model::agent::{
+    AgentMetadataDto, ParsedAgentKey, RevertLastInvocations, RevertWorkerTarget,
+};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, RetryConfig};
+use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, RetryConfig};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
+use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
+use golem_test_framework::dsl::{CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, force_oplog_retained_start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, force_oplog_retained_start,
     remove_cached_status_and_result_index, start_with_overrides, start_with_snapshot_policy,
     stored_primary_oplog_entries,
 };
@@ -52,17 +56,37 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-/// Calls `increment` on the agent `times` times, one call after the other.
-async fn increment(
+const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+/// The calls of `increment` before the retained start moves.
+const INCREMENTS: usize = 3;
+/// The retained start of the agent without a snapshot.
+const START_WITHOUT_SNAPSHOT: OplogIndex = OplogIndex::from_u64(3);
+/// The retained start of the agent whose initialization is at or after it.
+const START_BEFORE_INITIALIZATION: OplogIndex = OplogIndex::from_u64(2);
+/// More invocations than the oplog after the start keeps.
+const MORE_INVOCATIONS_THAN_KEPT: u64 = 100;
+const PROMISE_REFUSAL: &str = "the promise storage refuses the promise";
+
+/// A `JsonSnapshotCounter` agent that called `increment` [`INCREMENTS`] times.
+struct CountedAgent {
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+}
+
+/// Starts the `JsonSnapshotCounter` agent `name` and calls `increment` on it [`INCREMENTS`]
+/// times, one call after the other.
+async fn counted_agent(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
-    agent: &ParsedAgentKey,
-    times: usize,
-) -> anyhow::Result<()> {
-    futures::stream::iter(0..times)
-        .then(|_| executor.invoke_and_await_agent(component, agent, "increment", data_value!()))
+    name: &str,
+) -> anyhow::Result<CountedAgent> {
+    let agent = agent_key!("JsonSnapshotCounter", name);
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    futures::stream::iter(0..INCREMENTS)
+        .then(|_| executor.invoke_and_await_agent(component, &agent, "increment", data_value!()))
         .try_for_each(|_| async { Ok(()) })
-        .await
+        .await?;
+    Ok(CountedAgent { agent, agent_id })
 }
 
 fn entries_from(
@@ -91,15 +115,22 @@ fn names_expired_start(text: &str, retained_start: OplogIndex) -> bool {
     })
 }
 
-/// The invocations of `increment` that the entries start, and the invocations that they finish.
-fn increments(entries: &[PublicOplogEntryWithIndex]) -> (Vec<InvocationId>, Vec<InvocationId>) {
+/// The invocations of `increment` that some entries start and finish.
+#[derive(Debug, PartialEq)]
+struct Increments {
+    started: Vec<InvocationId>,
+    finished: Vec<InvocationId>,
+}
+
+fn increments(entries: &[PublicOplogEntryWithIndex]) -> Increments {
     let started = entries
-        .iter()
+        .method_starts("increment")
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 invocation: PublicAgentInvocation::AgentMethodInvocation(method),
                 ..
-            }) if method.method_name == "increment" => Some(method.invocation_id),
+            }) => Some(method.invocation_id),
             _ => None,
         })
         .collect();
@@ -114,16 +145,14 @@ fn increments(entries: &[PublicOplogEntryWithIndex]) -> (Vec<InvocationId>, Vec<
             _ => None,
         })
         .collect();
-    (started, finished)
+    Increments { started, finished }
 }
 
 /// The index of the first durable call of the agent: the start of the bootstrap range of its
 /// snapshots.
 fn first_start(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<OplogIndex> {
     entries
-        .iter()
-        .find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(_)))
-        .map(|entry| entry.oplog_index)
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::Start(_)))
         .ok_or_else(|| anyhow::anyhow!("the agent made no durable call"))
 }
 
@@ -146,50 +175,118 @@ async fn an_agent_whose_oplog_starts_at_its_snapshot_recovers_and_answers_reads(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent = agent_key!("JsonSnapshotCounter", "retained-start");
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-
-    increment(&executor, &component, &agent, 3).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, "retained-start").await?;
     let snapshot = executor
-        .wait_for_snapshot_after(&agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
+        .wait_for_snapshot_after(&counted.agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
         .await?;
-    let retained_start = first_start(&executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?)?;
+    let retained_start = first_start(
+        &executor
+            .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+            .await?,
+    )?;
     assert!(
         OplogIndex::INITIAL < retained_start && retained_start < snapshot,
         "start {retained_start}, snapshot {snapshot}"
     );
     let key = IdempotencyKey::fresh();
     let keyed = executor
-        .invoke_and_await_agent_with_key(&component, &agent, &key, "increment", data_value!())
+        .invoke_and_await_agent_with_key(
+            &component,
+            &counted.agent,
+            &key,
+            "increment",
+            data_value!(),
+        )
         .await?
         .into_typed::<u32>()?;
     assert_eq!(keyed, 4);
-    let history = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-    let before = executor.get_worker_metadata(&agent_id).await?;
+    let history = executor
+        .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+        .await?;
+    let before = executor.get_worker_metadata(&counted.agent_id).await?;
     // The release waits until the executor stopped, so it writes no cached status after the
     // removal below.
     executor.release().await?;
 
-    force_oplog_retained_start(deps, &context, &agent_id, retained_start).await?;
-    let (status_keys, _) =
-        remove_cached_status_and_result_index(deps, &context, &agent_id, before.fingerprint)
-            .await?;
+    force_oplog_retained_start(deps, &context, &counted.agent_id, retained_start).await?;
+    let (status_keys, _) = remove_cached_status_and_result_index(
+        deps,
+        &context,
+        &counted.agent_id,
+        before.fingerprint,
+    )
+    .await?;
     assert!(
         status_keys > 0,
         "the cached status is removed before the restart"
     );
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
 
-    // The status comes from the fold of the checkpoint and the oplog after the start. The last
-    // oplog index after the start is a value that no default status gives.
-    let after = executor.get_worker_metadata(&agent_id).await?;
+    the_status_and_the_keyed_call_come_from_the_retained_oplog(
+        &executor,
+        &component,
+        &counted,
+        &key,
+        &before,
+        retained_start,
+    )
+    .await?;
+    let page = the_reads_answer_from_the_retained_start(
+        &executor,
+        &context,
+        &counted,
+        &history,
+        retained_start,
+    )
+    .await?;
+    let page_end = page
+        .last()
+        .map(|entry| entry.oplog_index)
+        .unwrap_or(retained_start);
+    the_changes_that_read_below_the_start_are_refused(
+        &executor,
+        &component,
+        &counted,
+        page_end,
+        retained_start,
+    )
+    .await?;
+    an_agent_whose_oplog_starts_at_index_1_reverts_its_last_call(&executor, &component).await
+}
+
+/// The status comes from the fold of the checkpoint and the oplog after the start, and the
+/// repeated call by key answers from its stored result.
+async fn the_status_and_the_keyed_call_come_from_the_retained_oplog(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    counted: &CountedAgent,
+    key: &IdempotencyKey,
+    before: &AgentMetadataDto,
+    retained_start: OplogIndex,
+) -> anyhow::Result<()> {
+    let after = executor.get_worker_metadata(&counted.agent_id).await?;
+    let repeated = executor
+        .invoke_and_await_agent_with_key(component, &counted.agent, key, "increment", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+    let value = executor
+        .invoke_and_await_agent(component, &counted.agent, "get", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+
+    // The status is folded from the oplog after the start: the last oplog index after the start
+    // is a value that no default status gives.
     assert_eq!(after.status, AgentStatus::Idle);
     assert_eq!(after.last_oplog_index, before.last_oplog_index);
     assert!(after.last_oplog_index > retained_start);
@@ -198,74 +295,91 @@ async fn an_agent_whose_oplog_starts_at_its_snapshot_recovers_and_answers_reads(
         before.total_linear_memory_size
     );
     assert!(after.total_linear_memory_size > 0);
-    let repeated = executor
-        .invoke_and_await_agent_with_key(&component, &agent, &key, "increment", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+
+    // The repeated call by key runs nothing.
     assert_eq!(
         repeated, 4,
         "the call by key answers from its stored result"
     );
-    let value = executor
-        .invoke_and_await_agent(&component, &agent, "get", data_value!())
-        .await?
-        .into_typed::<u32>()?;
     assert_eq!(value, 4, "the repeated call by key ran no second increment");
+    Ok(())
+}
 
-    let page = executor.get_oplog(&agent_id, retained_start).await?;
-    assert_eq!(
-        page.first().map(|entry| entry.oplog_index),
-        Some(retained_start)
-    );
-    let retained = entries_from(&history, retained_start);
-    assert_eq!(
-        page[..retained.len()],
-        retained[..],
-        "the entries keep their original indexes"
-    );
-    let (started, finished) = increments(&page);
-    assert_eq!(
-        (started.clone(), finished.clone()),
-        increments(&retained),
-        "the repeated call by key started no invocation"
-    );
-    assert_eq!(started, finished, "each started increment finished once");
-
+/// Pages from the start keep their original indexes, the `Create` entry is served alone, a read
+/// before the start is refused as expired with the start, and search reads from the start.
+/// Returns the page from the start.
+async fn the_reads_answer_from_the_retained_start(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    counted: &CountedAgent,
+    history: &[PublicOplogEntryWithIndex],
+    retained_start: OplogIndex,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    let page = executor
+        .get_oplog(&counted.agent_id, retained_start)
+        .await?;
     let create = executor
         .get_oplog_entry(
-            &agent_id.agent_id,
+            &counted.agent_id.agent_id,
             context.default_environment_id,
             OplogIndex::INITIAL,
             None,
         )
         .await?;
-    assert_eq!(create, history[0], "the `Create` entry is served alone");
-
-    let expired = executor
-        .get_oplog(&agent_id, OplogIndex::INITIAL)
+    let expired_page = executor
+        .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
         .await
         .expect_err("a page before the start is refused");
-    let expired = format!("{expired:#}");
-    assert!(
-        expired.contains("OplogExpired") && names_expired_start(&expired, retained_start),
-        "{expired}"
-    );
-    let expired = executor
+    let expired_entry = executor
         .get_oplog_entry(
-            &agent_id.agent_id,
+            &counted.agent_id.agent_id,
             context.default_environment_id,
             retained_start.previous(),
             None,
         )
         .await
         .expect_err("a single entry before the start is refused");
-    let expired = format!("{expired:#}");
-    assert!(
-        expired.contains("OplogExpired") && names_expired_start(&expired, retained_start),
-        "{expired}"
+    let found = executor
+        .search_oplog(&counted.agent_id, "increment")
+        .await?;
+
+    // The page from the start keeps the original entries, and the repeated call by key started
+    // no invocation.
+    let retained = entries_from(history, retained_start);
+    assert_eq!(
+        page.first().map(|entry| entry.oplog_index),
+        Some(retained_start)
+    );
+    assert_eq!(
+        page[..retained.len()],
+        retained[..],
+        "the entries keep their original indexes"
+    );
+    let page_increments = increments(&page);
+    assert_eq!(
+        page_increments,
+        increments(&retained),
+        "the repeated call by key started no invocation"
+    );
+    assert_eq!(
+        page_increments.started, page_increments.finished,
+        "each started increment finished once"
     );
 
-    let found = executor.search_oplog(&agent_id, "increment").await?;
+    // The `Create` entry is served alone.
+    assert_eq!(create, history[0], "the `Create` entry is served alone");
+
+    // A read before the start is refused as expired with the start. The oplog reads of the DSL
+    // give the gRPC failure only as text, so the check reads the start from that text.
+    for expired in [expired_page, expired_entry] {
+        let expired = format!("{expired:#}");
+        assert!(
+            expired.contains("OplogExpired") && names_expired_start(&expired, retained_start),
+            "{expired}"
+        );
+    }
+
+    // Search reads from the start.
     assert!(!found.is_empty());
     assert!(
         found
@@ -273,58 +387,90 @@ async fn an_agent_whose_oplog_starts_at_its_snapshot_recovers_and_answers_reads(
             .all(|entry| entry.oplog_index >= retained_start),
         "{found:?}"
     );
+    Ok(page)
+}
 
-    let last = page
-        .last()
-        .map(|entry| entry.oplog_index)
-        .unwrap_or(retained_start);
-    let refused = executor
-        .fork_worker(&agent_id, last)
+/// A fork and a revert of the last invocation read the history from index 1, so they are refused
+/// as expired; a revert of more invocations than the oplog keeps stops at the start. The refused
+/// revert changes nothing.
+async fn the_changes_that_read_below_the_start_are_refused(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    counted: &CountedAgent,
+    page_end: OplogIndex,
+    retained_start: OplogIndex,
+) -> anyhow::Result<()> {
+    let refused_fork = executor
+        .fork_worker(&counted.agent_id, page_end)
         .await
         .expect_err("a fork copies the history from index 1");
-    let refused = format!("{refused:#}");
-    assert!(names_expired_start(&refused, retained_start), "{refused}");
-
     let too_far = executor
         .revert(
-            &agent_id,
+            &counted.agent_id,
             RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
-                number_of_invocations: 100,
+                number_of_invocations: MORE_INVOCATIONS_THAN_KEPT,
             }),
         )
         .await
         .expect_err("the revert walk stops at the start");
-    let too_far = format!("{too_far:#}");
-    assert!(
-        too_far.contains("Could not find 100 invocations to revert"),
-        "{too_far}"
-    );
-    let refused = executor
+    let refused_revert = executor
         .revert(
-            &agent_id,
+            &counted.agent_id,
             RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
                 number_of_invocations: 1,
             }),
         )
         .await
         .expect_err("the revert reads the whole history from index 1");
-    let refused = format!("{refused:#}");
-    assert!(names_expired_start(&refused, retained_start), "{refused}");
     let value = executor
-        .invoke_and_await_agent(&component, &agent, "get", data_value!())
+        .invoke_and_await_agent(component, &counted.agent, "get", data_value!())
         .await?
         .into_typed::<u32>()?;
-    assert_eq!(value, 4, "the refused revert changed nothing");
 
-    // An agent whose oplog starts at index 1 reverts its last call in the same executor.
+    // The fork is refused as expired at the start.
+    assert!(
+        matches!(
+            refused_fork.downcast_ref::<WorkerExecutorError>(),
+            Some(WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Expired { retained_start: start },
+                ..
+            }) if *start == retained_start
+        ),
+        "{refused_fork:#}"
+    );
+
+    // The reverts stop at the start. The DSL gives the failure of the revert resolution only as
+    // text, so the checks read the reason and the start from that text.
+    let too_far = format!("{too_far:#}");
+    assert!(
+        too_far.contains(&format!(
+            "Could not find {MORE_INVOCATIONS_THAN_KEPT} invocations to revert"
+        )),
+        "{too_far}"
+    );
+    let refused_revert = format!("{refused_revert:#}");
+    assert!(
+        names_expired_start(&refused_revert, retained_start),
+        "{refused_revert}"
+    );
+    assert_eq!(value, 4, "the refused revert changed nothing");
+    Ok(())
+}
+
+/// An agent whose oplog starts at index 1 reverts its last call in the same executor.
+async fn an_agent_whose_oplog_starts_at_index_1_reverts_its_last_call(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
     let control = agent_key!("FailingCounter", "retained-start-control");
     let control_id = executor.start_agent(&component.id, control.clone()).await?;
     executor
-        .invoke_and_await_agent(&component, &control, "add", data_value!(5u64))
+        .invoke_and_await_agent(component, &control, "add", data_value!(5u64))
         .await?;
     executor
-        .invoke_and_await_agent(&component, &control, "add", data_value!(7u64))
+        .invoke_and_await_agent(component, &control, "add", data_value!(7u64))
         .await?;
+
     executor
         .revert(
             &control_id,
@@ -333,6 +479,7 @@ async fn an_agent_whose_oplog_starts_at_its_snapshot_recovers_and_answers_reads(
             }),
         )
         .await?;
+
     let reverted = executor.get_oplog(&control_id, OplogIndex::INITIAL).await?;
     assert!(
         matches!(
@@ -343,7 +490,7 @@ async fn an_agent_whose_oplog_starts_at_its_snapshot_recovers_and_answers_reads(
         reverted.last()
     );
     let total = executor
-        .invoke_and_await_agent(&component, &control, "get", data_value!())
+        .invoke_and_await_agent(component, &control, "get", data_value!())
         .await?
         .into_typed::<u64>()?;
     assert_eq!(total, 5, "the revert removed the last `add`");
@@ -365,21 +512,26 @@ async fn the_retry_count_and_the_last_error_read_from_the_retained_start(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent = agent_key!("JsonSnapshotCounter", "retained-start-retry");
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-
-    increment(&executor, &component, &agent, 3).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, "retained-start-retry").await?;
     let snapshot = executor
-        .wait_for_snapshot_after(&agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
+        .wait_for_snapshot_after(&counted.agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
         .await?;
-    let retained_start = first_start(&executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?)?;
+    let retained_start = first_start(
+        &executor
+            .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+            .await?,
+    )?;
     assert!(
         OplogIndex::INITIAL < retained_start && retained_start < snapshot,
         "start {retained_start}, snapshot {snapshot}"
@@ -388,14 +540,14 @@ async fn the_retry_count_and_the_last_error_read_from_the_retained_start(
     // below.
     executor.release().await?;
 
-    force_oplog_retained_start(deps, &context, &agent_id, retained_start).await?;
+    force_oplog_retained_start(deps, &context, &counted.agent_id, retained_start).await?;
     let faults = KeyValueStorageFaults::default();
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides {
             configure: Some(Arc::new(move |config| {
-                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 2 };
+                config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
                 // Each failure falls back to a trap, which the retry policy counts.
                 config.max_in_function_retry_delay = Duration::ZERO;
                 config.retry = RetryConfig {
@@ -414,32 +566,27 @@ async fn the_retry_count_and_the_last_error_read_from_the_retained_start(
         },
     )
     .await?;
-    faults.fail(
-        "create",
-        3,
-        KeyValueStorageError::other("the promise storage refuses the promise"),
-    );
+    faults.fail("create", 3, KeyValueStorageError::other(PROMISE_REFUSAL));
+
     let failure = executor
-        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
+        .invoke_and_await_agent(&component, &counted.agent, "create_promise", data_value!())
         .await
         .expect_err("the executor gives up after three attempts");
-    let failure = format!("{failure:#}");
-    assert!(
-        failure.contains("the promise storage refuses the promise"),
-        "{failure}"
-    );
     executor
-        .wait_for_status(&agent_id, AgentStatus::Failed, Duration::from_secs(20))
+        .wait_for_status(&counted.agent_id, AgentStatus::Failed, CALL_TIMEOUT)
         .await?;
 
+    // The invocation fails with the fault that the test injected into the promise storage.
+    let failure = format!("{failure:#}");
+    assert!(failure.contains(PROMISE_REFUSAL), "{failure}");
+
+    // The retry count and the last error come from the entries after the start.
     let errors = executor
-        .get_oplog(&agent_id, retained_start)
+        .get_oplog(&counted.agent_id, retained_start)
         .await?
-        .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-        .count();
+        .count_of(|entry| matches!(entry, PublicOplogEntry::Error(_)));
     assert_eq!(errors, 3, "an error for each attempt");
-    let check = |metadata: golem_common::model::agent::AgentMetadataDto| {
+    let check = |metadata: AgentMetadataDto| {
         assert_eq!(metadata.status, AgentStatus::Failed);
         assert_eq!(
             metadata.retry_count, 2,
@@ -447,16 +594,17 @@ async fn the_retry_count_and_the_last_error_read_from_the_retained_start(
         );
         let last_error = metadata.last_error.unwrap_or_default();
         assert!(
-            last_error.contains("the promise storage refuses the promise")
+            last_error.contains(PROMISE_REFUSAL)
                 && !names_expired_start(&last_error, retained_start),
             "{last_error}"
         );
     };
-    check(executor.get_worker_metadata(&agent_id).await?);
+    check(executor.get_worker_metadata(&counted.agent_id).await?);
     drop(executor);
 
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
-    check(executor.get_worker_metadata(&agent_id).await?);
+    // Another real restart, without the faults, gives the same answers.
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
+    check(executor.get_worker_metadata(&counted.agent_id).await?);
     Ok(())
 }
 
@@ -474,21 +622,26 @@ async fn a_recovery_without_a_usable_restore_source_keeps_the_oplog(
     name: &str,
     retained_start: impl FnOnce(&[PublicOplogEntryWithIndex]) -> anyhow::Result<OplogIndex>,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent = agent_key!("JsonSnapshotCounter", name);
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    increment(&executor, &component, &agent, 3).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        policy.clone(),
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, name).await?;
     if !matches!(policy, SnapshotPolicy::Disabled) {
         executor
-            .wait_for_snapshot_after(&agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
+            .wait_for_snapshot_after(&counted.agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
             .await?;
     }
-    let history = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let history = executor
+        .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+        .await?;
     drop(executor);
 
     let retained_start = retained_start(&history)?;
@@ -496,7 +649,7 @@ async fn a_recovery_without_a_usable_restore_source_keeps_the_oplog(
         stored_primary_oplog_entries(
             deps,
             &context,
-            &agent_id,
+            &counted.agent_id,
             OplogIndex::INITIAL,
             retained_start.previous(),
         )
@@ -513,26 +666,36 @@ async fn a_recovery_without_a_usable_restore_source_keeps_the_oplog(
             .take_while(|index| *index < retained_start)
             .collect::<Vec<_>>()
     );
-    force_oplog_retained_start(deps, &context, &agent_id, retained_start).await?;
+    force_oplog_retained_start(deps, &context, &counted.agent_id, retained_start).await?;
     let executor = start_with_snapshot_policy(deps, &context, policy).await?;
 
     let failure = executor
-        .invoke_and_await_agent(&component, &agent, "get", data_value!())
+        .invoke_and_await_agent(&component, &counted.agent, "get", data_value!())
         .await
         .expect_err("the recovery has no usable restore source");
-    let failure = format!("{failure:#}");
-    assert!(names_expired_start(&failure, retained_start), "{failure}");
-
     let create = executor
         .get_oplog_entry(
-            &agent_id.agent_id,
+            &counted.agent_id.agent_id,
             context.default_environment_id,
             OplogIndex::INITIAL,
             None,
         )
         .await?;
+    let kept = executor
+        .get_oplog(&counted.agent_id, retained_start)
+        .await?;
+    let metadata = executor.get_worker_metadata(&counted.agent_id).await?;
+    drop(executor);
+    let stored_after = stored_below_start().await?;
+
+    // The recovery fails as expired at the start. The recovery folds the expired error into the
+    // text of an agent error, so the check reads the start from that text.
+    let failure = format!("{failure:#}");
+    assert!(names_expired_start(&failure, retained_start), "{failure}");
+
+    // The oplog is kept: the `Create` entry, every retained entry, and only the pending call and
+    // the errors of the recovery after them.
     assert_eq!(create, history[0], "the `Create` entry is kept");
-    let kept = executor.get_oplog(&agent_id, retained_start).await?;
     let retained = entries_from(&history, retained_start);
     assert_eq!(kept[..retained.len()], retained[..]);
     assert!(
@@ -543,18 +706,17 @@ async fn a_recovery_without_a_usable_restore_source_keeps_the_oplog(
         "{:?}",
         &kept[retained.len()..]
     );
-    let metadata = executor.get_worker_metadata(&agent_id).await?;
+    assert_eq!(
+        stored_after, below_start,
+        "the stored entries below the start are kept"
+    );
+
+    // The error history reads from the start and reports the failure.
     assert_eq!(metadata.status, AgentStatus::Failed);
     let last_error = metadata.last_error.unwrap_or_default();
     assert!(
         names_expired_start(&last_error, retained_start),
         "{last_error}"
-    );
-    drop(executor);
-    assert_eq!(
-        stored_below_start().await?,
-        below_start,
-        "the stored entries below the start are kept"
     );
     Ok(())
 }
@@ -575,7 +737,7 @@ async fn a_recovery_without_a_snapshot_fails_and_keeps_the_oplog(
         agent_counters,
         SnapshotPolicy::Disabled,
         "no-snapshot",
-        |_| Ok(OplogIndex::from_u64(3)),
+        |_| Ok(START_WITHOUT_SNAPSHOT),
     )
     .await
 }
@@ -595,15 +757,15 @@ async fn a_recovery_with_an_unusable_snapshot_fails_and_keeps_the_oplog(
         last_unique_id,
         deps,
         agent_counters,
-        SnapshotPolicy::EveryNInvocation { count: 2 },
+        EVERY_SECOND_INVOCATION,
         "unusable-snapshot",
         |history| {
             let retained_start = first_start(history)?.next();
             anyhow::ensure!(
                 history
-                    .iter()
-                    .any(|entry| entry.oplog_index > retained_start
-                        && matches!(entry.entry, PublicOplogEntry::Snapshot(_))),
+                    .snapshot_indexes()
+                    .into_iter()
+                    .any(|snapshot| snapshot > retained_start),
                 "no snapshot after the start {retained_start}"
             );
             Ok(retained_start)
@@ -643,22 +805,26 @@ async fn a_create_after_the_retained_start_finds_the_initialization(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent = agent_key!("JsonSnapshotCounter", "initialized-after-the-start");
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    increment(&executor, &component, &agent, 3).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, "initialized-after-the-start").await?;
     let snapshot = executor
-        .wait_for_snapshot_after(&agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
+        .wait_for_snapshot_after(&counted.agent_id, OplogIndex::NONE, SETTLE_TIMEOUT)
         .await?;
-    let history = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let history = executor
+        .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+        .await?;
     let initialized = initializations(&history);
-    let retained_start = OplogIndex::from_u64(2);
+    let retained_start = START_BEFORE_INITIALIZATION;
     assert_eq!(initialized.len(), 1, "{initialized:?}");
     assert!(initialized[0] >= retained_start, "{initialized:?}");
     // The start is at or before the bootstrap range of the snapshot, so the snapshot is usable.
@@ -669,23 +835,29 @@ async fn a_create_after_the_retained_start_finds_the_initialization(
     // The release waits until the executor stopped, so it writes nothing after the storage edit
     // below.
     executor.release().await?;
+    force_oplog_retained_start(deps, &context, &counted.agent_id, retained_start).await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
 
-    force_oplog_retained_start(deps, &context, &agent_id, retained_start).await?;
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
-
-    assert_eq!(
-        executor.start_agent(&component.id, agent.clone()).await?,
-        agent_id,
-        "the create of the existing agent waits for its initialization"
-    );
+    let created = executor
+        .start_agent(&component.id, counted.agent.clone())
+        .await?;
     let value = executor
-        .invoke_and_await_agent(&component, &agent, "get", data_value!())
+        .invoke_and_await_agent(&component, &counted.agent, "get", data_value!())
         .await?
         .into_typed::<u32>()?;
+    let initialized_after = initializations(
+        &executor
+            .get_oplog(&counted.agent_id, retained_start)
+            .await?,
+    );
+
+    assert_eq!(
+        created, counted.agent_id,
+        "the create of the existing agent waits for its initialization"
+    );
     assert_eq!(value, 3, "the agent keeps its state");
     assert_eq!(
-        initializations(&executor.get_oplog(&agent_id, retained_start).await?),
-        initialized,
+        initialized_after, initialized,
         "the create initializes the agent once"
     );
     Ok(())

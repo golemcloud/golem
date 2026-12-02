@@ -14,26 +14,26 @@
 
 use super::context::{TestContext, default_secrets, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
 use golem_client::api::RegistryServiceClient;
 use golem_client::model::{AgentSecretCreation, AgentSecretUpdate};
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::api::error_code;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
+use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::oplog::payload::HostResponseSecretRevealed;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::{AgentStatus, PromiseId};
-use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::{FromSchema, IntoSchema, SchemaGraph, SchemaType};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, TestDslExtended, within};
+use golem_test_framework::oplog::OplogView;
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::ManualDeployEnv;
+use integration_tests::secrets::external;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
@@ -49,6 +49,23 @@ inherit_test_dep!(
 
 define_matrix_dimension!(lang: Arc<dyn TestContext> -> "ts", "rust");
 
+/// The value that the deployment gives the secret before the registry rotates it.
+const SECRET_BEFORE_ROTATION: &str = "registry-before-rotation";
+/// The value of the secret's revision that the registry rotation creates.
+const SECRET_AFTER_ROTATION: &str = "registry-after-rotation";
+
+/// Whether `entry` is the `End` of a reveal that returned a secret value.
+fn is_successful_reveal(entry: &PublicOplogEntry) -> bool {
+    match entry {
+        PublicOplogEntry::End(end) => end
+            .response
+            .as_ref()
+            .and_then(|response| HostResponseSecretRevealed::from_value(response.value()).ok())
+            .is_some_and(|response| response.result.is_ok()),
+        _ => false,
+    }
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
@@ -56,9 +73,9 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
     deps: &EnvBasedTestDependencies,
     #[tagged_as("rust")] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
@@ -68,7 +85,7 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
     user.deploy_environment_with(env.id, |deployment| {
         deployment.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
             path: AgentSecretPath(path.clone()),
-            secret_value: json!("registry-before-rotation"),
+            secret_value: json!(SECRET_BEFORE_ROTATION),
         }];
     })
     .await?;
@@ -82,9 +99,10 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
             data_value!(),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected rotation gate"))?;
-    let release = PromiseId::from_value(&release).map_err(|error| anyhow!("{error}"))?;
+        .into_typed::<PromiseId>()?;
+
+    // The invocation reveals the held secret once, then waits on `release` before it reveals the
+    // secret again.
     let invocation = {
         let user = user.clone();
         let component = component.clone();
@@ -100,26 +118,19 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let history = user.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            if history.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end
-                    .response
-                    .as_ref()
-                    .and_then(|response| {
-                        HostResponseSecretRevealed::from_value(response.value()).ok()
-                    })
-                    .is_some_and(|response| response.result.is_ok()),
-                _ => false,
-            }) {
-                break anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    // `within` also bounds an oplog read that hangs.
+    within(
+        SETTLE_TIMEOUT,
+        "the first reveal of the held secret",
+        user.wait_for_oplog(
+            &worker,
+            SETTLE_TIMEOUT,
+            "the first reveal of the held secret",
+            |oplog| oplog.first_index_of(is_successful_reveal).is_some(),
+        ),
+    )
     .await??;
-    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
+    user.wait_for_status(&worker, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
     let secret = secrets
@@ -133,45 +144,41 @@ async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
             &AgentSecretUpdate {
                 destinations: None,
                 current_revision: secret.revision,
-                secret_value: OptionalFieldUpdate::Set(
-                    ExternalSchemaValue::try_from(SchemaValue::String(
-                        "registry-after-rotation".into(),
-                    ))
-                    .map_err(anyhow::Error::msg)?,
-                ),
+                secret_value: OptionalFieldUpdate::Set(external(
+                    SECRET_AFTER_ROTATION.to_string().to_value(),
+                )),
             },
         )
         .await?;
     // Reconstruct while the invocation still holds its handle. Its first reveal
     // must replay historically; its second reveal must select the new revision.
     user.simulated_crash(&worker).await?;
-    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
+    user.wait_for_status(&worker, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     user.complete_promise(&worker.environment_id, &release, vec![1])
         .await?;
-    let result = invocation
+    let revealed = invocation
         .await??
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected rotation result"))?;
-    let result =
-        Vec::<Result<String, String>>::from_value(&result).map_err(|error| anyhow!("{error}"))?;
+        .into_typed::<Vec<Result<String, String>>>()?;
+
+    // The held handle replays the revision it revealed first and selects the rotated revision
+    // for its second reveal.
     assert_eq!(
-        result,
+        revealed,
         vec![
-            Ok("registry-before-rotation".into()),
-            Ok("registry-after-rotation".into())
+            Ok(SECRET_BEFORE_ROTATION.to_string()),
+            Ok(SECRET_AFTER_ROTATION.to_string())
         ]
     );
+
     user.simulated_crash(&worker).await?;
     let fresh = user
         .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected current secret"))?;
-    assert_eq!(
-        Result::<String, String>::from_value(&fresh).map_err(|error| anyhow!("{error}"))?,
-        Ok("registry-after-rotation".into())
-    );
+        .into_typed::<Result<String, String>>()?;
+
+    // A fresh reveal after another reconstruction reads the rotated revision.
+    assert_eq!(fresh, Ok(SECRET_AFTER_ROTATION.to_string()));
     Ok(())
 }
 

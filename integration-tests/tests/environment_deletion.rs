@@ -116,19 +116,31 @@ mod tests {
     use anyhow::anyhow;
     use axum::Router;
     use axum::routing::post;
-    use futures::{StreamExt, TryStreamExt};
+    use futures::future::join_all;
     use golem_client::api::{
-        AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerClient, WorkerError,
+        AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerClient,
+        WorkerClientLive, WorkerError,
     };
+    use golem_client::model::GetOplogResponse;
+    use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
     use golem_common::model::api::error_code;
     use golem_common::model::component::ComponentDto;
     use golem_common::model::environment::Environment;
     use golem_common::model::oplog::OplogIndex;
-    use golem_common::model::{AgentStatus, OwnedAgentId, PromiseId};
+    use golem_common::model::{
+        AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, PromiseId,
+    };
+    use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
+    use golem_test_framework::components::rdb::DbInfo;
     use golem_test_framework::config::dsl_impl::TestUserContext;
     use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
     use golem_test_framework::local_http::LocalHttpServer;
+    use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
+    use golem_worker_executor::services::oplog::retention::OplogRetention;
+    use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
     use integration_tests::api_error::assert_api_error;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
@@ -151,6 +163,13 @@ mod tests {
     const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
     const DELETION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
     const DELETION_VISIBILITY_POLL: Duration = Duration::from_millis(100);
+    /// How many times the test reads the stored status before it gives up waiting for the status
+    /// that covers the last oplog entry.
+    const STORED_STATUS_READS: u32 = 300;
+    const STORED_STATUS_POLL: Duration = Duration::from_millis(100);
+    /// The retained start that the test stores for the oplog of its agent.
+    const RETAINED_START: OplogIndex = OplogIndex::from_u64(3);
+    const OPLOG_PAGE_SIZE: u64 = 100;
 
     /// A user, its registry client, and a new environment that the test deletes.
     struct DeletableEnv {
@@ -483,15 +502,7 @@ mod tests {
     /// The key-value storage that the worker executors of `deps` keep their records in.
     async fn executor_key_value_storage(
         deps: &EnvBasedTestDependencies,
-    ) -> anyhow::Result<
-        Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-    > {
-        use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
-        use golem_test_framework::components::rdb::DbInfo;
-        use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
-        use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
-        use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
-
+    ) -> anyhow::Result<Arc<dyn KeyValueStorage + Send + Sync>> {
         // The schema and the database name that the test framework gives the worker executors.
         const NAMESPACE: &str = "golem_worker_executor";
         match deps.rdb().info() {
@@ -530,12 +541,10 @@ mod tests {
     /// The last index of the status that the worker executors stored for the agent incarnation
     /// `fingerprint`, or `None` when they stored no status.
     async fn stored_status_index(
-        storage: Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-        owned_agent_id: OwnedAgentId,
-        fingerprint: golem_common::model::AgentFingerprint,
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
     ) -> anyhow::Result<Option<OplogIndex>> {
-        use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
-
         // The field of the stored status that holds its last index.
         const CORE_FIELD: &str = "core";
         storage
@@ -544,7 +553,7 @@ mod tests {
                 "stored_status_index",
                 "agent_status",
                 KeyValueStorageNamespace::AgentStatus {
-                    owned_agent_id,
+                    owned_agent_id: owned_agent_id.clone(),
                     fingerprint,
                 },
             )
@@ -552,67 +561,84 @@ mod tests {
             .into_iter()
             .find(|(name, _)| name == CORE_FIELD)
             .map(|(_, bytes)| {
-                golem_common::serialization::deserialize::<golem_common::model::AgentStatusRecord>(
-                    &bytes,
-                )
-                .map(|status| status.oplog_idx)
-                .map_err(|error| anyhow!(error))
+                deserialize::<AgentStatusRecord>(&bytes)
+                    .map(|status| status.oplog_idx)
+                    .map_err(|error| anyhow!(error))
             })
             .transpose()
     }
 
     /// Waits until the status that the worker executors stored for the agent incarnation
     /// `fingerprint` covers `last`, the last index of its oplog. The executors store the status in
-    /// the background, and a fold after a restart continues from the stored status. The wait reads
-    /// the stored status up to `attempts` times, 100 ms apart.
+    /// the background, and a fold after a restart continues from the stored status.
     async fn wait_for_stored_status(
-        storage: Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-        owned_agent_id: OwnedAgentId,
-        fingerprint: golem_common::model::AgentFingerprint,
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
         last: OplogIndex,
-        attempts: u32,
     ) -> anyhow::Result<()> {
-        let reads = futures::stream::iter(0..attempts).then({
-            let owned_agent_id = owned_agent_id.clone();
-            move |attempt| {
-                let (storage, owned_agent_id) = (storage.clone(), owned_agent_id.clone());
-                async move {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    stored_status_index(storage, owned_agent_id, fingerprint).await
-                }
+        for attempt in 0..STORED_STATUS_READS {
+            if attempt > 0 {
+                tokio::time::sleep(STORED_STATUS_POLL).await;
             }
-        });
-        // The boxed stream hides the closure types. Without it, the `Send` check of the test future
-        // fails with a higher-ranked lifetime error.
-        let reached = reads
-            .try_skip_while(move |stored| {
-                futures::future::ready(Ok(!stored.is_some_and(|index| index >= last)))
-            })
-            .boxed()
-            .try_next()
-            .await?;
-        reached.map(|_| ()).ok_or_else(|| {
-            anyhow!(
-                "the stored status of {owned_agent_id} did not reach {last} in {attempts} reads"
-            )
-        })
+            let stored = stored_status_index(storage, owned_agent_id, fingerprint).await?;
+            if stored.is_some_and(|index| index >= last) {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "the stored status of {owned_agent_id} did not reach {last} in {STORED_STATUS_READS} reads"
+        ))
     }
 
-    /// The first page of up to 100 entries of the oplog of `owned_agent_id` through the REST API, from
-    /// `from`, or without a `from`.
+    /// Stops the worker executors, stores `retention` for the oplog of `owned_agent_id`, and starts
+    /// the executors again, so that they read the retention from the storage. Before the stop it waits until the stored status covers `last`, so the fold after
+    /// the start reads no entry below the retained start.
+    async fn restart_with_retained_start(
+        deps: &EnvBasedTestDependencies,
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        owned_agent_id: &OwnedAgentId,
+        retention: &OplogRetention,
+        last: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let storage = executor_key_value_storage(deps).await?;
+        let fingerprint = user.get_worker_metadata(owned_agent_id).await?.fingerprint;
+        wait_for_stored_status(&storage, owned_agent_id, fingerprint, last).await?;
+
+        let cluster = deps.worker_executor_cluster();
+        let started = cluster.started_indices().await;
+        join_all(started.iter().map(|index| cluster.stop(*index))).await;
+        let encoded = serialize(retention).map_err(anyhow::Error::msg)?;
+        storage
+            .set(
+                "oplog",
+                "force_retained_start",
+                "oplog_retention",
+                KeyValueStorageNamespace::AgentOplogRetention {
+                    owned_agent_id: owned_agent_id.clone(),
+                },
+                "Durable",
+                &encoded,
+            )
+            .await?;
+        drop(storage);
+        join_all(started.iter().map(|index| cluster.start(*index))).await;
+        Ok(())
+    }
+
+    /// The first page of up to [`OPLOG_PAGE_SIZE`] entries of the oplog of `owned_agent_id`
+    /// through the REST API, from `from`, or without a `from`.
     async fn oplog_page(
-        client: &golem_client::api::WorkerClientLive,
+        client: &WorkerClientLive,
         owned_agent_id: &OwnedAgentId,
         from: Option<OplogIndex>,
-    ) -> Result<golem_client::model::GetOplogResponse, golem_client::Error<WorkerError>> {
+    ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         client
             .get_oplog(
                 &owned_agent_id.environment_id.0,
                 &owned_agent_id.agent_id.0,
                 from.map(|from| from.as_u64()),
-                100,
+                OPLOG_PAGE_SIZE,
                 None,
                 None,
                 None,
@@ -649,9 +675,6 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        use golem_worker_executor::services::oplog::retention::OplogRetention;
-        use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
-
         let user = deps.user().await?;
         let (_, env) = user.app_and_env().await?;
         let component = user
@@ -667,107 +690,100 @@ mod tests {
         let control_id = user
             .start_agent(&component.id, parsed_control_id.clone())
             .await?;
-        user.invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?;
-        user.invoke_and_await_agent(
-            &component,
-            &parsed_control_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?;
+        for parsed_id in [&parsed_agent_id, &parsed_control_id] {
+            user.invoke_and_await_agent(
+                &component,
+                parsed_id,
+                "generate_idempotency_keys",
+                data_value!(),
+            )
+            .await?;
+        }
         let history = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let retained_start = OplogIndex::from_u64(3);
         let last = history
             .last()
             .map(|entry| entry.oplog_index)
             .unwrap_or(OplogIndex::NONE);
         assert!(
-            last > retained_start,
+            last > RETAINED_START,
             "the oplog has entries after the start: {history:?}"
         );
 
-        let storage = executor_key_value_storage(deps).await?;
-        let fingerprint = user.get_worker_metadata(&agent_id).await?.fingerprint;
-        wait_for_stored_status(storage.clone(), agent_id.clone(), fingerprint, last, 300).await?;
-        let cluster = deps.worker_executor_cluster();
-        let started = cluster.started_indices().await;
-        futures::future::join_all(started.iter().map(|index| cluster.stop(*index))).await;
-        let retention = OplogRetention::at_boundary(retained_start, component.revision);
-        let encoded =
-            golem_common::serialization::serialize(&retention).map_err(anyhow::Error::msg)?;
-        storage
-            .set(
-                "oplog",
-                "force_retained_start",
-                "oplog_retention",
-                KeyValueStorageNamespace::AgentOplogRetention {
-                    owned_agent_id: agent_id.clone(),
-                },
-                "Durable",
-                &encoded,
-            )
-            .await?;
-        drop(storage);
-        futures::future::join_all(started.iter().map(|index| cluster.start(*index))).await;
+        restart_with_retained_start(
+            deps,
+            &user,
+            &agent_id,
+            &OplogRetention::at_boundary(RETAINED_START, component.revision),
+            last,
+        )
+        .await?;
 
         let client = user
             .deps
             .worker_service()
             .worker_http_client(&user.token)
             .await;
-        let page = oplog_page(&client, &agent_id, None).await?;
-        assert_eq!(page.first_index_in_chunk, retained_start.as_u64());
-        assert_eq!(
-            page.entries.first().map(|entry| entry.oplog_index()),
-            Some(retained_start),
-            "a page without a `from` gives its entries from the retained start"
-        );
-        let page = oplog_page(&client, &control_id, None).await?;
-        assert_eq!(
-            page.entries.first().map(|entry| entry.oplog_index()),
-            Some(OplogIndex::INITIAL),
-            "a page without a `from` of an agent whose start is 1 gives its entries from index 1"
-        );
-
-        let page = user.get_oplog(&agent_id, retained_start).await?;
-        let retained = history
-            .iter()
-            .filter(|entry| entry.oplog_index >= retained_start)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            page[..retained.len()],
-            retained[..],
-            "the entries keep their original indexes"
-        );
-
-        let expired = futures::future::join_all(
-            [OplogIndex::INITIAL, retained_start.previous()]
+        let page_without_from = oplog_page(&client, &agent_id, None).await?;
+        let control_page_without_from = oplog_page(&client, &control_id, None).await?;
+        let page_from_start = user.get_oplog(&agent_id, RETAINED_START).await?;
+        let expired = join_all(
+            [OplogIndex::INITIAL, RETAINED_START.previous()]
                 .into_iter()
                 .map(|from| oplog_page(&client, &agent_id, Some(from))),
         )
         .await;
-        expired.into_iter().for_each(|result| match result {
-            Err(golem_client::Error::Item(WorkerError::Error400(body))) => {
-                assert_eq!(
-                    body.code,
-                    golem_common::base_model::api::error_code::OPLOG_EXPIRED
-                );
-                assert!(
-                    body.errors
-                        .iter()
-                        .any(|error| names_expired_start(error, retained_start)),
-                    "{body:?}"
-                );
+
+        // A page without a `from` starts at the retained start, or at index 1 when nothing
+        // expired.
+        assert_eq!(
+            page_without_from.first_index_in_chunk,
+            RETAINED_START.as_u64()
+        );
+        assert_eq!(
+            page_without_from
+                .entries
+                .first()
+                .map(|entry| entry.oplog_index()),
+            Some(RETAINED_START),
+            "a page without a `from` gives its entries from the retained start"
+        );
+        assert_eq!(
+            control_page_without_from
+                .entries
+                .first()
+                .map(|entry| entry.oplog_index()),
+            Some(OplogIndex::INITIAL),
+            "a page without a `from` of an agent whose start is 1 gives its entries from index 1"
+        );
+
+        // The retained entries keep their original indexes.
+        let retained = history
+            .iter()
+            .filter(|entry| entry.oplog_index >= RETAINED_START)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page_from_start[..retained.len()],
+            retained[..],
+            "the entries keep their original indexes"
+        );
+
+        // A `from` before the retained start returns the `OPLOG_EXPIRED` body that names the
+        // start.
+        for result in expired {
+            match result {
+                Err(golem_client::Error::Item(WorkerError::Error400(body))) => {
+                    assert_eq!(body.code, error_code::OPLOG_EXPIRED);
+                    assert!(
+                        body.errors
+                            .iter()
+                            .any(|error| names_expired_start(error, RETAINED_START)),
+                        "{body:?}"
+                    );
+                }
+                other => panic!("expected the OPLOG_EXPIRED error body, got {other:?}"),
             }
-            other => panic!("expected the OPLOG_EXPIRED error body, got {other:?}"),
-        });
+        }
         Ok(())
     }
 }

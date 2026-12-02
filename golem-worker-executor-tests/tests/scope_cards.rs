@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::agent::invoke_and_await_agent_by_id;
+use crate::fork::start_with_local_resume_and;
 use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
     owner_component_metadata, run_synchronous_entity_invocation,
@@ -22,7 +24,12 @@ use async_trait::async_trait;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 
 use crate::rdbms_guest::{Statement, StatementAction};
+use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    AssignShardsRequest, assign_shards_response,
+};
 use golem_common::base_model::oplog::QueuedCardEvent;
+use golem_common::base_model::oplog::secret::SecretStandInMapping;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{
     AgentConfigEntryDto, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
@@ -31,6 +38,7 @@ use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::network_target::http_target;
 use golem_common::model::card::{
     Card, CardId, CardManagedBy, CardManagedByRuntimeDerived, PolymorphicCard,
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
@@ -48,8 +56,8 @@ use golem_common::model::oplog::{
     HostRequest, HostRequestGolemRpcCreate, HostResponse, HostResponseFileSystemStat,
     HostResponseGolemRpcCreate, HostResponseKVUnit, HostResponseP3FileSystemStat,
     HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
-    HostResponsePermissionCheck, OplogEntry, OplogIndex, PublicOplogEntry,
-    PublicOplogEntryWithIndex, PublicQueuedCardEvent,
+    HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
@@ -66,8 +74,15 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::dsl::{
+    CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, assert_pending_for,
+    poll_until, within,
+};
 use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::durable_host::{
+    DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution, SecretEgressSource,
+    resolve_secret,
+};
 use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
@@ -76,9 +91,10 @@ use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, initial_card,
-    registry_test_card, start_with_overrides,
+    AgentInitializationEnqueueGateHandle, LastUniqueId, PrecompiledComponent, Teardown,
+    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    assert_worker_error, initial_card, registry_test_card, start_with_overrides,
+    take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -87,6 +103,7 @@ use std::time::Duration;
 use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -8380,29 +8397,26 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
     let lookups_before = environment_state_service.environment_owner_calls();
     environment_state_service.fail_next_environment_owner_lookups(1);
     let retried = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,
             &allowed_agent,
             "reveal_secret_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert_eq!(retried, Ok(secret_value.to_string()));
-    assert!(environment_state_service.environment_owner_calls() >= lookups_before + 2);
+    assert!(
+        environment_state_service.environment_owner_calls() >= lookups_before + 2,
+        "the failed owner lookup is retried"
+    );
 
+    // Recovery repairs a reveal left without its End during an outage, and records no denial.
     let reveal_start = executor
         .get_oplog(&allowed_id, OplogIndex::INITIAL)
         .await?
-        .into_iter()
-        .rev()
-        .find_map(|entry| match entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == HostFunctionName::GolemSecretsReveal.to_string() =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .last_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::Start(start)
+                if start.function_name == HostFunctionName::GolemSecretsReveal.to_string())
         })
         .ok_or_else(|| anyhow::anyhow!("successful reveal has no durable Start"))?;
     executor
@@ -8422,14 +8436,13 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
     )
     .await?;
     let repaired = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,
             &allowed_agent,
             "secret_id_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .await?;
     assert!(
         repaired.is_ok(),
         "incomplete reveal must recover: {repaired:?}"
@@ -8443,33 +8456,32 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("recovery did not finish the reveal"))?;
-    let repaired_end = golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
-        repaired_end.value(),
-    )?;
+    let repaired_end = HostResponseSecretRevealed::from_value(repaired_end.value())?;
     assert!(
         repaired_end.result.is_ok(),
         "outage was recorded as a denial"
     );
 
+    // Without an environment owner the secret is unavailable, and no secret material is fetched.
     let fetches_before = environment_state_service.agent_secret_revision_calls();
     environment_state_service.remove_environment_owner(context.default_environment_id);
     let absent = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<String, String>>(
             &allowed_component,
             &allowed_agent,
             "reveal_secret_result",
             data_value!(),
         )
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(
-        absent
-            .as_ref()
-            .is_err_and(|error| error.contains("Unavailable"))
+        .await?;
+    assert_guest_error(
+        &absent,
+        |error| error.contains("Unavailable"),
+        "a secret without an environment owner must be unavailable",
     );
     assert_eq!(
         environment_state_service.agent_secret_revision_calls(),
-        fetches_before
+        fetches_before,
+        "an unavailable secret must not be fetched"
     );
     Ok(())
 }
@@ -8672,7 +8684,10 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .await?;
     assert_eq!(before_restart, Ok(secret_digest.to_string()));
     let owners_before_restart = environment_state_service.environment_owner_calls();
-    assert!(owners_before_restart > 0);
+    assert!(
+        owners_before_restart > 0,
+        "the live reveal resolves the environment owner"
+    );
     assert_eq!(
         authority.check_cards_count(),
         0,
@@ -8751,6 +8766,22 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     Ok(())
 }
 
+/// How often a test reads an oplog or the executor's agent cache again while it waits for a state.
+const STATE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The secret revisions that the successful reveals of `oplog` recorded, in oplog order.
+fn revealed_revisions(oplog: &[PublicOplogEntryWithIndex]) -> Vec<AgentSecretRevision> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end.response.as_ref(),
+            _ => None,
+        })
+        .filter_map(|response| HostResponseSecretRevealed::from_value(response.value()).ok())
+        .filter_map(|response| response.result.ok())
+        .collect()
+}
+
 #[test]
 #[timeout("3m")]
 async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions(
@@ -8761,25 +8792,17 @@ async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revis
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let environments = Arc::new(TestEnvironmentStateService::default());
-    let mut secret = AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("first-revision".into())),
-    };
+    let mut secret = string_secret(context.default_environment_id, "first-revision");
     environments.set_agent_secret(secret.clone());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environments.clone()),
-        configure: Some(Arc::new(|config| {
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
             config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+        })
+        .with_environment_state(&environments),
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, wasm)
         .store()
@@ -8787,23 +8810,37 @@ async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revis
     let agent = agent_key!("SecretHandleAgent", "revision-rotation");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let metadata = executor
-        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(metadata.unwrap().contains("version: None"));
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "secret_metadata_result",
+            data_value!(),
+        )
+        .await?;
+    assert!(
+        metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.contains("version: None")),
+        "the held handle selects no fixed revision: {metadata:?}"
+    );
     let identity = executor
-        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "secret_id_result",
+            data_value!(),
+        )
+        .await?;
+
+    // One invocation reveals, waits on a promise while the secret rotates, and reveals again.
     let release = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<PromiseId>(
             &component,
             &agent,
             "disguise_cancellation_promise",
             data_value!(),
         )
-        .await?
-        .into_typed::<PromiseId>()?;
+        .await?;
     let key = IdempotencyKey::fresh();
     let input = data_value!(release.clone());
     executor
@@ -8815,73 +8852,91 @@ async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revis
             input.clone(),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            if history.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end
-                    .response
-                    .as_ref()
-                    .and_then(|response| {
-                        golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
-                            response.value(),
-                        )
-                        .ok()
-                    })
-                    .is_some_and(|response| response.result.is_ok()),
-                _ => false,
-            }) {
-                break anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+    poll_until(
+        CALL_TIMEOUT,
+        STATE_POLL_INTERVAL,
+        "the first reveal to record its revision",
+        || async {
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            Ok(if revealed_revisions(&oplog).is_empty() {
+                Err(oplog.describe())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     executor
-        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&worker, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
-
     secret.revision = secret.revision.next()?;
     secret.secret_value = Some(SchemaValue::String("second-revision".into()));
     environments.set_agent_secret(secret.clone());
     executor
         .complete_promise(&worker.environment_id, &release, vec![1])
         .await?;
-    let result = executor
-        .invoke_and_await_agent_with_key(&component, &agent, &key, "reveal_across_rotation", input)
-        .await?
-        .into_typed::<Vec<Result<String, String>>>()?;
+    let across_rotation = executor
+        .invoke_and_await_typed_with_key::<Vec<Result<String, String>>>(
+            &component,
+            &agent,
+            &key,
+            "reveal_across_rotation",
+            input,
+        )
+        .await?;
     assert_eq!(
-        result,
-        vec![Ok("first-revision".into()), Ok("second-revision".into())]
+        across_rotation,
+        vec![Ok("first-revision".into()), Ok("second-revision".into())],
+        "each live reveal selects the revision that is current at the time"
     );
 
+    // Rotate once more, then reconstruct the agent.
     secret.revision = secret.revision.next()?;
     secret.secret_value = Some(SchemaValue::String("third-revision".into()));
     environments.set_agent_secret(secret);
-    let before_restart = environments.agent_secret_revision_lookups().len();
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let lookups_before_restart = environments.agent_secret_revision_lookups().len();
+    let executor = executor.restart(Teardown::Drop).await?;
     let fresh = executor
-        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(fresh, Ok("third-revision".into()));
     let restored_identity = executor
-        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "secret_id_result",
+            data_value!(),
+        )
+        .await?;
+    let metadata = executor
+        .invoke_and_await_typed::<Result<String, String>>(
+            &component,
+            &agent,
+            "secret_metadata_result",
+            data_value!(),
+        )
+        .await?;
+
+    // Rotation and reconstruction keep the held handle.
     assert_eq!(
         identity, restored_identity,
         "rotation must not change the held secret identity"
     );
-    let metadata = executor
-        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
-        .await?
-        .into_typed::<Result<String, String>>()?;
-    assert!(metadata.unwrap().contains("version: None"));
+    assert!(
+        metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.contains("version: None")),
+        "the restored handle selects no fixed revision: {metadata:?}"
+    );
+
+    // Replay re-materializes each completed reveal at its recorded revision.
     assert_eq!(
-        &environments.agent_secret_revision_lookups()[before_restart..],
+        &environments.agent_secret_revision_lookups()[lookups_before_restart..],
         &[
             (
                 AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
@@ -8899,32 +8954,45 @@ async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revis
         "completed reveals re-materialize their own revisions, not today's current value"
     );
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let revisions = history
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end
-                .response
-                .as_ref()
-                .and_then(|response| {
-                    golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
-                        response.value(),
-                    )
-                    .ok()
-                })
-                .and_then(|response| response.result.ok()),
-            _ => None,
-        })
-        .map(AgentSecretRevision::get)
-        .collect::<Vec<_>>();
-    assert_eq!(revisions, vec![0, 1, 2]);
+    assert_eq!(
+        revealed_revisions(&history)
+            .into_iter()
+            .map(AgentSecretRevision::get)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "each reveal records the revision it selected"
+    );
     Ok(())
 }
 
+/// The value of the secret that the disguise tests hold. No stand-in token or public oplog entry
+/// may contain it.
+const DISGUISED_SECRET_VALUE: &str = "never-disguised-plaintext";
+
+/// The durable function of a secret disguise, as the public oplog names it.
+const SECRETS_DISGUISE: &str = "golem::secrets::disguise::disguise";
+
+/// How long a test watches the guest output to show that no disguise call completes while the
+/// shared mapping commit is held.
+const NO_EARLY_DISGUISE_WINDOW: Duration = Duration::from_secs(1);
+
+/// The shard epoch at which another owner takes the agent's oplog over, and at which the shard
+/// is then assigned back to the executor.
+const TAKEOVER_EPOCH: u64 = 1;
+
+/// The incarnation of the shard manager that assigns the shard back after a takeover.
+const REASSIGNING_INCARNATION_ID: &str = "5eed0000-0000-4000-8000-000000000001";
+
+fn is_stand_in_created(entry: &OplogEntry) -> bool {
+    matches!(entry, OplogEntry::SecretStandInCreated { .. })
+}
+
+/// A `SecretHandleAgent` that may hold, but not reveal, the secret at `secretPath`. The card
+/// service answers from `authority`. The executor never commits by operation count and does not
+/// flush the agent status, so a gated commit holds the stand-in mapping.
 struct SecretDisguiseFixture {
-    context: TestContext,
     authority: Arc<ScopeCardAuthority>,
     environments: Arc<TestEnvironmentStateService>,
-    snapshots: SnapshotPolicy,
     executor: TestWorkerExecutor,
     component: ComponentDto,
     agent: ParsedAgentKey,
@@ -8932,27 +9000,6 @@ struct SecretDisguiseFixture {
 }
 
 impl SecretDisguiseFixture {
-    fn overrides(
-        authority: Arc<ScopeCardAuthority>,
-        environments: Arc<TestEnvironmentStateService>,
-        snapshots: SnapshotPolicy,
-    ) -> TestExecutorOverrides {
-        TestExecutorOverrides {
-            configure: Some(Arc::new(move |config| {
-                config.oplog.default_snapshotting = snapshots.clone();
-                config.oplog.max_operations_before_commit = u64::MAX;
-                config.agent_status_flush.enabled = false;
-            })),
-            create_card_service: Some(Arc::new(move || {
-                Arc::new(ScopeCardService {
-                    authority: authority.clone(),
-                })
-            })),
-            environment_state_service: Some(environments),
-            ..Default::default()
-        }
-    }
-
     async fn new(
         last_unique_id: &LastUniqueId,
         deps: &WorkerExecutorTestDependencies,
@@ -8962,43 +9009,35 @@ impl SecretDisguiseFixture {
         let context = TestContext::new(last_unique_id);
         let authority = Arc::new(ScopeCardAuthority::default());
         let environments = Arc::new(TestEnvironmentStateService::default());
-        environments.set_agent_secret(AgentSecret {
-            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-            destinations: vec![],
-            id: AgentSecretId::new(),
-            environment_id: context.default_environment_id,
-            path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
-            revision: AgentSecretRevision::INITIAL,
-            secret_type: SchemaGraph::anonymous(SchemaType::string()),
-            secret_value: Some(SchemaValue::String("never-disguised-plaintext".into())),
-        });
-        let executor = crate::fork::start_with_local_resume_and(
-            deps,
-            &context,
-            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
-        )
-        .await?;
+        environments.set_agent_secret(string_secret(
+            context.default_environment_id,
+            DISGUISED_SECRET_VALUE,
+        ));
+        let overrides = TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.oplog.default_snapshotting = snapshots.clone();
+                config.oplog.max_operations_before_commit = u64::MAX;
+                config.agent_status_flush.enabled = false;
+            })),
+            ..scope_card_overrides(&authority)
+        }
+        .with_environment_state(&environments);
+        let executor = start_with_local_resume_and(deps, &context, overrides).await?;
         let component = executor
             .component_dep(&context.default_environment_id, wasm)
             .unique()
             .without_default_host_permissions("SecretHandleAgent")
-            .update_agent_provision_config("SecretHandleAgent", |config| {
-                config
-                    .initial_permissions
-                    .lower_bound
-                    .positive
-                    .extend([config_permission("*"), secret_permission("hold", "*")]);
-            })
+            .grant(
+                "SecretHandleAgent",
+                [config_permission("*"), secret_permission("hold", "*")],
+            )
             .store()
             .await?;
         let agent = agent_key!("SecretHandleAgent", "disguise-recovery");
-        configure_scope_card_root(&authority, &component, &agent)?;
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
         Ok(Self {
-            context,
             authority,
             environments,
-            snapshots,
             executor,
             component,
             agent,
@@ -9006,74 +9045,110 @@ impl SecretDisguiseFixture {
         })
     }
 
-    async fn restart(self, deps: &WorkerExecutorTestDependencies) -> anyhow::Result<Self> {
-        let Self {
-            context,
-            authority,
-            environments,
-            snapshots,
-            executor,
-            component,
-            agent,
-            worker,
-        } = self;
-        drop(executor);
-        let executor = crate::fork::start_with_local_resume_and(
-            deps,
-            &context,
-            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
-        )
-        .await?;
-        Ok(Self {
-            context,
-            authority,
-            environments,
-            snapshots,
-            executor,
-            component,
-            agent,
-            worker,
-        })
+    /// Drops the executor and starts it again on the same storage, so the agent is
+    /// reconstructed from its oplog.
+    async fn restart(self) -> anyhow::Result<Self> {
+        let executor = self.executor.restart(Teardown::Drop).await?;
+        Ok(Self { executor, ..self })
     }
 
+    /// Holds the next commit of a `SecretStandInCreated` entry of the agent.
+    async fn gate_mapping_commit(&self) -> AgentInitializationEnqueueGateHandle {
+        self.executor
+            .gate_before_next_oplog_commit(&self.worker.agent_id, is_stand_in_created)
+            .await
+    }
+
+    /// Disguises the held secret `count` times concurrently in one invocation, and returns the
+    /// stand-in tokens. A refusal of any call fails with the guest's error text.
     async fn disguise(&self, count: u32) -> anyhow::Result<Vec<String>> {
         self.executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Vec<Result<String, String>>>(
                 &self.component,
                 &self.agent,
                 "disguise_secret_results",
                 data_value!(count),
             )
             .await?
-            .into_typed::<Vec<Result<String, String>>>()?
             .into_iter()
             .map(|result| result.map_err(anyhow::Error::msg))
             .collect()
     }
 
+    /// The stand-in token that the guest kept from its last successful disguise.
+    async fn saved_stand_in(&self) -> anyhow::Result<Option<String>> {
+        self.executor
+            .invoke_and_await_typed(
+                &self.component,
+                &self.agent,
+                "saved_secret_stand_in",
+                data_value!(),
+            )
+            .await
+    }
+
+    /// The mappings of the `SecretStandInCreated` entries in the stored oplog of `agent_id`, in
+    /// oplog order.
+    async fn stand_in_mappings(&self, agent_id: &AgentId) -> Vec<SecretStandInMapping> {
+        self.executor
+            .stored_oplog(agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => Some(*mapping),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The oplog index of the agent's first `SecretStandInCreated` entry.
+    async fn first_mapping_index(&self) -> OplogIndex {
+        let position = self
+            .executor
+            .stored_oplog(&self.worker.agent_id)
+            .await
+            .iter()
+            .position(is_stand_in_created)
+            .expect("the agent has committed a stand-in mapping");
+        OplogIndex::from_u64(position as u64 + 1)
+    }
+
+    /// Waits until the agent is idle, then checks its disguise history: `mapping_count`
+    /// committed mappings, one `End` for every disguise `Start`, and no secret material fetched.
     async fn assert_history(&self, mapping_count: usize) -> anyhow::Result<()> {
         self.executor
-            .wait_for_status(&self.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .wait_for_status(&self.worker, AgentStatus::Idle, CALL_TIMEOUT)
             .await?;
         let entries = self.executor.stored_oplog(&self.worker.agent_id).await;
         assert_eq!(
             entries
                 .iter()
-                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .filter(|entry| is_stand_in_created(entry))
                 .count(),
-            mapping_count
+            mapping_count,
+            "the number of committed stand-in mappings"
         );
-        for (position, entry) in entries.iter().enumerate() {
-            if matches!(
-                entry,
-                OplogEntry::Start {
-                    function_name: HostFunctionName::GolemSecretsDisguise,
-                    ..
-                }
-            ) {
-                let index = OplogIndex::from_u64(position as u64 + 1);
-                assert_eq!(entries.iter().filter(|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == index)).count(), 1, "every settled disguise Start has one End");
-            }
+        let disguise_starts = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::GolemSecretsDisguise,
+                        ..
+                    }
+                )
+            })
+            .map(|(position, _)| OplogIndex::from_u64(position as u64 + 1));
+        for start in disguise_starts {
+            let ends = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry, OplogEntry::End { start_index, .. } if *start_index == start)
+                })
+                .count();
+            assert_eq!(ends, 1, "every settled disguise Start has one End");
         }
         assert_eq!(
             self.environments.agent_secret_revision_calls(),
@@ -9096,11 +9171,13 @@ async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
     let token = fixture.disguise(1).await?.remove(0);
     fixture.assert_history(1).await?;
+
+    // A tool and a middleware guest of the agent try to disguise the held secret.
     let active = fixture
         .executor
         .active_agent(&fixture.worker)
         .await
-        .unwrap();
+        .expect("the disguising agent is active");
     let metadata =
         owner_component_metadata(&active, fixture.component.id, fixture.component.revision).await?;
     let executable = ExecutableTarget::new(fixture.component.id, fixture.component.revision);
@@ -9114,7 +9191,7 @@ async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_
                 "test:disguise-probe",
                 fixture.agent.agent_type.clone(),
                 tool,
-                fixture.context.account_id,
+                fixture.executor.context.account_id,
             )
             .filesystem(FilesystemCapability::Incapable)
             .build(),
@@ -9146,7 +9223,11 @@ async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_
                         data_value!(1_u32).value().clone(),
                     )
                     .await?;
-                    assert_eq!(environments.environment_owner_calls(), lookups);
+                    assert_eq!(
+                        environments.environment_owner_calls(),
+                        lookups,
+                        "an entity guest's disguise must not resolve the owner's authority"
+                    );
                     Ok(result)
                 })
             },
@@ -9159,8 +9240,12 @@ async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_
         assert_eq!(results.len(), 1);
         assert!(results[0].is_err(), "entity guest must observe refusal");
     }
+
+    // The agent still reuses its committed token, and mints no other.
     assert_eq!(fixture.disguise(1).await?, vec![token]);
     fixture.assert_history(1).await?;
+
+    // Each entity refusal is recorded as an unsupported invocation.
     let history = fixture
         .executor
         .get_oplog(&fixture.worker, OplogIndex::INITIAL)
@@ -9192,60 +9277,57 @@ async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settl
                 .await?;
         let release = fixture
             .executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<PromiseId>(
                 &fixture.component,
                 &fixture.agent,
                 "disguise_cancellation_promise",
                 data_value!(),
             )
-            .await?
-            .into_typed::<PromiseId>()?;
-        let mut events = fixture.executor.capture_output(&fixture.worker).await?;
-        let mut commit = fixture
+            .await?;
+        let mut output = fixture
             .executor
-            .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::SecretStandInCreated { .. })
-            })
-            .await;
-        let mut calling = Box::pin(fixture.executor.invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "disguise_cancel_creator",
-            data_value!(release.clone(), with_waiter),
-        ));
+            .make_worker_log_event_stream(&fixture.worker)
+            .await?;
+        let mut commit = fixture.gate_mapping_commit().await;
+        let mut calling = Box::pin(
+            fixture
+                .executor
+                .invoke_and_await_typed::<(bool, Option<Result<String, String>>)>(
+                    &fixture.component,
+                    &fixture.agent,
+                    "disguise_cancel_creator",
+                    data_value!(release.clone(), with_waiter),
+                ),
+        );
         tokio::select! {
             _ = commit.entered() => {}
             result = &mut calling => panic!("disguise finished before its commit: {result:?}"),
         }
+
+        // The guest drops the creator's disguise while its mapping commit is held.
         let mut completing = Box::pin(fixture.executor.complete_promise(
             &fixture.component.environment_id,
             &release,
             vec![1],
         ));
-        let canceled = async {
-            loop {
-                let event = events.recv().await.expect("guest event stream stays open");
-                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
-                    golem_common::model::AgentEvent::try_from(event)
-                    && String::from_utf8_lossy(&bytes).contains("disguise creator canceled")
-                {
-                    break;
-                }
-            }
-        };
-        tokio::pin!(canceled);
         let mut completion_finished = false;
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::select! {
-                _ = &mut canceled => {}
-                result = &mut completing => {
-                    result?;
-                    completion_finished = true;
-                    (&mut canceled).await;
+        within(
+            CALL_TIMEOUT,
+            "the cancellation of the disguise creator",
+            async {
+                let canceled = output.wait_for_stdout("disguise creator canceled\n", CALL_TIMEOUT);
+                tokio::pin!(canceled);
+                tokio::select! {
+                    result = &mut canceled => result?,
+                    result = &mut completing => {
+                        result?;
+                        completion_finished = true;
+                        (&mut canceled).await?;
+                    }
                 }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
+                anyhow::Ok(())
+            },
+        )
         .await??;
         if with_waiter {
             assert!(
@@ -9258,18 +9340,18 @@ async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settl
             (&mut completing).await?;
         }
         drop(completing);
-        let (canceled, follower) = calling
-            .await?
-            .into_typed::<(bool, Option<Result<String, String>>)>()?;
+        let (canceled, follower) = calling.await?;
         assert!(canceled, "the real guest dropped its initiating future");
         if with_waiter {
             assert_eq!(follower, Some(Ok(fixture.disguise(1).await?.remove(0))));
         } else {
             assert_eq!(follower, None);
         }
+
+        // The Store-owned mint commits once, inside the drain of the cancelled invocation.
         fixture
             .executor
-            .wait_for_status(&fixture.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .wait_for_status(&fixture.worker, AgentStatus::Idle, CALL_TIMEOUT)
             .await?;
         let entries = fixture
             .executor
@@ -9277,12 +9359,12 @@ async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settl
             .await;
         let mapping_index = entries
             .iter()
-            .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
-            .unwrap();
+            .position(is_stand_in_created)
+            .expect("the cancelled creator's mapping is committed");
         let settlement_index = entries
             .iter()
             .rposition(|entry| matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
-            .unwrap();
+            .expect("the cancelled invocation settles");
         assert!(
             mapping_index < settlement_index,
             "the Store-owned mint is part of the invocation drain"
@@ -9290,17 +9372,20 @@ async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settl
         assert_eq!(
             entries
                 .iter()
-                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .filter(|entry| is_stand_in_created(entry))
                 .count(),
             1
         );
         assert!(
             entries
                 .iter()
-                .any(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+                .any(|entry| matches!(entry, OplogEntry::Cancelled { .. })),
+            "the creator's disguise call is recorded as cancelled"
         );
+
+        // The committed token survives a restart.
         let token = fixture.disguise(1).await?.remove(0);
-        let fixture = fixture.restart(deps).await?;
+        let fixture = fixture.restart().await?;
         assert_eq!(fixture.disguise(1).await?, vec![token]);
     }
     Ok(())
@@ -9316,43 +9401,34 @@ async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_res
 ) -> anyhow::Result<()> {
     let fixture =
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
-    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
-    let mut commit = fixture
+    let mut output = fixture
         .executor
-        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::SecretStandInCreated { .. })
-        })
-        .await;
+        .make_worker_log_event_stream(&fixture.worker)
+        .await?;
+    let mut commit = fixture.gate_mapping_commit().await;
     let mut disguising = Box::pin(fixture.disguise(3));
     tokio::select! {
         _ = commit.entered() => {}
         result = &mut disguising => panic!("disguise returned before its mapping commit: {result:?}"),
     }
+
+    // While the shared mapping commit is held, no call completes and no mapping is stored.
     assert!(futures::poll!(&mut disguising).is_pending());
+    assert_pending_for(
+        &mut output.wait_for_stdout("disguise call completed\n", SETTLE_TIMEOUT),
+        NO_EARLY_DISGUISE_WINDOW,
+        "no individual call may complete before the shared mapping commit",
+    )
+    .await;
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while let Some(event) = events.recv().await {
-                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
-                    golem_common::model::AgentEvent::try_from(event)
-                    && String::from_utf8_lossy(&bytes).contains("disguise call completed")
-                {
-                    return;
-                }
-            }
-            panic!("guest event stream ended while its commit was blocked");
-        })
-        .await
-        .is_err(),
-        "no individual call may complete before the shared mapping commit"
-    );
-    assert!(
-        !fixture
-            .executor
-            .stored_oplog(&fixture.worker.agent_id)
+        fixture
+            .stand_in_mappings(&fixture.worker.agent_id)
             .await
-            .iter()
-            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+            .is_empty(),
+        "the held mapping is not stored"
     );
+
+    // Concurrent authorized calls share one committed token.
     commit.release();
     let tokens = disguising.await?;
     assert_eq!(tokens.len(), 3);
@@ -9361,18 +9437,11 @@ async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_res
         "concurrent authorized calls share one committed token"
     );
     fixture.assert_history(1).await?;
+
+    // Replay of the completed disguise performs no current authority lookup.
     let owner_lookups = fixture.environments.environment_owner_calls();
-    let fixture = fixture.restart(deps).await?;
-    let saved = fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?
-        .into_typed::<Option<String>>()?;
+    let fixture = fixture.restart().await?;
+    let saved = fixture.saved_stand_in().await?;
     assert_eq!(saved, Some(tokens[0].clone()));
     assert_eq!(
         fixture.environments.environment_owner_calls(),
@@ -9381,6 +9450,8 @@ async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_res
     );
     assert_eq!(fixture.disguise(1).await?, vec![tokens[0].clone()]);
     fixture.assert_history(1).await?;
+
+    // A live reuse of the committed token checks hold again.
     fixture
         .executor
         .queue_card_revocation(
@@ -9392,7 +9463,10 @@ async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_res
         .disguise(1)
         .await
         .expect_err("live reuse must check hold again");
-    assert!(refused.to_string().contains("HoldDenied"));
+    assert!(
+        refused.to_string().contains("HoldDenied"),
+        "unexpected refusal: {refused:#}"
+    );
     fixture.assert_history(1).await?;
     Ok(())
 }
@@ -9412,6 +9486,8 @@ async fn secret_disguise_snapshot_callbacks_refuse_mints_and_reuse_committed_tok
         SnapshotPolicy::EveryNInvocation { count: 1 },
     )
     .await?;
+
+    // Disguises inside snapshot callbacks mint no mapping.
     let initial = fixture
         .executor
         .wait_for_snapshot_after(&fixture.worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
@@ -9430,46 +9506,25 @@ async fn secret_disguise_snapshot_callbacks_refuse_mints_and_reuse_committed_tok
         .wait_for_snapshot_after(&fixture.worker, initial, SETTLE_TIMEOUT)
         .await?;
     fixture.assert_history(0).await?;
-    let fixture = fixture.restart(deps).await?;
+
+    // Snapshot recovery restores no token.
+    let fixture = fixture.restart().await?;
     let mut events = fixture.executor.capture_output(&fixture.worker).await?;
-    let saved = fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?
-        .into_typed::<Option<String>>()?;
+    let saved = fixture.saved_stand_in().await?;
     assert_eq!(saved, None);
     assert_snapshot_recovery_loaded(&mut events).await;
     fixture.assert_history(0).await?;
+
+    // A snapshot after a live mint restores and reuses its token.
     let token = fixture.disguise(1).await?.remove(0);
-    let mint_index = fixture
-        .executor
-        .stored_oplog(&fixture.worker.agent_id)
-        .await
-        .iter()
-        .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
-        .map(|position| OplogIndex::from_u64(position as u64 + 1))
-        .unwrap();
+    let mint_index = fixture.first_mapping_index().await;
     fixture
         .executor
         .wait_for_snapshot_after(&fixture.worker, mint_index, SETTLE_TIMEOUT)
         .await?;
-    let fixture = fixture.restart(deps).await?;
+    let fixture = fixture.restart().await?;
     let mut events = fixture.executor.capture_output(&fixture.worker).await?;
-    let saved = fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?
-        .into_typed::<Option<String>>()?;
+    let saved = fixture.saved_stand_in().await?;
     assert_eq!(saved, Some(token.clone()));
     assert_snapshot_recovery_loaded(&mut events).await;
     assert_eq!(fixture.disguise(1).await?, vec![token]);
@@ -9508,18 +9563,9 @@ async fn secret_disguise_snapshot_and_retained_suffix_preserve_the_mapping(
                 .reject_automatic_snapshots(&fixture.worker.agent_id, [mint_snapshot])
                 .await?;
         }
-        let fixture = fixture.restart(deps).await?;
+        let fixture = fixture.restart().await?;
         let mut events = fixture.executor.capture_output(&fixture.worker).await?;
-        let saved = fixture
-            .executor
-            .invoke_and_await_agent(
-                &fixture.component,
-                &fixture.agent,
-                "saved_secret_stand_in",
-                data_value!(),
-            )
-            .await?
-            .into_typed::<Option<String>>()?;
+        let saved = fixture.saved_stand_in().await?;
         assert_snapshot_recovery_loaded(&mut events).await;
         assert_eq!(
             saved,
@@ -9552,16 +9598,7 @@ async fn secret_disguise_repairs_a_lost_end_using_the_committed_mapping(
         entered
             .await
             .expect("disguise reaches its End after committing the mapping");
-        let mappings = fixture
-            .executor
-            .stored_oplog(&fixture.worker.agent_id)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mappings = fixture.stand_in_mappings(&fixture.worker.agent_id).await;
         assert_eq!(mappings.len(), 1);
         let token = mappings[0].stand_in.clone();
         release.send(()).expect("the unrecorded End is still gated");
@@ -9587,12 +9624,7 @@ async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
 ) -> anyhow::Result<()> {
     let fixture =
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
-    let mut gate = fixture
-        .executor
-        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::SecretStandInCreated { .. })
-        })
-        .await;
+    let mut gate = fixture.gate_mapping_commit().await;
     let key = IdempotencyKey::fresh();
     fixture
         .executor
@@ -9605,17 +9637,21 @@ async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
         )
         .await?;
     gate.entered().await;
-    let OplogEntry::SecretStandInCreated { mapping, .. } = gate.entry() else {
+    let OplogEntry::SecretStandInCreated {
+        mapping: pending, ..
+    } = gate.entry()
+    else {
         panic!("expected a pending mapping hint");
     };
     assert!(
-        !fixture
-            .executor
-            .stored_oplog(&fixture.worker.agent_id)
+        fixture
+            .stand_in_mappings(&fixture.worker.agent_id)
             .await
-            .iter()
-            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+            .is_empty(),
+        "the pending mapping is not stored before its commit"
     );
+
+    // Shut the executor down while the mapping commit is held, then restart it.
     gate.abort();
     let stopped = fixture
         .executor
@@ -9629,22 +9665,23 @@ async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
         "unexpected shutdown failure: {stopped:#}"
     );
     drop(gate);
-    let fixture = fixture.restart(deps).await?;
+    let fixture = fixture.restart().await?;
     let results = fixture
         .executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Vec<Result<String, String>>>(
             &fixture.component,
             &fixture.agent,
             &key,
             "disguise_secret_results",
             data_value!(3u32),
         )
-        .await?
-        .into_typed::<Vec<Result<String, String>>>()?;
+        .await?;
+
+    // The retry mints a new token, shared by every call.
     assert_eq!(results.len(), 3);
-    let token = results[0].as_ref().unwrap();
+    let token = results[0].as_ref().expect("the retried disguise succeeds");
     assert_ne!(
-        token, &mapping.stand_in,
+        token, &pending.stand_in,
         "the uncommitted reservation was discarded with its Store"
     );
     assert_eq!(results, vec![Ok(token.clone()); 3]);
@@ -9665,24 +9702,26 @@ async fn secret_disguise_read_only_refuses_mint_but_reuses_a_committed_mapping(
     let read_only = async || {
         fixture
             .executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Vec<Result<String, String>>>(
                 &fixture.component,
                 &fixture.agent,
                 "disguise_secret_read_only",
                 data_value!(),
             )
-            .await?
-            .into_typed::<Vec<Result<String, String>>>()
+            .await
     };
+
+    // A read-only invocation cannot mint a token.
     let refused = read_only().await?;
     assert_eq!(refused.len(), 1);
-    assert!(
-        refused[0]
-            .as_ref()
-            .unwrap_err()
-            .contains("StandInUnavailable")
+    assert_guest_error(
+        &refused[0],
+        |error| error.contains("StandInUnavailable"),
+        "a read-only disguise without a committed mapping must be refused",
     );
     fixture.assert_history(0).await?;
+
+    // After a live mint, a read-only invocation reuses the committed token.
     let token = fixture.disguise(1).await?.remove(0);
     assert_eq!(read_only().await?, vec![Ok(token)]);
     fixture.assert_history(1).await?;
@@ -9699,15 +9738,7 @@ async fn secret_disguise_committed_end_replays_before_completion_delivery(
 ) -> anyhow::Result<()> {
     let fixture =
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
-    fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?;
+    fixture.saved_stand_in().await?;
     let mut gate = fixture
         .executor
         .gate_next_call_end(&fixture.worker.agent_id, true)
@@ -9724,22 +9755,36 @@ async fn secret_disguise_committed_end_replays_before_completion_delivery(
         )
         .await?;
     gate.entered().await;
+
+    // The disguise End is stored after its mapping, and its completion is not delivered.
     let start = gate.start_index();
     let entries = fixture
         .executor
         .stored_oplog(&fixture.worker.agent_id)
         .await;
-    assert!(matches!(
-        &entries[start.as_u64() as usize - 1],
-        OplogEntry::Start {
-            function_name: HostFunctionName::GolemSecretsDisguise,
-            ..
-        }
-    ));
-    assert!(entries.iter().any(
-        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == start)
-    ));
-    assert!(!entries.iter().any(|entry| matches!(entry, OplogEntry::CompletionDelivered { start_index, .. } if *start_index == start)));
+    assert!(
+        matches!(
+            &entries[start.as_u64() as usize - 1],
+            OplogEntry::Start {
+                function_name: HostFunctionName::GolemSecretsDisguise,
+                ..
+            }
+        ),
+        "the gated End belongs to the disguise call"
+    );
+    assert!(
+        entries.iter().any(
+            |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == start)
+        ),
+        "the disguise End is stored"
+    );
+    assert!(
+        !entries.iter().any(|entry| matches!(
+            entry,
+            OplogEntry::CompletionDelivered { start_index, .. } if *start_index == start
+        )),
+        "the disguise completion is not delivered"
+    );
     let token = entries
         .iter()
         .find_map(|entry| match entry {
@@ -9747,25 +9792,23 @@ async fn secret_disguise_committed_end_replays_before_completion_delivery(
             _ => None,
         })
         .expect("the mapping is committed before End");
+
+    // Crash at the gate, then retry the invocation with its key.
     let owner_lookups = fixture.environments.environment_owner_calls();
-    gate.abort();
-    fixture
-        .executor
-        .shutdown_and_wait_for_invocation_loops()
-        .await?;
-    drop(gate);
-    let fixture = fixture.restart(deps).await?;
+    let fixture = SecretDisguiseFixture {
+        executor: fixture.executor.crash_at_gate(gate).await?,
+        ..fixture
+    };
     let result = fixture
         .executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_typed_with_key::<Vec<Result<String, String>>>(
             &fixture.component,
             &fixture.agent,
             &key,
             "disguise_secret_results",
             data_value!(1u32),
         )
-        .await?
-        .into_typed::<Vec<Result<String, String>>>()?;
+        .await?;
     assert_eq!(result, vec![Ok(token)]);
     assert_eq!(
         fixture.environments.environment_owner_calls(),
@@ -9786,78 +9829,168 @@ async fn secret_disguise_refused_commit_publishes_no_token_or_success(
 ) -> anyhow::Result<()> {
     let fixture =
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
-    let mut commit = fixture
-        .executor
-        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::SecretStandInCreated { .. })
-        })
-        .await;
+    let mut commit = fixture.gate_mapping_commit().await;
     let mut disguising = Box::pin(fixture.disguise(3));
     tokio::select! {
         _ = commit.entered() => {}
         result = &mut disguising => panic!("disguise escaped its uncommitted hint: {result:?}"),
     }
     assert!(futures::poll!(&mut disguising).is_pending());
-    golem_worker_executor_test_utils::take_agent_oplog_over_at_epoch(
+
+    // Another owner takes the oplog over while the mapping commit is held.
+    take_agent_oplog_over_at_epoch(
         deps,
-        &fixture.context,
+        &fixture.executor.context,
         &fixture.worker,
-        1,
+        TAKEOVER_EPOCH,
     )
     .await?;
     commit.release();
-    let error = tokio::time::timeout(Duration::from_secs(20), disguising)
+    let error = within(CALL_TIMEOUT, "the refused disguise invocation", disguising)
         .await?
         .expect_err("a refused mapping commit must not return a token");
+
+    // The refused commit publishes neither a token nor a recoverable mapping.
     let error = format!("{error:#}");
     assert!(
         error.contains("ShardingNotReady") || error.contains("Sharding not ready"),
         "{error}"
     );
-    let entries = fixture
-        .executor
-        .stored_oplog(&fixture.worker.agent_id)
-        .await;
     assert!(
-        !entries
-            .iter()
-            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. })),
+        fixture
+            .stand_in_mappings(&fixture.worker.agent_id)
+            .await
+            .is_empty(),
         "the refused mapping is not recoverable"
     );
     assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while fixture.executor.worker_is_cached(&fixture.worker).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+
+    // After the fenced agent retires and the shard is assigned back, a disguise mints anew.
+    poll_until(
+        CALL_TIMEOUT,
+        STATE_POLL_INTERVAL,
+        "the fenced agent to leave the cache",
+        || async {
+            Ok(
+                if fixture.executor.worker_is_cached(&fixture.worker).await {
+                    Err("the agent is cached".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
     .await?;
     let assigned = fixture
         .executor
         .client
         .clone()
-        .assign_shards(
-            golem_api_grpc::proto::golem::workerexecutor::v1::AssignShardsRequest {
-                shard_epochs: vec![
-                    golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry {
-                        shard_id: Some(golem_api_grpc::proto::golem::shardmanager::ShardId {
-                            value: 0,
-                        }),
-                        epoch: 1,
-                    },
-                ],
-                number_of_shards: 1,
-                revision: 1,
-                incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
-                executor_count: 1,
-            },
-        )
+        .assign_shards(AssignShardsRequest {
+            shard_epochs: vec![ShardEpochEntry {
+                shard_id: Some(ShardId { value: 0 }),
+                epoch: TAKEOVER_EPOCH,
+            }],
+            number_of_shards: 1,
+            revision: 1,
+            incarnation_id: REASSIGNING_INCARNATION_ID.into(),
+            executor_count: 1,
+        })
         .await?
         .into_inner();
-    assert!(matches!(assigned.result, Some(golem_api_grpc::proto::golem::workerexecutor::v1::assign_shards_response::Result::Success(_))), "{assigned:?}");
+    assert!(
+        matches!(
+            assigned.result,
+            Some(assign_shards_response::Result::Success(_))
+        ),
+        "{assigned:?}"
+    );
     let recovered = fixture.disguise(3).await?;
     assert_eq!(recovered, vec![recovered[0].clone(); 3]);
     fixture.assert_history(1).await?;
     Ok(())
+}
+
+/// Arms a probe that runs after the next instance preparation of `fork` and resolves stand-in
+/// tokens there: `inherited`, a forged and a malformed token are refused for a disguise and for
+/// a host client before any owner lookup, and `minted` resolves for a disguise with one owner
+/// lookup. The returned receiver fires when every check has passed.
+fn probe_fork_stand_in_resolution(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+    environments: Arc<TestEnvironmentStateService>,
+    inherited: String,
+    minted: String,
+) -> oneshot::Receiver<()> {
+    let (checked, completed) = oneshot::channel();
+    executor.probe_next_instance_preparation(
+        &fork.agent_id,
+        |_| Box::pin(async { Ok(()) }),
+        move |store| {
+            Box::pin(async move {
+                store
+                    .run_concurrent(async move |accessor| {
+                        let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                        let owners_before = environments.environment_owner_calls();
+                        for token in [
+                            inherited,
+                            format!("golem_secret_{}", "00".repeat(32)),
+                            "not-a-token".into(),
+                        ] {
+                            assert_eq!(
+                                resolve_secret(
+                                    &accessor,
+                                    SecretEgressSource::StandIn(&token),
+                                    SecretEgressOperation::<()>::Disguise
+                                )
+                                .await?,
+                                Err(SecretEgressError::StandInUnavailable),
+                                "a reconstructed live fork must refuse inherited, forged and malformed tokens"
+                            );
+                            assert_eq!(
+                                resolve_secret(
+                                    &accessor,
+                                    SecretEgressSource::StandIn(&token),
+                                    SecretEgressOperation::HostClient {
+                                        destination: http_target("https://api.example.com")
+                                            .unwrap()
+                                            .into(),
+                                        location: (),
+                                    }
+                                )
+                                .await?,
+                                Err(SecretEgressError::StandInUnavailable),
+                            );
+                        }
+                        assert_eq!(
+                            environments.environment_owner_calls(),
+                            owners_before,
+                            "token refusal precedes owner lookup for both operations"
+                        );
+                        assert_eq!(
+                            resolve_secret(
+                                &accessor,
+                                SecretEgressSource::StandIn(&minted),
+                                SecretEgressOperation::<()>::Disguise
+                            )
+                            .await?,
+                            Ok(SecretEgressResolution::Disguise),
+                            "the fork's newly authorized token resolves after another real restart"
+                        );
+                        assert_eq!(environments.environment_owner_calls(), owners_before + 1);
+                        Ok::<_, WorkerExecutorError>(())
+                    })
+                    .await
+                    .map_err(|error| {
+                        WorkerExecutorError::runtime(format!(
+                            "fork resolver probe failed: {error}"
+                        ))
+                    })??;
+                checked.send(()).unwrap();
+                Ok(())
+            })
+        },
+    );
+    completed
 }
 
 #[test]
@@ -9869,43 +10002,31 @@ async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     for snapshots in [false, true] {
-        let fixture = SecretDisguiseFixture::new(
-            last_unique_id,
-            deps,
-            wasm,
-            if snapshots {
-                SnapshotPolicy::EveryNInvocation { count: 1 }
-            } else {
-                SnapshotPolicy::Disabled
-            },
-        )
-        .await?;
+        let snapshot_policy = if snapshots {
+            SnapshotPolicy::EveryNInvocation { count: 1 }
+        } else {
+            SnapshotPolicy::Disabled
+        };
+        let fixture =
+            SecretDisguiseFixture::new(last_unique_id, deps, wasm, snapshot_policy).await?;
         let source_token = fixture.disguise(1).await?.remove(0);
         fixture.assert_history(1).await?;
         if snapshots {
-            let hint = fixture
-                .executor
-                .stored_oplog(&fixture.worker.agent_id)
-                .await
-                .iter()
-                .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
-                .unwrap();
+            let mapping_index = fixture.first_mapping_index().await;
             fixture
                 .executor
-                .wait_for_snapshot_after(
-                    &fixture.worker,
-                    OplogIndex::from_u64(hint as u64 + 1),
-                    SETTLE_TIMEOUT,
-                )
+                .wait_for_snapshot_after(&fixture.worker, mapping_index, SETTLE_TIMEOUT)
                 .await?;
         }
+
+        // The fork delivers the source's completed disguise, and mints its own token live.
         let cutoff = fixture.executor.oplog_max_index(&fixture.worker).await?;
         let fork = fixture
             .executor
             .fork_worker(&fixture.worker, cutoff)
             .await?;
         let mut events = fixture.executor.capture_output(&fork).await?;
-        let historical = crate::agent::invoke_and_await_agent_by_id(
+        let historical = invoke_and_await_agent_by_id(
             &fixture.executor,
             &fixture.component,
             &fork,
@@ -9923,7 +10044,7 @@ async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
         if snapshots {
             assert_snapshot_recovery_loaded(&mut events).await;
         }
-        let fresh = crate::agent::invoke_and_await_agent_by_id(
+        let fresh = invoke_and_await_agent_by_id(
             &fixture.executor,
             &fixture.component,
             &fork,
@@ -9932,30 +10053,22 @@ async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
             data_value!(1u32),
         )
         .await?
-        .into_typed::<Vec<Result<String, String>>>()?;
-        let fresh = fresh
-            .into_iter()
-            .next()
-            .unwrap()
-            .map_err(anyhow::Error::msg)?;
+        .into_typed::<Vec<Result<String, String>>>()?
+        .into_iter()
+        .next()
+        .expect("one disguise result")
+        .map_err(anyhow::Error::msg)?;
         assert_ne!(
             fresh, source_token,
             "a live fork disguise cannot reuse its source holder's token"
         );
+
+        // The fork's oplog keeps the source's mapping and adds its own, for the same secret.
         fixture
             .executor
-            .wait_for_status(&fork, AgentStatus::Idle, Duration::from_secs(20))
+            .wait_for_status(&fork, AgentStatus::Idle, CALL_TIMEOUT)
             .await?;
-        let mappings = fixture
-            .executor
-            .stored_oplog(&fork.agent_id)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mappings = fixture.stand_in_mappings(&fork.agent_id).await;
         assert_eq!(mappings.len(), 2);
         assert_eq!(mappings[0].holder, fixture.worker.agent_id);
         assert_eq!(mappings[0].stand_in, source_token);
@@ -9965,51 +10078,17 @@ async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
             mappings[0].identity, mappings[1].identity,
             "forking changes the holder, not the secret owner"
         );
-        let fixture = fixture.restart(deps).await?;
-        let (checked, completed) = tokio::sync::oneshot::channel();
-        let environments = fixture.environments.clone();
-        fixture.executor.probe_next_instance_preparation(
-        &fork.agent_id,
-        |_| Box::pin(async { Ok(()) }),
-        move |store| Box::pin(async move {
-            use golem_worker_executor::durable_host::{
-                DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution,
-                SecretEgressSource, resolve_secret,
-            };
-            use golem_common::model::oplog::payload::types::SecretEgressError;
 
-            store.run_concurrent(async move |accessor| {
-                let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
-                let owners_before = environments.environment_owner_calls();
-                for token in [source_token, format!("golem_secret_{}", "00".repeat(32)), "not-a-token".into()] {
-                    assert_eq!(
-                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::<()>::Disguise).await?,
-                        Err(SecretEgressError::StandInUnavailable),
-                        "a reconstructed live fork must refuse inherited, forged and malformed tokens"
-                    );
-                    assert_eq!(
-                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::HostClient {
-                            destination: golem_common::model::card::network_target::http_target("https://api.example.com").unwrap().into(),
-                            location: (),
-                        }).await?,
-                        Err(SecretEgressError::StandInUnavailable),
-                    );
-                }
-                assert_eq!(environments.environment_owner_calls(), owners_before,
-                    "token refusal precedes owner lookup for both operations");
-                assert_eq!(
-                    resolve_secret(&accessor, SecretEgressSource::StandIn(&fresh), SecretEgressOperation::<()>::Disguise).await?,
-                    Ok(SecretEgressResolution::Disguise),
-                    "the fork's newly authorized token resolves after another real restart"
-                );
-                assert_eq!(environments.environment_owner_calls(), owners_before + 1);
-                Ok::<_, WorkerExecutorError>(())
-            }).await.map_err(|error| WorkerExecutorError::runtime(format!("fork resolver probe failed: {error}")))??;
-            checked.send(()).unwrap();
-            Ok(())
-        }),
-    );
-        crate::agent::invoke_and_await_agent_by_id(
+        // After a restart, the reconstructed fork resolves only its own token.
+        let fixture = fixture.restart().await?;
+        let probed = probe_fork_stand_in_resolution(
+            &fixture.executor,
+            &fork,
+            fixture.environments.clone(),
+            source_token,
+            fresh,
+        );
+        invoke_and_await_agent_by_id(
             &fixture.executor,
             &fixture.component,
             &fork,
@@ -10018,11 +10097,12 @@ async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
             data_value!(),
         )
         .await?;
-        tokio::time::timeout(Duration::from_secs(10), completed)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("fork reconstruction did not run the armed resolver probe")
-            })??;
+        within(
+            GATE_TIMEOUT,
+            "the fork reconstruction to run the armed resolver probe",
+            probed,
+        )
+        .await??;
         assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
     }
     Ok(())
@@ -10038,19 +10118,13 @@ async fn secret_disguise_revert_before_mint_forgets_the_old_mapping(
 ) -> anyhow::Result<()> {
     let fixture =
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
-    fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?;
+    fixture.saved_stand_in().await?;
     fixture.assert_history(0).await?;
     let before_mint = fixture.executor.oplog_max_index(&fixture.worker).await?;
     let original = fixture.disguise(1).await?.remove(0);
     fixture.assert_history(1).await?;
+
+    // Revert to before the mint, then reconstruct the agent.
     fixture
         .executor
         .revert(
@@ -10060,7 +10134,7 @@ async fn secret_disguise_revert_before_mint_forgets_the_old_mapping(
             }),
         )
         .await?;
-    let fixture = fixture.restart(deps).await?;
+    let fixture = fixture.restart().await?;
     let replacement = fixture.disguise(1).await?.remove(0);
     assert_ne!(
         replacement, original,
@@ -10083,30 +10157,18 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
         SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
     let token = fixture.disguise(1).await?.remove(0);
     fixture.assert_history(1).await?;
-    let fixture = fixture.restart(deps).await?;
-    fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent,
-            "saved_secret_stand_in",
-            data_value!(),
-        )
-        .await?;
+    let fixture = fixture.restart().await?;
+    fixture.saved_stand_in().await?;
+
+    // The mapping hint and the disguise End render the secret path, never the token or value.
     let history = fixture
         .executor
         .get_oplog(&fixture.worker, OplogIndex::INITIAL)
         .await?;
     let starts = history
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "golem::secrets::disguise::disguise" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(SECRETS_DISGUISE)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
     assert_eq!(starts.len(), 1);
     let direct = history
@@ -10121,7 +10183,9 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
     let rendered = serde_json::to_string(&direct)?;
     assert!(!rendered.contains(&token));
     assert!(rendered.contains("‹secret secretPath›"));
-    assert!(!serde_json::to_string(&history)?.contains("never-disguised-plaintext"));
+    assert!(!serde_json::to_string(&history)?.contains(DISGUISED_SECRET_VALUE));
+
+    // Oplog search finds the hint by its kind and path, without the token.
     for query in [
         "secretstandincreated",
         "secret-stand-in-created",
@@ -10134,7 +10198,8 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
         assert!(
             found
                 .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_))),
+            "searching {query:?} finds the mapping hint"
         );
         assert!(!serde_json::to_string(&found)?.contains(&token));
     }
@@ -10149,11 +10214,11 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
             .iter()
             .any(|entry| entry.oplog_index == found.oplog_index)
     }));
+
+    // Reverting to the hint leaves the disguise incomplete; the retained hint repairs it.
     let hint = history
-        .iter()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
-        .unwrap()
-        .oplog_index;
+        .first_index_of(|entry| matches!(entry, PublicOplogEntry::SecretStandInCreated(_)))
+        .expect("the public oplog has the mapping hint");
     fixture
         .executor
         .revert(
@@ -10163,17 +10228,14 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
             }),
         )
         .await?;
-    let fixture = fixture.restart(deps).await?;
+    let fixture = fixture.restart().await?;
     assert_eq!(fixture.disguise(1).await?, vec![token]);
-    let mappings = fixture
-        .executor
-        .stored_oplog(&fixture.worker.agent_id)
-        .await
-        .into_iter()
-        .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
-        .count();
     assert_eq!(
-        mappings, 1,
+        fixture
+            .stand_in_mappings(&fixture.worker.agent_id)
+            .await
+            .len(),
+        1,
         "the retained hint repairs the incomplete call without reminting"
     );
     assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);

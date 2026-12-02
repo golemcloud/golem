@@ -19,13 +19,16 @@ use bytes::Bytes;
 use futures::StreamExt;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::payload::types::SerializableP3HttpBodyChunk;
+use golem_common::model::oplog::payload::types::{
+    SerializableP3HttpBodyChunk, SerializableP3HttpWriteOutcome,
+};
 use golem_common::model::oplog::{
-    HostResponse, HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogIndex,
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex, PublicSpanOutcome,
+    HostRequestP3HttpRequestBodyWrite, HostResponse, HostResponseP3HttpClientConsumeBodyChunk,
+    OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicSpanOutcome,
 };
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
-use golem_common::schema::SchemaValue;
+use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{
@@ -55,7 +58,7 @@ use tokio::spawn;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 use tracing::Instrument;
 
 mod concurrent_recovery;
@@ -86,6 +89,12 @@ const RECOVERY_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PARALLEL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a test waits for an interrupted worker to report `Interrupted`.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The host function that writes a chunk of an outgoing request body.
+const CONTENTS_WRITE: &str = "http::types::request::contents-write";
+/// The host function that writes the trailers of an outgoing request body.
+const TRAILERS_WRITE: &str = "http::types::request::trailers-write";
+/// The body that `HttpClient4` writes to its retained request.
+const DEFERRED_BODY: &[u8] = b"deferred";
 
 /// An agent of the `http_tests` component, started with the environment of a local server.
 struct HttpClient {
@@ -259,6 +268,85 @@ async fn http_client(
     Ok(())
 }
 
+/// The routes that the retained request of `HttpClient4` reaches. `POST /deferred` records each
+/// body. `GET /release-write` reports a release sender on `release_requests` and answers once the
+/// test sends on it.
+struct DeferredUploadServer {
+    server: LocalHttpServer,
+    uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+    release_requests: UnboundedReceiver<oneshot::Sender<()>>,
+}
+
+impl DeferredUploadServer {
+    async fn start() -> anyhow::Result<Self> {
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let captured = uploads.clone();
+        let (release_sender, release_requests) = mpsc::unbounded_channel();
+        let router = Router::new()
+            .route(
+                "/deferred",
+                post(move |body: Bytes| {
+                    captured.lock().unwrap().push(body.to_vec());
+                    async { "accepted" }
+                }),
+            )
+            .route(
+                "/release-write",
+                get(move || {
+                    let (release, wait) = oneshot::channel();
+                    release_sender.send(release).unwrap();
+                    async move {
+                        wait.await.unwrap();
+                        "released"
+                    }
+                }),
+            );
+        let server = LocalHttpServer::serve(router).await?;
+        Ok(Self {
+            server,
+            uploads,
+            release_requests,
+        })
+    }
+
+    fn uploads(&self) -> Vec<Vec<u8>> {
+        self.uploads.lock().unwrap().clone()
+    }
+}
+
+/// The request of a recorded request-body write `Start`.
+fn body_write_request(
+    start: &PublicOplogEntryWithIndex,
+) -> anyhow::Result<HostRequestP3HttpRequestBodyWrite> {
+    let PublicOplogEntry::Start(params) = &start.entry else {
+        anyhow::bail!("expected a Start at {}", start.oplog_index);
+    };
+    let request = params
+        .request
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the Start at {} has no request", start.oplog_index))?;
+    Ok(HostRequestP3HttpRequestBodyWrite::from_value(
+        request.value(),
+    )?)
+}
+
+/// The `End` entries of the calls that start at `starts`, in oplog order.
+fn ends_of<'a>(
+    oplog: &'a [PublicOplogEntryWithIndex],
+    starts: &[&PublicOplogEntryWithIndex],
+) -> Vec<&'a PublicOplogEntryWithIndex> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::End(end)
+                if starts.iter().any(|start| start.oplog_index == end.start_index))
+        })
+        .collect()
+}
+
+/// An outgoing request body that the guest never sends returns to the guest as unsent, also
+/// after a write to it and after a cancelled write, and records no body write. A restart then
+/// finds no stored send error.
 #[test]
 #[test_r::timeout("2m")]
 async fn outgoing_http_unsent_body_returns_to_the_guest_without_write_records(
@@ -269,43 +357,65 @@ async fn outgoing_http_unsent_body_returns_to_the_guest_without_write_records(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpClient4");
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let client = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        HashMap::new(),
+    )
+    .await?;
+
     for (write_first, cancel) in [(false, false), (true, false), (true, true)] {
-        let result = timeout(
-            Duration::from_secs(20),
-            executor.invoke_and_await_agent(
-                &component,
-                &agent,
+        let result = within(
+            CALL_TIMEOUT,
+            format!("consume_unsent_request_body(write_first: {write_first}, cancel: {cancel})"),
+            executor.invoke_and_await_typed::<String>(
+                &client.component,
+                &client.agent_id,
                 "consume_unsent_request_body",
                 data_value!(write_first, cancel),
             ),
         )
-        .await??
-        .into_typed::<String>()?;
+        .await??;
         assert_eq!(result, "unsent");
     }
-    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(start)
-            if matches!(start.function_name.as_str(),
-                "http::types::request::contents-write" | "http::types::request::trailers-write"))));
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let result = timeout(
-        Duration::from_secs(20),
-        executor.invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!()),
+    let oplog = executor
+        .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let send_error = within(
+        CALL_TIMEOUT,
+        "stored_send_error after the restart",
+        executor.invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "stored_send_error",
+            data_value!(),
+        ),
     )
-    .await??
-    .into_typed::<String>()?;
-    assert_eq!(result, "none");
+    .await??;
+
+    // An unsent body records no write.
+    assert!(
+        oplog.starts_of(CONTENTS_WRITE).is_empty(),
+        "an unsent body must record no contents write: {}",
+        oplog.describe()
+    );
+    assert!(
+        oplog.starts_of(TRAILERS_WRITE).is_empty(),
+        "an unsent body must record no trailers write: {}",
+        oplog.describe()
+    );
+
+    // The recovered agent has no send error.
+    assert_eq!(send_error, "none");
     Ok(())
 }
 
+/// A request whose body the guest wrote before a send writes the body only when a later
+/// invocation sends the request. The write settles under that invocation, and a restart replays
+/// it without uploading the body again.
 #[test]
 #[test_r::timeout("2m")]
 async fn outgoing_http_retained_request_write_settles_and_replays_across_invocations(
@@ -314,89 +424,75 @@ async fn outgoing_http_retained_request_write_settles_and_replays_across_invocat
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::HostRequestP3HttpRequestBodyWrite;
-    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
-    use golem_common::schema::FromSchema;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let uploads = Arc::new(Mutex::new(Vec::new()));
-    let captured = uploads.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = spawn(async move {
-        let router = Router::new().route(
-            "/deferred",
-            post(move |body: Bytes| {
-                captured.lock().unwrap().push(body.to_vec());
-                async { "accepted" }
-            }),
-        );
-        axum::serve(listener, router).await.unwrap();
-    });
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpClient4");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
+    let server = DeferredUploadServer::start().await?;
+    let client = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        server.server.env(),
+    )
+    .await?;
+
+    // Retain an unsent request across invocations.
+    let retained = within(
+        CALL_TIMEOUT,
+        "retain_unsent_request",
+        executor.invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "retain_unsent_request",
+            data_value!(),
+        ),
+    )
+    .await??;
+    assert_eq!(retained, "unsent");
+    let send_error = executor
+        .invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "stored_send_error",
+            data_value!(),
         )
         .await?;
-    let result = timeout(
-        Duration::from_secs(20),
-        executor.invoke_and_await_agent(&component, &agent, "retain_unsent_request", data_value!()),
-    )
-    .await??
-    .into_typed::<String>()?;
-    assert_eq!(result, "unsent");
-    let idle = executor
-        .invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!())
-        .await?
-        .into_typed::<String>()?;
-    assert_eq!(idle, "none");
-    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(send_error, "none");
+    let before = executor
+        .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+        .await?;
     let settled_before_acceptance = before
-        .iter()
-        .filter_map(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                .then_some(entry.oplog_index)
-        })
-        .max()
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .expect("the invocations must settle while the native consumer is absent");
-    assert!(!before.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(start)
-            if start.function_name == "http::types::request::contents-write")));
-    assert!(uploads.lock().unwrap().is_empty());
+
+    // Without a send nothing writes the body.
+    assert!(before.starts_of(CONTENTS_WRITE).is_empty());
+    assert!(server.uploads().is_empty());
+
+    // A later invocation sends the retained request.
     let status = executor
-        .invoke_and_await_agent(&component, &agent, "send_retained_request", data_value!())
-        .await?
-        .into_typed::<u16>()?;
+        .invoke_and_await_typed::<u16>(
+            &client.component,
+            &client.agent_id,
+            "send_retained_request",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(status, 200);
-    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let writes: Vec<_> = after
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-            PublicOplogEntry::Start(start)
-                if start.function_name == "http::types::request::contents-write")
-        })
-        .collect();
+    let after = executor
+        .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let writes = after.starts_of(CONTENTS_WRITE);
+    let write_ends = ends_of(&after, &writes);
+
+    // The first write offers the whole body, and every write comes after the earlier
+    // invocations finished and ends.
     assert!(!writes.is_empty());
-    let PublicOplogEntry::Start(first_write) = &writes[0].entry else {
-        unreachable!()
-    };
-    let cancelled = HostRequestP3HttpRequestBodyWrite::from_value(
-        first_write.request.as_ref().unwrap().value(),
-    )?;
-    assert_eq!(cancelled.sequence, 0);
-    assert_eq!(cancelled.offered, 8);
+    let first_write = body_write_request(writes[0])?;
+    assert_eq!(first_write.sequence, 0);
+    assert_eq!(first_write.offered, 8);
     assert!(matches!(
-        cancelled.outcome,
+        first_write.outcome,
         SerializableP3HttpWriteOutcome::Cancelled(0) | SerializableP3HttpWriteOutcome::Completed(8)
     ));
     assert!(
@@ -404,48 +500,56 @@ async fn outgoing_http_retained_request_write_settles_and_replays_across_invocat
             .iter()
             .all(|entry| entry.oplog_index > settled_before_acceptance)
     );
-    let write_ends: Vec<_> = after
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end)
-                if writes.iter().any(|start| start.oplog_index == end.start_index))
-        })
-        .collect();
     assert_eq!(write_ends.len(), writes.len());
-    assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
+    assert_eq!(server.uploads(), vec![DEFERRED_BODY.to_vec()]);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let result = timeout(
-        Duration::from_secs(20),
-        executor.invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!()),
+    // A restart replays the writes before a fresh invocation, without another upload.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let send_error = within(
+        CALL_TIMEOUT,
+        "replay to finish the retained writer before a fresh invocation starts",
+        executor.invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "stored_send_error",
+            data_value!(),
+        ),
     )
-    .await
-    .expect("replay must finish the retained writer before starting a fresh invocation")?
-    .into_typed::<String>()?;
-    assert_eq!(result, "none");
-    let replayed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let replayed_writes: Vec<_> = replayed
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.function_name == "http::types::request::contents-write")
-        })
-        .collect();
-    assert_eq!(replayed_writes, writes);
-    let replayed_write_ends: Vec<_> = replayed
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end)
-                if writes.iter().any(|start| start.oplog_index == end.start_index))
-        })
-        .collect();
-    assert_eq!(replayed_write_ends, write_ends);
-    assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
-    server.abort();
+    .await??;
+    assert_eq!(send_error, "none");
+    let replayed = executor
+        .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(replayed.starts_of(CONTENTS_WRITE), writes);
+    assert_eq!(ends_of(&replayed, &writes), write_ends);
+    assert_eq!(server.uploads(), vec![DEFERRED_BODY.to_vec()]);
     Ok(())
 }
 
+/// Where `HttpClient4.send_intercepted_request` holds the write of its retained body.
+#[derive(Clone, Copy, Debug)]
+enum InterceptedWrite {
+    /// The guest queues the write, sends an unrelated request and cancels the write after the
+    /// native consumer took the body.
+    QueuedCancel,
+    /// The guest writes the trailers and then the body; the executor restarts before the
+    /// contents write starts live.
+    PendingAtRestart,
+}
+
+impl InterceptedWrite {
+    /// The scenario argument of `send_intercepted_request`.
+    fn scenario(self) -> u8 {
+        match self {
+            Self::QueuedCancel => 1,
+            Self::PendingAtRestart => 2,
+        }
+    }
+}
+
+/// A retained request body whose write the guest cancels after the native consumer took it, or
+/// whose write is pending at a restart, is uploaded once and its write is delivered once, also
+/// after a restart.
 #[test]
 #[test_r::timeout("4m")]
 async fn outgoing_http_queued_cancel_and_pending_contents_replay_without_duplicate_uploads(
@@ -454,180 +558,176 @@ async fn outgoing_http_queued_cancel_and_pending_contents_replay_without_duplica
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
-    use golem_common::model::oplog::{HostRequestP3HttpRequestBodyWrite, OplogEntry};
-    use golem_common::schema::FromSchema;
-    use golem_worker_executor_test_utils::ReplayAdmissionStage;
-
-    for scenario in [1u8, 2] {
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let uploads = Arc::new(Mutex::new(Vec::new()));
-        let captured = uploads.clone();
-        let (checkpoints, mut arrived) = mpsc::unbounded_channel();
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-        let port = listener.local_addr()?.port();
-        let server = spawn(async move {
-            let router = Router::new()
-                .route(
-                    "/deferred",
-                    post(move |body: Bytes| {
-                        captured.lock().unwrap().push(body.to_vec());
-                        async { "accepted" }
-                    }),
-                )
-                .route(
-                    "/release-write",
-                    axum::routing::get(move || {
-                        let (release, wait) = tokio::sync::oneshot::channel();
-                        checkpoints.send(release).unwrap();
-                        async move {
-                            wait.await.unwrap();
-                            "released"
-                        }
-                    }),
-                );
-            axum::serve(listener, router).await.unwrap();
-        });
-        let component = executor
-            .component_dep(&context.default_environment_id, http_tests)
-            .store()
-            .await?;
-        let agent = agent_key!("HttpClient4");
-        let worker = executor
-            .start_agent_with(
-                &component.id,
-                agent.clone(),
-                HashMap::from([("PORT".to_string(), port.to_string())]),
-                Vec::new(),
-            )
-            .await?;
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&component, &agent, "retain_unsent_request", data_value!())
-                .await?
-                .into_typed::<String>()?,
-            "unsent"
-        );
-        let mut acceptance = (scenario == 2).then(|| {
-            executor.gate_next_replay_access_admission(
-                &worker.agent_id,
-                "http::types::request::contents-write",
-                ReplayAdmissionStage::BeforeLiveStart,
-            )
-        });
-        let ready = executor.signal_next_http_contents_write_ready(&worker.agent_id);
-        let key = IdempotencyKey::fresh();
-        executor
-            .invoke_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "send_intercepted_request",
-                data_value!(scenario),
-            )
-            .await?;
-        if scenario == 1 {
-            let release = timeout(Duration::from_secs(20), arrived.recv())
-                .await?
-                .expect("the unrelated request must arrive");
-            timeout(Duration::from_secs(20), ready).await??;
-            release.send(()).unwrap();
-        } else {
-            timeout(
-                Duration::from_secs(20),
-                acceptance.as_mut().unwrap().entered(),
-            )
-            .await?;
-            executor.commit_oplog(&worker.agent_id).await?;
-            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            assert!(entries.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "http::types::request::trailers-write")));
-            assert!(!entries.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "http::types::request::contents-write")));
-        }
-        let executor = if scenario == 2 {
-            drop(executor);
-            context.wait_for_shut_down_executors().await?;
-            start(deps, &context).await?
-        } else {
-            executor
-        };
-        let status = timeout(
-            Duration::from_secs(30),
-            executor.invoke_and_await_agent_with_key(
-                &component,
-                &agent,
-                &key,
-                "send_intercepted_request",
-                data_value!(scenario),
-            ),
+    for write in [
+        InterceptedWrite::QueuedCancel,
+        InterceptedWrite::PendingAtRestart,
+    ] {
+        intercepted_write_replays_without_duplicate_uploads(
+            last_unique_id,
+            deps,
+            http_tests,
+            write,
         )
-        .await??
-        .into_typed::<u16>()?;
-        assert_eq!(status, 200);
-        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let writes: Vec<_> = before
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry,
-            PublicOplogEntry::Start(start)
-                if start.function_name == "http::types::request::contents-write")
-            })
-            .collect();
-        assert_eq!(writes.len(), 1);
-        let PublicOplogEntry::Start(write) = &writes[0].entry else {
-            unreachable!()
-        };
-        let accepted =
-            HostRequestP3HttpRequestBodyWrite::from_value(write.request.as_ref().unwrap().value())?;
-        assert_eq!(accepted.sequence, 0);
-        assert_eq!(accepted.offered, 8);
-        assert_eq!(
-            accepted.outcome,
-            SerializableP3HttpWriteOutcome::Completed(8)
-        );
-        assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
-        executor.commit_oplog(&worker.agent_id).await?;
-        let stored_before = executor.stored_oplog(&worker.agent_id).await;
-        drop(executor);
-        let executor = start(deps, &context).await?;
-        assert_eq!(
-            timeout(
-                Duration::from_secs(30),
-                executor.invoke_and_await_agent(
-                    &component,
-                    &agent,
-                    "stored_send_error",
-                    data_value!()
-                ),
-            )
-            .await??
-            .into_typed::<String>()?,
-            "none"
-        );
-        let stored_after = executor.stored_oplog(&worker.agent_id).await;
-        assert_eq!(
-            &stored_after[..stored_before.len()],
-            stored_before.as_slice()
-        );
-        for entries in [&stored_before, &stored_after] {
-            assert_eq!(
-                entries
-                    .iter()
-                    .filter(|entry| matches!(entry,
-                        OplogEntry::CompletionDelivered { start_index, .. }
-                            if *start_index == writes[0].oplog_index))
-                    .count(),
-                1
-            );
-        }
-        assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
-        assert!(arrived.try_recv().is_err());
-        server.abort();
+        .await?;
     }
+    Ok(())
+}
+
+/// Sends the retained request with its body write held as `write` says, completes the keyed
+/// invocation, and restarts. The send records one completed write and one delivery of it, and
+/// the body is uploaded once.
+async fn intercepted_write_replays_without_duplicate_uploads(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    write: InterceptedWrite,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let mut server = DeferredUploadServer::start().await?;
+    let client = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        server.server.env(),
+    )
+    .await?;
+    let retained = executor
+        .invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "retain_unsent_request",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(retained, "unsent");
+
+    // Start the send and hold its body write. The admission gate stays armed until the end of
+    // the scenario: dropping it releases the held write.
+    let mut acceptance = matches!(write, InterceptedWrite::PendingAtRestart).then(|| {
+        executor.gate_next_replay_access_admission(
+            &client.worker_id.agent_id,
+            CONTENTS_WRITE,
+            Stage::BeforeLiveStart,
+        )
+    });
+    let ready = executor.signal_next_http_contents_write_ready(&client.worker_id.agent_id);
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &client.component,
+            &client.agent_id,
+            &key,
+            "send_intercepted_request",
+            data_value!(write.scenario()),
+        )
+        .await?;
+    let executor = match write {
+        InterceptedWrite::QueuedCancel => {
+            let release = within(
+                CALL_TIMEOUT,
+                "the unrelated request",
+                server.release_requests.recv(),
+            )
+            .await?
+            .expect("the unrelated request must arrive");
+            within(CALL_TIMEOUT, "the contents write to be ready", ready).await??;
+            release.send(()).unwrap();
+            executor
+        }
+        InterceptedWrite::PendingAtRestart => {
+            let acceptance = acceptance
+                .as_mut()
+                .expect("the pending write arms the admission gate");
+            within(
+                CALL_TIMEOUT,
+                "the contents write to reach its live start",
+                acceptance.entered(),
+            )
+            .await?;
+            executor.commit_oplog(&client.worker_id.agent_id).await?;
+            let entries = executor
+                .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+                .await?;
+            assert!(
+                !entries.starts_of(TRAILERS_WRITE).is_empty(),
+                "the trailers write must be recorded before the restart"
+            );
+            assert!(
+                entries.starts_of(CONTENTS_WRITE).is_empty(),
+                "the held contents write must have no Start at the restart"
+            );
+            executor.restart(Teardown::Drop).await?
+        }
+    };
+
+    // The keyed invocation completes the send with one accepted write and one upload.
+    let status = within(
+        SETTLE_TIMEOUT,
+        "the intercepted send to complete",
+        executor.invoke_and_await_typed_with_key::<u16>(
+            &client.component,
+            &client.agent_id,
+            &key,
+            "send_intercepted_request",
+            data_value!(write.scenario()),
+        ),
+    )
+    .await??;
+    assert_eq!(status, 200);
+    let oplog = executor
+        .get_oplog(&client.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let writes = oplog.starts_of(CONTENTS_WRITE);
+    assert_eq!(writes.len(), 1);
+    let write_start = writes[0].oplog_index;
+    let accepted = body_write_request(writes[0])?;
+    assert_eq!(accepted.sequence, 0);
+    assert_eq!(accepted.offered, 8);
+    assert_eq!(
+        accepted.outcome,
+        SerializableP3HttpWriteOutcome::Completed(8)
+    );
+    assert_eq!(server.uploads(), vec![DEFERRED_BODY.to_vec()]);
+
+    // A restart replays the send without changing the stored history.
+    executor.commit_oplog(&client.worker_id.agent_id).await?;
+    let stored_before = executor.stored_oplog(&client.worker_id.agent_id).await;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let send_error = within(
+        SETTLE_TIMEOUT,
+        "stored_send_error after the restart",
+        executor.invoke_and_await_typed::<String>(
+            &client.component,
+            &client.agent_id,
+            "stored_send_error",
+            data_value!(),
+        ),
+    )
+    .await??;
+    assert_eq!(send_error, "none");
+    let stored_after = executor.stored_oplog(&client.worker_id.agent_id).await;
+    assert_eq!(
+        &stored_after[..stored_before.len()],
+        stored_before.as_slice()
+    );
+
+    // The write is delivered once, the body is uploaded once and the unrelated request is not
+    // sent again.
+    for entries in [&stored_before, &stored_after] {
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry,
+                    OplogEntry::CompletionDelivered { start_index, .. }
+                        if *start_index == write_start))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(server.uploads(), vec![DEFERRED_BODY.to_vec()]);
+    assert!(server.release_requests.try_recv().is_err());
     Ok(())
 }
 

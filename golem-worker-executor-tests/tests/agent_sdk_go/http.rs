@@ -26,14 +26,19 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
+use golem_common::model::IdempotencyKey;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
+use golem_common::model::oplog::{
+    HostRequestP3HttpRequestBodyWrite, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::schema::FromSchema;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext,
-    WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,7 +51,6 @@ use tokio::spawn;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -67,6 +71,10 @@ const ARRIVAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const RELEASE_PACING: Duration = Duration::from_millis(50);
 /// How long the first parallel invocation may take, held responses included.
 const FIRST_INVOCATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the invocation that repairs an incomplete body write may take.
+const REPAIR_INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The host function that writes a chunk of an outgoing request body.
+const CONTENTS_WRITE: &str = "http::types::request::contents-write";
 /// How long a raw server connection waits for more request bytes before it answers.
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -319,6 +327,36 @@ async fn go_parallel_http_from_goroutines_replays(
     Ok(())
 }
 
+/// The `/post-example` route of [`go_http_write_acknowledgement_repairs_an_incomplete_start`]. It
+/// records each request body and answers `repaired response`.
+struct UploadServer {
+    server: LocalHttpServer,
+    uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl UploadServer {
+    async fn serve() -> anyhow::Result<Self> {
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let captured = uploads.clone();
+        let route = Router::new().route(
+            "/post-example",
+            post(move |body: Bytes| {
+                captured.lock().unwrap().push(body.to_vec());
+                async { "repaired response" }
+            }),
+        );
+        let server = LocalHttpServer::serve(route).await?;
+        Ok(Self { server, uploads })
+    }
+
+    fn uploads(&self) -> Vec<Vec<u8>> {
+        self.uploads.lock().unwrap().clone()
+    }
+}
+
+/// A crash after the native consumer accepted a request-body write and its `Start` recorded the
+/// outcome, but before its `End`, leaves the `Start` incomplete. The keyed invocation after the
+/// crash repairs it with one `End` and one delivery.
 #[test]
 #[timeout("5m")]
 async fn go_http_write_acknowledgement_repairs_an_incomplete_start(
@@ -327,104 +365,97 @@ async fn go_http_write_acknowledgement_repairs_an_incomplete_start(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::IdempotencyKey;
-    use golem_common::model::oplog::HostRequestP3HttpRequestBodyWrite;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
-    use golem_common::schema::FromSchema;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let server = UploadServer::serve().await?;
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "incomplete-write-ack",
+        server.server.env(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let uploads = Arc::new(Mutex::new(Vec::new()));
-    let captured = uploads.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = spawn(async move {
-        let router = Router::new().route(
-            "/post-example",
-            post(move |body: Bytes| {
-                captured.lock().unwrap().push(body.to_vec());
-                async { "repaired response" }
-            }),
-        );
-        axum::serve(listener, router).await.unwrap();
-    });
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpAgent", "incomplete-write-ack");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    // Hold the End of the first accepted body write.
     let (accepted, release) = executor.gate_next_oplog_function_end(
-        &worker.agent_id,
+        &http.id.agent_id,
         HostFunctionName::P3HttpRequestContentsWrite,
         true,
     );
     let key = IdempotencyKey::fresh();
     executor
-        .invoke_agent_with_key(&component, &agent, &key, "run-parallel", data_value!(1u16))
+        .invoke_agent_with_key(
+            &component,
+            &http.key,
+            &key,
+            "run-parallel",
+            data_value!(1u16),
+        )
         .await?;
-    timeout(Duration::from_secs(30), accepted).await??;
-    executor.commit_oplog(&worker.agent_id).await?;
-    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let (write_index, recorded) = before
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "http::types::request::contents-write" =>
-            {
-                Some((entry.oplog_index, start.request.clone().unwrap()))
-            }
-            _ => None,
-        })
+    within(
+        SETTLE_TIMEOUT,
+        "the accepted body write to reach its End",
+        accepted,
+    )
+    .await??;
+    executor.commit_oplog(&http.id.agent_id).await?;
+    let before = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+
+    // The crash window: the write's Start records the completed outcome and has no End.
+    let write = *before
+        .starts_of(CONTENTS_WRITE)
+        .first()
         .expect("native acceptance must append its outcome before End");
-    let request = HostRequestP3HttpRequestBodyWrite::from_value(recorded.value())?;
+    let PublicOplogEntry::Start(write_start) = &write.entry else {
+        unreachable!("starts_of selects Start entries")
+    };
+    let request = HostRequestP3HttpRequestBodyWrite::from_value(
+        write_start
+            .request
+            .as_ref()
+            .expect("the write Start records its request")
+            .value(),
+    )?;
     assert_eq!(request.sequence, 0);
     assert_eq!(request.offered, 6);
     assert_eq!(
         request.outcome,
         SerializableP3HttpWriteOutcome::Completed(6)
     );
-    assert!(!before.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::End(end) if end.start_index == write_index)));
-    let crashed = executor.signal_simulated_crash(&worker.agent_id).await?;
+    assert!(before.call(write.oplog_index).ends.is_empty());
+
+    // Crash the agent at the held End, then run the keyed invocation again.
+    let crashed = executor.signal_simulated_crash(&http.id.agent_id).await?;
     release.send(()).unwrap();
-    timeout(Duration::from_secs(30), crashed).await??;
-    let result = timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent_with_key(
+    within(SETTLE_TIMEOUT, "the simulated crash", crashed).await??;
+    let result = within(
+        REPAIR_INVOCATION_TIMEOUT,
+        "the keyed invocation to repair the incomplete write",
+        executor.invoke_and_await_typed_with_key::<Vec<String>>(
             &component,
-            &agent,
+            &http.key,
             &key,
             "run-parallel",
             data_value!(1u16),
         ),
     )
-    .await??
-    .into_typed::<Vec<String>>()?;
+    .await??;
+    let after = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+
+    // The invocation completes, and the incomplete Start gets one End and a delivery.
     assert_eq!(result, vec!["repaired response"]);
-    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        after
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::End(end) if end.start_index == write_index))
-            .count(),
-        1,
-    );
-    assert!(after.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == write_index)));
-    let uploads = uploads.lock().unwrap();
+    let repaired = after.call(write.oplog_index);
+    assert_eq!(repaired.ends.len(), 1);
+    assert!(!repaired.deliveries.is_empty());
+
+    // Every upload carries the one body of the goroutine.
+    let uploads = server.uploads();
     assert!(!uploads.is_empty());
     assert!(uploads.iter().all(|body| body == b"body 0"));
-    server.abort();
     Ok(())
 }
 

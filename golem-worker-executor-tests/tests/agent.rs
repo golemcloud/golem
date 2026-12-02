@@ -43,7 +43,6 @@ use golem_common::model::{
 };
 use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
 use golem_common::schema::multimodal::{self, StandardPart};
-use golem_common::schema::schema_value::{ResultValuePayload, VariantValuePayload};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::serialization::serialize;
 use golem_common::{agent_key, data_value};
@@ -491,6 +490,28 @@ fn a2a_message(text: &str) -> TypedSchemaValue {
     .unwrap()
 }
 
+/// The error that the A2A handler fixtures return for a message whose first part is `reject`.
+const HANDLER_REJECTION: &str = "rejected by the handler";
+
+/// The declared errors of the A2A handler fixtures. `Rejected` completes an A2A task as
+/// rejected.
+#[derive(Debug, PartialEq, FromSchema)]
+enum HandlerError {
+    Rejected(String),
+    Unavailable(String),
+}
+
+/// The reply of a handler with declared errors.
+type HandlerReply = Result<Vec<StandardPart>, HandlerError>;
+
+/// The reply of the first accepted message: the message and the count of handled messages.
+fn first_accepted_reply() -> Vec<StandardPart> {
+    vec![
+        StandardPart::text("hello"),
+        StandardPart::data(r#"{"handled":1}"#),
+    ]
+}
+
 /// The names an A2A handler fixture gives its agent type and methods.
 struct A2aHandlerNames {
     agent_type: &'static str,
@@ -570,26 +591,19 @@ async fn a2a_handler_rejection(
     fixture: &PrecompiledComponent,
     names: A2aHandlerNames,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let mut executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!(names.agent_type, "rejection");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let rejected = SchemaValue::Result(ResultValuePayload::Err {
-        value: Some(Box::new(SchemaValue::Variant(VariantValuePayload {
-            case: 0,
-            payload: Some(Box::new(SchemaValue::String(
-                "rejected by the handler".to_string(),
-            ))),
-        }))),
-    });
+    let rejected: HandlerReply = Err(HandlerError::Rejected(HANDLER_REJECTION.to_string()));
 
+    // A rejected message completes its invocation.
     let key = IdempotencyKey::fresh();
-    let result = executor
-        .invoke_and_await_agent_with_key(
+    let reply = executor
+        .invoke_and_await_typed_with_key::<HandlerReply>(
             &component,
             &agent,
             &key,
@@ -598,49 +612,44 @@ async fn a2a_handler_rejection(
         )
         .await?;
     assert_eq!(
-        result.value(),
-        Some(&rejected),
+        reply, rejected,
         "a rejection is the declared `rejected` error of a completed invocation"
     );
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     OplogShape::of(&oplog).assert_settled();
-    assert!(
-        !oplog.iter().any(|entry| matches!(
-            entry.entry,
+    assert_eq!(
+        oplog.count_of(|entry| matches!(
+            entry,
             PublicOplogEntry::Error(_) | PublicOplogEntry::AgentInvocationFailed(_)
         )),
+        0,
         "a rejection must not fail the invocation or start the retry policy"
     );
-    assert_eq!(
-        executor
-            .invoke_and_await_agent(&component, &agent, names.handled, data_value!())
-            .await?
-            .into_typed::<u32>()?,
-        0
-    );
+    let handled = executor
+        .invoke_and_await_typed::<u32>(&component, &agent, names.handled, data_value!())
+        .await?;
+    assert_eq!(handled, 0);
 
-    let accepted = executor
-        .invoke_and_await_agent(&component, &agent, names.on_message, a2a_message("hello"))
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow::anyhow!("the handler returned no value"))?;
-    let SchemaValue::Result(ResultValuePayload::Ok { value: Some(parts) }) = accepted else {
-        anyhow::bail!("expected an accepted message, got {accepted:?}");
-    };
+    // The agent keeps serving messages.
+    let reply = executor
+        .invoke_and_await_typed::<HandlerReply>(
+            &component,
+            &agent,
+            names.on_message,
+            a2a_message("hello"),
+        )
+        .await?;
     assert_eq!(
-        multimodal::standard_multimodal_from_value(&parts).map_err(anyhow::Error::msg)?,
-        vec![
-            StandardPart::text("hello"),
-            StandardPart::data(r#"{"handled":1}"#)
-        ],
+        reply,
+        Ok(first_accepted_reply()),
         "the agent must keep serving messages after a rejection"
     );
 
+    // Lookup by the same key after a restart returns the recorded rejection.
     let before = executor.get_oplog_last_index(&worker).await?;
-    executor.release().await?;
-    executor = start(deps, &context).await?;
-    let result = executor
-        .invoke_and_await_agent_with_key(
+    executor = executor.restart(Teardown::Release).await?;
+    let reply = executor
+        .invoke_and_await_typed_with_key::<HandlerReply>(
             &component,
             &agent,
             &key,
@@ -648,11 +657,7 @@ async fn a2a_handler_rejection(
             a2a_message("reject"),
         )
         .await?;
-    assert_eq!(
-        result.value(),
-        Some(&rejected),
-        "lookup must keep the rejection"
-    );
+    assert_eq!(reply, rejected, "lookup must keep the rejection");
     assert_eq!(
         executor.get_oplog_last_index(&worker).await?,
         before,
@@ -669,31 +674,30 @@ async fn a2a_handler_that_throws_fails_only_its_invocation(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_ts")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let agent = agent_key!("TsA2aHandler", "throwing");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
 
+    // A throwing handler fails only its invocation.
     let failure = executor
         .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("fail"))
         .await
         .expect_err("a throwing handler must fail its invocation");
-    assert!(
-        format!("{failure:#}").contains("handler gave up"),
-        "unexpected failure: {failure:#}"
+    assert_worker_error!(
+        failure,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(message),
+            ..
+        } if message.contains("handler gave up"),
+        "a throwing handler must fail its invocation with its error"
     );
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFailed(_))),
         1
     );
     assert_ne!(
@@ -702,33 +706,28 @@ async fn a2a_handler_that_throws_fails_only_its_invocation(
         "a throwing handler must not fail the agent"
     );
 
+    // The agent still rejects and accepts the next messages. The TS handler declares its
+    // rejection as a plain string.
     let rejected = executor
-        .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("reject"))
-        .await?
-        .into_return_value();
-    assert_eq!(
-        rejected,
-        Some(SchemaValue::Result(ResultValuePayload::Err {
-            value: Some(Box::new(SchemaValue::String(
-                "rejected by the handler".to_string()
-            ))),
-        }))
-    );
-
+        .invoke_and_await_typed::<Result<Vec<StandardPart>, String>>(
+            &component,
+            &agent,
+            "onMessage",
+            a2a_message("reject"),
+        )
+        .await?;
+    assert_eq!(rejected, Err(HANDLER_REJECTION.to_string()));
     let accepted = executor
-        .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("hello"))
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow::anyhow!("the handler returned no value"))?;
-    let SchemaValue::Result(ResultValuePayload::Ok { value: Some(parts) }) = accepted else {
-        anyhow::bail!("expected an accepted message, got {accepted:?}");
-    };
+        .invoke_and_await_typed::<Result<Vec<StandardPart>, String>>(
+            &component,
+            &agent,
+            "onMessage",
+            a2a_message("hello"),
+        )
+        .await?;
     assert_eq!(
-        multimodal::standard_multimodal_from_value(&parts).map_err(anyhow::Error::msg)?,
-        vec![
-            StandardPart::text("hello"),
-            StandardPart::data(r#"{"handled":1}"#)
-        ],
+        accepted,
+        Ok(first_accepted_reply()),
         "the agent must serve the next message after a throwing handler"
     );
     Ok(())

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use anyhow::Context;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::oplog::{ReplayStep, StartIdentityField};
 use golem_test_framework::dsl::{CALL_TIMEOUT, within};
@@ -54,6 +55,11 @@ const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
 const HELD_F1_VALUE: u64 = 100;
 /// The `f1` call value that `f1` holds at after the update restarted it.
 const RESTARTED_F1_VALUE: u64 = 110;
+
+/// The host function that writes a chunk of an outgoing request body.
+const CONTENTS_WRITE: &str = "http::types::request::contents-write";
+/// The host function that writes the trailers of an outgoing request body.
+const TRAILERS_WRITE: &str = "http::types::request::trailers-write";
 
 /// How long a test watches an interrupted agent for a wake-up that must not happen.
 const NO_WAKEUP_WINDOW: Duration = Duration::from_secs(2);
@@ -152,6 +158,74 @@ async fn auto_update_on_idle(
     Ok(())
 }
 
+/// The `/writes` route of `UpdateTest.http_write`. It answers every request and records its body.
+struct WriteServer {
+    server: LocalHttpServer,
+    uploads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl WriteServer {
+    async fn start() -> anyhow::Result<Self> {
+        let uploads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = uploads.clone();
+        let router = Router::new().route(
+            "/writes",
+            post(move |body: Bytes| {
+                received.lock().unwrap().push(body.to_vec());
+                async { "accepted" }
+            }),
+        );
+        let server = LocalHttpServer::serve(router).await?;
+        Ok(Self { server, uploads })
+    }
+
+    fn uploads(&self) -> Vec<Vec<u8>> {
+        self.uploads.lock().unwrap().clone()
+    }
+}
+
+/// How `UpdateTest.http_write` of v1 and of v2 write the request body, chosen by the scenario
+/// argument of the method.
+#[derive(Clone, Copy, Debug)]
+enum HttpWriteLayout {
+    /// Both revisions write `abcd` in one write, so the update replays the history.
+    SameWrite,
+    /// v1 writes `abcd` in one write and v2 in two writes of two bytes.
+    SplitWrite,
+    /// v1 writes no body, so it records only the trailers write, and v2 writes `abcd`.
+    AddedWrite,
+}
+
+impl HttpWriteLayout {
+    fn scenario(self) -> u8 {
+        match self {
+            Self::SplitWrite => 0,
+            Self::AddedWrite => 1,
+            Self::SameWrite => 2,
+        }
+    }
+
+    /// The body that v1 uploads.
+    fn body(self) -> Vec<u8> {
+        match self {
+            Self::AddedWrite => Vec::new(),
+            Self::SameWrite | Self::SplitWrite => b"abcd".to_vec(),
+        }
+    }
+
+    /// The host function of the first write that v1 records.
+    fn recorded_function(self) -> &'static str {
+        match self {
+            Self::AddedWrite => TRAILERS_WRITE,
+            Self::SameWrite | Self::SplitWrite => CONTENTS_WRITE,
+        }
+    }
+
+    fn update_succeeds(self) -> bool {
+        matches!(self, Self::SameWrite)
+    }
+}
+
 #[test]
 #[timeout("120s")]
 async fn automatic_http_write_layout_updates_keep_indexed_divergence(
@@ -160,129 +234,132 @@ async fn automatic_http_write_layout_updates_keep_indexed_divergence(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use anyhow::Context;
-
-    for scenario in [2u8, 0, 1] {
-        let uploads = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let received = uploads.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let router = Router::new().route(
-            "/writes",
-            post(move |body: Bytes| {
-                received.lock().unwrap().push(body.to_vec());
-                async { "accepted" }
-            }),
-        );
-        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        }));
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, agent_update_v1)
-            .store()
-            .await?;
-        let agent = agent_key!("UpdateTest");
-        let worker = executor
-            .start_agent_with(
-                &component.id,
-                agent.clone(),
-                HashMap::from([("PORT".to_string(), port.to_string())]),
-                Vec::new(),
-            )
-            .await?;
-        let status = executor
-            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
-            .await?
-            .into_typed::<u16>()?;
-        assert_eq!(status, 200);
-        let body = if scenario == 1 {
-            b"".as_slice()
-        } else {
-            b"abcd"
-        };
-        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
-        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let recorded_function = if scenario == 1 {
-            "http::types::request::trailers-write"
-        } else {
-            "http::types::request::contents-write"
-        };
-        let recorded_index = history
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start) if start.function_name == recorded_function => {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .expect("the source must record its write");
-        let target = executor
-            .update_component(&component.id, "it_agent_update_v2_release")
-            .await?;
-        executor
-            .auto_update_worker(&worker, target.revision, false)
-            .await?;
-        let succeeds = scenario == 2;
-        let metadata = executor
-            .wait_for_update_counts(
-                &worker,
-                if succeeds {
-                    UpdateCounts::new(0, 1, 0)
-                } else {
-                    UpdateCounts::new(0, 0, 1)
-                },
-                SETTLE_TIMEOUT,
-            )
-            .await
-            .with_context(|| format!("HTTP write update scenario {scenario} must settle"))?;
-        assert_eq!(
-            metadata.component_revision,
-            if succeeds {
-                target.revision
-            } else {
-                component.revision
-            }
-        );
-        let failure = metadata.updates.iter().find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some(update),
-            _ => None,
-        });
-        if let Some(failure) = failure {
-            assert_eq!(failure.failure_class, UpdateFailureClass::Divergence);
-            let divergence = failure.divergence.as_ref().expect("indexed divergence");
-            assert_eq!(divergence.oplog_index, recorded_index);
-            assert_ne!(divergence.expected, divergence.actual);
-            if scenario == 0 {
-                assert!(divergence.expected.to_string().contains("offered 4"));
-                assert!(divergence.actual.to_string().contains("offered 2"));
-            } else {
-                assert!(divergence.expected.to_string().contains("trailers-write"));
-                assert!(divergence.actual.to_string().contains("contents-write"));
-            }
-        }
-        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
-        drop(executor);
-        let executor = start(deps, &context).await?;
-        let recovered = executor.get_worker_metadata(&worker).await?;
-        assert_eq!(UpdateCounts::of(&recovered), UpdateCounts::of(&metadata));
-        assert_eq!(recovered.component_revision, metadata.component_revision);
-        let recovered_failure = recovered.updates.iter().find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => Some(update),
-            _ => None,
-        });
-        assert_eq!(
-            recovered_failure.map(|failure| (&failure.failure_class, &failure.divergence)),
-            failure.map(|failure| (&failure.failure_class, &failure.divergence))
-        );
-        let status = executor
-            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
-            .await?
-            .into_typed::<u16>()?;
-        assert_eq!(status, 200);
-        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec(), body.to_vec()]);
+    for layout in [
+        HttpWriteLayout::SameWrite,
+        HttpWriteLayout::SplitWrite,
+        HttpWriteLayout::AddedWrite,
+    ] {
+        update_http_write_layout(deps, last_unique_id, agent_update_v1, layout).await?;
     }
+    Ok(())
+}
+
+/// Records one `http_write` of `layout` on v1, updates the agent to v2 automatically, and restarts
+/// the executor. A same-layout update succeeds; a changed layout fails with the divergence at the
+/// recorded write. Neither the update nor the restart uploads the body again.
+async fn update_http_write_layout(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_update_v1: &PrecompiledComponent,
+    layout: HttpWriteLayout,
+) -> anyhow::Result<()> {
+    let server = WriteServer::start().await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_update_v1).await?;
+    let agent_id = agent_key!("UpdateTest");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            server.server.env(),
+            Vec::new(),
+        )
+        .await?;
+
+    // The source uploads the body once and records its write.
+    let status = executor
+        .invoke_and_await_typed::<u16>(
+            &component,
+            &agent_id,
+            "http_write",
+            data_value!(layout.scenario()),
+        )
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(server.uploads(), vec![layout.body()]);
+    let history = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let recorded_index = history
+        .starts_of(layout.recorded_function())
+        .first()
+        .expect("the source must record its write")
+        .oplog_index;
+
+    let target = executor.update_component(&component.id, V2).await?;
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let expected_counts = if layout.update_succeeds() {
+        ONE_SUCCEEDED
+    } else {
+        ONE_FAILED
+    };
+    let metadata = executor
+        .wait_for_update_counts(&worker_id, expected_counts, SETTLE_TIMEOUT)
+        .await
+        .with_context(|| format!("HTTP write update {layout:?} must settle"))?;
+
+    // A same-layout update moves the agent to the target; a changed layout keeps the source.
+    let expected_revision = if layout.update_succeeds() {
+        target.revision
+    } else {
+        component.revision
+    };
+    assert_eq!(metadata.component_revision, expected_revision);
+
+    // A failed update names the recorded write and both steps.
+    let failure = failed_updates(&metadata).next();
+    if let Some(failure) = failure {
+        assert_eq!(failure.failure_class, UpdateFailureClass::Divergence);
+        let divergence = failure.divergence.as_ref().expect("indexed divergence");
+        assert_eq!(divergence.oplog_index, recorded_index);
+        assert_ne!(divergence.expected, divergence.actual);
+        let (expected, actual) = match layout {
+            HttpWriteLayout::SplitWrite => ("offered 4", "offered 2"),
+            HttpWriteLayout::SameWrite | HttpWriteLayout::AddedWrite => {
+                ("trailers-write", "contents-write")
+            }
+        };
+        assert!(
+            divergence.expected.to_string().contains(expected),
+            "the recorded step must be the source's write: {}",
+            divergence.expected
+        );
+        assert!(
+            divergence.actual.to_string().contains(actual),
+            "the replayed step must be the target's write: {}",
+            divergence.actual
+        );
+    }
+    assert_eq!(
+        server.uploads(),
+        vec![layout.body()],
+        "the update replays the write without uploading the body again"
+    );
+
+    // The restart keeps the update outcome and does not upload the body again; the next
+    // invocation uploads it once more.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let recovered = executor.get_worker_metadata(&worker_id).await?;
+    assert_eq!(UpdateCounts::of(&recovered), UpdateCounts::of(&metadata));
+    assert_eq!(recovered.component_revision, metadata.component_revision);
+    let recovered_failure = failed_updates(&recovered).next();
+    assert_eq!(
+        recovered_failure.map(|failure| (&failure.failure_class, &failure.divergence)),
+        failure.map(|failure| (&failure.failure_class, &failure.divergence))
+    );
+    let status = executor
+        .invoke_and_await_typed::<u16>(
+            &component,
+            &agent_id,
+            "http_write",
+            data_value!(layout.scenario()),
+        )
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(server.uploads(), vec![layout.body(), layout.body()]);
     Ok(())
 }
 
