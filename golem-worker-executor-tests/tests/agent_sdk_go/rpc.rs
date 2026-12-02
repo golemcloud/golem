@@ -17,21 +17,21 @@
 //! Invocation.AwaitResult), and the
 //! ledger's accumulating state confirms the calls reached a real target.
 
+use super::{create_promise, go_agent};
 use crate::Tracing;
-use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{AgentStatus, OplogIndex};
-use golem_common::schema::SchemaValue;
+use golem_common::model::AgentStatus;
+use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
-use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -40,6 +40,48 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// How long a suspended caller gets to be resumed with the result after the promise is
+/// completed; resumption is scheduled `rpc_resume_after` later.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(45);
+/// The host function the guest calls to read the status of the second handle.
+const HANDLE_STATUS: &str = "golem::rpc::invocation::status";
+/// How long the test waits for the guest to read the second handle's status.
+const COLLECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the test reads the caller's oplog while it waits for the status read.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The report of `invocation-handles` in the `RpcAgent`.
+#[derive(Debug, PartialEq, FromSchema)]
+#[schema(rename_all = "camelCase")]
+struct HandlesReport {
+    triggered_status: String,
+    cancel_completed: bool,
+    rebuilt_value: i64,
+    scheduled_status: String,
+    cancel_scheduled: bool,
+    cancelled_status: String,
+    await_cancelled: String,
+    value: i64,
+}
+
+/// The report of `cancel-running` in the `RpcAgent`.
+#[derive(Debug, FromSchema)]
+#[schema(rename_all = "camelCase")]
+struct CancelRunningReport {
+    running_status: String,
+    cancel_running: String,
+}
+
+/// The report of `collected-handle` in the `RpcAgent`.
+#[derive(Debug, PartialEq, FromSchema)]
+#[schema(rename_all = "camelCase")]
+struct CollectedHandleReport {
+    collected: bool,
+    pending_at_collection: bool,
+    value: String,
+    final_status: String,
+}
 
 /// Synchronous Call accumulates on the target (same region → same durable ledger
 /// instance), and Trigger + Invocation.AwaitResult works and routes by region.
@@ -52,42 +94,35 @@ async fn go_rpc_sync_and_async_calls(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("RpcAgent", "go-rpc-1");
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let rpc = go_agent(&test, "RpcAgent", "go-rpc-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // Two synchronous calls to the same region accumulate on that ledger instance.
     let r1 = executor
-        .invoke_and_await_agent(&component, &agent_id, "call", data_value!("eu", 10i64))
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &rpc.key, "call", data_value!("eu", 10i64))
+        .await?;
     assert_eq!(r1, 10);
 
     let r2 = executor
-        .invoke_and_await_agent(&component, &agent_id, "call", data_value!("eu", 5i64))
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &rpc.key, "call", data_value!("eu", 5i64))
+        .await?;
     assert_eq!(r2, 15);
 
     // A triggered call to a different region, awaited through its handle, hits a
     // fresh ledger instance.
     let r3 = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<i64>(
             &component,
-            &agent_id,
+            &rpc.key,
             "trigger-await",
             data_value!("us", 7i64),
         )
-        .await?
-        .into_typed::<i64>()?;
+        .await?;
     assert_eq!(r3, 7);
 
     Ok(())
@@ -138,11 +173,11 @@ async fn rpc_caller_resumes_after_suspending_mid_call(
     agent_sdk_go: &PrecompiledComponent,
     method: &'static str,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     // A short RPC idle window, so the caller is suspended within seconds.
-    let executor = start_with_overrides(
+    let test = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_sdk_go,
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
                 config.suspend.rpc_suspend_after = Duration::from_secs(2);
@@ -153,70 +188,46 @@ async fn rpc_caller_resumes_after_suspending_mid_call(
     )
     .await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-
     let target_name = format!("go-rpc-suspend-target-{method}");
-    let target_id = agent_key!("PromiseAgent", target_name.clone());
-    let target = executor
-        .start_agent_with(&component.id, target_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-    let oplog_idx = executor
-        .invoke_and_await_agent(&component, &target_id, "create", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+    let target = create_promise(&test, &target_name).await?;
+    let caller = go_agent(
+        &test,
+        "RpcAgent",
+        &format!("go-rpc-suspend-caller-{method}"),
+        HashMap::new(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let caller_id = agent_key!("RpcAgent", format!("go-rpc-suspend-caller-{method}"));
-    let caller = executor
-        .start_agent_with(&component.id, caller_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-
-    let call = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let caller_id = caller_id.clone();
-        tokio::spawn(
-            async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &caller_id,
-                        method,
-                        data_value!(target_name, oplog_idx),
-                    )
-                    .await
-            }
-            .in_current_span(),
-        )
-    };
+    let call = executor.spawn_invoke_and_await(
+        &component,
+        &caller.key,
+        method,
+        data_value!(target_name, target.oplog_idx),
+    );
 
     // The caller is still inside the RPC, so it outlasts the idle window.
     executor
-        .wait_for_status(&caller, AgentStatus::Suspended, Duration::from_secs(30))
+        .wait_for_status(&caller.id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
 
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&target, OplogIndex::from_u64(oplog_idx as u64))
-                .await?,
-            b"\"approved\"".to_vec(),
-        )
-        .await?;
+    target.approve(&executor).await?;
 
     // Resumption is scheduled rpc_resume_after later; a caller that is never
     // resumed fails here rather than hanging the suite.
-    let returned = tokio::time::timeout(Duration::from_secs(45), call)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("the Go caller was suspended mid-RPC and never resumed with the result")
-        })???
-        .into_typed::<String>()?;
+    let returned = within(
+        RESUME_TIMEOUT,
+        "the Go caller, suspended mid-RPC, to be resumed with the result",
+        call,
+    )
+    .await???
+    .into_typed::<String>()?;
 
-    executor.check_oplog_is_queryable(&caller).await?;
+    executor.check_oplog_is_queryable(&caller.id).await?;
     drop(executor);
 
     assert_eq!(returned, "approved");
@@ -235,49 +246,42 @@ async fn go_parallel_rpc_from_goroutines_replays(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("RpcAgent", "go-rpc-parallel");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let rpc = go_agent(&test, "RpcAgent", "go-rpc-parallel", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
     let regions: Vec<String> = (0..8).map(|i| format!("parallel-{i}")).collect();
 
     let first = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<i64>>(
             &component,
-            &agent_id,
+            &rpc.key,
             "call-parallel",
             data_value!(regions.clone(), 3i64),
         )
-        .await?
-        .into_typed::<Vec<i64>>()?;
+        .await?;
     assert_eq!(first, vec![3; 8]);
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&rpc.id).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let second = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<i64>>(
             &component,
-            &agent_id,
+            &rpc.key,
             "call-parallel",
             data_value!(regions, 3i64),
         )
-        .await?
-        .into_typed::<Vec<i64>>()?;
+        .await?;
     assert_eq!(
         second,
         vec![6; 8],
         "replaying the first round must not record on the ledgers again"
     );
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&rpc.id).await?;
     Ok(())
 }
 
@@ -295,53 +299,43 @@ async fn go_invocation_handles(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let rpc = go_agent(&test, "RpcAgent", "go-invocation-handles", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("RpcAgent", "go-invocation-handles");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-
-    let result = executor
-        .invoke_and_await_agent(
+    let report = executor
+        .invoke_and_await_typed::<HandlesReport>(
             &component,
-            &agent_id,
+            &rpc.key,
             "invocation-handles",
             data_value!("go-invocation-handles-counter"),
         )
         .await?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&rpc.id).await?;
 
-    let Some(SchemaValue::Record { fields }) = result.value() else {
-        panic!("expected the invocation handle report record: {result:?}");
-    };
     assert_eq!(
-        fields.as_slice(),
-        [
-            SchemaValue::String("completed".to_string()),
-            SchemaValue::Bool(false),
-            SchemaValue::S64(3),
-            SchemaValue::String("scheduled".to_string()),
-            SchemaValue::Bool(true),
-            SchemaValue::String("cancelled".to_string()),
-            SchemaValue::String("cancelled".to_string()),
-            SchemaValue::S64(3),
-        ],
-        "triggeredStatus, cancelCompleted, rebuiltValue, scheduledStatus, cancelScheduled, \
-         cancelledStatus, awaitCancelled, value"
+        report,
+        HandlesReport {
+            triggered_status: "completed".to_string(),
+            cancel_completed: false,
+            rebuilt_value: 3,
+            scheduled_status: "scheduled".to_string(),
+            cancel_scheduled: true,
+            cancelled_status: "cancelled".to_string(),
+            await_cancelled: "cancelled".to_string(),
+            value: 3,
+        }
     );
 
     // The cancelled addition of 100 never ran on the counter.
-    let counter_id = agent_key!("CounterAgent", "go-invocation-handles-counter");
+    let counter_key = agent_key!("CounterAgent", "go-invocation-handles-counter");
     let value = executor
-        .invoke_and_await_agent(&component, &counter_id, "value", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &counter_key, "value", data_value!())
+        .await?;
     assert_eq!(value, 3, "only the triggered addition ran");
     Ok(())
 }
@@ -358,77 +352,53 @@ async fn go_invocation_handle_cannot_cancel_running(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let target = create_promise(&test, "go-cancel-running-target").await?;
+    let caller = go_agent(
+        &test,
+        "RpcAgent",
+        "go-cancel-running-caller",
+        HashMap::new(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-
-    let target_id = agent_key!("PromiseAgent", "go-cancel-running-target");
-    let target = executor
-        .start_agent_with(&component.id, target_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-    let oplog_idx = executor
-        .invoke_and_await_agent(&component, &target_id, "create", data_value!())
-        .await?
-        .into_typed::<i64>()?;
-
-    let caller_id = agent_key!("RpcAgent", "go-cancel-running-caller");
-    let caller = executor
-        .start_agent_with(&component.id, caller_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-    let result = executor
-        .invoke_and_await_agent(
+    let report = executor
+        .invoke_and_await_typed::<CancelRunningReport>(
             &component,
-            &caller_id,
+            &caller.key,
             "cancel-running",
-            data_value!("go-cancel-running-target", oplog_idx),
+            data_value!("go-cancel-running-target", target.oplog_idx),
         )
         .await?;
-    executor.check_oplog_is_queryable(&caller).await?;
+    executor.check_oplog_is_queryable(&caller.id).await?;
 
-    let Some(SchemaValue::Record { fields }) = result.value() else {
-        panic!("expected the cancel-running report record: {result:?}");
-    };
-    let [
-        SchemaValue::String(running_status),
-        SchemaValue::String(cancel_running),
-    ] = fields.as_slice()
-    else {
-        panic!("unexpected cancel-running report: {fields:?}");
-    };
     assert!(
-        running_status == "running" || running_status == "waiting",
-        "the await should have started: {running_status}"
+        report.running_status == "running" || report.running_status == "waiting",
+        "the await should have started: {}",
+        report.running_status
     );
-    assert_eq!(cancel_running, "cannot cancel running");
+    assert_eq!(report.cancel_running, "cannot cancel running");
 
     // The refused cancellation left the await running: completing its promise
     // lets it finish.
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&target, OplogIndex::from_u64(oplog_idx as u64))
-                .await?,
-            b"\"approved\"".to_vec(),
-        )
-        .await?;
+    target.approve(&executor).await?;
     // The target runs its invocations in order, so this one starts only after
     // the await has finished.
     let completed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<bool>(
             &component,
-            &target_id,
+            &target.agent.key,
             "complete",
-            data_value!(oplog_idx, "again"),
+            data_value!(target.oplog_idx, "again"),
         )
-        .await?
-        .into_typed::<bool>()?;
+        .await?;
     assert!(!completed, "the promise was already completed");
-    executor.check_oplog_is_queryable(&target).await?;
+    executor.check_oplog_is_queryable(&target.agent.id).await?;
     Ok(())
 }
 
@@ -446,96 +416,64 @@ async fn go_collected_invocation_handle_does_not_cancel_its_invocation(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    const HANDLE_STATUS: &str = "golem::rpc::invocation::status";
-    const COLLECTION_TIMEOUT: Duration = Duration::from_secs(30);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let target = create_promise(&test, "go-collected-handle-target").await?;
+    let caller = go_agent(
+        &test,
+        "RpcAgent",
+        "go-collected-handle-caller",
+        HashMap::new(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-
-    let target_id = agent_key!("PromiseAgent", "go-collected-handle-target");
-    let target = executor
-        .start_agent_with(&component.id, target_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-    let oplog_idx = executor
-        .invoke_and_await_agent(&component, &target_id, "create", data_value!())
-        .await?
-        .into_typed::<i64>()?;
-
-    let caller_id = agent_key!("RpcAgent", "go-collected-handle-caller");
-    let caller = executor
-        .start_agent_with(&component.id, caller_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-    let collecting = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let caller_id = caller_id.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &caller_id,
-                    "collected-handle",
-                    data_value!("go-collected-handle-target", oplog_idx),
-                )
-                .await
-        })
-    };
-    // The guest reads the status only after the first handle is collected.
-    tokio::time::timeout(COLLECTION_TIMEOUT, async {
-        loop {
-            executor.commit_oplog(&caller.agent_id).await?;
-            let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
-            if oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name == HANDLE_STATUS)
-            }) {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await??;
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&target, OplogIndex::from_u64(oplog_idx as u64))
-                .await?,
-            b"\"approved\"".to_vec(),
-        )
-        .await?;
-    let result = collecting.await??;
-    executor.check_oplog_is_queryable(&caller).await?;
-
-    let Some(SchemaValue::Record { fields }) = result.value() else {
-        panic!("expected the collected-handle report record: {result:?}");
-    };
-    assert_eq!(
-        fields.as_slice(),
-        [
-            SchemaValue::Bool(true),
-            SchemaValue::Bool(true),
-            SchemaValue::String("approved".to_string()),
-            SchemaValue::String("completed".to_string()),
-        ],
-        "collected, pendingAtCollection, value, finalStatus"
+    let collecting = executor.spawn_invoke_and_await(
+        &component,
+        &caller.key,
+        "collected-handle",
+        data_value!("go-collected-handle-target", target.oplog_idx),
     );
-    executor.commit_oplog(&target.agent_id).await?;
+    // The guest reads the status only after the first handle is collected.
+    poll_until(
+        COLLECTION_TIMEOUT,
+        POLL_INTERVAL,
+        "the guest to read the second handle's status",
+        || {
+            let executor = &executor;
+            let caller = &caller;
+            async move {
+                let oplog = executor.committed_oplog(&caller.id).await?;
+                Ok(if oplog.starts_of(HANDLE_STATUS).is_empty() {
+                    Err(format!("no {HANDLE_STATUS} Start"))
+                } else {
+                    Ok(())
+                })
+            }
+        },
+    )
+    .await?;
+    target.approve(&executor).await?;
+    let report = collecting.await??.into_typed::<CollectedHandleReport>()?;
+    executor.check_oplog_is_queryable(&caller.id).await?;
+
+    assert_eq!(
+        report,
+        CollectedHandleReport {
+            collected: true,
+            pending_at_collection: true,
+            value: "approved".to_string(),
+            final_status: "completed".to_string(),
+        }
+    );
     let awaits = executor
-        .get_oplog(&target, OplogIndex::INITIAL)
+        .committed_oplog(&target.agent.id)
         .await?
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
-                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(invocation)
-                    if invocation.method_name == "await"))
-        })
-        .count();
+        .method_starts("await")
+        .len();
     assert_eq!(awaits, 1, "the target ran the awaited invocation once");
     Ok(())
 }

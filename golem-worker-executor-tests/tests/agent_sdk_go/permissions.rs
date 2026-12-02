@@ -88,14 +88,13 @@ async fn go_permission_cards_derive_lend_install_and_revoke(
     let issuer = agent_key!("CardIssuer", "go-card-issuer");
     executor.start_agent(&component.id, issuer.clone()).await?;
     let report = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
             &issuer,
             "scenario",
             data_value!("go-card-receiver"),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
 
     assert_eq!(
         report,
@@ -138,9 +137,13 @@ async fn go_permission_cards_derive_lend_install_and_revoke(
 
     // A scope card is valid only in the invocation that derived it.
     let stale = executor
-        .invoke_and_await_agent(&component, &issuer, "use-stale-scope", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &issuer,
+            "use-stale-scope",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(
         stale,
         [
