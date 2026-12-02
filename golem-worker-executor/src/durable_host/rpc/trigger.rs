@@ -160,7 +160,8 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     let auth_ctx = handle.agent_auth_ctx().clone();
     let retry_properties = call.retry_properties();
     let result = loop {
-        let remote = RemoteCall::capture(accessor, call.span_id());
+        let remote =
+            RemoteCall::capture(accessor, call.span_id()).map_err(|error| handle.trap(error))?;
         let invocation = remote.invoke(call, expected_callee_fingerprint, &auth_ctx);
         let result = interruptible(accessor, handle, invocation).await?;
         match handle

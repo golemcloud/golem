@@ -397,7 +397,10 @@ where
             await_component_entity_body(_abort, Some(registration.cancellation()), Some(drain), finalization, async move {
                 match self
                     .host
-                    .instantiate_entity_with_scope(Some(&scope), filesystem)
+                    .instantiate_entity_with_scope(
+                        Some((&scope, EntityInvocationBody::<Ctx, R>::caller(&self.body))),
+                        filesystem,
+                    )
                     .await
                 {
                     Ok(mut hosted_instance) => {
@@ -899,6 +902,7 @@ pub(crate) fn start_entity_invocation<Ctx, R, F, Finalize, Finalized>(
     suspension: Arc<super::suspension::OwnerSuspension>,
     executor_tasks: crate::services::active_agents::InvocationLoops,
     parent: OwnerInvocationId,
+    caller: golem_common::model::caller::Caller,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
     invoke: F,
@@ -922,7 +926,7 @@ where
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let run = ComponentEntityRunner {
         host,
-        body: ClosureEntityInvocationBody(invoke),
+        body: ClosureEntityInvocationBody(caller, invoke),
     };
     start_entity_invocation_inner(
         slot,

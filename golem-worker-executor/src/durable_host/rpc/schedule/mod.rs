@@ -231,7 +231,7 @@ fn prepare_schedule<Ctx: WorkerCtx>(
         InvocationContextSpan::external_parent(invocation_state.current_span_id.clone()),
         invocation_state.invocation_context.trace_states.clone(),
     );
-    let remote = RemoteCall::of(ctx, &rpc.connection_span_id);
+    let remote = RemoteCall::of(ctx, &rpc.connection_span_id)?;
     Ok(Ok((
         PreparedSchedule {
             rpc,

@@ -475,6 +475,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             }
 
             let retry_properties = RetryContext::golem_api("update-agent");
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -484,9 +487,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         target_revision,
                         mode,
                         false,
-                        // The requester is the caller of every call that this code makes:
-                        // the original caller of the chain, and this code as the immediate one.
-                        self.outgoing_caller(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
@@ -708,7 +709,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let owned_source_agent_id = OwnedAgentId::new(environment_id, &source_agent_id);
             let retry_properties = RetryContext::golem_api("fork-agent");
-            let caller = self.outgoing_caller();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -1033,10 +1034,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                 .await?;
 
             let created_by = self.created_by();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let fork_request = CreateRequest::new(
                 CreateRequestKind::Fork,
                 None,
-                self.outgoing_caller(),
+                caller,
                 &self.clone_as_inherited_stack(&self.state.invocation_state().current_span_id),
             );
             let fork_result = loop {

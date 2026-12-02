@@ -280,6 +280,41 @@ fn an_open_invocation_without_a_caller_is_missing_its_caller() {
     );
 }
 
+/// The code of an open invocation without a caller fails with a permanent error that names the
+/// invocation: the invocation fails once, and it never acts as the agent itself.
+#[test]
+fn a_missing_caller_is_a_permanent_executor_error_that_names_the_invocation() {
+    let key = InvocationKey::Invocation(InvocationId(Uuid::new_v4()));
+    let error = MissingCaller(key).into_host_error();
+    let classified = error
+        .downcast_ref::<crate::durable_host::durability::ClassifiedHostError>()
+        .expect("a classified host error");
+    assert_eq!(
+        classified.kind,
+        crate::durable_host::durability::HostFailureKind::Permanent
+    );
+    assert!(
+        classified.message.contains(&format!("{key:?}")),
+        "{}",
+        classified.message
+    );
+    let trap = crate::model::TrapType::from_error::<crate::workerctx::default::Context>(
+        &error,
+        golem_common::model::oplog::OplogIndex::INITIAL,
+        golem_common::model::agent::AgentMode::Durable,
+    );
+    assert!(
+        matches!(
+            &trap,
+            crate::model::TrapType::Error {
+                error: golem_common::model::oplog::AgentError::PermanentError(_),
+                ..
+            }
+        ),
+        "{trap:?}"
+    );
+}
+
 /// A settled invocation's caller is forgotten once none of its tasks lives; a task attributed to
 /// it after that (which cannot happen) would be the agent.
 #[test]

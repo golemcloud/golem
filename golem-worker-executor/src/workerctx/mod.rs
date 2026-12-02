@@ -384,9 +384,11 @@ pub trait WorkerCtx:
 
 /// Installs the per-call identity used while a transient entity Store executes.
 pub trait EntityInvocationManagement {
+    /// Installs the entity invocation that the Store runs, with the caller of its call, before
+    /// the Store starts the component; or removes the invocation.
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, golem_common::model::caller::Caller)>,
     ) -> Result<(), WorkerExecutorError>;
 
     fn entity_invocation_scope(&self) -> Option<&EntityInvocationScope>;

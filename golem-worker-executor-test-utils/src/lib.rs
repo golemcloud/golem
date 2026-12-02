@@ -4876,11 +4876,11 @@ impl WorkerCtx for TestWorkerCtx {
 impl EntityInvocationManagement for TestWorkerCtx {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, golem_common::model::caller::Caller)>,
     ) -> Result<(), WorkerExecutorError> {
         let start = scope
             .as_ref()
-            .map(|scope| scope.invocation_id().start_index());
+            .map(|(scope, _)| scope.invocation_id().start_index());
         self.durable_ctx.set_entity_invocation_scope(scope)?;
         if let Some(start) = start {
             self.entity_disposal.0 = self

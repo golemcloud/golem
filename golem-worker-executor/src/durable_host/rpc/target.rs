@@ -201,7 +201,7 @@ where
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
     let agent_id = *ctx.agent_id();
-    let caller = ctx.outgoing_caller();
+    let caller = ctx.outgoing_caller()?;
     let stack = ctx.clone_as_inherited_stack(span.span_id());
     let key = handle
         .idempotency_key_position(ctx)

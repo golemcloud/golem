@@ -624,6 +624,7 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
         };
         let body = active.start_entity_invocation(
             parent_id.clone(),
+            callers::anonymous(),
             scope,
             pinned.clone(),
             EntityCallMode::Synchronous,
@@ -995,6 +996,7 @@ async fn cross_store_wallet_change(
     let (observe, observe_rx) = tokio::sync::oneshot::channel();
     let observer = active.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         observer_scope,
         metadata.clone(),
         EntityCallMode::Synchronous,
@@ -1052,6 +1054,7 @@ async fn cross_store_wallet_change(
         cancel_consumer.then(|| executor.gate_next_wallet_install_commit(&worker_id.agent_id));
     let consumer = active.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         consumer_scope,
         metadata,
         EntityCallMode::Synchronous,
@@ -1662,6 +1665,7 @@ where
     stage_entity_boundary(active_agent, &scope).await?;
     let body = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         scope,
         owner_metadata,
         EntityCallMode::Synchronous,
@@ -2010,6 +2014,7 @@ async fn completed_entity_replay_rejects_positional_calls(
     active
         .start_entity_invocation(
             parent_id.clone(),
+            callers::anonymous(),
             live_scope,
             owner.metadata.clone(),
             EntityCallMode::Synchronous,
@@ -2042,6 +2047,7 @@ async fn completed_entity_replay_rejects_positional_calls(
     let before = active.execution().oplog().current_oplog_index().await;
     let replay = active.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         owner.scope(
             &entity,
             entity_start,
@@ -2214,6 +2220,7 @@ async fn run_retry_decisions(
         .active
         .start_entity_invocation(
             parent_id.clone(),
+            callers::anonymous(),
             scope,
             owner.metadata.clone(),
             EntityCallMode::Synchronous,
@@ -2410,6 +2417,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     stage_entity_boundary(active_agent, &live_scope).await?;
     let live = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         live_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -2469,6 +2477,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let replay_parent_id = parent_id.clone();
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         replay_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -2608,6 +2617,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     stage_entity_boundary(active_agent, &live_scope).await?;
     let live = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         live_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -2650,6 +2660,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let replay_parent_id = parent_id.clone();
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         owner.scope(
             &entity,
             entity_start,
@@ -2772,6 +2783,7 @@ async fn gol838_retained_entity_roots_survive_body_cleanup_and_detached_settleme
         let (release, released) = tokio::sync::oneshot::channel();
         let handle = active.start_entity_invocation(
             parent_id.clone(),
+            callers::anonymous(),
             scope,
             owner.metadata.clone(),
             EntityCallMode::Synchronous,
@@ -2973,7 +2985,7 @@ async fn transient_scoped_invocation_appends_to_owner_oplog(
 
     let invoked_scope = scope.clone();
     hosted
-        .invoke_scoped(scope.clone(), move |instance, store| {
+        .invoke_scoped(scope.clone(), caller.clone(), move |instance, store| {
             Box::pin(async move {
                 assert_eq!(store.data().entity_invocation_scope(), Some(&invoked_scope));
                 assert!(
@@ -3072,8 +3084,9 @@ async fn transient_failing_export_returns_its_error(
         InvocationExecutionMode::Live,
         (11, 12),
     );
+    let caller = owner.caller.clone();
     let expected_error = second_hosted
-        .invoke_scoped(second_scope.clone(), move |_, store| {
+        .invoke_scoped(second_scope.clone(), caller, move |_, store| {
             Box::pin(async move {
                 assert_eq!(store.data().entity_invocation_scope(), Some(&second_scope));
                 Err::<(), _>(WorkerExecutorError::runtime(
@@ -3122,6 +3135,7 @@ async fn transient_caller_cancellation_does_not_cancel_execution(
     let cancellation_oplog = owner_oplog.clone();
     let caller = tokio::spawn(cancellation_hosted.invoke_scoped(
         cancellation_scope,
+        cancellation_caller.clone(),
         move |instance, store| {
             Box::pin(async move {
                 assert_eq!(store.data().entity_invocation_scope(), Some(&invoked_scope));
@@ -3217,7 +3231,7 @@ async fn transient_body_panic_becomes_an_error(
     );
     let invoked_scope = panic_scope.clone();
     let panic_error = panic_hosted
-        .invoke_scoped(panic_scope, move |_, store| {
+        .invoke_scoped(panic_scope, owner.caller.clone(), move |_, store| {
             Box::pin(async move {
                 assert_eq!(store.data().entity_invocation_scope(), Some(&invoked_scope));
                 panic!("synthetic entity export panic");
@@ -3363,6 +3377,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
     let sync_release = overlap_release.clone();
     let sync = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         sync_scope,
         owner_metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3381,6 +3396,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
     let async_release = overlap_release.clone();
     let asynchronous = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         async_scope,
         owner_metadata.clone(),
         EntityCallMode::Asynchronous,
@@ -3402,6 +3418,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
     let fire_release = overlap_release.clone();
     let fire_and_forget = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         fire_scope,
         owner_metadata.clone(),
         EntityCallMode::FireAndForget,
@@ -3438,6 +3455,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
     let duplicate_scope = slots.live_scope(root_start.next(), incapable_activation.clone());
     let duplicate = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         duplicate_scope,
         owner_metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3487,6 +3505,7 @@ async fn slots_capable_calls_run_at_once(slots: &SlotLane) -> anyhow::Result<Opl
     let first_release = capable_release.clone();
     let first = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         first_scope,
         owner_metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3512,6 +3531,7 @@ async fn slots_capable_calls_run_at_once(slots: &SlotLane) -> anyhow::Result<Opl
     let second_release = capable_release.clone();
     let second = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         second_scope,
         owner_metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3559,6 +3579,7 @@ async fn slots_body_panic_keeps_registrations_until_finalized(
     let (release_panic_finalizer, release_panic_finalizer_rx) = tokio::sync::oneshot::channel();
     let panicking = owner.active.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         panic_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3608,6 +3629,7 @@ async fn slots_capable_async_body_starts_at_its_start(
     let (release_async, release_async_rx) = tokio::sync::oneshot::channel();
     let async_capable = owner.active.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         async_capable_scope,
         owner.metadata.clone(),
         EntityCallMode::Asynchronous,
@@ -3661,6 +3683,7 @@ async fn slots_dropped_capable_fire_and_forget_body_runs(
     let (fire_completed, fire_completed_rx) = tokio::sync::oneshot::channel();
     let fire_capable = owner.active.start_entity_invocation(
         root_id,
+        callers::anonymous(),
         fire_capable_scope,
         owner.metadata.clone(),
         EntityCallMode::FireAndForget,
@@ -3771,6 +3794,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
     let (release_nested, release_nested_rx) = tokio::sync::oneshot::channel();
     let middleware = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         middleware_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -3801,6 +3825,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
                 let expected_nested_scope = nested_scope.clone();
                 let nested = nested_owner.active.start_entity_invocation(
                     nested_parent_for_body.clone(),
+                    callers::anonymous(),
                     nested_scope,
                     nested_owner.metadata.clone(),
                     EntityCallMode::Synchronous,
@@ -3933,6 +3958,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
     let (delete_body_started, delete_body_started_rx) = tokio::sync::oneshot::channel();
     let deleting = active_agent.start_entity_invocation(
         delete_parent,
+        callers::anonymous(),
         delete_scope,
         owner.metadata.clone(),
         EntityCallMode::FireAndForget,
@@ -3986,6 +4012,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
             )
             .expect("valid rejected invocation id"),
         ),
+        callers::anonymous(),
         rejected_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4065,6 +4092,7 @@ async fn entity_filesystem_streams_share_root_and_run_beside_executor_inspection
     let (release_body, release_body_rx) = tokio::sync::oneshot::channel();
     let body = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4175,6 +4203,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
     let live_caller = caller.clone();
     let live = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         live_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4233,6 +4262,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
         .with_authority_wallet(authority_wallet);
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         replay_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4411,6 +4441,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         .with_authority_wallet(authority_wallet.clone());
     let first = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         first_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4452,6 +4483,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         .with_authority_wallet(authority_wallet.clone());
     let second = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         second_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4472,6 +4504,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         .with_authority_wallet(authority_wallet);
     let conflicting = active_agent.start_entity_invocation(
         root_id.clone(),
+        callers::anonymous(),
         conflict_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
@@ -4605,6 +4638,7 @@ async fn entity_secret_policy_denies_unreadable_owner_secret(
     let replay_claim = claim_replay(&owner, denial_invocation, config_entity_start).await?;
     let replay = active_agent.start_entity_invocation(
         config_parent_id.clone(),
+        callers::anonymous(),
         owner.scope(
             &entity,
             config_entity_start,
@@ -4768,6 +4802,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
     let replay_claim = claim_replay(&owner, reveal_invocation, entity_start).await?;
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         owner.scope(
             &entity,
             entity_start,
@@ -4840,6 +4875,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
     let replay_parent_id = parent_id.clone();
     let replay = active_agent.start_entity_invocation(
         parent_id.clone(),
+        callers::anonymous(),
         replay_scope,
         owner.metadata.clone(),
         EntityCallMode::Synchronous,
