@@ -728,6 +728,7 @@ impl TrapType {
                 AgentError::ReentrantCall(details) => Some(WorkerExecutorError::ReentrantCall {
                     details: details.clone(),
                 }),
+                AgentError::Cancelled => Some(WorkerExecutorError::InvocationCancelled),
                 _ => Some(WorkerExecutorError::InvocationFailed {
                     error: error.clone(),
                     stderr: error_logs.to_string(),

@@ -241,7 +241,8 @@ pub enum GolemReflectError {
     RemoteInternalError(String),
     RemoteAgent(RemoteAgentError),
     Conflict(String),
-    /// The awaited invocation was cancelled before it started.
+    /// The awaited invocation was cancelled: withdrawn before it started, or ended early because a
+    /// cancel request reached it.
     Cancelled(String),
     /// A cancellation found the invocation already running.
     CannotCancelRunning(String),
@@ -257,6 +258,8 @@ pub enum RemoteAgentError {
     InvalidAgentId(String),
     Custom(Box<TypedSchemaValue>),
     MalformedCustomError(String),
+    /// The remote invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for GolemReflectError {
@@ -312,6 +315,7 @@ impl Display for RemoteAgentError {
             Self::MalformedCustomError(message) => {
                 write!(f, "malformed custom error: {message}")
             }
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -1607,6 +1611,9 @@ pub fn agent_error_to_reflect(error: wire_common::AgentError) -> GolemReflectErr
         wire_common::AgentError::CustomError(value) => {
             GolemReflectError::RemoteAgent(decode_custom_error(value))
         }
+        wire_common::AgentError::Cancelled => {
+            GolemReflectError::Cancelled("the invocation was cancelled".to_string())
+        }
     }
 }
 
@@ -1625,6 +1632,9 @@ pub fn agentic_agent_error_to_reflect(
         AgentError::CustomError(value) => {
             GolemReflectError::RemoteAgent(decode_custom_error(value))
         }
+        AgentError::Cancelled => {
+            GolemReflectError::Cancelled("the invocation was cancelled".to_string())
+        }
     }
 }
 
@@ -1637,6 +1647,7 @@ fn remote_agent_error(error: wire_common::AgentError) -> RemoteAgentError {
             RemoteAgentError::InvalidAgentId(message)
         }
         wire_common::AgentError::CustomError(value) => decode_custom_error(value),
+        wire_common::AgentError::Cancelled => RemoteAgentError::Cancelled,
     }
 }
 
@@ -1650,6 +1661,7 @@ fn agentic_remote_agent_error(
         AgentError::InvalidType(message) => RemoteAgentError::InvalidType(message),
         AgentError::InvalidAgentId(message) => RemoteAgentError::InvalidAgentId(message),
         AgentError::CustomError(value) => decode_custom_error(value),
+        AgentError::Cancelled => RemoteAgentError::Cancelled,
     }
 }
 
