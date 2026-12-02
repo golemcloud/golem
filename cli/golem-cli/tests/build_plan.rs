@@ -345,16 +345,16 @@ fn checks_prepare_stale_commons_once_even_when_requirements_fail() {
         .as_ref()
         .unwrap();
     for yes in [false, true] {
-        for (missing, step) in [(false, "check"), (true, "check"), (true, "build")] {
+        for (invalid, step) in [(false, "check"), (true, "check"), (true, "build")] {
             let project = tempfile::tempdir().unwrap();
             let config = tempfile::tempdir().unwrap();
-            let command = if missing {
-                "gc03-program-that-does-not-exist"
+            let command = if invalid {
+                "\"unterminated"
             } else {
                 "cargo build --target wasm32-wasip2"
             };
             std::fs::write(project.path().join("golem.yaml"), format!(
-                "manifestVersion: 2.0.0\napp: stale-common\nenvironments:\n  local:\n    server: local\ncomponents:\n  app:main:\n    templates: rust\n    presets:\n      debug:\n        build:\n          - command: {command}\n"
+                "manifestVersion: 2.0.0\napp: stale-common\nenvironments:\n  local:\n    server: local\ncomponents:\n  app:main:\n    templates: rust\n    presets:\n      debug:\n        build:\n          - command: '{command}'\n"
             )).unwrap();
             std::fs::write(
                 project.path().join("Cargo.toml"),
@@ -399,12 +399,9 @@ fn checks_prepare_stale_commons_once_even_when_requirements_fail() {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                assert_eq!(output.status.success(), !missing, "{text}");
-                if missing {
-                    assert!(
-                        text.contains("Build requires program 'gc03-program-that-does-not-exist'"),
-                        "{text}"
-                    );
+                assert_eq!(output.status.success(), !invalid, "{text}");
+                if invalid {
+                    assert!(text.contains("Unclassifiable build command"), "{text}");
                 }
                 let after = snapshot(project.path());
                 if attempt == 0 {
@@ -425,9 +422,60 @@ fn checks_prepare_stale_commons_once_even_when_requirements_fail() {
 }
 
 #[test]
-fn missing_or_unclassifiable_programs_fail_before_repairs_or_recipe_execution() {
+fn ordinary_command_programs_are_resolved_when_their_command_runs() {
+    for missing_later_program in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let helper = format!("build-helper{}", std::env::consts::EXE_SUFFIX);
+        let final_command = if missing_later_program {
+            "      - command: gc03-program-that-does-not-exist\n"
+        } else {
+            ""
+        };
+        std::fs::write(project.path().join("golem.yaml"), format!(
+            "manifestVersion: 2.0.0\napp: generated-program\nenvironments:\n  local:\n    server: local\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node -e \"require('node:fs').copyFileSync(process.execPath, '{helper}')\"\n      - command: ./{helper} -e \"require('node:fs').writeFileSync('component.wasm', 'built by helper')\"\n{final_command}"
+        )).unwrap();
+        let before = snapshot(project.path());
+        let command = || {
+            let mut command = cli_command();
+            command
+                .current_dir(project.path())
+                .arg("--config-dir")
+                .arg(config.path())
+                .args(["--yes", "build", "--step"]);
+            command
+        };
+        let checked = command().arg("check").output().unwrap();
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(snapshot(project.path()), before);
+        assert!(!project.path().join(&helper).exists());
+
+        let built = command().arg("build").output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        assert_eq!(built.status.success(), !missing_later_program, "{text}");
+        assert_eq!(
+            std::fs::read(project.path().join("component.wasm")).unwrap(),
+            b"built by helper"
+        );
+        if missing_later_program {
+            assert!(text.contains("gc03-program-that-does-not-exist"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn unclassifiable_commands_fail_before_repairs_or_recipe_execution() {
     for version in ["1.6.0", "2.0.0"] {
-        for command in ["gc03-program-that-does-not-exist", "\"unterminated"] {
+        for command in ["", "\"unterminated"] {
             for steps in [
                 vec!["--step", "check"],
                 vec!["--step", "build"],
@@ -470,11 +518,7 @@ fn missing_or_unclassifiable_programs_fail_before_repairs_or_recipe_execution() 
                     expected.remove(Path::new("golem.yaml"));
                 }
                 assert_eq!(after, expected, "{version} {steps:?}: {stderr}");
-                assert!(
-                    stderr.contains("Build requires program")
-                        || stderr.contains("Unclassifiable build command"),
-                    "{stderr}"
-                );
+                assert!(stderr.contains("Unclassifiable"), "{stderr}");
             }
         }
     }
@@ -514,11 +558,11 @@ fn current_manifest_checks_show_repairs_without_writing_or_creating_symlinks() {
 }
 
 #[test]
-fn template_requirements_fail_after_common_preparation_without_running_recipes() {
+fn unclassifiable_template_commands_fail_after_common_preparation_without_running_recipes() {
     let project = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join("golem.yaml"),
-        "manifestVersion: 2.0.0\napp: template-preflight\nenvironments:\n  local:\n    server: local\ncomponents:\n  app:main:\n    templates: rust\n    presets:\n      debug:\n        build:\n          - command: gc03-program-that-does-not-exist\n").unwrap();
+        "manifestVersion: 2.0.0\napp: template-preflight\nenvironments:\n  local:\n    server: local\ncomponents:\n  app:main:\n    templates: rust\n    presets:\n      debug:\n        build:\n          - command: '\"unterminated'\n").unwrap();
     let before = snapshot(project.path());
     let output = cli_command()
         .current_dir(project.path())
@@ -533,10 +577,7 @@ fn template_requirements_fail_after_common_preparation_without_running_recipes()
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!output.status.success(), "{text}");
-    assert!(
-        text.contains("Build requires program 'gc03-program-that-does-not-exist'"),
-        "{text}"
-    );
+    assert!(text.contains("Unclassifiable build command"), "{text}");
     assert!(
         project
             .path()
@@ -1069,6 +1110,59 @@ async fn explicitly_selected_nested_template_targets_are_rejected_without_writes
             "{text}"
         );
         assert_eq!(snapshot(root), before);
+    }
+}
+
+#[test]
+#[test_r::timeout("15s")]
+async fn reload_rejects_a_changed_root_before_preparing_commons() {
+    use clap::Parser;
+    use golem_cli::command::GolemCliCommand;
+    use golem_cli::context::Context;
+
+    let project = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let _working_directory = WorkingDirectoryGuard::acquire().await;
+    let child = project.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let manifest = project.path().join("golem.yaml");
+    std::fs::write(child.join("golem.yaml"),
+        "manifestVersion: 2.0.0\napp: child\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    templates: rust\n"
+    ).unwrap();
+
+    for defer_writes in [false, true] {
+        std::fs::write(
+            &manifest,
+            "manifestVersion: 2.0.0\napp: parent\nenvironments:\n  local: {server: local}\n",
+        )
+        .unwrap();
+        std::env::set_current_dir(&child).unwrap();
+        let flags = GolemCliCommand::try_parse_from([
+            "golem-cli",
+            "--config-dir",
+            config.path().to_str().unwrap(),
+            "--yes",
+            "new",
+            ".",
+        ])
+        .unwrap()
+        .global_flags;
+        let ctx = Context::new(flags, None, true, true).await.unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(project.path().join("golem-temp/operation.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        let before = snapshot(project.path());
+        let result = ctx.reload_application(defer_writes).await;
+        assert_eq!(snapshot(project.path()), before);
+        let error = result.expect_err("Reload must reject a different application root");
+        assert!(
+            format!("{error:#}").contains("Application root changed"),
+            "{error:#}"
+        );
     }
 }
 

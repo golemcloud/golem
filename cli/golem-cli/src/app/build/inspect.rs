@@ -395,23 +395,6 @@ pub(super) fn check_requirement(
     requirement: &BuildRequirement,
     config: &ApplicationConfig,
 ) -> anyhow::Result<()> {
-    if let BuildRequirement::Preparation { preparation } = requirement {
-        if !preparation.manifest().exists() {
-            return Ok(());
-        }
-        let requirement = match preparation {
-            CommonDependencies::Npm(directory) => BuildRequirement::HostProgram {
-                program: "npm".into(),
-                directory: directory.clone(),
-            },
-            CommonDependencies::Moon(directory) => BuildRequirement::HostProgram {
-                program: "moon".into(),
-                directory: directory.clone(),
-            },
-            CommonDependencies::Go(_) => BuildRequirement::ManagedGoToolchain,
-        };
-        return check_requirement(&requirement, config);
-    }
     if let BuildRequirement::ExistingFile { path } = requirement {
         ensure!(
             path.is_file(),
@@ -422,7 +405,20 @@ pub(super) fn check_requirement(
     if matches!(requirement, BuildRequirement::ManagedGoToolchain) {
         super::go_toolchain::inspect_go_toolchain(config)?;
     }
-    if let BuildRequirement::HostProgram { program, directory } = requirement {
+    // Ordinary command programs are resolved when their command executes. Only
+    // dependency preparation requires these programs before execution starts.
+    if let BuildRequirement::Preparation { preparation } = requirement {
+        if !preparation.manifest().exists() {
+            return Ok(());
+        }
+        let (program, directory) = match preparation {
+            CommonDependencies::Npm(directory) => ("npm", directory),
+            CommonDependencies::Moon(directory) => ("moon", directory),
+            CommonDependencies::Go(_) => {
+                super::go_toolchain::inspect_go_toolchain(config)?;
+                return Ok(());
+            }
+        };
         let resolved = crate::process::resolve_command_for_execution(program, Some(directory))
                 .with_context(|| format!("Build requires program '{program}' in {}; install it or repair the build command", directory.display()))?;
         let path = if resolved.program.is_absolute() {
@@ -509,6 +505,6 @@ pub(super) fn log_build_plan(plan: &BuildPlan) {
         ));
     }
     logln(
-        "Preflight checks declared requirements, not whether arbitrary user build code will succeed.",
+        "Preflight checks declared requirements for known tools and operations, not whether arbitrary user build code will succeed. Ordinary external programs resolve when their commands run.",
     );
 }

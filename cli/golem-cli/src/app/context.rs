@@ -527,6 +527,7 @@ impl ApplicationContext {
         calling_working_dir: &Path,
         dev_mode: bool,
         defer_writes: bool,
+        expected_root: Option<&Path>,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
@@ -536,7 +537,13 @@ impl ApplicationContext {
         } else {
             source_mode
         };
-        match preload_app(source_mode, calling_working_dir, dev_mode, load_plan) {
+        match preload_app(
+            source_mode,
+            calling_working_dir,
+            dev_mode,
+            load_plan,
+            expected_root,
+        ) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
                 environments,
@@ -708,7 +715,7 @@ impl ApplicationContext {
             return Ok(());
         };
         if let Some(prepared) = &self.prepared_packages {
-            return prepared.validate(preparation).await;
+            return prepared.validate(preparation);
         }
         let (prepared, reused) = preparation.execute(cancellation).await?;
         log_action(
@@ -1173,10 +1180,19 @@ fn preload_app(
     calling_working_dir: &Path,
     dev_mode: bool,
     load_plan: ApplicationLoadPlan,
+    expected_root: Option<&Path>,
 ) -> Option<ValidatedResult<ApplicationPreloadResult>> {
     load_raw_apps(source_mode, calling_working_dir).map(|loaded_raw_apps| {
         loaded_raw_apps.and_then(|mut loaded_raw_apps| {
             ValidatedResult::from_result((|| -> anyhow::Result<()> {
+                if let Some(expected_root) = expected_root {
+                    anyhow::ensure!(
+                        fs::path_eq_normalized(&loaded_raw_apps.app_root_dir, expected_root),
+                        "Application root changed during project preparation: expected {}, found {}",
+                        expected_root.display(),
+                        loaded_raw_apps.app_root_dir.display(),
+                    );
+                }
                 package_pins(&loaded_raw_apps)?;
                 let development = development_manifests(&loaded_raw_apps)?;
                 loaded_raw_apps.raw_apps.extend(development);

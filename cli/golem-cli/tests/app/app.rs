@@ -2174,22 +2174,21 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
 
     copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
 
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let producer_agent_types = serde_json::json!([{
+        "type_name": "BarAgent",
+        "kind": "regular",
+        "description": "",
+        "constructor": {
+            "description": "",
+            "input_schema": {"tag": "parameters", "value": []}
+        },
+        "methods": [],
+        "dependencies": [],
+        "mode": "Durable",
+        "serial": true,
+        "snapshotting": {"type": "Disabled"}
+    }])
+    .to_string();
     seed_extracted_metadata(
         &ctx,
         "app:producer",
@@ -2257,11 +2256,21 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
     let expected = fs::read(&source).unwrap();
     let manifest = bridge.join("Cargo.toml");
     let unrelated = bridge.join("consumer-output");
-    fs::write(&unrelated, b"not a generator output").unwrap();
-    super::backdate_mtime(&unrelated);
-    for delete_source in [false, true, false] {
-        if delete_source {
-            std::fs::remove_file(&source).unwrap();
+    for regenerate in [false, true, false] {
+        fs::write(&unrelated, b"not a generator output").unwrap();
+        super::backdate_mtime(&unrelated);
+        if regenerate {
+            for entry in walkdir::WalkDir::new(&bridge) {
+                let entry = entry.unwrap();
+                if entry.file_type().is_file() {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            }
         }
         let previous_modified = std::fs::metadata(&manifest).unwrap().modified().unwrap();
         let outputs = ctx
@@ -2269,7 +2278,8 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
             .await;
         assert!(outputs.success_or_dump());
         assert_eq!(fs::read(&source).unwrap(), expected);
-        if !delete_source {
+        assert_eq!(unrelated.exists(), !regenerate);
+        if !regenerate {
             assert_eq!(
                 std::fs::metadata(&manifest).unwrap().modified().unwrap(),
                 previous_modified

@@ -236,6 +236,7 @@ impl Context {
                 &crate::fs::current_dir_lexical()?,
                 global_flags.dev_mode,
                 defer_application_writes || log_output_for_help.is_some(),
+                application_root_manifest.as_deref().and_then(Path::parent),
             )?
         };
 
@@ -596,7 +597,13 @@ impl Context {
             ),
             None => None,
         };
-        ApplicationContext::preload_application(source_mode, search_dir, dev_mode, false)
+        ApplicationContext::preload_application(
+            source_mode,
+            search_dir,
+            dev_mode,
+            false,
+            manifest.as_deref().and_then(Path::parent),
+        )
     }
 
     pub async fn has_pending_application_changes(&self) -> bool {
@@ -632,6 +639,9 @@ impl Context {
                 .expect("Missing manifest search directory"),
             config.dev_mode,
             defer_writes,
+            self.application_root_manifest
+                .as_deref()
+                .and_then(Path::parent),
         )?;
         if defer_writes {
             *self.application_load_plan.lock().await = Some(preloaded.load_plan);

@@ -722,6 +722,86 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
     }
 }
 
+#[test]
+#[timeout("45s")]
+async fn package_stages_reuse_prepared_assets_and_reject_changed_inputs_or_outputs() {
+    for change in ["archives", "manifest", "lock", "outputs"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wasm = wat::parse_str("(component)").unwrap();
+        fs::write(root.join("seed.wasm"), &wasm).unwrap();
+        write_install_fixture(&root.join("sample.tar"), "sample", wasm);
+        let manifest = serde_json::json!({
+            "manifestVersion": versions::sdk::MANIFEST,
+            "app": "package-stages",
+            "environments": {"local": {"server": "local"}},
+            "components": {
+                "app:a": {"componentWasm": "a.wasm", "build": [{"command": format!("node mutate.cjs {change}")}]},
+                "app:z": {"componentWasm": "z.wasm", "build": [{"command": "node -e \"require('node:fs').copyFileSync('seed.wasm', 'z.wasm'); require('node:fs').writeFileSync('reached', 'z')\""}]}
+            }
+        });
+        fs::write(
+            root.join("golem.yaml"),
+            serde_yaml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("mutate.cjs"),
+            r#"
+const fs = require('node:fs');
+switch (process.argv[2]) {
+    case 'archives':
+        fs.unlinkSync('sample.tar');
+        fs.rmSync('isolated-config/package-cache', {recursive: true});
+        break;
+    case 'manifest': fs.appendFileSync('golem.yaml', '\n# changed\n'); break;
+    case 'lock': fs.unlinkSync('golem.lock'); break;
+    case 'outputs': {
+        const parent = 'golem-temp/package-unpack';
+        const root = fs.readdirSync(parent).find(name => name.startsWith('root-'));
+        fs.unlinkSync(`${parent}/${root}/package-manifest.json`);
+        break;
+    }
+}
+fs.copyFileSync('seed.wasm', 'a.wasm');
+"#,
+        )
+        .unwrap();
+        cli(root, &["install", "sample.tar"]).await;
+        let output = run_cli(root, &["build", "--step", "build"]).await;
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            change == "archives",
+            "{change}: {text}"
+        );
+        assert_eq!(
+            fs::read(root.join("a.wasm")).unwrap(),
+            fs::read(root.join("seed.wasm")).unwrap()
+        );
+        assert_eq!(
+            root.join("reached").exists(),
+            change == "archives",
+            "{change}: {text}"
+        );
+        if change == "archives" {
+            assert_eq!(
+                fs::read(root.join("z.wasm")).unwrap(),
+                fs::read(root.join("seed.wasm")).unwrap()
+            );
+            assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
+        } else {
+            let expected = match change {
+                "manifest" => "Package manifest input changed",
+                "lock" => "has no golem.lock entry",
+                "outputs" => "Package outputs are incomplete or changed",
+                _ => unreachable!(),
+            };
+            assert!(text.contains(expected), "{change}: {text}");
+        }
+    }
+}
+
 async fn assert_cli_error(dir: &Path, args: &[&str], expected: &str) {
     let result = run_cli(dir, args).await;
     let output = format!(

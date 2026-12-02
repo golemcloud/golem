@@ -551,17 +551,6 @@ impl TaskResultMarker {
         self
     }
 
-    pub fn tracked_outputs(&self) -> Option<Vec<PathBuf>> {
-        self.output_directory.as_ref().map(|root| {
-            self.previous_result
-                .iter()
-                .flat_map(|result| &result.outputs)
-                .filter(|(_, metadata)| metadata.size.is_some())
-                .map(|(path, _)| root.join(path))
-                .collect()
-        })
-    }
-
     pub fn get_hash<T: TaskResultMarkerHashSource>(
         dir: &Path,
         task: T,

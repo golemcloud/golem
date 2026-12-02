@@ -37,16 +37,10 @@ where
         return false;
     }
 
-    fn modified(path: &Path, oldest: bool) -> Option<SystemTime> {
+    fn modified(path: &Path) -> Option<SystemTime> {
         let mut result: Option<SystemTime> = None;
         let mut update = |modified: SystemTime| {
-            if result.is_none_or(|current| {
-                if oldest {
-                    modified < current
-                } else {
-                    modified > current
-                }
-            }) {
+            if result.is_none_or(|current| modified > current) {
                 result = Some(modified)
             }
         };
@@ -80,7 +74,7 @@ where
         // Using Result and collect for short-circuit on any missing mod time
         paths
             .into_iter()
-            .map(|path| modified(path.as_ref(), oldest).ok_or(()))
+            .map(|path| modified(path.as_ref()).ok_or(()))
             .collect::<Result<Vec<_>, _>>()
             .and_then(|mod_times| {
                 if oldest {
@@ -155,16 +149,6 @@ where
     ) -> anyhow::Result<Self> {
         self.task_result_marker = Some(TaskResultMarker::new(&self.marker_dir, source)?);
         Ok(self)
-    }
-
-    pub fn with_output_inventory(mut self, directory: PathBuf) -> Self {
-        self.task_result_marker = Some(
-            self.task_result_marker
-                .take()
-                .expect("An output inventory requires a task marker")
-                .track_outputs(directory),
-        );
-        self
     }
 
     pub fn with_skip_check(self, skip_check: bool) -> Self {
@@ -310,13 +294,8 @@ where
         sources: FS,
         targets: FT,
     ) -> bool {
-        if !task_result_marker.is_none_or(|marker| marker.is_up_to_date()) {
-            return false;
-        }
-        match task_result_marker.and_then(TaskResultMarker::tracked_outputs) {
-            Some(outputs) => is_up_to_date(skip_check, sources, || outputs),
-            None => is_up_to_date(skip_check, sources, targets),
-        }
+        task_result_marker.is_none_or(|marker| marker.is_up_to_date())
+            && is_up_to_date(skip_check, sources, targets)
     }
 }
 
@@ -350,7 +329,7 @@ mod tests {
     use test_r::test;
 
     #[test]
-    fn every_required_target_must_be_newer_than_the_sources() {
+    fn freshness_checks_each_target_and_the_newest_file_in_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let outputs = dir.path().join("outputs");
@@ -369,26 +348,21 @@ mod tests {
         write_at(&source, 20);
         write_at(&first, 10);
         write_at(&second, 30);
-        for directory_target in [false, true] {
-            let targets = || {
-                if directory_target {
-                    vec![&outputs]
-                } else {
-                    vec![&first, &second]
-                }
-            };
-            assert!(!is_up_to_date(false, || [&source], targets));
-        }
+        assert!(!is_up_to_date(false, || [&source], || [&first, &second]));
+        assert!(is_up_to_date(false, || [&source], || [&outputs]));
         for time in [20, 21] {
             write_at(&first, time);
             assert_eq!(
                 is_up_to_date(false, || [&source], || [&first, &second]),
                 time > 20
             );
-            assert_eq!(is_up_to_date(false, || [&source], || [&outputs]), time > 20);
+            assert!(is_up_to_date(false, || [&source], || [&outputs]));
         }
         std::fs::remove_file(&first).unwrap();
         assert!(!is_up_to_date(false, || [&source], || [&first, &second]));
+        assert!(is_up_to_date(false, || [&source], || [&outputs]));
+        write_at(&second, 20);
+        assert!(!is_up_to_date(false, || [&source], || [&outputs]));
     }
 
     #[test]

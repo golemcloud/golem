@@ -159,7 +159,7 @@ impl PackagePreparation {
         ));
     }
 
-    pub async fn revalidate(&self) -> anyhow::Result<()> {
+    pub fn validate_inputs(&self) -> anyhow::Result<()> {
         ensure!(
             format!(
                 "sha256:{:x}",
@@ -171,18 +171,7 @@ impl PackagePreparation {
             "Package manifest input changed; reload the project before execution"
         );
         let lock = super::load_lock(&self.app_root)?;
-        let mut effects = LocalEffects::new(&self.app_root, self.cache_root.clone());
-        let current = golem_package::inspect(
-            self.inspection.pins(),
-            &lock,
-            self.inspection.selected_tools(),
-            &mut effects,
-        )
-        .await?;
-        ensure!(
-            current.identity()? == self.identity,
-            "Package preparation inputs changed"
-        );
+        golem_package::check_lock(self.inspection.pins(), &lock)?;
         Ok(())
     }
 
@@ -190,7 +179,7 @@ impl PackagePreparation {
         &self,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<(Arc<PreparedPackages>, bool)> {
-        self.revalidate().await?;
+        self.validate_inputs()?;
         let parent = self.root.parent().expect("unpack parent");
         for path in [parent.parent().expect("temporary directory"), parent] {
             match fs::create_dir(path) {
@@ -237,10 +226,7 @@ impl PackagePreparation {
 
     fn result_marker(&self) -> anyhow::Result<TaskResultMarker> {
         Ok(TaskResultMarker::new(
-            &self
-                .app_root
-                .join(crate::model::app::TEMP_DIR)
-                .join("task-results"),
+            &crate::model::app::Application::task_result_marker_dir_for(&self.app_root),
             self,
         )?
         .track_outputs(self.root.clone()))
@@ -256,12 +242,12 @@ impl PackagePreparation {
 }
 
 impl PreparedPackages {
-    pub async fn validate(&self, current: &PackagePreparation) -> anyhow::Result<()> {
+    pub fn validate(&self, current: &PackagePreparation) -> anyhow::Result<()> {
         ensure!(
             self.inputs.identity == current.identity && self.inputs.root == current.root,
             "Prepared package inputs changed; prepare the current packages before building"
         );
-        current.revalidate().await?;
+        current.validate_inputs()?;
         current.verify_outputs()
     }
 }

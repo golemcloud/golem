@@ -1884,8 +1884,12 @@ impl Application {
         app_root.join(TEMP_DIR).join("package-unpack")
     }
 
+    pub(crate) fn task_result_marker_dir_for(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("task-results")
+    }
+
     pub fn task_result_marker_dir(&self) -> PathBuf {
-        self.temp_dir().join("task-results")
+        Self::task_result_marker_dir_for(Path::new(""))
     }
 
     pub fn deployment_agent_secret_defaults(

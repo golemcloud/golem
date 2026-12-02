@@ -21,15 +21,16 @@ check or build fails.
 Startup prepares common files on disk before loading their declarations, under
 the application operation lock. Warm task markers avoid rewriting unchanged files.
 After preparation, `build --step check` inspects dependency repairs without
-applying them. It resolves declared host requirements, but does not install
-dependencies or create the Claude skills symlink, even with `--yes`. If repairs
+applying them. It checks the CLI's known toolchain and preparation requirements,
+but does not resolve ordinary external command programs, install dependencies
+or create the Claude skills symlink, even with `--yes`. If repairs
 remain, check reports that it did not construct an executable plan. Otherwise it
 describes the same immutable inventory that execution consumes. Check does not
 run recipes or extract future component metadata.
 
-A build checks its declared requirements before it applies the remaining load
+A build checks its known requirements before it applies the remaining load
 plan or enters grant preparation. This inspection follows any confirmed startup
-migration; a missing program does not roll back that migration. This is not a
+migration; a failed requirement does not roll back that migration. This is not a
 transaction and it does not roll back later build failures.
 
 After confirmation, a build applies project repairs and reloads persisted files
@@ -67,12 +68,16 @@ checks the complete scope for late duplicates and presentation differences. An
 unseeded dependency chain is blocked, not a completed search with no match. A
 bridge with a middleware chain waits for every required middleware input.
 
-A missing program or unclassifiable command fails requirement inspection before
-the remaining project repairs or recipe execution. A bridge-only build checks
-its supplied artifact without requiring an unused compiler pipeline. Conditional middleware
-candidates reserve requirements without requiring unrelated artifacts. When a
-metadata result activates a candidate, execution checks its artifact before the
-next stage.
+A missing required toolchain or preparation program, or an unclassifiable command,
+fails requirement inspection before the remaining project repairs or recipe
+execution. Ordinary external programs remain in the action inventory and resolve
+only when their command runs. An earlier command can create a later program,
+without declaring that program as a target. A missing ordinary program fails
+when execution reaches its command, not during check or earlier commands.
+A bridge-only build checks its supplied artifact without requiring an unused
+compiler pipeline. Conditional middleware candidates reserve requirements without
+requiring unrelated artifacts. When a metadata result activates a candidate,
+execution checks its artifact before the next stage.
 
 Installed packages use the same verified declaration projection during check and
 build. Inspection reads the pins, lock and package bytes but does not allocate an
@@ -93,6 +98,17 @@ each output with its recorded metadata, not with the age of the input archive.
 Missing or changed outputs invalidate readiness. Archive digest and identity
 verification remain separate from this cheap extraction freshness check. Edits
 that preserve both file size and modification time are not detected.
+
+Loading each command or reloading the application verifies package archives.
+Materialization verifies archives again before consuming them. Scheduler advances
+reuse that admitted package inspection: they check the manifest, lock and prepared
+output evidence without reading the archives again.
+
+Bridge generation retains the ordinary directory freshness rule: compare the
+source with the newest output file and replace the whole directory when stale.
+Added consumer files do not invalidate a bridge output inventory, because bridges
+do not use one. This does not promise repair of every individually deleted bridge
+file or preservation of consumer files during regeneration.
 
 Task execution takes a closure. It invalidates the previous completion before
 the closure starts and atomically publishes the new result afterwards. A killed
@@ -185,7 +201,8 @@ Apply these rules together, before running the converted build:
    copy to that path. A build script is opaque to manifest conversion: review
    its contents, do not replace arbitrary matching text.
 3. Preserve the script entry point, its source inputs and the actual component
-   output. Resolve the script's program as a requirement before execution.
+   output. Record the script's program in the action inventory and resolve it
+   when its command runs. Retain the CLI's known toolchain and preparation checks.
 4. When changing the application package version, update both root versions in
    `package-lock.json` to match `package.json`. Preserve dependency versions,
    source identities and integrity values in a real lockfile; do not refresh

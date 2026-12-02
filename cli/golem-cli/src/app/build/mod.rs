@@ -242,7 +242,7 @@ fn pending_preparations(
 /// does not construct an executable plan from unpersisted loading changes.
 pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Result<()> {
     if let Some(packages) = ctx.application_context().package_preparation() {
-        packages.revalidate().await?;
+        packages.validate_inputs()?;
     }
     let requirements = inspect::inspect_build(
         ctx,
@@ -287,7 +287,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
 
 pub async fn preflight_build(ctx: &BuildContext<'_>) -> anyhow::Result<plan::BuildPlan> {
     if let Some(packages) = ctx.application_context().package_preparation() {
-        packages.revalidate().await?;
+        packages.validate_inputs()?;
     }
     let plan = inspect::inspect_build(
         ctx,
@@ -491,7 +491,7 @@ async fn build_components_with_dependency_ordering(
                 .ok_or_else(|| {
                     anyhow::anyhow!("Package inputs must be prepared before executing build stages")
                 })?;
-            prepared.validate(preparation).await?;
+            prepared.validate(preparation)?;
         }
         check_required_middleware_artifacts(ctx, checked_plan, &extracted)?;
         for name in pending_components.iter() {

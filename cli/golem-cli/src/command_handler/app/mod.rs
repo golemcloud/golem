@@ -1123,8 +1123,7 @@ impl AppCommandHandler {
         };
         if let Some(packages) = &package_preparation {
             packages
-                .revalidate()
-                .await
+                .validate_inputs()
                 .map_err(DeployError::PrepareError)?;
         }
 
