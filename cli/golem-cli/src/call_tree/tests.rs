@@ -290,11 +290,15 @@ fn callee_oplog(callee: AgentId, method_name: &str, key: u128) -> Oplog {
 
 /// A worker service in memory that answers the oplog reads of a walk.
 ///
-/// A search returns the entries that the query matches, with the matcher of the server. A range
-/// read reads at most `scan_entries` entries per request.
+/// A search returns the entries that the query matches, with the matcher of the server. It stops
+/// at `count` matches or after `search_entries` entries, and then gives a cursor. A range read
+/// charges at most `scan_entries` entries per request, as the server does: the first request also
+/// charges the entries from the retained start to `from`, which it scans for the component
+/// revision there.
 struct FakeServer {
     oplogs: HashMap<Uuid, Oplog>,
     scan_entries: u64,
+    search_entries: u64,
 }
 
 impl FakeServer {
@@ -305,6 +309,7 @@ impl FakeServer {
                 .map(|(agent_id, oplog)| (agent_id.0, oplog))
                 .collect(),
             scan_entries: 1000,
+            search_entries: 1000,
         }
     }
 
@@ -361,17 +366,28 @@ impl WorkerClient for FakeServer {
             return Err(not_found());
         }
         let entries_from = |index: u64| oplog.entries[(index - 1) as usize..].iter();
-        if let Some(query) = query {
-            let query = Query::parse(query).unwrap();
-            let entries = entries_from(start)
-                .filter(|entry| entry.entry.matches(&query))
-                .take(count as usize)
-                .cloned()
-                .map(PublicOplogPageEntry::Included)
-                .collect();
+        let cursor_at = |index: u64, query: Option<&str>| OplogCursor {
+            next_oplog_index: index,
+            current_component_revision: 0,
+            query_hash: OplogCursor::query_hash(query),
+        };
+        if let Some(text) = query {
+            let query = Query::parse(text).unwrap();
+            let mut entries = vec![];
+            let mut index = start;
+            while index <= last_index
+                && entries.len() < count as usize
+                && index - start < self.search_entries
+            {
+                let entry = &oplog.entries[(index - 1) as usize];
+                if entry.entry.matches(&query) {
+                    entries.push(PublicOplogPageEntry::Included(entry.clone()));
+                }
+                index += 1;
+            }
             return Ok(GetOplogResponse {
                 entries,
-                next: None,
+                next: (index <= last_index).then(|| cursor_at(index, Some(text))),
                 first_index_in_chunk: start,
                 last_index,
                 scan: None,
@@ -381,20 +397,12 @@ impl WorkerClient for FakeServer {
         let allowance = scan_entries
             .unwrap_or(self.scan_entries)
             .min(self.scan_entries);
-        let read = (to + 1).saturating_sub(start).min(count).min(allowance);
-        let end = start + read;
-        let next = (end <= to).then(|| OplogCursor {
-            next_oplog_index: end,
-            current_component_revision: 0,
-            query_hash: String::new(),
-        });
-        Ok(GetOplogResponse {
-            entries: entries_from(start)
-                .take(read as usize)
-                .cloned()
-                .map(PublicOplogPageEntry::Included)
-                .collect(),
-            next: next.clone(),
+        let page = |entries: Vec<PublicOplogPageEntry>,
+                    next: Option<OplogCursor>,
+                    charged_entries: u64,
+                    exhausted: bool| GetOplogResponse {
+            entries,
+            next,
             first_index_in_chunk: start,
             last_index,
             scan: Some(OplogScan {
@@ -402,11 +410,38 @@ impl WorkerClient for FakeServer {
                     entries: allowance,
                     millis: 1000,
                 },
-                charged_entries: read,
+                charged_entries,
                 charged_millis: 0,
-                exhausted: next.is_some() && read == allowance,
+                exhausted,
             }),
-        })
+        };
+        let prefix = match cursor {
+            Some(_) => 0,
+            None => start - oplog.retained_start,
+        };
+        if prefix > allowance {
+            // The allowance ran out before the read found the component revision at `start`.
+            return Ok(page(vec![], None, allowance, true));
+        }
+        if start > to {
+            return Ok(page(vec![], None, prefix, false));
+        }
+        if prefix == allowance {
+            return Ok(page(vec![], Some(cursor_at(start, None)), prefix, true));
+        }
+        let read = (to + 1 - start).min(count).min(allowance - prefix);
+        let end = start + read;
+        let complete = end > to;
+        Ok(page(
+            entries_from(start)
+                .take(read as usize)
+                .cloned()
+                .map(PublicOplogPageEntry::Included)
+                .collect(),
+            (!complete).then(|| cursor_at(end, None)),
+            prefix + read,
+            !complete && prefix + read == allowance,
+        ))
     }
 
     async fn get_oplog_entry(
@@ -766,7 +801,9 @@ async fn a_trigger_whose_end_the_walk_did_not_read_is_not_reported_as_not_starte
         (billing, callee_oplog(billing, "charge", 0x20)),
         (receipt, callee_oplog(receipt, "send", 0x21)),
     ]);
-    server.scan_entries = 4;
+    // The first range read charges the 2 entries before the calls, then reads 4: the cutoff lies
+    // after the accepted trigger's `Start` and before its `End`.
+    server.scan_entries = 6;
 
     let tree = server
         .trace(
@@ -856,4 +893,71 @@ async fn the_node_limit_bounds_the_nodes_of_the_tree() {
         ]
         .concat()
     );
+}
+
+#[test]
+async fn a_search_that_stops_before_the_start_entry_is_partial() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+
+    // A full page of matches that are not the start entry.
+    let mut oplog = Oplog::new(root_agent);
+    for _ in 0..100 {
+        oplog.host_call(
+            Owner::Anchor(1),
+            &format!("agent-invocation-started {invocation}"),
+        );
+    }
+    oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    let tree = FakeServer::new([(root_agent, oplog)])
+        .trace(&root, 10)
+        .await;
+    assert_eq!(tree.root.start_index, None);
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+
+    // The scan budget of the search ends before the start entry.
+    let mut oplog = Oplog::new(root_agent);
+    for _ in 0..5 {
+        oplog.host_call(Owner::Anchor(1), "earlier work");
+    }
+    oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    let mut server = FakeServer::new([(root_agent, oplog)]);
+    server.search_entries = 3;
+    let tree = server.trace(&root, 10).await;
+    assert_eq!(tree.root.start_index, None);
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+}
+
+#[test]
+async fn a_range_read_that_spends_its_allowance_before_the_calls_is_partial() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    for _ in 0..5 {
+        oplog.host_call(Owner::Anchor(1), "earlier work");
+    }
+    let started = oplog.started(invocation, "run");
+    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.settled(invocation);
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+    // The scan for the component revision at the first call charges the 6 entries before it.
+    server.scan_entries = 4;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.start_index, Some(started));
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    assert!(tree.root.children.is_empty());
 }
