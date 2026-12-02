@@ -61,12 +61,9 @@ pub(super) fn assert_invocation(
 
 pub(super) fn poll_starts(entries: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start)
-        if start.function_name == POLL)
-            .then_some(entry.oplog_index)
-        })
+        .starts_of(POLL)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
 

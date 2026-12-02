@@ -1,7 +1,13 @@
 use super::*;
+use golem_common::model::agent::AgentMode;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};
+use golem_worker_executor_test_utils::assert_worker_error;
 use pretty_assertions::assert_eq;
 use test_r::test;
 use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 async fn silent_tcp_monitor_controls(
     last_unique_id: &LastUniqueId,
@@ -10,37 +16,20 @@ async fn silent_tcp_monitor_controls(
     metering: ResourceUsageMeteringConfig,
     stale: bool,
 ) -> anyhow::Result<()> {
-    let policy = MonthlyResourcePolicy {
-        period: AccountUsagePeriod::current(),
-        mode: MonthlyUsageMode::HardLimit,
-        available_fuel: u64::MAX,
-        available_memory_gb_seconds: u64::MAX,
-        available_memory_byte_nanoseconds_remainder: 0,
-        available_durable_storage_byte_seconds: u64::MAX,
-        available_durable_storage_byte_nanoseconds_remainder: 0,
-        available_ephemeral_storage_byte_seconds: u64::MAX,
-        available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-    };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let shutdown = CancellationToken::new();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-        }),
-    )
-    .await?;
+    let policy = available_quota_policy();
+    // The resource only labels the harness; `metering` selects the metered dimensions.
+    let quota = QuotaSetup::metering(Resource::Memory, metering)
+        .policy(policy.clone())
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
+        .await?;
+    let QuotaHarness {
+        context,
+        registry,
+        limits,
+        executor,
+        ..
+    } = &quota;
     if stale {
         // No Worker exists yet, so a full refresh cannot wait for its filesystem reply.
         let entry = limits.initialize_account(context.account_id).await?;
@@ -48,7 +37,12 @@ async fn silent_tcp_monitor_controls(
         let mut exhausted = policy.clone();
         exhausted.available_memory_gb_seconds = 0;
         registry.set_policy(exhausted);
-        tokio::time::timeout(Duration::from_secs(30), limits.run_batch_for_test()).await?;
+        within(
+            SETTLE_TIMEOUT,
+            "the exhausted policy batch",
+            limits.run_batch_for_test(),
+        )
+        .await?;
         let exhausted_revision = registry.current_limits().monthly_policy_revision;
         assert_eq!(exhausted_revision, initial_revision + 1);
         assert_eq!(
@@ -57,11 +51,14 @@ async fn silent_tcp_monitor_controls(
                 .await,
             Some(exhausted_revision)
         );
-        assert!(entry.monthly_capacity_is_exhausted_for_test(
-            golem_common::model::agent::AgentMode::Durable
-        ));
+        assert!(entry.monthly_capacity_is_exhausted_for_test(AgentMode::Durable));
         registry.limits.lock().unwrap().monthly_policy = policy.clone();
-        tokio::time::timeout(Duration::from_secs(30), limits.run_batch_for_test()).await?;
+        within(
+            SETTLE_TIMEOUT,
+            "the same-revision credit batch",
+            limits.run_batch_for_test(),
+        )
+        .await?;
         assert_eq!(
             limits
                 .initialized_policy_revision_for_test(context.account_id)
@@ -72,21 +69,16 @@ async fn silent_tcp_monitor_controls(
             registry.current_limits().monthly_policy.period,
             policy.period
         );
-        assert!(!entry.monthly_capacity_is_exhausted_for_test(
-            golem_common::model::agent::AgentMode::Durable
-        ));
+        assert!(!entry.monthly_capacity_is_exhausted_for_test(AgentMode::Durable));
     }
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let component = quota.store(host_api_tests).await?;
     let agent = agent_key!("Networking", "monitor-controls");
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let owned = worker.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
-    let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
+    let (connected_tx, connected_rx) = oneshot::channel();
+    let (closed_tx, mut closed_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let _ = connected_tx.send(());
@@ -102,7 +94,7 @@ async fn silent_tcp_monitor_controls(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), connected_rx).await??;
+    within(SETTLE_TIMEOUT, "the TCP connection", connected_rx).await??;
     limits.initialize_account(context.account_id).await?;
     let active_worker = executor
         .production_active_agent(&owned)
@@ -113,7 +105,7 @@ async fn silent_tcp_monitor_controls(
     let mut refreshes = Vec::new();
     if stale {
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut closed_rx)
+            tokio::time::timeout(QUIET_WINDOW, &mut closed_rx)
                 .await
                 .is_err()
         );
@@ -135,9 +127,9 @@ async fn silent_tcp_monitor_controls(
         disabled_exhaustion.available_ephemeral_storage_byte_seconds = 0;
     }
     registry.set_policy(disabled_exhaustion);
-    let first_refresh = applied_refresh(&limits, &registry, context.account_id).await?;
+    let first_refresh = applied_refresh(limits, registry, context.account_id).await?;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut closed_rx)
+        tokio::time::timeout(QUIET_WINDOW, &mut closed_rx)
             .await
             .is_err()
     );
@@ -155,25 +147,29 @@ async fn silent_tcp_monitor_controls(
         current.monthly_usage_mode_revision += 1;
         current.monthly_policy_revision += 1;
     }
-    let second_refresh = applied_refresh(&limits, &registry, context.account_id).await?;
+    let second_refresh = applied_refresh(limits, registry, context.account_id).await?;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut closed_rx)
+        tokio::time::timeout(QUIET_WINDOW, &mut closed_rx)
             .await
             .is_err()
     );
     assert!(!invocation.is_finished());
 
     executor.interrupt(&worker).await?;
-    assert!(tokio::time::timeout(Duration::from_secs(30), closed_rx).await??);
-    let error = tokio::time::timeout(Duration::from_secs(30), invocation)
+    assert!(within(SETTLE_TIMEOUT, "the socket close", closed_rx).await??);
+    let error = within(SETTLE_TIMEOUT, "the interrupted invocation", invocation)
         .await??
         .expect_err("user interrupt must remain effective under every metering configuration");
-    assert!(!error.to_string().contains("monthly"));
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::Runtime { details } if details == USER_INTERRUPT,
+        "the user interrupt, not a quota stop"
+    );
     active_worker.join_accepted_stops_for_test().await?;
     active_worker.retained_cleanup_for_test().await?;
     refreshes.extend([first_refresh, second_refresh]);
     for refresh in refreshes {
-        tokio::time::timeout(Duration::from_secs(30), refresh).await??;
+        within(SETTLE_TIMEOUT, "the policy refresh", refresh).await??;
     }
     limits.run_batch_for_test().await;
     for update in registry.applied_updates() {
@@ -190,7 +186,7 @@ async fn silent_tcp_monitor_controls(
         }
     }
     server.await?;
-    shutdown.cancel();
+    quota.shutdown();
     Ok(())
 }
 
@@ -219,6 +215,9 @@ macro_rules! monitor_control {
         }
     };
 }
+
+/// The runtime error of an invocation that a user interrupt stopped.
+const USER_INTERRUPT: &str = "Interrupted via the Golem API";
 
 #[test]
 #[timeout("2m")]
@@ -253,12 +252,18 @@ monitor_control!(silent_tcp_monitor_111, true, true, true);
 
 mod retries {
     use super::*;
-    use anyhow::Context as _;
     use golem_common::model::InterruptKind;
-    use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
+    use golem_common::model::oplog::{
+        PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    };
+    use golem_test_framework::dsl::spin_until;
+    use golem_test_framework::oplog::OplogView;
     use pretty_assertions::assert_eq;
     use test_r::test;
-    use tokio::io::AsyncReadExt;
+    use tokio::sync::broadcast::error::TryRecvError;
+    use tokio_util::task::AbortOnDropHandle;
+
+    const CHUNK_FUNCTION: &str = "sockets::types::tcp-socket::receive-chunk";
 
     #[test]
     #[timeout("60s")]
@@ -268,64 +273,31 @@ mod retries {
         #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let available = MonthlyResourcePolicy {
-            period: AccountUsagePeriod::current(),
-            mode: MonthlyUsageMode::HardLimit,
-            available_fuel: u64::MAX,
-            available_memory_gb_seconds: u64::MAX,
-            available_memory_byte_nanoseconds_remainder: 0,
-            available_durable_storage_byte_seconds: u64::MAX,
-            available_durable_storage_byte_nanoseconds_remainder: 0,
-            available_ephemeral_storage_byte_seconds: u64::MAX,
-            available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-        };
-        let registry = Arc::new(MutableResourceLimitsRegistry::new(available.clone()));
-        let shutdown = CancellationToken::new();
-        let metering = ResourceUsageMeteringConfig {
-            compute: false,
-            memory: true,
-            filesystem: false,
-        };
-        let limits = ResourceLimitsGrpc::new(
-            registry.clone(),
-            Duration::from_secs(3600),
-            Duration::ZERO,
-            metering,
-            shutdown.clone(),
-        );
-        let context = TestContext::new(last_unique_id);
-        let executor = start_with_resource_limits_and_configure(
-            deps,
-            &context,
-            limits.clone(),
-            Arc::new(move |config| {
-                config.agent_sockets.enabled = true;
-                config.resource_usage_metering = metering;
-            }),
-        )
-        .await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .store()
+        let available = available_quota_policy();
+        let quota = QuotaSetup::metering_only(Resource::Memory)
+            .policy(available.clone())
+            .configure(|config| config.agent_sockets.enabled = true)
+            .start(deps, last_unique_id)
             .await?;
+        let QuotaHarness {
+            registry,
+            limits,
+            executor,
+            ..
+        } = &quota;
+        let component = quota.store(host_api_tests).await?;
         let name = agent_key!("Networking", "monthly-controlled-tick");
         let id = executor.start_agent(&component.id, name.clone()).await?;
         let owned = id.clone();
         let active = executor.production_active_agent(&owned).await.unwrap();
         let worker = active.primary();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.eviction_class().await.is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("initial idle release")?;
+        wait_evictable(&worker, "initial idle release").await?;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
-        let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
-        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let (connected_tx, connected_rx) = oneshot::channel();
+        let (closed_tx, mut closed_rx) = oneshot::channel();
+        let server = AbortOnDropHandle::new(tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = connected_tx.send(());
             let mut byte = [0];
@@ -335,7 +307,7 @@ mod retries {
         let stored_key = executor
             .external_invocation_key(&id.agent_id, &key, "tcp_collect_p3")
             .await?;
-        let invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let invocation = AbortOnDropHandle::new(tokio::spawn({
             let executor = executor.clone();
             let component = component.clone();
             let name = name.clone();
@@ -352,89 +324,67 @@ mod retries {
                     .await
             }
         }));
-        tokio::time::timeout(Duration::from_secs(10), connected_rx).await??;
+        within(GATE_TIMEOUT, "the TCP connection", connected_rx).await??;
         // Connection acceptance precedes the guest's receive call. Require its open durable chunk.
-        let chunk = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&id.agent_id).await?;
-                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-                if let Some(entry) = entries.iter().find(|entry| {
-                    matches!(
-                        &entry.entry,
-                        PublicOplogEntry::Start(start)
-                            if start.function_name == "sockets::types::tcp-socket::receive-chunk"
-                    )
-                }) {
-                    return Ok::<_, anyhow::Error>(entry.oplog_index);
-                }
-                tokio::task::yield_now().await;
-            }
+        let owned_id = &id;
+        let chunk = spin_until(GATE_TIMEOUT, "the open receive chunk", move || async move {
+            let entries = executor.committed_oplog(owned_id).await?;
+            Ok(match entries.starts_of(CHUNK_FUNCTION).first() {
+                Some(entry) => Ok(entry.oplog_index),
+                None => Err("no receive chunk yet".to_string()),
+            })
         })
-        .await??;
+        .await?;
         let original_raw = executor.stored_oplog(&id.agent_id).await;
         let mut raw = worker.raw_interrupt_for_test();
 
-        registry.set_policy(available.clone());
-        let first_refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-        assert!(matches!(
-            raw.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        let first_refresh = quota.set_policy(available.clone()).await?;
+        assert!(matches!(raw.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(
             closed_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            Err(oneshot::error::TryRecvError::Empty)
         ));
-        registry.set_policy(available.clone());
-        let second_refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-        assert!(matches!(
-            raw.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        let second_refresh = quota.set_policy(available.clone()).await?;
+        assert!(matches!(raw.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(
             closed_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            Err(oneshot::error::TryRecvError::Empty)
         ));
 
         let (selected, release_outcome) = executor
             .gate_next_invocation_outcome_append(&id.agent_id)
             .await;
-        let mut exhausted = available.clone();
-        exhausted.available_memory_gb_seconds = 0;
-        registry.set_policy(exhausted);
-        let final_refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-        tokio::time::timeout(Duration::from_secs(10), selected).await??;
+        let final_refresh = quota.exhaust().await?;
+        within(GATE_TIMEOUT, "the selected outcome append", selected).await??;
         let quota_stop = worker.await_interrupt_for_test().await;
         assert!(matches!(quota_stop, InterruptKind::Suspend(_)));
         assert!(!invocation.is_finished());
         assert!(matches!(
             closed_rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            Err(oneshot::error::TryRecvError::Empty)
         ));
 
         let mut receipt = published_interrupt_receipt(worker.as_ref()).await?;
         release_outcome.send(false).unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??,
+            within(GATE_TIMEOUT, "the quota stop signal", raw.recv()).await??,
             quota_stop
         );
-        assert!(tokio::time::timeout(Duration::from_secs(10), closed_rx).await??);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        assert!(within(GATE_TIMEOUT, "the socket close", closed_rx).await??);
+        within(GATE_TIMEOUT, "joined physical cleanup", async {
             worker.join_accepted_stops_for_test().await?;
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-            worker.retained_cleanup_for_test().await
+            wait_unloaded(&worker, "the physical unload").await?;
+            worker.retained_cleanup_for_test().await?;
+            Ok::<_, anyhow::Error>(())
         })
-        .await
-        .context("joined physical cleanup")??;
-        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
+        .await??;
+        within(GATE_TIMEOUT, "the interrupt receipt", receipt.recv()).await??;
         assert!(matches!(
             receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty
-                | tokio::sync::broadcast::error::TryRecvError::Closed)
+            Err(TryRecvError::Empty | TryRecvError::Closed)
         ));
         // Capacity application precedes the worker's filesystem reply and physical cleanup.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within(GATE_TIMEOUT, "the policy refreshes", async {
             tokio::try_join!(first_refresh, second_refresh, final_refresh)
         })
         .await??;
@@ -445,38 +395,23 @@ mod retries {
         assert_eq!(registry.applied_memory_byte_nanoseconds(), billed);
 
         executor
-            .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(10))
+            .wait_for_status(&id, AgentStatus::Suspended, GATE_TIMEOUT)
             .await?;
         let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(start)
-                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.invocation_id == stored_key)))
-                .count(),
-            1
-        );
+        assert_eq!(started_with_key(&oplog, &stored_key), 1);
         assert_eq!(
             count_agent_invocation_pair_since(&oplog, OplogIndex::INITIAL),
             (2, 1)
         );
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Suspend(_)))
-                .count(),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Suspend(_))),
             1
         );
         assert!(oplog.iter().all(|entry| !matches!(
             &entry.entry,
             PublicOplogEntry::Interrupted(_) | PublicOplogEntry::Error(_)
         )));
-        assert!(oplog.iter().all(
-            |entry| !matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == chunk)
-        ));
-        assert!(oplog.iter().all(|entry| !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == chunk)));
+        assert_eq!(oplog.call(chunk).terminal_count(), 0);
         let stopped_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(stopped_raw.len() >= original_raw.len());
         assert_eq!(&stopped_raw[..original_raw.len()], original_raw.as_slice());
@@ -486,17 +421,12 @@ mod retries {
         limits.run_batch_for_test().await;
         executor.resume(&id, false).await?;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), invocation)
+            within(GATE_TIMEOUT, "the resumed invocation", invocation)
                 .await???
                 .into_typed::<Result<String, String>>()?,
             Err("ErrorCode::ConnectionBroken".to_string())
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.eviction_class().await.is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        wait_evictable(&worker, "the recovered idle release").await?;
         let recovered_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(recovered_raw.len() >= stopped_raw.len());
         assert_eq!(&recovered_raw[..stopped_raw.len()], stopped_raw.as_slice());
@@ -505,17 +435,17 @@ mod retries {
             count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL),
             (2, 2)
         );
-        assert_eq!(
-            recovered
-                .iter()
-                .filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::AgentInvocationStarted(start)
-                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.invocation_id == stored_key)))
-                .count(),
-            1
-        );
-        shutdown.cancel();
+        assert_eq!(started_with_key(&recovered, &stored_key), 1);
+        quota.shutdown();
         Ok(())
+    }
+
+    /// The number of `AgentInvocationStarted` entries of the method invocation `key`.
+    fn started_with_key(entries: &[PublicOplogEntryWithIndex], key: &InvocationId) -> usize {
+        entries.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if &method.invocation_id == key))
+        })
     }
 }

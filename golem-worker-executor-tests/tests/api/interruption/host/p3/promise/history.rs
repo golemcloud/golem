@@ -4,6 +4,7 @@ use golem_common::model::oplog::{
     HostResponseGolemApiPromiseId, HostResponseGolemApiPromiseResult, PublicAgentInvocation,
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
+use golem_test_framework::oplog::OplogView;
 
 const CREATE: &str = "golem::api::create_promise";
 const GET: &str = "golem::api::get_promise_result";
@@ -45,14 +46,7 @@ pub(super) fn invocation(
 }
 
 fn terminals(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    entries
-        .iter()
-        .filter(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(end) => end.start_index == start,
-            _ => false,
-        })
-        .count()
+    entries.call(start).terminal_count()
 }
 
 fn completed(
@@ -108,7 +102,7 @@ pub(super) fn promise_record(
     ready: bool,
     finished: usize,
 ) -> anyhow::Result<Option<PromiseRecord>> {
-    let waits: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == GET)).collect();
+    let waits = entries.starts_of(GET);
     if waits.is_empty() {
         return Ok(None);
     }
@@ -117,7 +111,7 @@ pub(super) fn promise_record(
         "original get-result Start must be repaired, not replaced: {waits:?}"
     );
     let invocation = invocation(entries, key, finished)?;
-    let creates: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == CREATE)).collect();
+    let creates = entries.starts_of(CREATE);
     ensure!(
         creates.len() == 1,
         "one real guest-created promise: {creates:?}"

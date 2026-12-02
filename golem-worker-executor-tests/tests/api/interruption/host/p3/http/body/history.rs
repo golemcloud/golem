@@ -22,13 +22,9 @@ pub(super) struct PendingBody {
 
 pub(super) fn starts(entries: &[PublicOplogEntryWithIndex], name: &str) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == name => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(name)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
 

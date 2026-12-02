@@ -19,23 +19,32 @@ use crate::persistent_storage::PersistentStorage;
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId};
+use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{
+    AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, within,
+};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::{MemoryConfig, OplogConfig};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_customized, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_customized,
+    start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 use tokio::spawn;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tracing::{Instrument, info};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -57,6 +66,179 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// System memory of the executors in the large-memory tests; it fits only about one
+/// large-initial-memory worker.
+const EXECUTOR_MEMORY: u64 = 768 * 1024 * 1024;
+
+/// How often the memory-pressure test reads the linear memory of the unfinished invocations.
+const PRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// The OOM retry delay of the backoff test; the interrupt must finish well inside it.
+const OOM_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+/// How often the backoff test checks whether the OOM-retrying worker is still loaded.
+const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long each step after the interrupt may take while the OOM retry is in its backoff.
+const BACKOFF_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a test waits for a status the agent reaches right after an invocation or a restart.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The pause that lets the executor register a fire-and-forget invocation as pending.
+const PENDING_REGISTRATION_DELAY: Duration = Duration::from_millis(200);
+
+/// How long the eviction test waits for the pending invocation of the warm-runnable worker.
+const PENDING_INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The oplog archive interval of the archive tests.
+const ARCHIVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often [`wait_for_primary_oplog_empty`] reads the length of the primary oplog.
+const ARCHIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the failing-worker archive test waits for the `Failed` status.
+const FAILED_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn timed<F>(f: F) -> (F::Output, Duration)
+where
+    F: Future + Send + 'static,
+{
+    let start = tokio::time::Instant::now();
+    let result = f.await;
+    let duration = start.elapsed();
+    (result, duration)
+}
+
+/// The result of one sleeping-worker invocation and how long the caller waited for it.
+#[derive(Debug)]
+struct TimedCall {
+    result: AgentResult,
+    duration: Duration,
+}
+
+/// The invocations of [`spawn_sleeping_workers`] and how long all of them took together.
+struct SleepingWorkers {
+    results: Vec<Result<anyhow::Result<TimedCall>, JoinError>>,
+    total_duration: Duration,
+}
+
+/// Starts the agents `agent_id(1)` to `agent_id(n - 1)` concurrently, each of which invokes
+/// `method` with `params` once, and waits for all of them.
+async fn spawn_sleeping_workers(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: fn(i32) -> ParsedAgentKey,
+    n: i32,
+    method: &'static str,
+    params: TypedSchemaValue,
+) -> SleepingWorkers {
+    info!("{n} instances");
+
+    let start = tokio::time::Instant::now();
+    let fibers: Vec<_> = (1..n)
+        .map(|i| {
+            let executor = executor.clone();
+            let component = component.clone();
+            let params = params.clone();
+            spawn(
+                async move {
+                    let agent_id = agent_id(i);
+                    let _agent = executor
+                        .start_agent(&component.id, agent_id.clone())
+                        .await?;
+
+                    let (result, duration) = timed(async move {
+                        executor
+                            .invoke_and_await_agent(&component, &agent_id, method, params)
+                            .await
+                    })
+                    .await;
+                    Ok::<_, anyhow::Error>(TimedCall {
+                        result: result?,
+                        duration,
+                    })
+                }
+                .in_current_span(),
+            )
+        })
+        .collect();
+
+    info!("Spawned all, waiting...");
+    let futures: FuturesUnordered<_> = fibers.into_iter().collect();
+    let results: Vec<_> = futures.collect().await;
+
+    let total_duration = start.elapsed();
+
+    info!("Results: {:?}", results);
+    info!("Total duration: {:?}", total_duration);
+
+    SleepingWorkers {
+        results,
+        total_duration,
+    }
+}
+
+/// The 95th percentile of `values`: the element at 95% of the sorted values.
+fn p95<T: Ord + Copy>(values: &[T]) -> T {
+    let mut sorted = values.to_vec();
+    sorted.sort();
+    sorted[(sorted.len() as f64 * 0.95) as usize]
+}
+
+/// Starts an executor with `bytes` of system memory and every other setting at its default.
+async fn start_with_memory(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    bytes: u64,
+) -> anyhow::Result<TestWorkerExecutor> {
+    start_customized(deps, context, Some(bytes), None, None, None, None).await
+}
+
+/// Starts `count` agents of `agent_type` concurrently, invokes `run` on each, and checks that
+/// every invocation returns `expected`.
+#[allow(clippy::needless_range_loop)]
+async fn allocate_concurrently(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_type: &str,
+    count: usize,
+    expected: u64,
+) -> anyhow::Result<()> {
+    let mut handles = JoinSet::new();
+    let mut results = Vec::new();
+
+    for i in 0..count {
+        let executor_clone = executor.clone();
+        let component_clone = component.clone();
+        let agent_id = agent_key!(agent_type, format!("mem-{i}"));
+        handles.spawn(
+            async move {
+                executor_clone
+                    .start_agent(&component_clone.id, agent_id.clone())
+                    .await?;
+
+                let result = executor_clone
+                    .invoke_and_await_agent(&component_clone, &agent_id, "run", data_value!())
+                    .await?;
+
+                Ok::<_, anyhow::Error>(result)
+            }
+            .in_current_span(),
+        );
+    }
+
+    while let Some(result) = handles.join_next().await {
+        results.push(result??);
+    }
+
+    for i in 0..count {
+        assert_eq!(results[i].clone().into_typed::<u64>()?, expected);
+    }
+
+    Ok(())
+}
+
 #[test]
 #[test_r::tag(latency)]
 #[tracing::instrument]
@@ -69,16 +251,6 @@ async fn spawning_many_workers_that_sleep(
     let context = TestContext::new(last_unique_id);
     fn agent_id(n: i32) -> ParsedAgentKey {
         agent_key!("Clocks", format!("sleeping-agent-{n}"))
-    }
-
-    async fn timed<F>(f: F) -> (F::Output, Duration)
-    where
-        F: Future + Send + 'static,
-    {
-        let start = tokio::time::Instant::now();
-        let result = f.await;
-        let duration = start.elapsed();
-        (result, duration)
     }
 
     let executor = start(deps, &context).await?;
@@ -110,60 +282,27 @@ async fn spawning_many_workers_that_sleep(
     info!("Warmup: {:?}", warmup_result);
 
     const N: i32 = 100;
-    info!("{N} instances");
+    let SleepingWorkers {
+        results,
+        total_duration,
+    } = spawn_sleeping_workers(
+        &executor,
+        &component,
+        agent_id,
+        N,
+        "use_std_time_apis",
+        data_value!(),
+    )
+    .await;
 
-    let start = tokio::time::Instant::now();
-    let input: Vec<(i32, _, _)> = (1..N)
-        .map(|i| (i, component.clone(), executor.clone()))
-        .collect();
-    let fibers: Vec<_> = input
-        .into_iter()
-        .map(|(n, component_clone, executor_clone)| {
-            {
-                spawn(async move {
-                    let agent_id = agent_id(n);
-                    let _agent_id = executor_clone
-                        .start_agent(&component_clone.id, agent_id.clone())
-                        .await?;
-
-                    let (result, duration) = timed(async move {
-                        executor_clone
-                            .invoke_and_await_agent(
-                                &component_clone,
-                                &agent_id,
-                                "use_std_time_apis",
-                                data_value!(),
-                            )
-                            .await
-                    })
-                    .await;
-
-                    Ok::<_, anyhow::Error>((result?, duration))
-                })
-            }
-            .in_current_span()
-        })
-        .collect();
-
-    info!("Spawned all, waiting...");
-    let futures: FuturesUnordered<_> = fibers.into_iter().collect();
-    let results: Vec<_> = futures.collect().await;
-
-    let total_duration = start.elapsed();
-
-    info!("Results: {:?}", results);
-    info!("Total duration: {:?}", total_duration);
-
-    let mut sorted = results
+    let durations = results
         .into_iter()
         .map(|r| match r {
-            Ok(Ok((_, duration))) => duration.as_millis(),
+            Ok(Ok(call)) => call.duration.as_millis(),
             other => panic!("Error: {other:?}"),
         })
         .collect::<Vec<_>>();
-    sorted.sort();
-    let idx = (sorted.len() as f64 * 0.95) as usize;
-    let p95 = sorted[idx];
+    let p95 = p95(&durations);
 
     assert!(p95 < 6000, "p95 ({p95}) should be < 6000");
     assert!(
@@ -187,16 +326,6 @@ async fn spawning_many_workers_that_sleep_long_enough_to_get_suspended(
     let context = TestContext::new(last_unique_id);
     fn agent_id(n: i32) -> ParsedAgentKey {
         agent_key!("Clocks", format!("sleeping-suspending-agent-{n}"))
-    }
-
-    async fn timed<F>(f: F) -> (F::Output, Duration)
-    where
-        F: Future + Send + 'static,
-    {
-        let start = tokio::time::Instant::now();
-        let result = f.await;
-        let duration = start.elapsed();
-        (result, duration)
     }
 
     let executor = start(deps, &context).await?;
@@ -227,73 +356,36 @@ async fn spawning_many_workers_that_sleep_long_enough_to_get_suspended(
     info!("Warmup: {:?}", warmup_result);
 
     const N: i32 = 100;
-    info!("{N} instances");
+    let SleepingWorkers { results, .. } = spawn_sleeping_workers(
+        &executor,
+        &component,
+        agent_id,
+        N,
+        "sleep_for",
+        data_value!(15.0),
+    )
+    .await;
 
-    let start = tokio::time::Instant::now();
-    let input: Vec<(i32, _, _)> = (1..N)
-        .map(|i| (i, component.clone(), executor.clone()))
-        .collect();
-    let fibers: Vec<_> = input
-        .into_iter()
-        .map(|(n, component_clone, executor_clone)| {
-            spawn(
-                async move {
-                    let agent_id = agent_id(n);
-                    let _agent = executor_clone
-                        .start_agent(&component_clone.id, agent_id.clone())
-                        .await?;
-
-                    let (result, duration) = timed(async move {
-                        executor_clone
-                            .invoke_and_await_agent(
-                                &component_clone,
-                                &agent_id,
-                                "sleep_for",
-                                data_value!(15.0),
-                            )
-                            .await
-                    })
-                    .await;
-                    Ok::<_, anyhow::Error>((result?, duration))
-                }
-                .in_current_span(),
-            )
-        })
-        .collect();
-
-    info!("Spawned all, waiting...");
-    let futures: FuturesUnordered<_> = fibers.into_iter().collect();
-    let results: Vec<_> = futures.collect().await;
-
-    let total_duration = start.elapsed();
-
-    info!("Results: {:?}", results);
-    info!("Total duration: {:?}", total_duration);
-
-    let mut sorted1 = results
+    let slept = results
         .iter()
         .map(|r| match r {
-            Ok(Ok((r, _))) => {
-                let seconds = r.clone().into_typed::<f64>().unwrap();
+            Ok(Ok(call)) => {
+                let seconds = call.result.clone().into_typed::<f64>().unwrap();
                 (seconds * 1000.0) as u64
             }
             other => panic!("Error: {other:?}"),
         })
         .collect::<Vec<_>>();
-    sorted1.sort();
-    let idx1 = (sorted1.len() as f64 * 0.95) as usize;
-    let p951 = sorted1[idx1];
+    let p951 = p95(&slept);
 
-    let mut sorted2 = results
+    let durations = results
         .into_iter()
         .map(|r| match r {
-            Ok(Ok((_, duration))) => duration.as_millis(),
+            Ok(Ok(call)) => call.duration.as_millis(),
             other => panic!("Error: {other:?}"),
         })
         .collect::<Vec<_>>();
-    sorted2.sort();
-    let idx2 = (sorted2.len() as f64 * 0.95) as usize;
-    let p952 = sorted2[idx2];
+    let p952 = p95(&durations);
 
     drop(executor);
 
@@ -306,7 +398,6 @@ async fn spawning_many_workers_that_sleep_long_enough_to_get_suspended(
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-#[allow(clippy::needless_range_loop)]
 async fn initial_large_memory_allocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -314,60 +405,26 @@ async fn initial_large_memory_allocation(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_customized(
-        deps,
-        &context,
-        Some(768 * 1024 * 1024),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let executor = start_with_memory(deps, &context, EXECUTOR_MEMORY).await?;
     let component = executor
         .component_dep(&context.default_environment_id, large_initial_memory)
         .store()
         .await?;
 
-    let mut handles = JoinSet::new();
-    let mut results = Vec::new();
-
     const N: usize = 10;
-    for i in 0..N {
-        let executor_clone = executor.clone();
-        let component_clone = component.clone();
-        let agent_id = agent_key!("LargeInitialMemoryAgent", format!("mem-{i}"));
-        handles.spawn(
-            async move {
-                executor_clone
-                    .start_agent(&component_clone.id, agent_id.clone())
-                    .await?;
-
-                let result = executor_clone
-                    .invoke_and_await_agent(&component_clone, &agent_id, "run", data_value!())
-                    .await?;
-
-                Ok::<_, anyhow::Error>(result)
-            }
-            .in_current_span(),
-        );
-    }
-
-    while let Some(result) = handles.join_next().await {
-        results.push(result??);
-    }
-
-    for i in 0..N {
-        assert_eq!(results[i].clone().into_typed::<u64>()?, 536870912);
-    }
-
-    Ok(())
+    allocate_concurrently(
+        &executor,
+        &component,
+        "LargeInitialMemoryAgent",
+        N,
+        536870912,
+    )
+    .await
 }
 
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-#[allow(clippy::needless_range_loop)]
 async fn dynamic_large_memory_allocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -375,54 +432,14 @@ async fn dynamic_large_memory_allocation(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_customized(
-        deps,
-        &context,
-        Some(768 * 1024 * 1024),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let executor = start_with_memory(deps, &context, EXECUTOR_MEMORY).await?;
     let component = executor
         .component_dep(&context.default_environment_id, large_dynamic_memory)
         .store()
         .await?;
 
-    let mut handles = JoinSet::new();
-    let mut results = Vec::new();
-
     const N: usize = 3;
-    for i in 0..N {
-        let executor_clone = executor.clone();
-        let component_clone = component.clone();
-        let agent_id = agent_key!("LargeDynamicMemoryAgent", format!("mem-{i}"));
-        handles.spawn(
-            async move {
-                executor_clone
-                    .start_agent(&component_clone.id, agent_id.clone())
-                    .await?;
-
-                let result = executor_clone
-                    .invoke_and_await_agent(&component_clone, &agent_id, "run", data_value!())
-                    .await?;
-
-                Ok::<_, anyhow::Error>(result)
-            }
-            .in_current_span(),
-        );
-    }
-
-    while let Some(result) = handles.join_next().await {
-        results.push(result??);
-    }
-
-    for i in 0..N {
-        assert_eq!(results[i].clone().into_typed::<u64>()?, 0);
-    }
-
-    Ok(())
+    allocate_concurrently(&executor, &component, "LargeDynamicMemoryAgent", N, 0).await
 }
 
 #[test]
@@ -434,14 +451,12 @@ async fn interrupt_wins_over_dynamic_memory_permit_reacquisition(
     #[tagged_as("large_dynamic_memory")] large_dynamic_memory: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const MEMORY_LIMIT: u64 = 768 * 1024 * 1024;
     const PRESSURE_MARGIN: u64 = 16 * 1024 * 1024;
     let usable_memory_limit =
-        (MEMORY_LIMIT as f64 * MemoryConfig::default().worker_memory_ratio) as u64;
+        (EXECUTOR_MEMORY as f64 * MemoryConfig::default().worker_memory_ratio) as u64;
 
     let context = TestContext::new(last_unique_id);
-    let executor =
-        start_customized(deps, &context, Some(MEMORY_LIMIT), None, None, None, None).await?;
+    let executor = start_with_memory(deps, &context, EXECUTOR_MEMORY).await?;
     let component = executor
         .component_dep(&context.default_environment_id, large_dynamic_memory)
         .store()
@@ -470,34 +485,37 @@ async fn interrupt_wins_over_dynamic_memory_permit_reacquisition(
         ));
     }
 
-    let pressure_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let mut unfinished_memory = 0;
-        for (worker, invocation) in workers.iter().zip(&invocations) {
-            if !invocation.is_finished()
-                && let Some(metadata) = executor.get_worker_metadata_opt(worker).await?
-            {
-                unfinished_memory += metadata.total_linear_memory_size;
-            }
-        }
+    {
+        let (executor, workers, invocations) = (&executor, &workers, &invocations);
+        poll_until(
+            SETTLE_TIMEOUT,
+            PRESSURE_POLL_INTERVAL,
+            "unfinished invocations to approach the usable memory limit",
+            move || async move {
+                let mut unfinished_memory = 0;
+                for (worker, invocation) in workers.iter().zip(invocations) {
+                    if !invocation.is_finished()
+                        && let Some(metadata) = executor.get_worker_metadata_opt(worker).await?
+                    {
+                        unfinished_memory += metadata.total_linear_memory_size;
+                    }
+                }
 
-        if unfinished_memory >= usable_memory_limit - PRESSURE_MARGIN {
-            break;
-        }
-        if invocations
-            .iter()
-            .all(|invocation| invocation.is_finished())
-        {
-            anyhow::bail!(
-                "all invocations completed before their aggregate linear memory approached the usable limit"
-            );
-        }
-        if tokio::time::Instant::now() >= pressure_deadline {
-            anyhow::bail!(
-                "timed out waiting for unfinished invocations to approach the usable memory limit (last aggregate: {unfinished_memory})"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+                if unfinished_memory >= usable_memory_limit - PRESSURE_MARGIN {
+                    return Ok(Ok(()));
+                }
+                if invocations
+                    .iter()
+                    .all(|invocation| invocation.is_finished())
+                {
+                    anyhow::bail!(
+                        "all invocations completed before their aggregate linear memory approached the usable limit"
+                    );
+                }
+                Ok(Err(format!("last aggregate: {unfinished_memory}")))
+            },
+        )
+        .await?;
     }
 
     let interrupted = invocations
@@ -520,11 +538,7 @@ async fn interrupt_wins_over_dynamic_memory_permit_reacquisition(
 
     for index in &interrupted {
         executor
-            .wait_for_status(
-                &workers[*index],
-                AgentStatus::Interrupted,
-                Duration::from_secs(10),
-            )
+            .wait_for_status(&workers[*index], AgentStatus::Interrupted, GATE_TIMEOUT)
             .await?;
     }
     for (index, invocation) in invocations.into_iter().enumerate() {
@@ -554,8 +568,8 @@ async fn interrupt_during_oom_backoff_is_durable_before_restart(
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
                 config.memory.system_memory_override = Some(256 * 1024 * 1024);
-                config.memory.oom_retry_config.min_delay = Duration::from_secs(60);
-                config.memory.oom_retry_config.max_delay = Duration::from_secs(60);
+                config.memory.oom_retry_config.min_delay = OOM_RETRY_BACKOFF;
+                config.memory.oom_retry_config.max_delay = OOM_RETRY_BACKOFF;
             })),
             ..Default::default()
         },
@@ -582,14 +596,24 @@ async fn interrupt_during_oom_backoff_is_durable_before_restart(
         })
     };
     executor
-        .wait_for_status(&worker, AgentStatus::Retrying, Duration::from_secs(30))
+        .wait_for_status(&worker, AgentStatus::Retrying, SETTLE_TIMEOUT)
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    {
+        let (executor, owned) = (&executor, &owned);
+        poll_until(
+            GATE_TIMEOUT,
+            UNLOAD_POLL_INTERVAL,
+            "the OOM-retrying worker to unload",
+            move || async move {
+                if executor.worker_is_loaded(owned).await {
+                    Ok(Err("still loaded".to_string()))
+                } else {
+                    Ok(Ok(()))
+                }
+            },
+        )
+        .await?;
+    }
     assert!(executor.worker_is_cached(&owned).await);
     owner.retained_cleanup_for_test().await?;
     assert_eq!(
@@ -599,14 +623,23 @@ async fn interrupt_during_oom_backoff_is_durable_before_restart(
     );
 
     // The interrupt must finish while the OOM retry is still in its 60-second backoff.
-    tokio::time::timeout(Duration::from_secs(5), executor.interrupt(&worker)).await??;
+    within(
+        BACKOFF_STEP_TIMEOUT,
+        "the interrupt during the OOM backoff",
+        executor.interrupt(&worker),
+    )
+    .await??;
     executor
-        .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(5))
+        .wait_for_status(&worker, AgentStatus::Interrupted, BACKOFF_STEP_TIMEOUT)
         .await?;
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), invocation)
-            .await??
-            .is_err()
+        within(
+            BACKOFF_STEP_TIMEOUT,
+            "the interrupted invocation",
+            invocation
+        )
+        .await??
+        .is_err()
     );
     assert_eq!(
         executor.search_oplog(&worker, "Interrupted").await?.len(),
@@ -625,7 +658,7 @@ async fn interrupt_during_oom_backoff_is_durable_before_restart(
     )
     .await?;
     executor
-        .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(5))
+        .wait_for_status(&worker, AgentStatus::Interrupted, STATUS_TIMEOUT)
         .await?;
     executor.resume(&worker, false).await?;
     let result = executor
@@ -674,16 +707,7 @@ async fn eviction_prefers_idle_workers_over_warm_runnable(
 
     // Tight memory: 768 MB fits only ~1 large-initial-memory worker comfortably.
     // With eviction the executor can cycle through them.
-    let executor = start_customized(
-        deps,
-        &context,
-        Some(768 * 1024 * 1024),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let executor = start_with_memory(deps, &context, EXECUTOR_MEMORY).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, large_initial_memory)
@@ -701,7 +725,7 @@ async fn eviction_prefers_idle_workers_over_warm_runnable(
 
     // Verify worker A is Idle
     let meta_a = executor
-        .wait_for_status(&worker_a, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&worker_a, AgentStatus::Idle, GATE_TIMEOUT)
         .await?;
     assert_eq!(meta_a.status, AgentStatus::Idle);
 
@@ -716,7 +740,7 @@ async fn eviction_prefers_idle_workers_over_warm_runnable(
     info!("Worker B completed first invocation, now idle");
 
     let meta_b = executor
-        .wait_for_status(&worker_b, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&worker_b, AgentStatus::Idle, GATE_TIMEOUT)
         .await?;
     assert_eq!(meta_b.status, AgentStatus::Idle);
 
@@ -728,7 +752,7 @@ async fn eviction_prefers_idle_workers_over_warm_runnable(
     info!("Worker B has pending invocation, now WarmRunnable");
 
     // Small delay so the pending invocation is registered
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(PENDING_REGISTRATION_DELAY).await;
 
     // Worker C: create a new worker. This should trigger eviction because the
     // memory pool is too small for all three. Under the new eviction policy,
@@ -745,7 +769,7 @@ async fn eviction_prefers_idle_workers_over_warm_runnable(
     // This proves B was not evicted (or if it was, it was recovered and
     // the pending invocation was replayed — both are acceptable).
     let meta_b_final = executor
-        .wait_for_status(&worker_b, AgentStatus::Idle, Duration::from_secs(60))
+        .wait_for_status(&worker_b, AgentStatus::Idle, PENDING_INVOCATION_TIMEOUT)
         .await?;
     assert_eq!(meta_b_final.status, AgentStatus::Idle);
     info!("Worker B's pending invocation completed");
@@ -762,15 +786,69 @@ async fn wait_for_primary_oplog_empty(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let nonempty = futures::stream::try_unfold(
-        tokio::time::interval(Duration::from_millis(500)),
+        tokio::time::interval(ARCHIVE_POLL_INTERVAL),
         |mut interval| async move {
             interval.tick().await;
             let length = storage.primary_length(deps, context, agent_id).await?;
             Ok::<_, anyhow::Error>((length != 0).then_some(((), interval)))
         },
     );
-    let drained = nonempty.try_for_each(|()| std::future::ready(Ok(())));
-    tokio::time::timeout(timeout, drained).await??;
+    let drained: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> =
+        Box::pin(nonempty.try_for_each(|()| std::future::ready(Ok(()))));
+    within(timeout, "the primary oplog to be archived", drained).await??;
+    Ok(())
+}
+
+/// The invocations that the counter tests settle: the four keyed calls `increment`,
+/// `get_count`, `increment`, `get_count`, and the constructor found in `entries`.
+async fn expected_archive_keys(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    keys: &[IdempotencyKey; 4],
+    entries: &[PublicOplogEntryWithIndex],
+) -> anyhow::Result<Box<[InvocationId]>> {
+    let expected_keys = futures::future::try_join_all(
+        keys.iter()
+            .zip(["increment", "get_count", "increment", "get_count"])
+            .map(|(key, method)| {
+                executor.external_invocation_key(&worker_id.agent_id, key, method)
+            }),
+    )
+    .await?;
+    Ok(expected_keys
+        .into_iter()
+        .chain([constructor_key(entries)])
+        .collect::<Box<[_]>>())
+}
+
+/// After the restart of a counter test: the agent is still `Idle`, the counter continues from
+/// the one increment before the restart, and the recovered oplog has settled `expected_keys`.
+async fn check_counter_after_restart(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    worker_id: &OwnedAgentId,
+    keys: &[IdempotencyKey; 4],
+    expected_keys: &[InvocationId],
+) -> anyhow::Result<()> {
+    assert_eq!(
+        executor.get_worker_metadata(worker_id).await?.status,
+        AgentStatus::Idle
+    );
+    let count = executor
+        .invoke_and_await_agent_with_key(component, agent_id, &keys[1], "get_count", data_value!())
+        .await?;
+    assert_eq!(count.into_typed::<u64>()?, 1);
+    executor
+        .invoke_and_await_agent_with_key(component, agent_id, &keys[2], "increment", data_value!())
+        .await?;
+    let count = executor
+        .invoke_and_await_agent_with_key(component, agent_id, &keys[3], "get_count", data_value!())
+        .await?;
+    assert_eq!(count.into_typed::<u64>()?, 2);
+    let recovered = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    assert_settled_history(&recovered, expected_keys);
+
     Ok(())
 }
 
@@ -789,7 +867,7 @@ async fn auto_committed_invocations_publish_idle_status(
         ..Default::default()
     };
     let executor = durable_storage
-        .start(deps, &context, Some(oplog_config.clone()))
+        .start(deps, &context, Some(oplog_config))
         .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -811,7 +889,7 @@ async fn auto_committed_invocations_publish_idle_status(
         )
         .await?;
     let metadata = executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(5))
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
@@ -819,61 +897,18 @@ async fn auto_committed_invocations_publish_idle_status(
         entries.last().unwrap().oplog_index
     );
     assert_eq!(metadata.pending_invocation_count, 0);
-    let expected_keys = futures::future::try_join_all(
-        keys.iter()
-            .zip(["increment", "get_count", "increment", "get_count"])
-            .map(|(key, method)| {
-                executor.external_invocation_key(&worker_id.agent_id, key, method)
-            }),
+    let expected_keys = expected_archive_keys(&executor, &worker_id, &keys, &entries).await?;
+
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    check_counter_after_restart(
+        &executor,
+        &component,
+        &agent_id,
+        &worker_id,
+        &keys,
+        &expected_keys,
     )
-    .await?;
-    let expected_keys = expected_keys
-        .into_iter()
-        .chain([constructor_key(&entries)])
-        .collect::<Box<[_]>>();
-
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = durable_storage
-        .start(deps, &context, Some(oplog_config))
-        .await?;
-    assert_eq!(
-        executor.get_worker_metadata(&worker_id).await?.status,
-        AgentStatus::Idle
-    );
-    let count = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[1],
-            "get_count",
-            data_value!(),
-        )
-        .await?;
-    assert_eq!(count.into_typed::<u64>()?, 1);
-    executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[2],
-            "increment",
-            data_value!(),
-        )
-        .await?;
-    let count = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[3],
-            "get_count",
-            data_value!(),
-        )
-        .await?;
-    assert_eq!(count.into_typed::<u64>()?, 2);
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_settled_history(&recovered, &expected_keys);
-
-    Ok(())
+    .await
 }
 
 #[test]
@@ -887,12 +922,12 @@ async fn oplog_archive_scheduled_when_worker_becomes_idle(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let oplog_config = OplogConfig {
-        archive_interval: Duration::from_secs(1),
+        archive_interval: ARCHIVE_INTERVAL,
         entry_count_limit: 5,
         ..Default::default()
     };
     let executor = durable_storage
-        .start(deps, &context, Some(oplog_config.clone()))
+        .start(deps, &context, Some(oplog_config))
         .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -918,19 +953,13 @@ async fn oplog_archive_scheduled_when_worker_becomes_idle(
 
     // Verify the worker is idle
     let metadata = executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(5))
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
     assert_eq!(metadata.status, AgentStatus::Idle);
 
     // Wait for archiving to move entries out of the primary oplog
-    wait_for_primary_oplog_empty(
-        durable_storage,
-        deps,
-        &context,
-        &worker_id,
-        Duration::from_secs(30),
-    )
-    .await?;
+    wait_for_primary_oplog_empty(durable_storage, deps, &context, &worker_id, SETTLE_TIMEOUT)
+        .await?;
 
     // Verify the oplog entries are still readable after archiving
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -938,61 +967,18 @@ async fn oplog_archive_scheduled_when_worker_becomes_idle(
         !entries.is_empty(),
         "Oplog entries should still be readable after archiving"
     );
-    let expected_keys = futures::future::try_join_all(
-        keys.iter()
-            .zip(["increment", "get_count", "increment", "get_count"])
-            .map(|(key, method)| {
-                executor.external_invocation_key(&worker_id.agent_id, key, method)
-            }),
+    let expected_keys = expected_archive_keys(&executor, &worker_id, &keys, &entries).await?;
+
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    check_counter_after_restart(
+        &executor,
+        &component,
+        &agent_id,
+        &worker_id,
+        &keys,
+        &expected_keys,
     )
-    .await?;
-    let expected_keys = expected_keys
-        .into_iter()
-        .chain([constructor_key(&entries)])
-        .collect::<Box<[_]>>();
-
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = durable_storage
-        .start(deps, &context, Some(oplog_config))
-        .await?;
-    assert_eq!(
-        executor.get_worker_metadata(&worker_id).await?.status,
-        AgentStatus::Idle
-    );
-    let count = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[1],
-            "get_count",
-            data_value!(),
-        )
-        .await?;
-    assert_eq!(count.into_typed::<u64>()?, 1);
-    executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[2],
-            "increment",
-            data_value!(),
-        )
-        .await?;
-    let count = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &keys[3],
-            "get_count",
-            data_value!(),
-        )
-        .await?;
-    assert_eq!(count.into_typed::<u64>()?, 2);
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_settled_history(&recovered, &expected_keys);
-
-    Ok(())
+    .await
 }
 
 #[test]
@@ -1006,12 +992,12 @@ async fn oplog_archive_scheduled_when_worker_fails(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let oplog_config = OplogConfig {
-        archive_interval: Duration::from_secs(1),
+        archive_interval: ARCHIVE_INTERVAL,
         entry_count_limit: 5,
         ..Default::default()
     };
     let executor = durable_storage
-        .start(deps, &context, Some(oplog_config.clone()))
+        .start(deps, &context, Some(oplog_config))
         .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -1063,19 +1049,13 @@ async fn oplog_archive_scheduled_when_worker_fails(
 
     // Verify the worker is failed
     let metadata = executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(15))
+        .wait_for_status(&worker_id, AgentStatus::Failed, FAILED_STATUS_TIMEOUT)
         .await?;
     assert_eq!(metadata.status, AgentStatus::Failed);
 
     // Wait for archiving to move entries out of the primary oplog
-    wait_for_primary_oplog_empty(
-        durable_storage,
-        deps,
-        &context,
-        &worker_id,
-        Duration::from_secs(30),
-    )
-    .await?;
+    wait_for_primary_oplog_empty(durable_storage, deps, &context, &worker_id, SETTLE_TIMEOUT)
+        .await?;
 
     // Verify the oplog entries are still readable after archiving
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1084,11 +1064,7 @@ async fn oplog_archive_scheduled_when_worker_fails(
         "Oplog entries should still be readable after archiving"
     );
 
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = durable_storage
-        .start(deps, &context, Some(oplog_config))
-        .await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     assert_eq!(
         executor.get_worker_metadata(&worker_id).await?.status,
         AgentStatus::Failed
@@ -1120,10 +1096,7 @@ async fn oplog_archive_scheduled_when_worker_fails(
     assert_settled_history(&recovered[..failed_start], &settled_keys);
     let failed = &recovered[failed_start..];
     assert_eq!(
-        failed
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count(),
+        failed.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         1,
     );
     assert!(
