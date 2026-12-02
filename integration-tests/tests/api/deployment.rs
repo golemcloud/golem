@@ -758,7 +758,9 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
 #[test]
 #[tracing::instrument]
 async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, client, env } = ManualDeployEnv::new(deps).await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     user.component(&env.id, "golem_it_agent_rpc")
         .name("golem-it:agent-rpc")
@@ -850,7 +852,9 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 #[test]
 #[tracing::instrument]
 async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, client, env } = ManualDeployEnv::new(deps).await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "it_agent_counters_release")

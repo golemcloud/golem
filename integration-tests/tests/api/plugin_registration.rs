@@ -12,20 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreatePluginError,
-    RegistryServiceGetAccountPluginByEmailError, RegistryServiceGetAccountPluginError,
-    RegistryServiceGetPluginByIdError,
-};
+use golem_client::api::RegistryServiceClient;
 use golem_common::model::base64::Base64;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
 use golem_common::model::plugin_registration::{
     OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_status;
+use integration_tests::registry::{RegistryEnv, env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::{inherit_test_dep, test};
@@ -35,9 +30,7 @@ inherit_test_dep!(EnvBasedTestDependencies);
 #[test]
 #[tracing::instrument]
 async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "oplog_processor_release")
@@ -79,55 +72,32 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
         let user_2 = deps.user().await?;
         let client_2 = user_2.registry_service_client().await;
         let result = client_2.get_plugin_by_id(&plugin.id.0).await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetPluginByIdError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
 
         let result = client_2
             .get_account_plugin(&user.account_id.0, &plugin.name, &plugin.version)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountPluginError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
 
         // The by-email scope form (as used by the CLI `--account <email>`) is likewise not
         // visible before the grant.
         let result = client_2
             .get_account_plugin_by_email(user.account_email.as_str(), &plugin.name, &plugin.version)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountPluginByEmailError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
 
-        client
-            .create_permission_share(
-                &user.account_id.0,
-                &PermissionShareCreation {
-                    target_account_email: user_2.account_email.clone(),
-                    name: PermissionShareName("plugin-view".to_string()),
-                    data: PermissionShareData {
-                        lower_positive: vec![format!(
-                            "account.plugin({}) @ {} : view : {}",
-                            user.account_email.as_str(),
-                            user_2.account_email.as_str(),
-                            plugin.name,
-                        )],
-                        lower_negative: Vec::new(),
-                        upper_positive: Vec::new(),
-                        upper_negative: Vec::new(),
-                    },
-                },
-            )
-            .await?;
+        share_permissions(
+            &user,
+            &user_2,
+            "plugin-view",
+            vec![format!(
+                "account.plugin({}) @ {} : view : {}",
+                user.account_email.as_str(),
+                user_2.account_email.as_str(),
+                plugin.name,
+            )],
+        )
+        .await?;
 
         let fetched_plugin = client_2.get_plugin_by_id(&plugin.id.0).await?;
         assert_eq!(fetched_plugin, plugin);
@@ -152,12 +122,7 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
     // fetching plugin after deletion fails with 404
     {
         let result = client.get_plugin_by_id(&plugin.id.0).await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetPluginByIdError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
     }
 
     Ok(())
@@ -166,9 +131,7 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn can_list_plugins(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "oplog_processor_release")
@@ -227,9 +190,7 @@ async fn can_list_plugins(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
 async fn fails_with_bad_request_if_user_creates_oplog_processor_from_invalid_component(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "it_agent_counters_release")
@@ -253,12 +214,7 @@ async fn fails_with_bad_request_if_user_creates_oplog_processor_from_invalid_com
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePluginError::Error400(_)
-        ))
-    ));
+    assert_api_status(&result, 400);
 
     Ok(())
 }
@@ -268,9 +224,7 @@ async fn fails_with_bad_request_if_user_creates_oplog_processor_from_invalid_com
 async fn fails_with_conflict_when_creating_two_plugins_with_same_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let RegistryEnv { user, client, env } = RegistryEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "oplog_processor_release")
@@ -311,12 +265,7 @@ async fn fails_with_conflict_when_creating_two_plugins_with_same_name(
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePluginError::Error409(_)
-        ))
-    ));
+    assert_api_status(&result, 409);
 
     Ok(())
 }
@@ -326,16 +275,17 @@ async fn fails_with_conflict_when_creating_two_plugins_with_same_name(
 async fn fails_with_bad_request_when_creating_plugin_if_component_user_does_not_have_access_to(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user_1 = deps.user().await?;
+    let RegistryEnv {
+        user: user_1, env, ..
+    } = RegistryEnv::new(deps).await?;
     let user_2 = deps.user().await?;
 
-    let (_, env) = user_1.app_and_env().await?;
     let component = user_1
         .component(&env.id, "oplog_processor_release")
         .store()
         .await?;
 
-    let client = deps.registry_service().client(&user_2.token).await;
+    let client = user_2.registry_service_client().await;
 
     let result = client
         .create_plugin(
@@ -354,12 +304,7 @@ async fn fails_with_bad_request_when_creating_plugin_if_component_user_does_not_
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePluginError::Error400(_)
-        ))
-    ));
+    assert_api_status(&result, 400);
 
     Ok(())
 }
@@ -369,48 +314,35 @@ async fn fails_with_bad_request_when_creating_plugin_if_component_user_does_not_
 async fn should_allow_creating_plugin_with_component_in_share_environment(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user_1 = deps.user().await?;
+    let RegistryEnv {
+        user: user_1, env, ..
+    } = RegistryEnv::new(deps).await?;
     let user_2 = deps.user().await?;
 
-    let (_, env) = user_1.app_and_env().await?;
     let component = user_1
         .component(&env.id, "oplog_processor_release")
         .store()
         .await?;
 
-    let client = deps.registry_service().client(&user_1.token).await;
-    client
-        .create_permission_share(
-            &user_1.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: user_2.account_email.clone(),
-                name: PermissionShareName("plugin-component-view".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "environment({}/{}/{}) @ {} : view :",
-                            user_1.account_email.as_str(),
-                            env.application_name.0,
-                            env.name.0,
-                            user_2.account_email.as_str(),
-                        ),
-                        format!(
-                            "component({}/{}/{}/*) @ {} : view : *",
-                            user_1.account_email.as_str(),
-                            env.application_name.0,
-                            env.name.0,
-                            user_2.account_email.as_str(),
-                        ),
-                    ],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    let user_1_env_path = env_path(&user_1, &env);
+    share_permissions(
+        &user_1,
+        &user_2,
+        "plugin-component-view",
+        vec![
+            format!(
+                "environment({user_1_env_path}) @ {} : view :",
+                user_2.account_email.as_str(),
+            ),
+            format!(
+                "component({user_1_env_path}/*) @ {} : view : *",
+                user_2.account_email.as_str(),
+            ),
+        ],
+    )
+    .await?;
 
-    let client = deps.registry_service().client(&user_2.token).await;
+    let client = user_2.registry_service_client().await;
 
     client
         .create_plugin(

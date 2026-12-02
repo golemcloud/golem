@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCurrentLoginTokenError, RegistryServiceGetAccountError,
-};
+use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_status;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
 
@@ -27,7 +28,7 @@ async fn can_get_information_about_own_token(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     {
         let token_info = client.current_login_token().await?;
@@ -71,7 +72,7 @@ async fn standalone_services_answer_missing_credentials_with_json_401(
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).ok(),
             Some(serde_json::json!({
-                "code": "AUTH_UNAUTHORIZED",
+                "code": error_code::AUTH_UNAUTHORIZED,
                 "error": "Could not authenticate user using token",
             })),
             "{url}: {body}"
@@ -85,7 +86,7 @@ async fn standalone_services_answer_missing_credentials_with_json_401(
 #[tracing::instrument]
 async fn deleting_account_revokes_tokens(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let account = client.get_account(&user.account_id.0).await?;
     client
@@ -94,22 +95,12 @@ async fn deleting_account_revokes_tokens(deps: &EnvBasedTestDependencies) -> any
 
     {
         let result = client.current_login_token().await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceCurrentLoginTokenError::Error401(_)
-            ))
-        ));
+        assert_api_status(&result, 401);
     }
 
     {
         let result = client.get_account(&user.account_id.0).await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountError::Error401(_)
-            ))
-        ));
+        assert_api_status(&result, 401);
     }
 
     Ok(())

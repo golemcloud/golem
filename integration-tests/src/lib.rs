@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod agents;
+pub mod api_error;
 pub mod benchmarks;
 pub mod chaos;
 pub mod fault_matrix;
