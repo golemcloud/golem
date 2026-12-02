@@ -34,9 +34,6 @@ use golem_common::model::caller::{
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
 use golem_common::model::oplog::OplogInclude;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
@@ -49,6 +46,7 @@ use golem_test_framework::components::worker_service::{
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::invocation_session::id_target;
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
@@ -417,61 +415,10 @@ async fn verify_invocation_history_after_tool_removal(
     Ok(())
 }
 
-#[test]
-#[timeout("6m")]
-async fn invocation_caller_claims_require_an_oplog_viewer(
-    deps: &EnvBasedTestDependencies,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let viewer = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let component = user
-        .component(&env.id, "golem_it_agent_rpc_rust_release")
-        .store()
-        .await?;
-    let agent = user
-        .start_agent(
-            &component.id,
-            agent_key!("RpcBlockingCounter", "rest-invocation-caller"),
-        )
-        .await?;
-    let prefix = format!(
-        "{}/{}/{}",
-        user.account_email.as_str(),
-        env.application_name.0,
-        env.name.0
-    );
-    user.registry_service_client()
-        .await
-        .create_permission_share(
-            &user.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: viewer.account_email.clone(),
-                name: PermissionShareName("invocation-view-without-oplog".into()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "environment({prefix}) @ {} : view :",
-                            viewer.account_email.as_str()
-                        ),
-                        format!(
-                            "component({prefix}/*) @ {} : view : *",
-                            viewer.account_email.as_str()
-                        ),
-                        format!(
-                            "agent({prefix}/*/*) @ {} : view : *",
-                            viewer.account_email.as_str()
-                        ),
-                    ],
-                    lower_negative: vec![],
-                    upper_positive: vec![],
-                    upper_negative: vec![],
-                },
-            },
-        )
-        .await?;
-    let recorded = Caller {
+/// A caller with a user as its original principal, whose claims are large enough to put the
+/// accepted request payload in blob storage, and a tool as its immediate principal.
+fn caller_with_large_claims(env: &Environment) -> anyhow::Result<Caller> {
+    Ok(Caller {
         original: Principal::User(UserPrincipal {
             pair: Pair::new("https://idp.example", "user-17"),
             authenticated_at: Timestamp::now_utc().rounded(),
@@ -502,7 +449,17 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
                 maker: None,
             },
         ],
-    };
+    })
+}
+
+/// Invokes `get_value` on `agent_id` through the internal gRPC API of the worker service as
+/// `caller`, and returns the public invocation ID of the invocation.
+async fn invoke_internally_as(
+    deps: &EnvBasedTestDependencies,
+    env: &Environment,
+    agent_id: &OwnedAgentId,
+    caller: &Caller,
+) -> anyhow::Result<String> {
     let service = deps.worker_service();
     let mut grpc = WorkerServiceClient::connect(format!(
         "http://{}:{}",
@@ -510,10 +467,9 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
         service.gprc_port(),
     ))
     .await?;
-    // The large claims object puts the accepted request payload in blob storage.
     let response = grpc
         .invoke_agent(InvokeAgentRequest {
-            target: Some(integration_tests::agents::id_target(agent.agent_id)),
+            target: Some(id_target(agent_id)),
             method_name: Some("get_value".into()),
             method_parameters: Some(
                 data_value!()
@@ -525,7 +481,7 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
             idempotency_key: Some(IdempotencyKey::fresh().into()),
             environment_id: Some(env.id.into()),
-            caller: Some(recorded.clone().into()),
+            caller: Some(caller.clone().into()),
             auth_ctx: Some(AuthCtx::system().into()),
             ..Default::default()
         })
@@ -535,11 +491,54 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
         Some(invoke_agent_response::Result::Success(success)) => success,
         other => anyhow::bail!("the internal invocation failed: {other:?}"),
     };
-    let invocation_id = format!(
+    Ok(format!(
         "{}.{}",
-        agent.agent_id,
+        agent_id.agent_id,
         Uuid::from(success.idempotency_key.unwrap())
-    );
+    ))
+}
+
+/// The caller of an invocation shows its claims only to a reader with oplog access. The owner
+/// reads the caller with hidden or shown claims as it asks. A viewer that may view the agent but
+/// not its oplog reads the caller with hidden claims, and a shown-claims read is not found.
+#[test]
+#[timeout("6m")]
+async fn invocation_caller_claims_require_an_oplog_viewer(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let viewer = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .store()
+        .await?;
+    let agent = user
+        .start_agent(
+            &component.id,
+            agent_key!("RpcBlockingCounter", "rest-invocation-caller"),
+        )
+        .await?;
+    let prefix = env_path(&user, &env);
+    let grantee = viewer.account_email.as_str();
+    share_permissions(
+        &user,
+        &viewer,
+        "invocation-view-without-oplog",
+        vec![
+            format!("environment({prefix}) @ {grantee} : view :"),
+            format!("component({prefix}/*) @ {grantee} : view : *"),
+            format!("agent({prefix}/*/*) @ {grantee} : view : *"),
+        ],
+    )
+    .await?;
+    let recorded = caller_with_large_claims(&env)?;
+
+    let invocation_id = invoke_internally_as(deps, &env, &agent, &recorded).await?;
+
+    // The owner reads the caller with the claim visibility it asks for.
+    let service = deps.worker_service();
     let client = service.invocation_http_client(&user.token).await;
     for (include, visibility) in [
         (None, ClaimVisibility::Hidden),
@@ -550,6 +549,8 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
             .await?;
         assert_eq!(got.caller, Some(PublicCaller::new(&recorded, visibility)));
     }
+
+    // The viewer without oplog access reads the caller only with hidden claims.
     let client = service.invocation_http_client(&viewer.token).await;
     let hidden = client
         .get_invocation(&env.id.0, &invocation_id, None)

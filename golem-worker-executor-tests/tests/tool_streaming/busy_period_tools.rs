@@ -31,6 +31,8 @@ use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{PublicAgentInvocation, PublicEntityInvocationOperation};
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::callers;
 use std::num::NonZeroUsize;
 use test_r::test;
@@ -46,6 +48,8 @@ inherit_test_dep!(
 const NO_WATCHDOG: u32 = 0;
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a test reads the agent metadata while it waits for pending invocations.
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CONCURRENT_OWNER: &str = "ConcurrentNapFetchOwner";
 const SERIAL_OWNER: &str = "NapFetchOwner";
 
@@ -227,9 +231,10 @@ impl Fixture {
         key: &IdempotencyKey,
         server: &HeldCheckpointServer,
     ) -> anyhow::Result<String> {
-        tokio::time::timeout(
+        within(
             COMPLETION_TIMEOUT,
-            self.executor.invoke_and_await_agent_with_key(
+            "the held method to complete",
+            self.executor.invoke_and_await_typed_with_key::<String>(
                 &self.component,
                 &owner.agent,
                 key,
@@ -237,15 +242,14 @@ impl Fixture {
                 data_value!(0u32, server.authority(), NO_WATCHDOG),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("the method did not complete"))??
-        .into_typed::<String>()
+        .await?
     }
 
     async fn follow_up(&self, owner: &Owner, key: &IdempotencyKey) -> anyhow::Result<String> {
-        tokio::time::timeout(
+        within(
             COMPLETION_TIMEOUT,
-            self.executor.invoke_and_await_agent_with_key(
+            "follow_up to complete",
+            self.executor.invoke_and_await_typed_with_key::<String>(
                 &self.component,
                 &owner.agent,
                 key,
@@ -253,26 +257,28 @@ impl Fixture {
                 data_value!(),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("follow_up did not complete"))??
-        .into_typed::<String>()
+        .await?
     }
 
     /// Waits until `count` invocations of `owner` are pending: accepted, not started.
     async fn wait_for_pending(&self, owner: &Owner, count: u64) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + ARRIVAL_TIMEOUT;
-        loop {
-            let metadata = self.executor.get_worker_metadata(&owner.worker_id).await?;
-            if metadata.pending_invocation_count >= count {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "{count} pending invocations expected, found {}",
-                metadata.pending_invocation_count
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        poll_until(
+            ARRIVAL_TIMEOUT,
+            PENDING_POLL_INTERVAL,
+            format!("{count} pending invocations"),
+            || async {
+                let metadata = self.executor.get_worker_metadata(&owner.worker_id).await?;
+                Ok(if metadata.pending_invocation_count >= count {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "found {} pending invocations",
+                        metadata.pending_invocation_count
+                    ))
+                })
+            },
+        )
+        .await
     }
 
     async fn oplog(&self, owner: &Owner) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
@@ -283,9 +289,7 @@ impl Fixture {
 }
 
 async fn tool_string(call: ToolCall) -> anyhow::Result<String> {
-    let output = tokio::time::timeout(COMPLETION_TIMEOUT, call)
-        .await
-        .map_err(|_| anyhow::anyhow!("the tool invocation did not complete"))???;
+    let output = within(COMPLETION_TIMEOUT, "the tool invocation to complete", call).await???;
     external_tool_string(output)
 }
 
@@ -317,16 +321,18 @@ fn tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, Invocati
 fn assert_tool_terminals(oplog: &[PublicOplogEntryWithIndex]) {
     let mut terminals = Vec::new();
     for (_, invocation_id) in tool_starts(oplog) {
-        let finished = oplog
+        let record = oplog.invocation(&invocation_id);
+        let finished = record
+            .terminals
             .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params) if params.invocation_id == invocation_id))
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
             .map(|entry| entry.oplog_index)
             .collect::<Vec<_>>();
         let [finished] = finished.as_slice() else {
             panic!("tool invocation {invocation_id} has terminals at {finished:?}");
         };
         assert!(
-            !oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == invocation_id)),
+            record.settled.is_empty(),
             "tool invocation {invocation_id} records its terminal after its work and writes no AgentInvocationSettled"
         );
         terminals.push(*finished);
@@ -640,9 +646,7 @@ async fn a_failing_tool_fails_only_its_own_invocation(
             vec![("message", SchemaValue::String("expected".to_string()))],
         )
         .await?;
-    let failed = tokio::time::timeout(COMPLETION_TIMEOUT, failing)
-        .await
-        .map_err(|_| anyhow::anyhow!("the failing tool did not complete"))??;
+    let failed = within(COMPLETION_TIMEOUT, "the failing tool to complete", failing).await??;
     match failed {
         Ok(AgentInvocationResult::ExternalTool { result: Err(_) }) => {}
         other => panic!("the failing tool must end with its tool error, got {other:?}"),
@@ -846,23 +850,26 @@ async fn a_streaming_tool_and_a_method_survive_a_restart_mid_stream(
     .await?;
     let mut stdout = Vec::new();
     let mut cursor = None;
-    tokio::time::timeout(COMPLETION_TIMEOUT, async {
-        while stdout.len() < RUN_MARKER.len() {
-            match responses.message().await?.map(|response| response.response) {
-                Some(Some(invocation_response::Response::OutputItem(item))) => {
-                    cursor = Some(StreamCursor {
-                        stream_id: item.durable_stream_id,
-                        last_observed_offset: Some(item.durable_offset),
-                    });
-                    stdout.extend(item.packed_u8);
+    within(
+        COMPLETION_TIMEOUT,
+        "the marker on the tool's stdout",
+        async {
+            while stdout.len() < RUN_MARKER.len() {
+                match responses.message().await?.map(|response| response.response) {
+                    Some(Some(invocation_response::Response::OutputItem(item))) => {
+                        cursor = Some(StreamCursor {
+                            stream_id: item.durable_stream_id,
+                            last_observed_offset: Some(item.durable_offset),
+                        });
+                        stdout.extend(item.packed_u8);
+                    }
+                    other => anyhow::bail!("expected the marker on stdout, got {other:?}"),
                 }
-                other => anyhow::bail!("expected the marker on stdout, got {other:?}"),
             }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the tool wrote no marker"))??;
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
     assert_eq!(stdout, RUN_MARKER);
     let method_key = IdempotencyKey::fresh();
     fixture
@@ -990,15 +997,18 @@ async fn a_tool_and_a_method_in_flight_resume_after_an_interrupt(
         .await?;
     method_server.wait_for_arrivals(1, ARRIVAL_TIMEOUT).await?;
 
-    tokio::time::timeout(
+    within(
         ARRIVAL_TIMEOUT,
+        "the interrupt to complete",
         fixture.executor.interrupt(&owner.worker_id),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the interrupt did not complete"))??;
-    let interrupted = tokio::time::timeout(COMPLETION_TIMEOUT, tool)
-        .await
-        .map_err(|_| anyhow::anyhow!("the tool kept waiting after the interrupt"))??;
+    .await??;
+    let interrupted = within(
+        COMPLETION_TIMEOUT,
+        "the tool invocation to end after the interrupt",
+        tool,
+    )
+    .await??;
     assert!(
         interrupted.is_err(),
         "the interrupt stops the tool invocation, got {interrupted:?}"
