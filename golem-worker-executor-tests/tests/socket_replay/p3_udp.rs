@@ -269,7 +269,9 @@ async fn p3_udp_taken_port_after_replay_reports_connection_broken(
         },
     )
     .await?;
-    session.restart_executor().await?;
+    // The executor is already dropped, and the squatter must bind before the next start, so
+    // `restart_executor` does not fit here.
+    session.executor = Some(start_with_overrides(deps, &context, sockets()).await?);
     let sent: Result<(), String> = session
         .call(
             "p3_udp_send",

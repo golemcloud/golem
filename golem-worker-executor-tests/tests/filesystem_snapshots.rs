@@ -436,7 +436,7 @@ impl Agent {
         // looks only at the records that the oplog did not hold before the operation.
         let name = poll_some(
             SNAPSHOT_TIMEOUT,
-            "a confirmed snapshot after the restart",
+            "a confirmed snapshot of the operation",
             || async {
                 let records = self.records(executor).await?;
                 Ok(records
@@ -732,10 +732,18 @@ where
     Check: Fn() -> Checking,
     Checking: std::future::Future<Output = anyhow::Result<Option<T>>>,
 {
-    poll_until(timeout, SNAPSHOT_POLL_INTERVAL, what, || {
-        let checking = check();
-        async move { Ok(checking.await?.ok_or_else(|| "not yet".to_string())) }
-    })
+    // The first check comes after one interval, not at once. Some checks act, such as a
+    // `describe` that takes a pending snapshot, and an immediate first check changes when.
+    tokio::time::sleep(SNAPSHOT_POLL_INTERVAL).await;
+    poll_until(
+        timeout.saturating_sub(SNAPSHOT_POLL_INTERVAL),
+        SNAPSHOT_POLL_INTERVAL,
+        what,
+        || {
+            let checking = check();
+            async move { Ok(checking.await?.ok_or_else(|| "not yet".to_string())) }
+        },
+    )
     .await
 }
 

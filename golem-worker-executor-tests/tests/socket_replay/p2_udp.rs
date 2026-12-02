@@ -242,7 +242,9 @@ async fn p2_udp_taken_port_after_replay_reports_connection_reset(
         },
     )
     .await?;
-    session.restart_executor().await?;
+    // The executor is already dropped, and the squatter must bind before the next start, so
+    // `restart_executor` does not fit here.
+    session.executor = Some(start_with_overrides(deps, &context, sockets()).await?);
     let checked: Result<u64, String> = session
         .call("p2_udp_check_send", data_value!("u".to_string()))
         .await?;
