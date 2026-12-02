@@ -53,8 +53,7 @@ struct MiddlewareServers {
 
 impl MiddlewareServers {
     async fn start() -> anyhow::Result<Self> {
-        let (effect_port, effects, effect_server) =
-            middleware_acceptance::start_probe_effect_server().await;
+        let (effect_port, effects, effect_server) = support::start_probe_effect_server().await;
         let promises = PromiseCheckpointServer::start().await?;
         Ok(Self {
             effect_port,

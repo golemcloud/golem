@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use axum::Router;
+use axum::extract::{Path, State};
 use axum::routing::post;
 use futures::StreamExt;
 use golem_common::agent_key;
@@ -56,6 +57,7 @@ use golem_worker_executor::services::environment_state::{
 };
 use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     CrashCheckpoint, CrashCheckpointServer, LastUniqueId, PrecompiledComponent, PromiseCheckpoint,
     PromiseCheckpointServer, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -1793,4 +1795,126 @@ pub(super) fn after_return_tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> V
         })
         .map(|entry| entry.oplog_index)
         .collect()
+}
+
+pub(super) async fn start_probe_effect_server() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    async fn effect(
+        Path(value): Path<String>,
+        State(effects): State<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> axum::http::StatusCode {
+        effects.send(value).expect("record middleware probe effect");
+        axum::http::StatusCode::NO_CONTENT
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (effects, received) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/{value}", post(effect))
+                .with_state(effects),
+        )
+        .await
+        .expect("serve middleware probe effects");
+    });
+    (port, received, task)
+}
+
+pub(super) fn entity_starts<'a>(
+    oplog: &'a [PublicOplogEntryWithIndex],
+    kind: PublicAgentEntityKind,
+    name: &str,
+) -> Vec<&'a PublicOplogEntryWithIndex> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::entity::invoke"
+            ) && matches!(
+                &entry.attribution,
+                PublicOplogEntryAttribution::Entity(entity)
+                    if entity.invocation.entity.kind == kind
+                        && entity.invocation.entity.name == name
+            )
+        })
+        .collect()
+}
+
+pub(super) fn assert_one_terminal_before_finished(
+    oplog: &[PublicOplogEntryWithIndex],
+    start: OplogIndex,
+    finished: OplogIndex,
+) {
+    let terminals = oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)
+                || matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        terminals.len(),
+        1,
+        "entity {start} must settle exactly once before Finished"
+    );
+    assert!(terminals[0].oplog_index < finished);
+    let opening = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(parameters) if entry.oplog_index == start => {
+                parameters.span_started.as_ref()
+            }
+            _ => None,
+        })
+        .expect("entity Start carries its span opening");
+    let (closing, expected_outcome) = match &terminals[0].entry {
+        PublicOplogEntry::End(end) => (
+            end.span_finished.as_ref(),
+            golem_common::model::oplog::PublicSpanOutcome::Completed,
+        ),
+        PublicOplogEntry::Cancelled(cancelled) => (
+            cancelled.span_finished.as_ref(),
+            golem_common::model::oplog::PublicSpanOutcome::Cancelled,
+        ),
+        _ => unreachable!(),
+    };
+    let closing = closing.expect("entity terminal carries its span close");
+    assert_eq!(closing.span_id, opening.span_id);
+    assert_eq!(closing.outcome, expected_outcome);
+    assert!(closing.finished_at >= opening.started_at);
+
+    let entry = oplog
+        .iter()
+        .find(|entry| entry.oplog_index == start)
+        .unwrap();
+    let PublicOplogEntryAttribution::Entity(entity) = &entry.attribution else {
+        panic!("entity Start must have entity attribution");
+    };
+    if let Some(parent) = entity.ancestors.last() {
+        let parent_opening = oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(parameters) if entry.oplog_index == parent.start_index => {
+                    parameters.span_started.as_ref()
+                }
+                _ => None,
+            })
+            .expect("parent entity Start carries its span opening");
+        assert_eq!(opening.trace_id, parent_opening.trace_id);
+        assert_eq!(
+            opening.parent_span_id.as_ref(),
+            Some(&parent_opening.span_id)
+        );
+    }
+}
+
+pub(super) fn oidc_principal(subject: &str) -> golem_common::model::caller::Caller {
+    callers::user_with_claims("https://rate-limit.test", subject, "{}")
 }

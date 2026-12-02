@@ -869,8 +869,7 @@ async fn crash_during_pending_tool_attachments(
         Some(deployment),
     );
     let mut checkpoints = CrashCheckpointServer::start().await?;
-    let (effect_port, mut effects, effect_server) =
-        middleware_acceptance::start_probe_effect_server().await;
+    let (effect_port, mut effects, effect_server) = support::start_probe_effect_server().await;
     let name = format!(
         "{}-tool-process-crash-cut-{}",
         if lifecycle { "npm" } else { "node" },

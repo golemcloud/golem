@@ -1185,8 +1185,7 @@ async fn run_tool_trap_isolation_case(
     fixture.deploy(fixture.provider_deployment());
     let executor = &fixture.executor;
 
-    let (effect_port, mut effects, effect_server) =
-        middleware_acceptance::start_probe_effect_server().await;
+    let (effect_port, mut effects, effect_server) = support::start_probe_effect_server().await;
     let agent_id = agent_key!(CALLER_AGENT_TYPE, "rust-trap");
     let mut env = HashMap::from([(
         "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),

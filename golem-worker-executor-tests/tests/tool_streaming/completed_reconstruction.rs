@@ -3841,8 +3841,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
     let executor = &fixture.executor;
 
     let mut checkpoints = CrashCheckpointServer::start().await?;
-    let (effect_port, mut effects, effect_server) =
-        middleware_acceptance::start_probe_effect_server().await;
+    let (effect_port, mut effects, effect_server) = support::start_probe_effect_server().await;
 
     let cases = [
         (
