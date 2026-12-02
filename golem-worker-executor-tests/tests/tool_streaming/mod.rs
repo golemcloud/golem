@@ -86,9 +86,7 @@ use golem_common::serialization::serialize;
 use golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache;
 use golem_common::{
     data_value,
-    model::{
-        AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId, RetryConfig,
-    },
+    model::{AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId},
 };
 use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -131,9 +129,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use wasmtime::Engine;
 use wasmtime::component::Component;
-
-#[macro_use]
-mod middleware_macros;
 
 mod attachment_cost_contract;
 mod builtin_tools_and_generated_clients;

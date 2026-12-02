@@ -26,8 +26,8 @@ use std::task::Poll;
 use test_r::{inherit_test_dep, test, timeout};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{
-    Component, ComponentType, Destination, Func, Lift, Linker, Lower, Resource, ResourceType,
-    StreamProducer, StreamReader, StreamResult, VecBuffer,
+    Component, ComponentType, Destination, Func, Instance, Lift, Linker, Lower, Resource,
+    ResourceType, StreamProducer, StreamReader, StreamResult, TypedFunc, VecBuffer,
 };
 use wasmtime::{Engine, Store};
 
@@ -38,6 +38,9 @@ inherit_test_dep!(
 );
 
 const INTERFACE: &str = "golem:tool/guest@0.1.0";
+
+/// The native tool that the MoonBit fixture exports.
+const NATIVE_TOOL: &str = "moonbit-streaming";
 
 #[derive(Debug)]
 struct StdoutWriter;
@@ -119,11 +122,39 @@ impl StreamProducer<Host> for PendingInput {
 
 type Invocation = Result<tool_wire::InvocationResult, tool_wire::ToolError>;
 
-fn exported(
-    store: &mut Store<Host>,
-    instance: &wasmtime::component::Instance,
-    name: &str,
-) -> Result<Func> {
+/// The `invoke` export: tool name, command path, input, stdin, stdout and stderr.
+type InvokeFunc = TypedFunc<
+    (
+        String,
+        Vec<String>,
+        schema_wire::TypedSchemaValue,
+        Option<StreamReader<Result<Vec<u8>, ByteStreamFailure>>>,
+        Option<Resource<StdoutWriter>>,
+        Option<Resource<StdoutWriter>>,
+    ),
+    (Invocation,),
+>;
+
+/// A valid call of a command of [`NATIVE_TOOL`], with the stdout bytes and the number that it
+/// must return.
+struct InvocationCase {
+    command: &'static str,
+    expected_bytes: &'static [u8],
+    expected_value: u64,
+}
+
+/// A call that `invoke` must reject: the tool, the command, whether the call attaches stdout and
+/// stdin, whether its input lacks the required field, and the rejection it expects.
+struct RejectionCase {
+    tool: &'static str,
+    command: &'static str,
+    stdout: bool,
+    stdin: bool,
+    invalid_input: bool,
+    expected: &'static str,
+}
+
+fn exported(store: &mut Store<Host>, instance: &Instance, name: &str) -> Result<Func> {
     let (_, interface) = instance
         .get_export(&mut *store, None, INTERFACE)
         .context("tool guest interface")?;
@@ -135,7 +166,7 @@ fn exported(
         .with_context(|| format!("tool guest function {name}"))
 }
 
-async fn instantiate(path: &Path) -> Result<(Store<Host>, wasmtime::component::Instance)> {
+async fn instantiate(path: &Path) -> Result<(Store<Host>, Instance)> {
     let engine = Engine::new(&create_wasmtime_config_without_fs_cache())?;
     let component = Component::from_file(&engine, path)?;
     let mut linker: Linker<Host> = Linker::new(&engine);
@@ -332,10 +363,22 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
         .component_directory
         .join(format!("{}.wasm", component.wasm_name));
     let (mut store, instance) = instantiate(&path).await?;
-    let discover = exported(&mut store, &instance, "discover-tools")?
-        .typed::<(), (Result<Vec<tool_wire::Tool>, tool_wire::ToolError>,)>(&store)?;
+    let native_tool = discover_and_get_the_native_tool(&mut store, &instance).await?;
+    let invoke: InvokeFunc = exported(&mut store, &instance, "invoke")?.typed(&store)?;
+    valid_invocations_stream_their_output(&mut store, &invoke, &native_tool).await?;
+    invalid_invocations_are_rejected(&mut store, &invoke, &native_tool).await
+}
+
+/// `discover-tools` lists [`NATIVE_TOOL`], `get-tool` returns the same tool, and `get-tool`
+/// rejects an unknown name. Returns the tool.
+async fn discover_and_get_the_native_tool(
+    store: &mut Store<Host>,
+    instance: &Instance,
+) -> Result<Tool> {
+    let discover = exported(store, instance, "discover-tools")?
+        .typed::<(), (Result<Vec<tool_wire::Tool>, tool_wire::ToolError>,)>(&*store)?;
     let tools = discover
-        .call_async(&mut store, ())
+        .call_async(&mut *store, ())
         .await?
         .0
         .map_err(|error| anyhow::anyhow!("discover-tools rejected: {error:?}"))?;
@@ -348,46 +391,65 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
             tool.commands
                 .nodes
                 .first()
-                .is_some_and(|command| command.name == "moonbit-streaming")
+                .is_some_and(|command| command.name == NATIVE_TOOL)
         })
         .context("discover-tools omitted moonbit-streaming")?;
 
-    let get = exported(&mut store, &instance, "get-tool")?
-        .typed::<(String,), (Result<tool_wire::Tool, tool_wire::ToolError>,)>(&store)?;
+    let get = exported(store, instance, "get-tool")?
+        .typed::<(String,), (Result<tool_wire::Tool, tool_wire::ToolError>,)>(&*store)?;
     let found = get
-        .call_async(&mut store, ("moonbit-streaming".into(),))
+        .call_async(&mut *store, (NATIVE_TOOL.into(),))
         .await?
         .0
         .map_err(|error| anyhow::anyhow!("get-tool rejected known tool: {error:?}"))?;
     assert_eq!(Tool::try_from(&found)?, native_tool);
     assert!(matches!(
-        get.call_async(&mut store, ("missing".into(),)).await?.0,
+        get.call_async(&mut *store, ("missing".into(),)).await?.0,
         Err(tool_wire::ToolError::InvalidToolName(_))
     ));
+    Ok(native_tool)
+}
 
-    let invoke = exported(&mut store, &instance, "invoke")?.typed::<(
-        String,
-        Vec<String>,
-        schema_wire::TypedSchemaValue,
-        Option<wasmtime::component::StreamReader<Result<Vec<u8>, ByteStreamFailure>>>,
-        Option<Resource<StdoutWriter>>,
-        Option<Resource<StdoutWriter>>,
-    ), (Invocation,)>(&store)?;
-    for (command, expected_bytes, expected_value) in [
-        ("stream", b"moonbit-marker:\x00\xffABC\x80".as_slice(), 6),
-        ("stdout-only", b"stdout-only:\x00\xff".as_slice(), 73),
-        ("no-streams", b"".as_slice(), 91),
-    ] {
+/// Each valid command writes its bytes only to the supplied stdout writer, finishes and drops
+/// it once, and returns its number.
+async fn valid_invocations_stream_their_output(
+    store: &mut Store<Host>,
+    invoke: &InvokeFunc,
+    native_tool: &Tool,
+) -> Result<()> {
+    let cases = [
+        InvocationCase {
+            command: "stream",
+            expected_bytes: b"moonbit-marker:\x00\xffABC\x80",
+            expected_value: 6,
+        },
+        InvocationCase {
+            command: "stdout-only",
+            expected_bytes: b"stdout-only:\x00\xff",
+            expected_value: 73,
+        },
+        InvocationCase {
+            command: "no-streams",
+            expected_bytes: b"",
+            expected_value: 91,
+        },
+    ];
+    for InvocationCase {
+        command,
+        expected_bytes,
+        expected_value,
+    } in cases
+    {
         let (writer, reader) = if command == "no-streams" {
             (None, None)
         } else {
-            let (writer, reader) = new_stdout(&mut store);
+            let (writer, reader) = new_stdout(store);
             (Some(writer), Some(reader))
         };
         let (stdin, fields) = if command == "stream" {
             (
                 Some(StreamReader::new(
-                    &mut store,
+                    &mut *store,
                     vec![Ok(vec![0, 255]), Ok(vec![65, 66, 67, 128])],
                 )?),
                 vec![SchemaValue::String("marker-echo".into())],
@@ -397,11 +459,11 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
         };
         let result = invoke
             .call_async(
-                &mut store,
+                &mut *store,
                 (
-                    "moonbit-streaming".into(),
+                    NATIVE_TOOL.into(),
                     vec![command.into()],
-                    input(&native_tool, command, fields)?,
+                    input(native_tool, command, fields)?,
                     stdin,
                     writer,
                     None,
@@ -426,24 +488,43 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
         }
         assert!(store.data().writers.is_empty());
     }
+    Ok(())
+}
 
-    for (tool, command, stdout, stdin, invalid_input, expected) in [
-        ("missing", "stream", true, true, false, "tool"),
-        ("moonbit-streaming", "missing", true, true, false, "path"),
-        ("moonbit-streaming", "stream", false, true, false, "stdout"),
-        (
-            "moonbit-streaming",
-            "no-streams",
-            true,
-            true,
-            false,
-            "unexpected",
-        ),
-        ("moonbit-streaming", "stream", true, false, false, "stdin"),
-        ("moonbit-streaming", "stream", true, true, true, "input"),
-    ] {
+/// Each invalid call is rejected with its error, drops its stdin once, and fails and drops its
+/// stdout writer without writing to it.
+async fn invalid_invocations_are_rejected(
+    store: &mut Store<Host>,
+    invoke: &InvokeFunc,
+    native_tool: &Tool,
+) -> Result<()> {
+    let rejection = |tool, command, stdout, stdin, invalid_input, expected| RejectionCase {
+        tool,
+        command,
+        stdout,
+        stdin,
+        invalid_input,
+        expected,
+    };
+    let cases = [
+        rejection("missing", "stream", true, true, false, "tool"),
+        rejection(NATIVE_TOOL, "missing", true, true, false, "path"),
+        rejection(NATIVE_TOOL, "stream", false, true, false, "stdout"),
+        rejection(NATIVE_TOOL, "no-streams", true, true, false, "unexpected"),
+        rejection(NATIVE_TOOL, "stream", true, false, false, "stdin"),
+        rejection(NATIVE_TOOL, "stream", true, true, true, "input"),
+    ];
+    for RejectionCase {
+        tool,
+        command,
+        stdout,
+        stdin,
+        invalid_input,
+        expected,
+    } in cases
+    {
         let (writer, reader) = if stdout {
-            let (writer, reader) = new_stdout(&mut store);
+            let (writer, reader) = new_stdout(store);
             (Some(writer), Some(reader))
         } else {
             (None, None)
@@ -451,7 +532,7 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
         let stdin_drops = Arc::new(AtomicUsize::new(0));
         let attachment = if stdin {
             Some(StreamReader::new(
-                &mut store,
+                &mut *store,
                 PendingInput(stdin_drops.clone()),
             )?)
         } else {
@@ -464,11 +545,11 @@ async fn moonbit_tool_guest_exports_stream_and_reject_invalid_calls(
         };
         let rejected = invoke
             .call_async(
-                &mut store,
+                &mut *store,
                 (
                     tool.into(),
                     vec![command.into()],
-                    input(&native_tool, "stream", fields)?,
+                    input(native_tool, "stream", fields)?,
                     attachment,
                     writer,
                     None,

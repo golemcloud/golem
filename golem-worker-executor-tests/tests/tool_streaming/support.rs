@@ -19,11 +19,18 @@ use futures::StreamExt;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::extraction::{
     ExtractedComponentMetadata, extract_component_metadata,
 };
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+};
+use golem_common::model::application::ApplicationId;
+use golem_common::model::component::ComponentId;
 use golem_common::model::component::{ComponentDto, ComponentName, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
@@ -39,6 +46,7 @@ use golem_common::model::tool_middleware::{
     CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
     ToolMiddlewareName, ToolMiddlewareSource,
 };
+use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::{
@@ -49,9 +57,12 @@ use golem_common::{
     },
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::agent_secret::AgentSecret;
+use golem_service_base::model::component::Component as ComponentMetadata;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::environment_state::{
     EnvironmentStateService, ToolDiscoveryError,
 };
@@ -1031,6 +1042,9 @@ pub(super) const SUSPEND_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a call that replays after a restart may take.
 pub(super) const RESTART_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a test watches a call, a callback or an effect that must stay pending.
+pub(super) const QUIET_WINDOW: Duration = Duration::from_millis(200);
+
 /// Limits tool attachments to `max_attachment_bytes` and gives the executor a memory pool of
 /// exactly `pool_bytes`, which only the agents' memory requirements fill, with a retry delay of
 /// [`ATTACHMENT_ACQUIRE_RETRY_DELAY`].
@@ -1260,12 +1274,12 @@ pub(super) async fn wait_for_completed_entity_terminal(
     .await?
 }
 
-/// The peer of [`start_held_websocket_peer`]. Dropping `task` stops the peer.
+/// The peer of [`start_held_websocket_peer`]. Dropping it stops the peer.
 pub(super) struct HeldWebSocketPeer {
     pub(super) port: u16,
     /// The number of accepted connections per request path.
     pub(super) connections: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
-    pub(super) task: tokio_util::task::AbortOnDropHandle<()>,
+    _task: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// A WebSocket peer that counts the connections it accepts per request path, sends nothing, and
@@ -1307,7 +1321,7 @@ pub(super) async fn start_held_websocket_peer() -> HeldWebSocketPeer {
     HeldWebSocketPeer {
         port,
         connections,
-        task: peer,
+        _task: peer,
     }
 }
 
@@ -1494,17 +1508,13 @@ impl RustProviderFixture {
         deps: &WorkerExecutorTestDependencies,
         stored_name: &str,
     ) -> anyhow::Result<RustMiddleware> {
-        let component = self
-            .executor
-            .component(&self.context.default_environment_id, RUST_MIDDLEWARE_WASM)
-            .name(stored_name)
-            .store()
-            .await?;
-        let metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
-        Ok(RustMiddleware {
-            component,
-            metadata,
-        })
+        RustMiddleware::store(
+            &self.executor,
+            &self.context.default_environment_id,
+            deps,
+            stored_name,
+        )
+        .await
     }
 }
 
@@ -1515,6 +1525,25 @@ pub(super) struct RustMiddleware {
 }
 
 impl RustMiddleware {
+    /// Stores the Rust middleware component as `stored_name` and extracts its metadata.
+    pub(super) async fn store(
+        executor: &TestWorkerExecutor,
+        environment_id: &EnvironmentId,
+        deps: &WorkerExecutorTestDependencies,
+        stored_name: &str,
+    ) -> anyhow::Result<Self> {
+        let component = executor
+            .component(environment_id, RUST_MIDDLEWARE_WASM)
+            .name(stored_name)
+            .store()
+            .await?;
+        let metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
+        Ok(Self {
+            component,
+            metadata,
+        })
+    }
+
     /// The exported middleware `name`. Panics when the component does not export it.
     pub(super) fn definition(&self, name: &str) -> &ToolMiddleware {
         self.metadata
@@ -1533,8 +1562,20 @@ impl RustMiddleware {
         tool_name: &str,
         names: &[&str],
     ) {
-        self.install_with(
+        self.install_for(deployment, CALLER_AGENT_TYPE, tool_name, names);
+    }
+
+    /// As [`RustMiddleware::install`], for `agent_type`.
+    pub(super) fn install_for(
+        &self,
+        deployment: &mut ToolDeploymentState,
+        agent_type: &str,
+        tool_name: &str,
+        names: &[&str],
+    ) {
+        self.install_with_for(
             deployment,
+            agent_type,
             tool_name,
             names
                 .iter()
@@ -1543,16 +1584,17 @@ impl RustMiddleware {
         );
     }
 
-    /// As [`RustMiddleware::install`], with the parameters of each occurrence.
-    pub(super) fn install_with(
+    /// As [`RustMiddleware::install_for`], with the parameters of each occurrence.
+    pub(super) fn install_with_for(
         &self,
         deployment: &mut ToolDeploymentState,
+        agent_type: &str,
         tool_name: &str,
         occurrences: Vec<(&str, TypedSchemaValue)>,
     ) {
         install_middleware_chain_from_source(
             deployment,
-            &AgentTypeName(CALLER_AGENT_TYPE.to_string()),
+            &AgentTypeName(agent_type.to_string()),
             &ToolName::try_from(tool_name).unwrap(),
             self.component.id,
             self.component.revision,
@@ -1825,39 +1867,17 @@ pub(super) async fn start_probe_effect_server() -> (
     (port, received, task)
 }
 
-pub(super) fn entity_starts<'a>(
-    oplog: &'a [PublicOplogEntryWithIndex],
-    kind: PublicAgentEntityKind,
-    name: &str,
-) -> Vec<&'a PublicOplogEntryWithIndex> {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "golem::entity::invoke"
-            ) && matches!(
-                &entry.attribution,
-                PublicOplogEntryAttribution::Entity(entity)
-                    if entity.invocation.entity.kind == kind
-                        && entity.invocation.entity.name == name
-            )
-        })
-        .collect()
-}
-
 pub(super) fn assert_one_terminal_before_finished(
     oplog: &[PublicOplogEntryWithIndex],
     start: OplogIndex,
     finished: OplogIndex,
 ) {
-    let terminals = oplog
+    let call = oplog.call(start);
+    let terminals = call
+        .ends
         .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)
-                || matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start)
-        })
+        .chain(&call.cancellations)
+        .copied()
         .collect::<Vec<_>>();
     assert_eq!(
         terminals.len(),
@@ -1917,4 +1937,340 @@ pub(super) fn assert_one_terminal_before_finished(
 
 pub(super) fn oidc_principal(subject: &str) -> golem_common::model::caller::Caller {
     callers::user_with_claims("https://rate-limit.test", subject, "{}")
+}
+
+/// The `MIDDLEWARE_PROBE_EFFECT_PORT` server of the Rust middleware fixture. It records the value
+/// of every `POST /{value}` in `effects`. Dropping it stops the server.
+pub(super) struct ProbeEffectServer {
+    pub(super) effects: tokio::sync::mpsc::UnboundedReceiver<String>,
+    server: LocalHttpServer,
+}
+
+impl ProbeEffectServer {
+    pub(super) async fn start() -> anyhow::Result<Self> {
+        async fn effect(
+            Path(value): Path<String>,
+            State(effects): State<tokio::sync::mpsc::UnboundedSender<String>>,
+        ) -> axum::http::StatusCode {
+            effects.send(value).expect("record middleware probe effect");
+            axum::http::StatusCode::NO_CONTENT
+        }
+        let (effects, received) = tokio::sync::mpsc::unbounded_channel();
+        let server = LocalHttpServer::serve(
+            Router::new()
+                .route("/{value}", post(effect))
+                .with_state(effects),
+        )
+        .await?;
+        Ok(Self {
+            effects: received,
+            server,
+        })
+    }
+
+    /// The `MIDDLEWARE_PROBE_EFFECT_PORT` environment variable of the provider.
+    pub(super) fn env(&self) -> HashMap<String, String> {
+        HashMap::from([(
+            "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
+            self.server.port().to_string(),
+        )])
+    }
+}
+
+/// The tool of the Rust provider that the middleware probe chains wrap.
+pub(super) const PROBE_TOOL: &str = "middleware-probe";
+
+/// A [`RustProviderFixture`] with the Rust middleware stored as
+/// `golem-it:tool-streaming-middleware-step-acceptance`, and the provider deployment with a
+/// chain of [`PROBE_TOOL`] of the middlewares `names`, outermost first. It deploys nothing.
+pub(super) struct ProbeChain {
+    pub(super) fixture: RustProviderFixture,
+    pub(super) middleware: RustMiddleware,
+    pub(super) deployment: ToolDeploymentState,
+}
+
+impl ProbeChain {
+    pub(super) async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        names: &[&str],
+    ) -> anyhow::Result<Self> {
+        let fixture =
+            RustProviderFixture::start(deps, last_unique_id, provider, caller, overrides).await?;
+        let middleware = fixture
+            .store_middleware(deps, "golem-it:tool-streaming-middleware-step-acceptance")
+            .await?;
+        let mut deployment = fixture.provider_deployment();
+        middleware.install(&mut deployment, PROBE_TOOL, names);
+        Ok(Self {
+            fixture,
+            middleware,
+            deployment,
+        })
+    }
+}
+
+/// The binding owner of `agent_type`.
+pub(super) fn agent_type_owner(agent_type: &str) -> ToolBindingOwner {
+    ToolBindingOwner::AgentType {
+        agent_type_name: AgentTypeName(agent_type.to_string()),
+    }
+}
+
+/// The middleware occurrences of the chain of `tool_name` of `owner`, outermost first. Panics
+/// when `deployment` has no such chain.
+pub(super) fn chain_occurrences_mut<'a>(
+    deployment: &'a mut ToolDeploymentState,
+    owner: &ToolBindingOwner,
+    tool_name: &str,
+) -> &'a mut Vec<CompiledToolMiddlewareOccurrence> {
+    &mut deployment
+        .tool_middleware_chains
+        .get_mut(owner)
+        .expect("the owner has middleware chains")
+        .get_mut(&ToolName::try_from(tool_name).unwrap())
+        .expect("the tool has a middleware chain")
+        .occurrences
+}
+
+/// An environment secret at the one-segment `path` with the string `value`.
+pub(super) fn environment_string_secret(
+    environment_id: EnvironmentId,
+    path: &str,
+    value: &str,
+) -> AgentSecret {
+    AgentSecret {
+        id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
+        environment_id,
+        path: CanonicalAgentSecretPath(vec![path.to_string()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String(value.to_string())),
+    }
+}
+
+/// Calls `replay_probe` of the caller agent `agent`, which replays the agent and returns a
+/// marker.
+pub(super) async fn replay_probe(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+) -> anyhow::Result<String> {
+    executor
+        .invoke_and_await_agent(component, agent, "replay_probe", data_value!())
+        .await?
+        .into_typed()
+}
+
+/// Asserts that `oplog` has no `Error` entry. `what` names the history in the failure.
+pub(super) fn assert_no_error_entries(oplog: &[PublicOplogEntryWithIndex], what: &str) {
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        0,
+        "{what} has an Error entry: {oplog:#?}"
+    );
+}
+
+/// Waits, for at most [`SETTLE_TIMEOUT`], until `owner` has no tool operation, no active lane
+/// invocation and no slot invocation.
+pub(super) async fn wait_for_no_active_tool_work(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    what: &str,
+) -> anyhow::Result<()> {
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
+            let active = executor.active_entity_metadata(owner).await;
+            if active.as_ref().is_none_or(|active| {
+                active.tool_operations.operations.is_empty()
+                    && active.lane.active_invocation_count == 0
+                    && active.slots.iter().all(|slot| slot.invocations.is_empty())
+            }) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(format!("active metadata: {active:#?}")))
+            }
+        }),
+    )
+    .await?
+}
+
+/// The bytes of the WASM of `component`.
+pub(super) async fn component_wasm_bytes(
+    deps: &WorkerExecutorTestDependencies,
+    component: &PrecompiledComponent,
+) -> anyhow::Result<Arc<Vec<u8>>> {
+    Ok(Arc::new(
+        tokio::fs::read(
+            deps.component_directory
+                .join(format!("{}.wasm", component.wasm_name)),
+        )
+        .await?,
+    ))
+}
+
+/// The `wrap_component_service` override of [`TestExecutorOverrides`].
+type WrapComponentService =
+    dyn Fn(Arc<dyn ComponentService>) -> Arc<dyn ComponentService> + Send + Sync;
+
+/// A component service that serves the component named `gc-disposal-provider` from `bytes`,
+/// with its schedule data marker set to the current `schedule`. It passes every other call to
+/// `inner`.
+pub(super) struct DisposalScheduleComponentService {
+    pub(super) inner: Arc<dyn ComponentService>,
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) schedule: Arc<AtomicUsize>,
+}
+
+impl DisposalScheduleComponentService {
+    /// The `wrap_component_service` override that wraps the executor's component service.
+    pub(super) fn wrapper(
+        bytes: Arc<Vec<u8>>,
+        schedule: Arc<AtomicUsize>,
+    ) -> Arc<WrapComponentService> {
+        Arc::new(move |inner| {
+            Arc::new(DisposalScheduleComponentService {
+                inner,
+                bytes: bytes.clone(),
+                schedule: schedule.clone(),
+            })
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ComponentService for DisposalScheduleComponentService {
+    async fn get(
+        &self,
+        engine: &wasmtime::Engine,
+        id: ComponentId,
+        revision: ComponentRevision,
+    ) -> Result<(wasmtime::component::Component, ComponentMetadata), WorkerExecutorError> {
+        let metadata = self.inner.get_metadata(id, Some(revision)).await?;
+        if metadata.component_name.0 != "gc-disposal-provider" {
+            return self.inner.get(engine, id, revision).await;
+        }
+        let marker = b"tool-gc-schedule-marker:0";
+        let mut bytes = self.bytes.as_ref().clone();
+        let positions = bytes
+            .windows(marker.len())
+            .enumerate()
+            .filter_map(|(index, window)| (window == marker).then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            positions.len(),
+            1,
+            "the fixture must retain exactly one schedule data marker"
+        );
+        bytes[positions[0] + marker.len() - 1] = b'0' + self.schedule.load(Ordering::SeqCst) as u8;
+        let component = wasmtime::component::Component::new(engine, bytes)
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        Ok((component, metadata))
+    }
+
+    async fn get_metadata(
+        &self,
+        id: ComponentId,
+        revision: Option<ComponentRevision>,
+    ) -> Result<ComponentMetadata, WorkerExecutorError> {
+        self.inner.get_metadata(id, revision).await
+    }
+
+    async fn resolve_component(
+        &self,
+        reference: String,
+        environment: EnvironmentId,
+        application: ApplicationId,
+        account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        self.inner
+            .resolve_component(reference, environment, application, account)
+            .await
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<ComponentMetadata> {
+        self.inner.all_cached_metadata().await
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, environment: EnvironmentId) {
+        self.inner
+            .invalidate_all_metadata_for_environment(environment)
+            .await
+    }
+}
+
+/// The tool of `tools` whose root command is `root_name`.
+pub(super) fn provider_tool<'a>(tools: &'a [Tool], root_name: &str) -> Option<&'a Tool> {
+    tools.iter().find(|tool| {
+        tool.commands
+            .nodes
+            .first()
+            .is_some_and(|root| root.name == root_name)
+    })
+}
+
+/// The input of `command` of `definition`, on the command's canonical input record schema.
+/// `values` name the fields; the names match when they are equal without `-`, `_` and case.
+/// Fails when a field has no value or a value names no field.
+pub(super) fn canonical_command_input(
+    definition: &Tool,
+    command: &str,
+    values: Vec<(&str, SchemaValue)>,
+) -> anyhow::Result<TypedSchemaValue> {
+    let command_index = definition
+        .command_index_by_path(&[command.to_string()])
+        .ok_or_else(|| anyhow::anyhow!("the tool has no `{command}` command"))?;
+    let schema = definition.canonical_input_record_schema(command_index)?;
+    let SchemaType::Record { fields, .. } = &schema.root else {
+        anyhow::bail!("the `{command}` input is not a record");
+    };
+    let normalize = |name: &str| name.replace(['-', '_'], "").to_lowercase();
+    let mut values = values
+        .into_iter()
+        .map(|(name, value)| (normalize(name), value))
+        .collect::<BTreeMap<_, _>>();
+    let mut ordered = Vec::with_capacity(fields.len());
+    for field in fields {
+        ordered.push(
+            values.remove(&normalize(&field.name)).ok_or_else(|| {
+                anyhow::anyhow!("no value for `{command}` field `{}`", field.name)
+            })?,
+        );
+    }
+    anyhow::ensure!(
+        values.is_empty(),
+        "unused `{command}` inputs: {:?}",
+        values.keys().collect::<Vec<_>>()
+    );
+    Ok(TypedSchemaValue::new(
+        schema,
+        SchemaValue::Record { fields: ordered },
+    ))
+}
+
+/// The principal text of the agent `worker_id` of `agent_type` as the immediate caller of a
+/// tool.
+pub(super) async fn agent_caller_text(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    agent_type: &AgentTypeName,
+    environment_id: EnvironmentId,
+) -> anyhow::Result<String> {
+    let fingerprint = executor.get_worker_metadata(worker_id).await?.fingerprint;
+    Ok(callers::principal_text(
+        &callers::agent_in(
+            worker_id.agent_id,
+            agent_type.clone(),
+            fingerprint,
+            environment_id,
+        )
+        .immediate,
+    ))
 }

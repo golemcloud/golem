@@ -5,76 +5,183 @@
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
 use super::support::{
-    CliToolEvidence, describe_public_entry, invoke_cli_tool, native_deployment_state,
+    CALLER_AGENT_TYPE, ToolCallerFixture, assert_no_error_entries, describe_public_entry,
+    merge_deployment, set_filesystem_access,
 };
 use super::*;
+use golem_common::model::Timestamp;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::PublicDurableFunctionType;
+use golem_common::model::oplog::public_oplog_entry::{CancelledParams, EndParams, StartParams};
+use golem_schema::Empty;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
+use std::io::ErrorKind;
 use test_r::test;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
+const TCP_SEND_FN: &str = "sockets::types::tcp-socket::send";
+const TCP_SEND_CHUNK_FN: &str = "sockets::types::tcp-socket::send-chunk";
+const AFTER_RESTART_SCRIPT: &str = "console.log('after-restart')";
+
+/// A `ToolStreamingCaller` agent whose deployment binds every tool of the built-in JavaScript
+/// tools component with owner filesystem access.
+struct NodeToolOwner {
+    fixture: ToolCallerFixture,
+    agent_name: String,
+    worker_id: OwnedAgentId,
+}
+
+impl NodeToolOwner {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        caller: &PrecompiledComponent,
+        javascript_tools: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        agent_name: String,
+    ) -> anyhow::Result<Self> {
+        let fixture = ToolCallerFixture::start(deps, last_unique_id, caller, overrides).await?;
+        let provider = fixture.store_provider(deps, javascript_tools).await?;
+        let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+        set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+        fixture.deploy(deployment);
+        let worker_id = fixture
+            .executor
+            .start_agent(
+                &fixture.caller.id,
+                agent_key!(CALLER_AGENT_TYPE, agent_name.clone()),
+            )
+            .await?;
+        Ok(Self {
+            fixture,
+            agent_name,
+            worker_id,
+        })
+    }
+
+    async fn run_node(&self, script: &str) -> anyhow::Result<CliToolEvidence> {
+        run_node(
+            &self.fixture.executor,
+            &self.fixture.caller,
+            &self.agent_name,
+            script,
+        )
+        .await
+    }
+}
+
+/// Runs `node -e script` in `/workspace` through the caller's `builtin_cli`.
+async fn run_node(
+    executor: &TestWorkerExecutor,
+    caller_component: &ComponentDto,
+    agent_name: &str,
+    script: &str,
+) -> anyhow::Result<CliToolEvidence> {
+    invoke_cli_tool(
+        executor,
+        caller_component,
+        agent_name,
+        "node",
+        "/workspace",
+        vec!["-e", script],
+    )
+    .await
+}
+
+/// Asserts that nobody connected to `listener` after its last accepted connection.
+fn assert_no_new_connection(listener: TcpListener, what: &str) -> anyhow::Result<()> {
+    let listener = listener.into_std()?;
+    listener.set_nonblocking(true)?;
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "completed tool replay must not reconnect ({what})",
+    );
+    Ok(())
+}
+
+/// A Node tool body opens one TCP connection with agent sockets off, so the connect fails with
+/// `AccessDenied`. After a restart the completed body replays without a new connection.
 #[test]
 #[timeout("5m")]
-async fn builtin_node_tcp_replays_after_restart(
+async fn builtin_node_tcp_is_denied_without_agent_sockets_and_replays(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    node_tcp_replays_after_restart(last_unique_id, deps, caller, javascript_tools, false).await
+}
 
-    for enabled in [false, true] {
-        let context = TestContext::new(last_unique_id);
-        let environment = Arc::new(TestEnvironmentStateService::default());
-        let overrides = || TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            configure: Some(Arc::new(move |config| {
-                config.agent_sockets.enabled = enabled;
-                config.retry.max_attempts = 0;
-            })),
-            ..Default::default()
-        };
-        let executor = start_with_overrides(deps, &context, overrides()).await?;
-        let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
-            .store()
-            .await?;
-        let provider = executor
-            .component_dep(&context.default_environment_id, javascript_tools)
-            .store()
-            .await?;
-        let metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", javascript_tools.wasm_name)),
-            false,
-            true,
-        )
+/// A Node tool body opens one TCP connection with agent sockets on and exchanges one request
+/// and reply. After a restart the completed body replays without a new connection.
+#[test]
+#[timeout("5m")]
+async fn builtin_node_tcp_connects_with_agent_sockets_and_replays(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    node_tcp_replays_after_restart(last_unique_id, deps, caller, javascript_tools, true).await
+}
+
+async fn node_tcp_replays_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    caller: &PrecompiledComponent,
+    javascript_tools: &PrecompiledComponent,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    let mut owner = NodeToolOwner::start(
+        deps,
+        last_unique_id,
+        caller,
+        javascript_tools,
+        TestExecutorOverrides::configured(move |config| {
+            config.agent_sockets.enabled = enabled;
+            config.retry.max_attempts = 0;
+        }),
+        format!("node-tcp-{enabled}"),
+    )
+    .await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+
+    the_tool_connects_or_is_denied(&owner, &listener, enabled).await?;
+
+    owner
+        .fixture
+        .executor
+        .commit_oplog(&owner.worker_id.agent_id)
         .await?;
-        let mut deployment = ToolDeployment::new(context.account_id, &provider)
-            .tools(metadata.tools)
-            .bound_to("ToolStreamingCaller")
-            .build();
-        for bindings in deployment.tool_bindings.values_mut() {
-            for binding in bindings.values_mut() {
-                binding.filesystem_access = ToolFilesystemAccess::Allowed;
-            }
-        }
-        environment.set_tool_deployment(
-            context.default_environment_id,
-            caller_component.id,
-            caller_component.revision,
-            Some(deployment),
-        );
-        let agent_name = format!("node-tcp-{enabled}");
-        let worker_id = executor
-            .start_agent(
-                &caller_component.id,
-                agent_key!("ToolStreamingCaller", agent_name.clone()),
-            )
-            .await?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let script = format!(
-            r#"
+    owner.fixture.executor = owner.fixture.executor.restart(Teardown::Drop).await?;
+    the_next_call_runs_after_the_replay(&owner, &format!("enabled={enabled}")).await?;
+
+    let oplog = owner
+        .fixture
+        .executor
+        .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_no_error_entries(
+        &oplog,
+        &format!("the replay with sockets enabled={enabled}"),
+    );
+    assert_collector_history_settled(&oplog);
+    assert_no_new_connection(listener, &format!("enabled={enabled}"))
+}
+
+async fn the_tool_connects_or_is_denied(
+    owner: &NodeToolOwner,
+    listener: &TcpListener,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    let port = listener.local_addr()?.port();
+    let script = format!(
+        r#"
 const net = require('node:net');
 await new Promise((resolve, reject) => {{
     const socket = net.createConnection({{host: '127.0.0.1', port: {port}}});
@@ -88,67 +195,41 @@ await new Promise((resolve, reject) => {{
     }});
 }});
 "#
-        );
-        let invocation = invoke_cli_tool(
-            &executor,
-            &caller_component,
-            &agent_name,
-            "node",
-            "/workspace",
-            vec!["-e", &script],
-        );
-        let peer = async {
-            if enabled {
-                let (mut connection, _) = listener.accept().await?;
-                let mut request = Vec::new();
-                connection.read_to_end(&mut request).await?;
-                assert_eq!(request, b"request-17\n");
-                connection.write_all(b"response-29\n").await?;
-                connection.shutdown().await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let (result, ()) = tokio::try_join!(invocation, peer)?;
+    );
+    let invocation = owner.run_node(&script);
+    let peer = async {
         if enabled {
-            assert_eq!(result.exit_code, 0, "{result:?}");
-            assert_eq!(result.stdout, b"response-29\n");
-            assert!(result.stderr.is_empty(), "{result:?}");
-        } else {
-            assert_eq!(result.exit_code, 1, "{result:?}");
-            assert!(result.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("AccessDenied"));
+            let (mut connection, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            connection.read_to_end(&mut request).await?;
+            assert_eq!(request, b"request-17\n");
+            connection.write_all(b"response-29\n").await?;
+            connection.shutdown().await?;
         }
-
-        executor.commit_oplog(&worker_id.agent_id).await?;
-        drop(executor);
-        let executor = start_with_overrides(deps, &context, overrides()).await?;
-        let next = invoke_cli_tool(
-            &executor,
-            &caller_component,
-            &agent_name,
-            "node",
-            "/workspace",
-            vec!["-e", "console.log('after-restart')"],
-        )
-        .await?;
-        assert_eq!(next.exit_code, 0, "enabled={enabled}: {next:?}");
-        assert_eq!(next.stdout, b"after-restart\n");
-        assert!(next.stderr.is_empty(), "enabled={enabled}: {next:?}");
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        assert!(
-            !oplog
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))),
-            "replay failed with sockets enabled={enabled}: {oplog:?}",
-        );
-        assert_collector_history_settled(&oplog);
-        let listener = listener.into_std()?;
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "completed tool replay must not reconnect (enabled={enabled})",
-        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(invocation, peer)?;
+    if enabled {
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(result.stdout, b"response-29\n");
+        assert!(result.stderr.is_empty(), "{result:?}");
+    } else {
+        assert_eq!(result.exit_code, 1, "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("AccessDenied"));
     }
+    Ok(())
+}
+
+/// Runs a second Node tool body after a restart; it succeeds only if the owner replayed.
+async fn the_next_call_runs_after_the_replay(
+    owner: &NodeToolOwner,
+    what: &str,
+) -> anyhow::Result<()> {
+    let next = owner.run_node(AFTER_RESTART_SCRIPT).await?;
+    assert_eq!(next.exit_code, 0, "{what}: {next:?}");
+    assert_eq!(next.stdout, b"after-restart\n");
+    assert!(next.stderr.is_empty(), "{what}: {next:?}");
     Ok(())
 }
 
@@ -166,58 +247,52 @@ async fn builtin_node_tcp_send_parks_between_writes_and_replays(
     #[tagged_as("javascript_tools")] javascript_tools: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let overrides = || TestExecutorOverrides {
-        environment_state_service: Some(environment.clone()),
-        configure: Some(Arc::new(|config| {
+    let mut owner = NodeToolOwner::start(
+        deps,
+        last_unique_id,
+        caller,
+        javascript_tools,
+        TestExecutorOverrides::configured(|config| {
             config.agent_sockets.enabled = true;
             config.retry.max_attempts = 0;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider = executor
-        .component_dep(&context.default_environment_id, javascript_tools)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", javascript_tools.wasm_name)),
-        false,
-        true,
+        }),
+        "node-tcp-send-parks".to_string(),
     )
     .await?;
-    let mut deployment = ToolDeployment::new(context.account_id, &provider)
-        .tools(metadata.tools)
-        .bound_to("ToolStreamingCaller")
-        .build();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let agent_name = "node-tcp-send-parks";
-    let worker_id = executor
-        .start_agent(
-            &caller_component.id,
-            agent_key!("ToolStreamingCaller", agent_name),
-        )
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+
+    the_body_exchanges_three_requests(&owner, &listener).await?;
+
+    owner
+        .fixture
+        .executor
+        .commit_oplog(&owner.worker_id.agent_id)
         .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let oplog = owner
+        .fixture
+        .executor
+        .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
+        .await?;
+    each_write_is_one_send_chunk_without_bytes(&oplog);
+
+    owner.fixture.executor = owner.fixture.executor.restart(Teardown::Drop).await?;
+    let next = owner.run_node(AFTER_RESTART_SCRIPT).await?;
+    assert_eq!(next.exit_code, 0, "{next:?}");
+    assert_eq!(next.stdout, b"after-restart\n");
+    let oplog = owner
+        .fixture
+        .executor
+        .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_no_error_entries(&oplog, "the replay of the completed tool body");
+    assert_collector_history_settled(&oplog);
+    assert_no_new_connection(listener, "send parks")
+}
+
+async fn the_body_exchanges_three_requests(
+    owner: &NodeToolOwner,
+    listener: &TcpListener,
+) -> anyhow::Result<()> {
     let port = listener.local_addr()?.port();
     let script = format!(
         r#"
@@ -246,14 +321,7 @@ await new Promise((resolve, reject) => {{
 }});
 "#
     );
-    let invocation = invoke_cli_tool(
-        &executor,
-        &caller_component,
-        agent_name,
-        "node",
-        "/workspace",
-        vec!["-e", &script],
-    );
+    let invocation = owner.run_node(&script);
     let peer = async {
         let (connection, _) = listener.accept().await?;
         let (read, mut write) = connection.into_split();
@@ -270,34 +338,32 @@ await new Promise((resolve, reject) => {{
     assert_eq!(result.exit_code, 0, "{result:?}");
     assert_eq!(result.stdout, b"ack-one-4b1d,ack-two-4b1d,ack-three-4b1d\n");
     assert_eq!(received, vec!["one-4b1d", "two-4b1d", "three-4b1d"]);
+    Ok(())
+}
 
-    executor.commit_oplog(&worker_id.agent_id).await?;
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+/// The index and parent of a `Start` entry.
+fn start_and_parent(entry: &PublicOplogEntryWithIndex) -> (OplogIndex, Option<OplogIndex>) {
+    match &entry.entry {
+        PublicOplogEntry::Start(start) => (entry.oplog_index, start.parent_start_index),
+        _ => unreachable!("starts_of returns only Start entries"),
+    }
+}
+
+fn each_write_is_one_send_chunk_without_bytes(oplog: &[PublicOplogEntryWithIndex]) {
     let send_parent = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "sockets::types::tcp-socket::send" =>
-            {
-                Some((entry.oplog_index, start.parent_start_index))
-            }
-            _ => None,
-        })
+        .starts_of(TCP_SEND_FN)
+        .first()
+        .copied()
+        .map(start_and_parent)
         .expect("the tool body opens one send parent");
     assert!(
         send_parent.1.is_some(),
         "the send parent belongs to the tool entity"
     );
     let chunks: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "sockets::types::tcp-socket::send-chunk" =>
-            {
-                Some((entry.oplog_index, start.parent_start_index))
-            }
-            _ => None,
-        })
+        .starts_of(TCP_SEND_CHUNK_FN)
+        .into_iter()
+        .map(start_and_parent)
         .collect();
     assert_eq!(
         chunks.iter().map(|(_, parent)| *parent).collect::<Vec<_>>(),
@@ -325,10 +391,7 @@ await new Promise((resolve, reject) => {{
     );
     for (chunk, _) in &chunks {
         assert!(
-            oplog.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == *chunk
-            )),
+            !oplog.call(*chunk).deliveries.is_empty(),
             "the guest delivery of send-chunk {chunk} is recorded, so replay releases it at the \
              same point relative to the body's other calls"
         );
@@ -338,36 +401,6 @@ await new Promise((resolve, reject) => {{
         !rendered.contains("4b1d"),
         "a P3 TCP send records no bytes: {rendered}"
     );
-
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides()).await?;
-    let next = invoke_cli_tool(
-        &executor,
-        &caller_component,
-        agent_name,
-        "node",
-        "/workspace",
-        vec!["-e", "console.log('after-restart')"],
-    )
-    .await?;
-    assert_eq!(next.exit_code, 0, "{next:?}");
-    assert_eq!(next.stdout, b"after-restart\n");
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "replay of the completed tool body failed: {oplog:?}",
-    );
-    assert_collector_history_settled(&oplog);
-    let listener = listener.into_std()?;
-    listener.set_nonblocking(true)?;
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "completed tool replay must not reconnect",
-    );
-    Ok(())
 }
 
 #[test]
@@ -417,65 +450,7 @@ async fn builtin_npm_async_node_child_dispatch_bound_tools(
     .await
 }
 
-async fn exercise_builtin_tool_dispatch(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    caller: &PrecompiledComponent,
-    streaming: &PrecompiledComponent,
-    javascript_tools: &PrecompiledComponent,
-    bash: &PrecompiledComponent,
-    async_lifecycle: bool,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let mut native_streaming = native_streaming_tool_metadata();
-    native_streaming.commands.nodes[0].name = "native-streaming".to_string();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            native_tool_metadata: Some(native_streaming.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry.max_attempts = 0;
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let mut deployment =
-        builtin_tool_deployment(&executor, deps, &context, javascript_tools, streaming, bash)
-            .await?;
-    let native = native_deployment_state(
-        context.account_id,
-        "ToolStreamingCaller",
-        native_streaming,
-        native_test_tool_metadata(),
-    );
-    deployment.registered_tools.extend(native.registered_tools);
-    for (owner, bindings) in native.tool_bindings {
-        deployment
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let synchronous = r#"
+const DISPATCH_SYNCHRONOUS_SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
 const { spawnSync, execFile } = require('node:child_process');
 const args = ['dual-reconstruct', 'redaction-terminals'];
@@ -514,9 +489,8 @@ assert.equal(sync.status, 0);
 assert.equal(sync.stdout, 'marker:');
 assert.equal(sync.stderr, 'stderr-visible');
 "#;
-    let script = format!(
-        "{synchronous}{}",
-        r#"
+
+const DISPATCH_ASYNCHRONOUS_SCRIPT: &str = r#"
 await new Promise((resolve, reject) => execFile('streaming', args, { encoding: 'utf8' }, (error, stdout, stderr) => {
     if (error) return reject(error);
     try {
@@ -526,18 +500,55 @@ await new Promise((resolve, reject) => execFile('streaming', args, { encoding: '
     } catch (error) { reject(error); }
 }));
 console.log('bound tools passed');
-"#
-    );
-    let agent = "builtin-node-tool-dispatch";
-    let node = invoke_cli_tool(
-        &executor,
-        &caller_component,
-        agent,
-        "node",
-        "/workspace",
-        vec!["-e", &script],
+"#;
+
+async fn exercise_builtin_tool_dispatch(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    caller: &PrecompiledComponent,
+    streaming: &PrecompiledComponent,
+    javascript_tools: &PrecompiledComponent,
+    bash: &PrecompiledComponent,
+    async_lifecycle: bool,
+) -> anyhow::Result<()> {
+    let mut native_streaming = native_streaming_tool_metadata();
+    native_streaming.commands.nodes[0].name = "native-streaming".to_string();
+    let fixture = ToolCallerFixture::start(
+        deps,
+        last_unique_id,
+        caller,
+        TestExecutorOverrides {
+            native_tool_metadata: Some(native_streaming.clone()),
+            ..TestExecutorOverrides::configured(|config| {
+                config.retry.max_attempts = 0;
+            })
+        },
     )
     .await?;
+    let mut deployment = builtin_tool_deployment(
+        &fixture.executor,
+        deps,
+        &fixture.context,
+        javascript_tools,
+        streaming,
+        bash,
+    )
+    .await?;
+    merge_deployment(
+        &mut deployment,
+        native_deployment_state(
+            fixture.context.account_id,
+            CALLER_AGENT_TYPE,
+            native_streaming,
+            native_test_tool_metadata(),
+        ),
+    );
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+
+    let agent = "builtin-node-tool-dispatch";
+    let script = format!("{DISPATCH_SYNCHRONOUS_SCRIPT}{DISPATCH_ASYNCHRONOUS_SCRIPT}");
+    let node = run_node(&fixture.executor, &fixture.caller, agent, &script).await?;
     assert_eq!(node.exit_code, 0, "{node:?}");
     assert_eq!(node.stdout, b"bound tools passed\n");
     assert!(node.stderr.is_empty(), "{node:?}");
@@ -545,7 +556,7 @@ console.log('bound tools passed');
     let lifecycle = if async_lifecycle {
         script
     } else {
-        format!("{synchronous} console.log('bound tools passed');")
+        format!("{DISPATCH_SYNCHRONOUS_SCRIPT} console.log('bound tools passed');")
     };
     let setup = format!(
         "require('node:fs').writeFileSync('/workspace/dispatch.cjs', {}); require('node:fs').writeFileSync('/workspace/package.json', JSON.stringify({{name: 'bound-tool-dispatch', scripts: {{verify: 'node dispatch.cjs'}}}}));",
@@ -553,21 +564,13 @@ console.log('bound tools passed');
             "(async () => {{ {lifecycle} }})().catch(error => {{ console.error(error); process.exitCode = 1; }});"
         ))?,
     );
-    let setup = invoke_cli_tool(
-        &executor,
-        &caller_component,
-        agent,
-        "node",
-        "/workspace",
-        vec!["-e", &setup],
-    )
-    .await?;
+    let setup = run_node(&fixture.executor, &fixture.caller, agent, &setup).await?;
     assert_eq!(setup.exit_code, 0, "{setup:?}");
     assert!(setup.stdout.is_empty());
     assert!(setup.stderr.is_empty(), "{setup:?}");
     let npm = invoke_cli_tool(
-        &executor,
-        &caller_component,
+        &fixture.executor,
+        &fixture.caller,
         agent,
         "npm",
         "/workspace",
@@ -1278,11 +1281,6 @@ fn collector_call_abandoned_by_entity(
 
 #[test]
 fn collector_abandonment_requires_the_owning_entity_cancellation() {
-    use golem_common::model::Timestamp;
-    use golem_common::model::oplog::PublicDurableFunctionType;
-    use golem_common::model::oplog::public_oplog_entry::{CancelledParams, EndParams, StartParams};
-    use golem_schema::Empty;
-
     let entry = |index, entry| PublicOplogEntryWithIndex {
         oplog_index: OplogIndex::from_u64(index),
         attribution: PublicOplogEntryAttribution::agent(),

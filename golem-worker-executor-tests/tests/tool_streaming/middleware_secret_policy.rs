@@ -6,69 +6,81 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+//! Duplicate secret-policy middleware occurrences keep their own secret authority, isolated from
+//! the leaf tool, across crashes and a changed deployment.
+
 use super::support::{
-    SecretPolicyEvidence, SecretPolicyObservation, empty_middleware_parameters,
-    install_middleware_chain_from_source, rust_provider_deployment,
-    secret_policy_middleware_parameters,
+    RustMiddleware, SecretPolicyEvidence, SecretPolicyObservation, agent_type_owner,
+    chain_occurrences_mut, empty_middleware_parameters, environment_string_secret,
+    extracted_metadata, rust_provider_deployment, secret_policy_middleware_parameters,
 };
 use super::*;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::host_functions::host_response_from_typed_schema_value;
+use golem_common::model::oplog::payload::HostResponse;
+use golem_test_framework::oplog::OplogView;
 use test_r::test;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("audit_middleware")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("rate_limit_middleware")]
-    PrecompiledComponent
-);
+/// The agent type of the Rust caller whose tool calls pass the secret-policy chain.
+const SECRET_POLICY_AGENT_TYPE: &str = "ToolSecretCaller";
+/// The tool that the secret-policy chain wraps.
+const SECRET_POLICY_TOOL: &str = "secret-policy-probe";
+/// The middleware whose occurrences read and reveal secrets as their policy allows.
+const POLICY_MIDDLEWARE: &str = "streaming-secret-policy-audit";
+/// The universal middleware at the outside of the chain.
+const UNIVERSAL_POLICY_MIDDLEWARE: &str = "streaming-universal-secret-policy-audit";
+/// The plaintext of the environment secret `toolSecret`.
+const SECRET_PLAINTEXT: &str = "gol606-runtime-secret";
 
-#[test]
-#[tracing::instrument]
-async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
+/// The executor with the secret set and the chain `universal`, `restricted`, `allowed`
+/// deployed for [`SECRET_POLICY_AGENT_TYPE`].
+struct SecretPolicyChain {
+    environment: Arc<TestEnvironmentStateService>,
+    executor: TestWorkerExecutor,
+    caller: ComponentDto,
+    middleware: RustMiddleware,
+    original_deployment: ToolDeploymentState,
+}
+
+impl SecretPolicyChain {
+    fn deploy(&self, deployment: ToolDeploymentState) {
+        self.environment.set_tool_deployment(
+            self.executor.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
+            Some(deployment),
+        );
+    }
+}
+
+/// The guest-visible result and the agent of the invocation that a deployment change and two
+/// crashes interrupt.
+struct PinnedInvocation {
+    worker_id: OwnedAgentId,
+    evidence: SecretPolicyEvidence,
+}
+
+/// Sets the secret, starts the executor, stores provider, caller and middleware in this order,
+/// and deploys the chain: the universal occurrence reads all secrets and reveals none, the
+/// `restricted` one reads and reveals none, the `allowed` one reads and reveals all.
+async fn deploy_secret_policy_chain(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+) -> anyhow::Result<SecretPolicyChain> {
     let context = TestContext::new(last_unique_id);
     let environment = Arc::new(TestEnvironmentStateService::default());
-    let secret_path = CanonicalAgentSecretPath(vec!["toolSecret".to_string()]);
-    let plaintext = "gol606-runtime-secret";
-    environment.set_agent_secret(AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: secret_path.clone(),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(plaintext.to_string())),
-    });
+    environment.set_agent_secret(environment_string_secret(
+        context.default_environment_id,
+        "toolSecret",
+        SECRET_PLAINTEXT,
+    ));
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment),
     )
     .await?;
     let provider_component = executor
@@ -79,82 +91,47 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
         .component_dep(&context.default_environment_id, caller)
         .store()
         .await?;
-    let middleware_component = executor
-        .component(
-            &context.default_environment_id,
-            "golem_it_tool_streaming_rust_middleware_release",
-        )
-        .name("golem-it:tool-streaming-secret-policy-middleware")
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let middleware = RustMiddleware::store(
+        &executor,
+        &context.default_environment_id,
+        deps,
+        "golem-it:tool-streaming-secret-policy-middleware",
     )
     .await?;
-    let middleware_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "streaming-secret-policy-audit")
-        .expect("secret policy middleware metadata");
-    let universal_definition = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "streaming-universal-secret-policy-audit")
-        .expect("universal secret policy middleware metadata");
-    let agent_type = AgentTypeName("ToolSecretCaller".to_string());
-    let tool_name = ToolName::try_from("secret-policy-probe").unwrap();
+    let provider_metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+    let definition = middleware.definition(POLICY_MIDDLEWARE);
+    let universal_definition = middleware.definition(UNIVERSAL_POLICY_MIDDLEWARE);
     let mut deployment = rust_provider_deployment(
         context.account_id,
         &provider_component,
         provider_metadata.tools,
     )
-    .bound_to(agent_type.0.as_str())
+    .bound_to(SECRET_POLICY_AGENT_TYPE)
     .build();
-    install_middleware_chain_from_source(
+    middleware.install_with_for(
         &mut deployment,
-        &agent_type,
-        &tool_name,
-        middleware_component.id,
-        middleware_component.revision,
-        "golem-it:tool-streaming-rust-middleware",
-        &middleware_metadata.tool_middlewares,
+        SECRET_POLICY_AGENT_TYPE,
+        SECRET_POLICY_TOOL,
         vec![
             (
-                universal_definition.name.as_str(),
+                UNIVERSAL_POLICY_MIDDLEWARE,
                 empty_middleware_parameters(universal_definition),
             ),
             (
-                definition.name.as_str(),
+                POLICY_MIDDLEWARE,
                 secret_policy_middleware_parameters(definition, "restricted"),
             ),
             (
-                definition.name.as_str(),
+                POLICY_MIDDLEWARE,
                 secret_policy_middleware_parameters(definition, "allowed"),
             ),
         ],
     );
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
-    let occurrences = &mut deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .occurrences;
+    let occurrences = chain_occurrences_mut(
+        &mut deployment,
+        &agent_type_owner(SECRET_POLICY_AGENT_TYPE),
+        SECRET_POLICY_TOOL,
+    );
     occurrences[0].secret_keys_readable = SecretKeyScope::All;
     occurrences[0].secret_keys_revealable = SecretKeyScope::Keys(Default::default());
     occurrences[1].secret_keys_readable = SecretKeyScope::Keys(Default::default());
@@ -168,20 +145,55 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
         caller_component.revision,
         Some(deployment),
     );
+    Ok(SecretPolicyChain {
+        environment,
+        executor,
+        caller: caller_component,
+        middleware,
+        original_deployment,
+    })
+}
 
-    let mut promises = PromiseCheckpointServer::start().await?;
-    let agent_id = agent_key!("ToolSecretCaller", "isolated-secret-policy");
+/// The original chain with swapped policies: `changed-first` reads and reveals all, and
+/// `changed-second` reads and reveals none.
+fn changed_secret_policy(chain: &SecretPolicyChain) -> ToolDeploymentState {
+    let definition = chain.middleware.definition(POLICY_MIDDLEWARE);
+    let mut changed = chain.original_deployment.clone();
+    let changed_occurrences = chain_occurrences_mut(
+        &mut changed,
+        &agent_type_owner(SECRET_POLICY_AGENT_TYPE),
+        SECRET_POLICY_TOOL,
+    );
+    changed_occurrences[1].parameters =
+        secret_policy_middleware_parameters(definition, "changed-first");
+    changed_occurrences[1].secret_keys_readable = SecretKeyScope::All;
+    changed_occurrences[1].secret_keys_revealable = SecretKeyScope::All;
+    changed_occurrences[2].parameters =
+        secret_policy_middleware_parameters(definition, "changed-second");
+    changed_occurrences[2].secret_keys_readable = SecretKeyScope::Keys(Default::default());
+    changed_occurrences[2].secret_keys_revealable = SecretKeyScope::Keys(Default::default());
+    changed
+}
+
+/// Starts `inspect_secret_policy`, parks it before the first secret access, deploys the changed
+/// policy, then crashes the agent before the access and again after the forward.
+async fn drive_pinned_invocation_through_two_crashes(
+    chain: &SecretPolicyChain,
+    promises: &mut PromiseCheckpointServer,
+    agent_id: &ParsedAgentKey,
+) -> anyhow::Result<PinnedInvocation> {
+    let executor = &chain.executor;
     let worker_id = executor
         .start_agent_with(
-            &caller_component.id,
+            &chain.caller.id,
             agent_id.clone(),
             promises.agent_env("MIDDLEWARE"),
             Vec::new(),
         )
         .await?;
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
-        &agent_id,
+        &chain.caller,
+        agent_id,
         "inspect_secret_policy",
         data_value!(),
     );
@@ -191,77 +203,50 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
         checkpoint = promises.reach("secret-policy-before-access") => checkpoint?,
     };
     executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Suspended,
-            std::time::Duration::from_secs(30),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
 
-    let mut changed = original_deployment;
-    let changed_occurrences = &mut changed
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .occurrences;
-    changed_occurrences[1].parameters =
-        secret_policy_middleware_parameters(definition, "changed-first");
-    changed_occurrences[1].secret_keys_readable = SecretKeyScope::All;
-    changed_occurrences[1].secret_keys_revealable = SecretKeyScope::All;
-    changed_occurrences[2].parameters =
-        secret_policy_middleware_parameters(definition, "changed-second");
-    changed_occurrences[2].secret_keys_readable = SecretKeyScope::Keys(Default::default());
-    changed_occurrences[2].secret_keys_revealable = SecretKeyScope::Keys(Default::default());
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(changed),
-    );
+    chain.deploy(changed_secret_policy(chain));
     executor.simulated_crash(&worker_id).await?;
     executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&worker_id, checkpoint.oplog_index)
-                .await?,
-            vec![],
-        )
+        .complete_promise_at(&worker_id, checkpoint.oplog_index)
         .await?;
     let after_forward = promises.reach("secret-policy-after-forward").await?;
     executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Suspended,
-            std::time::Duration::from_secs(30),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     executor.simulated_crash(&worker_id).await?;
     executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&worker_id, after_forward.oplog_index)
-                .await?,
-            vec![],
-        )
+        .complete_promise_at(&worker_id, after_forward.oplog_index)
         .await?;
-    let evidence = tokio::time::timeout(std::time::Duration::from_secs(30), invocation)
-        .await
-        .expect("pinned secret-policy invocation completes after restart")?
-        .into_typed::<SecretPolicyEvidence>()?;
+    let evidence = within(
+        SETTLE_TIMEOUT,
+        "pinned secret-policy invocation completes after restart",
+        invocation,
+    )
+    .await??
+    .into_typed::<SecretPolicyEvidence>()?;
+    Ok(PinnedInvocation {
+        worker_id,
+        evidence,
+    })
+}
+
+/// The pinned invocation observes the original policy of each occurrence.
+fn assert_pinned_invocation_uses_original_policy(evidence: &SecretPolicyEvidence) {
     assert!(
         evidence.leaf_revealed,
         "leaf authority must remain independent"
     );
     assert_eq!(evidence.middleware.len(), 3);
-    let restricted = evidence
-        .middleware
-        .iter()
-        .find(|observation| observation.label == "restricted")
-        .unwrap();
+    let observation = |label: &str| {
+        evidence
+            .middleware
+            .iter()
+            .find(|observation| observation.label == label)
+            .unwrap()
+    };
+    let restricted = observation("restricted");
     assert_eq!(
         restricted,
         &SecretPolicyObservation {
@@ -271,11 +256,7 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
             input_secret_revealed: false,
         }
     );
-    let allowed = evidence
-        .middleware
-        .iter()
-        .find(|observation| observation.label == "allowed")
-        .unwrap();
+    let allowed = observation("allowed");
     assert_eq!(
         allowed,
         &SecretPolicyObservation {
@@ -285,11 +266,7 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
             input_secret_revealed: true,
         }
     );
-    let universal = evidence
-        .middleware
-        .iter()
-        .find(|observation| observation.label == "universal")
-        .unwrap();
+    let universal = observation("universal");
     assert_eq!(
         universal,
         &SecretPolicyObservation {
@@ -305,7 +282,13 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     assert!(!restricted.config_resolved && evidence.leaf_revealed);
     assert!(universal.config_resolved && !universal.configured_secret_revealed);
     assert!(allowed.config_resolved && allowed.configured_secret_revealed);
-    let replayed_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+}
+
+/// Each config and reveal host call of the middleware has one terminal after the crashes.
+/// Returns the oplog indexes of the reveal `Start`s.
+fn assert_secret_host_calls_replay_once(
+    replayed_oplog: &[PublicOplogEntryWithIndex],
+) -> BTreeSet<OplogIndex> {
     let host_starts = |function_fragment: &str| {
         replayed_oplog
             .iter()
@@ -335,31 +318,32 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
         .map(|entry| entry.oplog_index)
         .collect::<BTreeSet<_>>();
     for start in config_starts.into_iter().chain(reveal_starts) {
-        let terminals = replayed_oplog
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start.oplog_index)
-                    || matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start.oplog_index)
-            })
-            .count();
         assert_eq!(
-            terminals, 1,
+            replayed_oplog.call(start.oplog_index).terminal_count(),
+            1,
             "completed secret host call {} must replay exactly once",
             start.oplog_index
         );
     }
+    reveal_start_indices
+}
 
-    let fresh = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        executor.invoke_and_await_agent(
-            &caller_component,
-            &agent_id,
+/// A fresh invocation observes the changed policy of each occurrence.
+async fn assert_fresh_invocation_uses_changed_policy(
+    chain: &SecretPolicyChain,
+    agent_id: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let fresh = within(
+        SETTLE_TIMEOUT,
+        "fresh secret-policy invocation uses the changed deployment",
+        chain.executor.invoke_and_await_agent(
+            &chain.caller,
+            agent_id,
             "inspect_secret_policy",
             data_value!(),
         ),
     )
-    .await
-    .expect("fresh secret-policy invocation uses the changed deployment")?
+    .await??
     .into_typed::<SecretPolicyEvidence>()?;
     assert!(fresh.leaf_revealed);
     assert_eq!(
@@ -385,8 +369,16 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
             },
         ]
     );
+    Ok(())
+}
 
-    let public_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+/// Every reveal response of the pinned invocation records the calling agent, and no public
+/// rendering of the oplog holds the plaintext.
+fn assert_reveal_audits_keep_owner_without_plaintext(
+    public_oplog: &[PublicOplogEntryWithIndex],
+    worker_id: &OwnedAgentId,
+    reveal_start_indices: &BTreeSet<OplogIndex>,
+) -> anyhow::Result<()> {
     let reveal_audits = public_oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -397,15 +389,12 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
                     .expect("secret reveal response payload");
                 let response_json = serde_json::to_string(&response)
                     .expect("serialize public secret reveal response");
-                let response =
-                    golem_common::model::oplog::host_functions::host_response_from_typed_schema_value(
-                        "golem::secrets::reveal::reveal",
-                        response,
-                    )
-                    .expect("decode public secret reveal response");
-                let golem_common::model::oplog::payload::HostResponse::SecretRevealed(response) =
-                    response
-                else {
+                let response = host_response_from_typed_schema_value(
+                    "golem::secrets::reveal::reveal",
+                    response,
+                )
+                .expect("decode public secret reveal response");
+                let HostResponse::SecretRevealed(response) = response else {
                     panic!("expected secret reveal response")
                 };
                 Some((response.audit, response_json))
@@ -428,7 +417,7 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
         "every CLI-shaped reveal response must retain the calling owner"
     );
     assert!(
-        !format!("{public_oplog:?}").contains(plaintext),
+        !format!("{public_oplog:?}").contains(SECRET_PLAINTEXT),
         "public oplog rendering must not contain secret plaintext"
     );
     let cli_shaped = serde_json::to_string(
@@ -444,13 +433,52 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
             .collect::<Vec<_>>(),
     )?;
     assert!(
-        !cli_shaped.contains(plaintext),
+        !cli_shaped.contains(SECRET_PLAINTEXT),
         "CLI-shaped oplog JSON must not contain secret plaintext"
     );
     assert!(
         cli_shaped.contains("toolSecret"),
         "configured-secret reveal audit payloads must retain the canonical config key"
     );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let chain = deploy_secret_policy_chain(last_unique_id, deps, provider, caller).await?;
+    let mut promises = PromiseCheckpointServer::start().await?;
+    let agent_id = agent_key!(SECRET_POLICY_AGENT_TYPE, "isolated-secret-policy");
+
+    let PinnedInvocation {
+        worker_id,
+        evidence,
+    } = drive_pinned_invocation_through_two_crashes(&chain, &mut promises, &agent_id).await?;
+    assert_pinned_invocation_uses_original_policy(&evidence);
+
+    let replayed_oplog = chain
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
+    let reveal_start_indices = assert_secret_host_calls_replay_once(&replayed_oplog);
+
+    assert_fresh_invocation_uses_changed_policy(&chain, &agent_id).await?;
+
+    let public_oplog = chain
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_reveal_audits_keep_owner_without_plaintext(
+        &public_oplog,
+        &worker_id,
+        &reveal_start_indices,
+    )?;
     drop(promises);
     Ok(())
 }

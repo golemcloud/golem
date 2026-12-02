@@ -6,95 +6,298 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+//! The shipped audit middleware commits one payload-free record per logical call and
+//! occurrence, and its sink delivery stays replay-stable across a crash after the commit.
+
 use super::support::{
-    SecretPolicyEvidence, StreamEvidence, audit_middleware_parameters, install_middleware_chain,
-    rust_provider_deployment,
+    CALLER_AGENT_TYPE, PROBE_TOOL, SecretPolicyEvidence, StreamEvidence, agent_type_owner,
+    audit_middleware_parameters, chain_occurrences_mut, environment_string_secret,
+    extracted_metadata, install_middleware_chain, oidc_principal, rust_provider_deployment,
 };
-use super::support::{entity_starts, oidc_principal};
 use super::*;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::tool_middleware::CompiledToolMiddlewareOccurrence;
+use golem_test_framework::dsl::AgentResult;
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use test_r::test;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("audit_middleware")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("rate_limit_middleware")]
-    PrecompiledComponent
-);
+/// The WASM file name of the shipped audit middleware.
+const AUDIT_MIDDLEWARE_WASM: &str = "golem_audit_middleware_release";
+/// The agent type of the Rust caller whose tool calls carry a secret handle.
+const SECRET_CALLER_AGENT_TYPE: &str = "ToolSecretCaller";
+/// The tool whose input carries a secret handle.
+const SECRET_POLICY_TOOL: &str = "secret-policy-probe";
+/// The streaming tool of the Rust provider.
+const STREAMING_TOOL: &str = "streaming";
 
-#[derive(Clone, Default)]
-struct AuditSinkState {
-    attempts: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
-    committed: Arc<std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>>,
-    block_first_after_commit: Arc<std::sync::atomic::AtomicBool>,
-    committed_while_blocked: Arc<tokio::sync::Notify>,
+/// The path of an audit sink and the failure texts of its checks.
+struct AuditSinkRoute {
+    path: &'static str,
+    missing_key: &'static str,
+    non_ascii_key: &'static str,
 }
 
-async fn start_audit_sink(
-    block_first_after_commit: bool,
-) -> (String, AuditSinkState, tokio::task::JoinHandle<()>) {
-    async fn commit(
-        State(state): State<AuditSinkState>,
-        headers: axum::http::HeaderMap,
-        axum::Json(record): axum::Json<serde_json::Value>,
-    ) -> axum::http::StatusCode {
-        let key = headers
-            .get("idempotency-key")
-            .expect("audit request idempotency key")
-            .to_str()
-            .expect("ASCII audit idempotency key")
-            .to_string();
-        assert_eq!(record["policyInvocationKey"], key);
-        state
-            .attempts
-            .lock()
-            .unwrap()
-            .push((key.clone(), record.clone()));
-        state.committed.lock().unwrap().entry(key).or_insert(record);
-        if state
-            .block_first_after_commit
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            state.committed_while_blocked.notify_one();
-            std::future::pending::<()>().await;
+/// The sink of the shipped-audit tests.
+const RECORDS_SINK: AuditSinkRoute = AuditSinkRoute {
+    path: "/records",
+    missing_key: "audit request idempotency key",
+    non_ascii_key: "ASCII audit idempotency key",
+};
+
+/// The sink of the deployed audit contract tests.
+const GOL40_K1_SINK: AuditSinkRoute = AuditSinkRoute {
+    path: "/gol40-k1-records",
+    missing_key: "AUDIT-1 requires an idempotency-key header",
+    non_ascii_key: "audit idempotency keys are ASCII",
+};
+
+#[derive(Clone)]
+struct AuditSinkState {
+    route: &'static AuditSinkRoute,
+    attempts: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    committed: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    block_first_after_commit: Arc<AtomicBool>,
+    committed_while_blocked: Arc<Notify>,
+}
+
+/// An audit sink. It records every delivery attempt with its idempotency key, and commits the
+/// first record of each key. When it blocks the first commit, it notifies
+/// `committed_while_blocked` after the commit and never answers that request. Dropping it stops
+/// the server.
+struct AuditSink {
+    url: String,
+    attempts: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    committed: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    committed_while_blocked: Arc<Notify>,
+    _server: LocalHttpServer,
+}
+
+impl AuditSink {
+    async fn start(
+        route: &'static AuditSinkRoute,
+        block_first_after_commit: bool,
+    ) -> anyhow::Result<Self> {
+        async fn commit(
+            State(state): State<AuditSinkState>,
+            headers: axum::http::HeaderMap,
+            axum::Json(record): axum::Json<serde_json::Value>,
+        ) -> axum::http::StatusCode {
+            let key = headers
+                .get("idempotency-key")
+                .expect(state.route.missing_key)
+                .to_str()
+                .expect(state.route.non_ascii_key)
+                .to_string();
+            assert_eq!(
+                record["policyInvocationKey"], key,
+                "the body and transport carry one durable record identity"
+            );
+            state
+                .attempts
+                .lock()
+                .unwrap()
+                .push((key.clone(), record.clone()));
+            state.committed.lock().unwrap().entry(key).or_insert(record);
+            if state.block_first_after_commit.swap(false, Ordering::SeqCst) {
+                state.committed_while_blocked.notify_one();
+                std::future::pending::<()>().await;
+            }
+            axum::http::StatusCode::NO_CONTENT
         }
-        axum::http::StatusCode::NO_CONTENT
+
+        let state = AuditSinkState {
+            route,
+            attempts: Default::default(),
+            committed: Default::default(),
+            block_first_after_commit: Arc::new(AtomicBool::new(block_first_after_commit)),
+            committed_while_blocked: Default::default(),
+        };
+        let server = LocalHttpServer::serve(
+            Router::new()
+                .route(route.path, post(commit))
+                .with_state(state.clone()),
+        )
+        .await?;
+        Ok(Self {
+            url: server.url(route.path),
+            attempts: state.attempts,
+            committed: state.committed,
+            committed_while_blocked: state.committed_while_blocked,
+            _server: server,
+        })
+    }
+}
+
+/// An executor over a fresh environment state service, the stored provider, caller and shipped
+/// audit middleware, and the provider deployment bound to `agent_type` with an audit chain of
+/// `tool`. It deploys nothing until [`AuditChain::deploy`].
+struct AuditChain {
+    context: TestContext,
+    environment: Arc<TestEnvironmentStateService>,
+    executor: TestWorkerExecutor,
+    caller: ComponentDto,
+    deployment: ToolDeploymentState,
+    definition: ToolMiddleware,
+    agent_type: String,
+    tool: String,
+}
+
+impl AuditChain {
+    /// Starts the executor, with the `toolSecret` environment secret of `secret_before_start`
+    /// already set, stores provider, caller and audit middleware in this order, and installs one
+    /// audit occurrence per `(label, sink_url)` of `occurrences`, outermost first.
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        audit: &PrecompiledComponent,
+        agent_type: &str,
+        tool: &str,
+        secret_before_start: Option<&str>,
+        occurrences: &[(&str, &str)],
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let environment = Arc::new(TestEnvironmentStateService::default());
+        if let Some(plaintext) = secret_before_start {
+            environment.set_agent_secret(environment_string_secret(
+                context.default_environment_id,
+                "toolSecret",
+                plaintext,
+            ));
+        }
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::default().with_environment_state(&environment),
+        )
+        .await?;
+        let provider_component = executor
+            .component_dep(&context.default_environment_id, provider)
+            .store()
+            .await?;
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        let audit_component = executor
+            .component_dep(&context.default_environment_id, audit)
+            .store()
+            .await?;
+        let provider_metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+        let audit_metadata = extracted_metadata(deps, AUDIT_MIDDLEWARE_WASM).await?;
+        let definition = audit_metadata
+            .tool_middlewares
+            .iter()
+            .find(|definition| definition.name == "audit")
+            .expect("shipped audit middleware metadata")
+            .clone();
+        let agent_type_name = AgentTypeName(agent_type.to_string());
+        let tool_name = ToolName::try_from(tool).unwrap();
+        let mut deployment = rust_provider_deployment(
+            context.account_id,
+            &provider_component,
+            provider_metadata.tools,
+        )
+        .bound_to(agent_type)
+        .build();
+        install_middleware_chain(
+            &mut deployment,
+            &agent_type_name,
+            &tool_name,
+            &audit_component,
+            &audit_metadata.tool_middlewares,
+            occurrences
+                .iter()
+                .map(|(label, sink_url)| {
+                    (
+                        definition.name.as_str(),
+                        audit_middleware_parameters(&definition, label, sink_url),
+                    )
+                })
+                .collect(),
+        );
+        Ok(Self {
+            context,
+            environment,
+            executor,
+            caller: caller_component,
+            deployment,
+            definition,
+            agent_type: agent_type.to_string(),
+            tool: tool.to_string(),
+        })
     }
 
-    let state = AuditSinkState {
-        block_first_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
-            block_first_after_commit,
-        )),
-        ..Default::default()
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/records", listener.local_addr().unwrap());
-    let task_state = state.clone();
-    let task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new()
-                .route("/records", post(commit))
-                .with_state(task_state),
+    /// The audit occurrences of the chain, outermost first.
+    fn occurrences_mut(&mut self) -> &mut Vec<CompiledToolMiddlewareOccurrence> {
+        chain_occurrences_mut(
+            &mut self.deployment,
+            &agent_type_owner(&self.agent_type),
+            &self.tool,
         )
-        .await
-        .expect("serve audit sink");
-    });
-    (url, state, task)
+    }
+
+    /// Makes the current deployment the tool deployment of the caller component.
+    fn deploy(&self) {
+        self.environment.set_tool_deployment(
+            self.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
+            Some(self.deployment.clone()),
+        );
+    }
+}
+
+/// Spawns `middleware_probe_once("logical-call")` of `agent_id` with `key`.
+fn spawn_keyed_probe(
+    executor: &TestWorkerExecutor,
+    caller: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    key: &IdempotencyKey,
+) -> JoinHandle<anyhow::Result<AgentResult>> {
+    let executor = executor.clone();
+    let caller = caller.clone();
+    let agent_id = agent_id.clone();
+    let key = key.clone();
+    tokio::spawn(async move {
+        executor
+            .invoke_and_await_agent_with_key(
+                &caller,
+                &agent_id,
+                &key,
+                "middleware_probe_once",
+                data_value!("logical-call"),
+            )
+            .await
+    })
+}
+
+/// Calls `middleware_probe_once("logical-call")` of `agent_id` with `key`.
+async fn keyed_probe(
+    executor: &TestWorkerExecutor,
+    caller: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    key: &IdempotencyKey,
+) -> anyhow::Result<String> {
+    executor
+        .invoke_and_await_agent_with_key(
+            caller,
+            agent_id,
+            key,
+            "middleware_probe_once",
+            data_value!("logical-call"),
+        )
+        .await?
+        .into_typed()
 }
 
 #[test]
@@ -108,83 +311,27 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (sink_url, sink, sink_task) = start_audit_sink(false).await;
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let sink = AuditSink::start(&RECORDS_SINK, false).await?;
+    let chain = AuditChain::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        provider,
+        caller,
+        audit,
+        CALLER_AGENT_TYPE,
+        STREAMING_TOOL,
+        None,
+        &[("summary-contract", sink.url.as_str())],
     )
     .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let audit_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_audit_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = audit_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "audit")
-        .expect("shipped audit middleware metadata");
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let tool_name = ToolName::try_from("streaming").unwrap();
-    let mut deployment = rust_provider_deployment(
-        context.account_id,
-        &provider_component,
-        provider_metadata.tools,
-    )
-    .bound_to(agent_type.0.as_str())
-    .build();
-    install_middleware_chain(
-        &mut deployment,
-        &agent_type,
-        &tool_name,
-        &audit_component,
-        &audit_metadata.tool_middlewares,
-        vec![(
-            definition.name.as_str(),
-            audit_middleware_parameters(definition, "summary-contract", &sink_url),
-        )],
-    );
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    chain.deploy();
 
-    let agent_id = agent_key!("ToolStreamingCaller", "shipped-audit-summaries");
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "shipped-audit-summaries");
     let sensitive_input = b"stream-payload-must-not-be-recorded".to_vec();
-    let success: StreamEvidence = executor
+    let success: StreamEvidence = chain
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &chain.caller,
             &agent_id,
             "collect",
             data_value!("echo", sensitive_input.clone(), 7_u32),
@@ -193,9 +340,10 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
         .into_typed()?;
     assert_eq!(success.output, sensitive_input);
     assert_eq!(success.completion, "ok");
-    let error: StreamEvidence = executor
+    let error: StreamEvidence = chain
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &chain.caller,
             &agent_id,
             "result_before_stdout",
             data_value!("declared-error"),
@@ -211,7 +359,7 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
         .values()
         .find(|record| record["outcome"]["kind"] == "success")
         .expect("success audit record");
-    assert_eq!(success_record["toolName"], "streaming");
+    assert_eq!(success_record["toolName"], STREAMING_TOOL);
     assert_eq!(success_record["stdout"]["declared"], true);
     assert_eq!(success_record["stdout"]["bytes"], sensitive_input.len());
     assert_eq!(success_record["stdout"]["terminal"], "finished");
@@ -224,11 +372,12 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
     assert!(error_record["outcome"]["customName"].is_string());
     assert_eq!(error_record["stdout"]["declared"], true);
     assert_eq!(error_record["stdout"]["bytes"], 7);
+
+    // The records carry no payload.
     let records = serde_json::to_string(&*committed)?;
     assert!(!records.contains("stream-payload-must-not-be-recorded"));
     assert!(!records.contains("bytes_read"));
     drop(committed);
-    sink_task.abort();
     Ok(())
 }
 
@@ -243,102 +392,24 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
-    let (sink_url, sink, sink_task) = start_audit_sink(false).await;
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
+    let sink = AuditSink::start(&RECORDS_SINK, false).await?;
     let plaintext = "audit-must-never-record-this-plaintext";
-    environment.set_agent_secret(AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["toolSecret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(plaintext.to_string())),
-    });
-    let executor = start_with_overrides(
+    let mut chain = AuditChain::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let audit_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_audit_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = audit_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "audit")
-        .expect("shipped audit middleware metadata");
-    let agent_type = AgentTypeName("ToolSecretCaller".to_string());
-    let tool_name = ToolName::try_from("secret-policy-probe").unwrap();
-    let mut deployment = rust_provider_deployment(
-        context.account_id,
-        &provider_component,
-        provider_metadata.tools,
-    )
-    .bound_to(agent_type.0.as_str())
-    .build();
-    install_middleware_chain(
-        &mut deployment,
-        &agent_type,
-        &tool_name,
-        &audit_component,
-        &audit_metadata.tool_middlewares,
-        vec![
-            (
-                definition.name.as_str(),
-                audit_middleware_parameters(definition, "security", &sink_url),
-            ),
-            (
-                definition.name.as_str(),
-                audit_middleware_parameters(definition, "operations", &sink_url),
-            ),
+        last_unique_id,
+        provider,
+        caller,
+        audit,
+        SECRET_CALLER_AGENT_TYPE,
+        SECRET_POLICY_TOOL,
+        Some(plaintext),
+        &[
+            ("security", sink.url.as_str()),
+            ("operations", sink.url.as_str()),
         ],
-    );
-    let occurrences = &mut deployment
-        .tool_middleware_chains
-        .get_mut(&ToolBindingOwner::AgentType {
-            agent_type_name: agent_type.clone(),
-        })
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .occurrences;
+    )
+    .await?;
+    let occurrences = chain.occurrences_mut();
     for occurrence in occurrences.iter_mut() {
         occurrence.secret_keys_readable = SecretKeyScope::Keys(Default::default());
         occurrence.secret_keys_revealable = SecretKeyScope::Keys(Default::default());
@@ -347,20 +418,16 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
         occurrence.secret_keys_readable == SecretKeyScope::Keys(Default::default())
             && occurrence.secret_keys_revealable == SecretKeyScope::Keys(Default::default())
     }));
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    chain.deploy();
 
-    let agent_id = agent_key!("ToolSecretCaller", "shipped-audit-secret");
-    let owner_agent_id = crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id)
+    let agent_id = agent_key!(SECRET_CALLER_AGENT_TYPE, "shipped-audit-secret");
+    let owner_agent_id = crate::agent::keyed_agent_id(chain.caller.environment_id, &agent_id)
         .agent_id
         .to_string();
-    let evidence = executor
+    let evidence = chain
+        .executor
         .invoke_and_await_agent_as_caller(
-            &caller_component,
+            &chain.caller,
             &agent_id,
             oidc_principal("audit-user"),
             "inspect_secret_policy",
@@ -388,7 +455,7 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     for (key, record) in committed.iter() {
         assert_eq!(record["version"], 1);
         assert_eq!(record["policyInvocationKey"], key.as_str());
-        assert_eq!(record["toolName"], "secret-policy-probe");
+        assert_eq!(record["toolName"], SECRET_POLICY_TOOL);
         assert_eq!(record["input"]["secretHandles"], 1);
         assert_eq!(record["outcome"]["kind"], "success");
         // The middleware reads the immediate caller from the invocation context: the agent
@@ -407,7 +474,6 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     assert_ne!(keys[0], keys[1], "occurrences have distinct logical keys");
     drop(committed);
     assert_eq!(sink.attempts.lock().unwrap().len(), 2);
-    sink_task.abort();
     Ok(())
 }
 
@@ -422,133 +488,43 @@ async fn shipped_audit_sink_deduplicates_crash_after_commit_and_keeps_pinned_pol
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (sink_url, sink, sink_task) = start_audit_sink(true).await;
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment.clone()),
-        ..Default::default()
-    };
-    let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let sink = AuditSink::start(&RECORDS_SINK, true).await?;
+    let mut chain = AuditChain::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        audit,
+        CALLER_AGENT_TYPE,
+        PROBE_TOOL,
+        None,
+        &[("pinned-before-crash", sink.url.as_str())],
     )
     .await?;
-    let audit_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_audit_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = audit_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "audit")
-        .expect("shipped audit middleware metadata");
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let tool_name = ToolName::try_from("middleware-probe").unwrap();
-    let mut deployment = rust_provider_deployment(
-        context.account_id,
-        &provider_component,
-        provider_metadata.tools,
-    )
-    .bound_to(agent_type.0.as_str())
-    .build();
-    install_middleware_chain(
-        &mut deployment,
-        &agent_type,
-        &tool_name,
-        &audit_component,
-        &audit_metadata.tool_middlewares,
-        vec![(
-            definition.name.as_str(),
-            audit_middleware_parameters(definition, "pinned-before-crash", &sink_url),
-        )],
-    );
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment.clone()),
-    );
-    let agent_id = agent_key!("ToolStreamingCaller", "audit-crash-window");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+    chain.deploy();
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "audit-crash-window");
+    let worker_id = chain
+        .executor
+        .start_agent(&chain.caller.id, agent_id.clone())
         .await?;
     let invocation_key = IdempotencyKey::fresh();
-    let invocation = {
-        let executor = executor.clone();
-        let caller_component = caller_component.clone();
-        let agent_id = agent_id.clone();
-        let invocation_key = invocation_key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &caller_component,
-                    &agent_id,
-                    &invocation_key,
-                    "middleware_probe_once",
-                    data_value!("logical-call"),
-                )
-                .await
-        })
-    };
+    let invocation = spawn_keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key);
     sink.committed_while_blocked.notified().await;
     assert_eq!(sink.attempts.lock().unwrap().len(), 1);
     assert_eq!(sink.committed.lock().unwrap().len(), 1);
 
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
-    deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .occurrences[0]
-        .parameters = audit_middleware_parameters(definition, "changed-after-crash", &sink_url);
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    // The executor dies after the sink commit, with a changed policy deployed.
+    chain.occurrences_mut()[0].parameters =
+        audit_middleware_parameters(&chain.definition, "changed-after-crash", &sink.url);
+    chain.deploy();
     invocation.abort();
     let _ = invocation.await;
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    executor = start_with_overrides(deps, &context, overrides).await?;
-    let result: String = executor
-        .invoke_and_await_agent_with_key(
-            &caller_component,
-            &agent_id,
-            &invocation_key,
-            "middleware_probe_once",
-            data_value!("logical-call"),
-        )
-        .await?
-        .into_typed()?;
+    chain.executor = chain.executor.restart(Teardown::Shutdown).await?;
+
+    let result = keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key).await?;
     assert_eq!(result, "leaf(logical-call)");
 
+    // The retry carries the same key and the admitted policy; the sink commits once.
     {
         let attempts = sink.attempts.lock().unwrap();
         assert_eq!(
@@ -568,203 +544,26 @@ async fn shipped_audit_sink_deduplicates_crash_after_commit_and_keeps_pinned_pol
         "sink commits one logical record"
     );
 
-    let duplicate: String = executor
-        .invoke_and_await_agent_with_key(
-            &caller_component,
-            &agent_id,
-            &invocation_key,
-            "middleware_probe_once",
-            data_value!("logical-call"),
-        )
-        .await?
-        .into_typed()?;
+    // A completed replay does not deliver again.
+    let duplicate = keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key).await?;
     assert_eq!(duplicate, "leaf(logical-call)");
     assert_eq!(
         sink.attempts.lock().unwrap().len(),
         2,
         "completed replay does not contact the sink"
     );
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = chain
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
     assert_eq!(
-        entity_starts(&oplog, PublicAgentEntityKind::ToolMiddleware, "audit").len(),
+        oplog
+            .entity_starts(PublicAgentEntityKind::ToolMiddleware, "audit")
+            .len(),
         1,
         "one logical audit entity invocation"
     );
-    sink_task.abort();
     Ok(())
-}
-
-#[derive(Clone, Default)]
-struct Gol40K1AuditSinkState {
-    attempts: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
-    committed: Arc<std::sync::Mutex<BTreeMap<String, serde_json::Value>>>,
-    block_first_after_commit: Arc<std::sync::atomic::AtomicBool>,
-    committed_while_blocked: Arc<tokio::sync::Notify>,
-}
-
-async fn start_gol40_k1_audit_sink(
-    block_first_after_commit: bool,
-) -> (String, Gol40K1AuditSinkState, tokio::task::JoinHandle<()>) {
-    async fn commit(
-        State(state): State<Gol40K1AuditSinkState>,
-        headers: axum::http::HeaderMap,
-        axum::Json(record): axum::Json<serde_json::Value>,
-    ) -> axum::http::StatusCode {
-        let key = headers
-            .get("idempotency-key")
-            .expect("AUDIT-1 requires an idempotency-key header")
-            .to_str()
-            .expect("audit idempotency keys are ASCII")
-            .to_string();
-        assert_eq!(
-            record["policyInvocationKey"], key,
-            "the body and transport carry one durable record identity"
-        );
-        state
-            .attempts
-            .lock()
-            .unwrap()
-            .push((key.clone(), record.clone()));
-        state.committed.lock().unwrap().entry(key).or_insert(record);
-        if state
-            .block_first_after_commit
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            state.committed_while_blocked.notify_one();
-            std::future::pending::<()>().await;
-        }
-        axum::http::StatusCode::NO_CONTENT
-    }
-
-    let state = Gol40K1AuditSinkState {
-        block_first_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
-            block_first_after_commit,
-        )),
-        ..Default::default()
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/gol40-k1-records", listener.local_addr().unwrap());
-    let task_state = state.clone();
-    let task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new()
-                .route("/gol40-k1-records", post(commit))
-                .with_state(task_state),
-        )
-        .await
-        .expect("serve GOL-40 K1 audit sink");
-    });
-    (url, state, task)
-}
-
-struct Gol40K1AuditDeployment {
-    context: TestContext,
-    environment: Arc<TestEnvironmentStateService>,
-    executor: TestWorkerExecutor,
-    caller_component: ComponentDto,
-    deployment: ToolDeploymentState,
-    definition: ToolMiddleware,
-    agent_type: AgentTypeName,
-    tool_name: ToolName,
-}
-
-async fn gol40_k1_audit_deployment(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    provider: &PrecompiledComponent,
-    caller: &PrecompiledComponent,
-    audit: &PrecompiledComponent,
-    caller_agent_type: &str,
-    tool_name: &str,
-    occurrences: &[(&str, &str)],
-) -> anyhow::Result<Gol40K1AuditDeployment> {
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let audit_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_audit_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = audit_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "audit")
-        .expect("shipped audit middleware metadata")
-        .clone();
-    let agent_type = AgentTypeName(caller_agent_type.to_string());
-    let tool_name = ToolName::try_from(tool_name).unwrap();
-    let mut deployment = rust_provider_deployment(
-        context.account_id,
-        &provider_component,
-        provider_metadata.tools,
-    )
-    .bound_to(agent_type.0.as_str())
-    .build();
-    install_middleware_chain(
-        &mut deployment,
-        &agent_type,
-        &tool_name,
-        &audit_component,
-        &audit_metadata.tool_middlewares,
-        occurrences
-            .iter()
-            .map(|(label, sink_url)| {
-                (
-                    definition.name.as_str(),
-                    audit_middleware_parameters(&definition, label, sink_url),
-                )
-            })
-            .collect(),
-    );
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment.clone()),
-    );
-    Ok(Gol40K1AuditDeployment {
-        context,
-        environment,
-        executor,
-        caller_component,
-        deployment,
-        definition,
-        agent_type,
-        tool_name,
-    })
 }
 
 #[test]
@@ -778,24 +577,26 @@ async fn audit_1_deployed_records_exact_success_error_stream_and_owner_summaries
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (sink_url, sink, sink_task) = start_gol40_k1_audit_sink(false).await;
-    let fixture = gol40_k1_audit_deployment(
-        last_unique_id,
+    let sink = AuditSink::start(&GOL40_K1_SINK, false).await?;
+    let chain = AuditChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         audit,
-        "ToolStreamingCaller",
-        "streaming",
-        &[("summary-contract", sink_url.as_str())],
+        CALLER_AGENT_TYPE,
+        STREAMING_TOOL,
+        None,
+        &[("summary-contract", sink.url.as_str())],
     )
     .await?;
-    let agent_id = agent_key!("ToolStreamingCaller", "gol40-k1-audit-summary");
+    chain.deploy();
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "gol40-k1-audit-summary");
     let sensitive_input = b"gol40-k1-stream-payload-must-not-be-recorded".to_vec();
-    let success: StreamEvidence = fixture
+    let success: StreamEvidence = chain
         .executor
         .invoke_and_await_agent(
-            &fixture.caller_component,
+            &chain.caller,
             &agent_id,
             "collect",
             data_value!("echo", sensitive_input.clone(), 7_u32),
@@ -803,10 +604,10 @@ async fn audit_1_deployed_records_exact_success_error_stream_and_owner_summaries
         .await?
         .into_typed()?;
     assert_eq!(success.output, sensitive_input);
-    let error: StreamEvidence = fixture
+    let error: StreamEvidence = chain
         .executor
         .invoke_and_await_agent(
-            &fixture.caller_component,
+            &chain.caller,
             &agent_id,
             "result_before_stdout",
             data_value!("declared-error"),
@@ -823,13 +624,13 @@ async fn audit_1_deployed_records_exact_success_error_stream_and_owner_summaries
         .expect("success audit record");
     assert_eq!(success_record["version"], 1);
     assert_eq!(success_record["occurrenceLabel"], "summary-contract");
-    assert_eq!(success_record["toolName"], "streaming");
+    assert_eq!(success_record["toolName"], STREAMING_TOOL);
     assert_eq!(success_record["commandPath"], serde_json::json!(["run"]));
     // The middleware sees the calling agent as the immediate caller.
     assert_eq!(success_record["principal"]["kind"], "agent");
     assert_eq!(
         success_record["owner"]["agentId"],
-        crate::agent::keyed_agent_id(fixture.caller_component.environment_id, &agent_id)
+        crate::agent::keyed_agent_id(chain.caller.environment_id, &agent_id)
             .agent_id
             .to_string()
     );
@@ -851,12 +652,13 @@ async fn audit_1_deployed_records_exact_success_error_stream_and_owner_summaries
     for (key, record) in committed.iter() {
         assert_eq!(record["policyInvocationKey"], key.as_str());
     }
+
+    // The records carry no payload.
     let encoded = serde_json::to_string(&*committed)?;
     assert!(!encoded.contains("gol40-k1-stream-payload-must-not-be-recorded"));
     assert!(!encoded.contains("declared-error"));
     drop(committed);
     assert_eq!(sink.attempts.lock().unwrap().len(), 2);
-    sink_task.abort();
     Ok(())
 }
 
@@ -871,64 +673,42 @@ async fn audit_2_deployed_duplicate_occurrences_use_distinct_keys_and_pass_opaqu
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
-    let (sink_url, sink, sink_task) = start_gol40_k1_audit_sink(false).await;
-    let mut fixture = gol40_k1_audit_deployment(
-        last_unique_id,
+    let sink = AuditSink::start(&GOL40_K1_SINK, false).await?;
+    let mut chain = AuditChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         audit,
-        "ToolSecretCaller",
-        "secret-policy-probe",
+        SECRET_CALLER_AGENT_TYPE,
+        SECRET_POLICY_TOOL,
+        None,
         &[
-            ("security", sink_url.as_str()),
-            ("operations", sink_url.as_str()),
+            ("security", sink.url.as_str()),
+            ("operations", sink.url.as_str()),
         ],
     )
     .await?;
+    chain.deploy();
     let plaintext = "gol40-k1-audit-must-never-record-this-plaintext";
-    fixture.environment.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: fixture.context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["toolSecret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String(plaintext.to_string())),
-    });
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: fixture.agent_type.clone(),
-    };
-    let occurrences = &mut fixture
-        .deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&fixture.tool_name)
-        .unwrap()
-        .occurrences;
-    for occurrence in occurrences.iter_mut() {
+    chain
+        .environment
+        .set_agent_secret(environment_string_secret(
+            chain.context.default_environment_id,
+            "toolSecret",
+            plaintext,
+        ));
+    for occurrence in chain.occurrences_mut().iter_mut() {
         occurrence.secret_keys_readable = SecretKeyScope::Keys(Default::default());
         occurrence.secret_keys_revealable = SecretKeyScope::Keys(Default::default());
     }
-    fixture.environment.set_tool_deployment(
-        fixture.context.default_environment_id,
-        fixture.caller_component.id,
-        fixture.caller_component.revision,
-        Some(fixture.deployment.clone()),
-    );
+    chain.deploy();
 
-    let agent_id = agent_key!("ToolSecretCaller", "gol40-k1-audit-secret");
-    let evidence = fixture
+    let agent_id = agent_key!(SECRET_CALLER_AGENT_TYPE, "gol40-k1-audit-secret");
+    let evidence = chain
         .executor
         .invoke_and_await_agent(
-            &fixture.caller_component,
+            &chain.caller,
             &agent_id,
             "inspect_secret_policy",
             data_value!(),
@@ -963,7 +743,7 @@ async fn audit_2_deployed_duplicate_occurrences_use_distinct_keys_and_pass_opaqu
     );
     for (key, record) in committed.iter() {
         assert_eq!(record["policyInvocationKey"], key.as_str());
-        assert_eq!(record["toolName"], "secret-policy-probe");
+        assert_eq!(record["toolName"], SECRET_POLICY_TOOL);
         assert_eq!(record["input"]["secretHandles"], 1);
         assert_eq!(record["outcome"]["kind"], "success");
         assert_eq!(record["principal"]["kind"], "agent");
@@ -972,7 +752,6 @@ async fn audit_2_deployed_duplicate_occurrences_use_distinct_keys_and_pass_opaqu
     }
     drop(committed);
     assert_eq!(sink.attempts.lock().unwrap().len(), 2);
-    sink_task.abort();
     Ok(())
 }
 
@@ -987,98 +766,43 @@ async fn audit_3_crash_after_sink_commit_retries_same_key_deduplicates_and_repla
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (sink_url, sink, sink_task) = start_gol40_k1_audit_sink(true).await;
-    let fixture = gol40_k1_audit_deployment(
-        last_unique_id,
+    let sink = AuditSink::start(&GOL40_K1_SINK, true).await?;
+    let mut chain = AuditChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         audit,
-        "ToolStreamingCaller",
-        "middleware-probe",
-        &[("pinned-before-crash", sink_url.as_str())],
+        CALLER_AGENT_TYPE,
+        PROBE_TOOL,
+        None,
+        &[("pinned-before-crash", sink.url.as_str())],
     )
     .await?;
-    let Gol40K1AuditDeployment {
-        context,
-        environment,
-        mut executor,
-        caller_component,
-        mut deployment,
-        definition,
-        agent_type,
-        tool_name,
-    } = fixture;
-    let agent_id = agent_key!("ToolStreamingCaller", "gol40-k1-audit-crash");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+    chain.deploy();
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "gol40-k1-audit-crash");
+    let worker_id = chain
+        .executor
+        .start_agent(&chain.caller.id, agent_id.clone())
         .await?;
     let invocation_key = IdempotencyKey::fresh();
-    let invocation = {
-        let executor = executor.clone();
-        let caller_component = caller_component.clone();
-        let agent_id = agent_id.clone();
-        let invocation_key = invocation_key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &caller_component,
-                    &agent_id,
-                    &invocation_key,
-                    "middleware_probe_once",
-                    data_value!("logical-call"),
-                )
-                .await
-        })
-    };
+    let invocation = spawn_keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key);
     sink.committed_while_blocked.notified().await;
     assert_eq!(sink.attempts.lock().unwrap().len(), 1);
     assert_eq!(sink.committed.lock().unwrap().len(), 1);
 
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type,
-    };
-    deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .occurrences[0]
-        .parameters =
-        audit_middleware_parameters(&definition, "changed-after-crash", sink_url.as_str());
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    // The executor dies after the sink commit, with a changed policy deployed.
+    chain.occurrences_mut()[0].parameters =
+        audit_middleware_parameters(&chain.definition, "changed-after-crash", &sink.url);
+    chain.deploy();
     invocation.abort();
     let _ = invocation.await;
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
+    chain.executor = chain.executor.restart(Teardown::Shutdown).await?;
 
-    executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let result: String = executor
-        .invoke_and_await_agent_with_key(
-            &caller_component,
-            &agent_id,
-            &invocation_key,
-            "middleware_probe_once",
-            data_value!("logical-call"),
-        )
-        .await?
-        .into_typed()?;
+    let result = keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key).await?;
     assert_eq!(result, "leaf(logical-call)");
 
+    // The retry carries the same record and the admitted policy; the sink commits once.
     {
         let attempts = sink.attempts.lock().unwrap();
         assert_eq!(
@@ -1102,41 +826,19 @@ async fn audit_3_crash_after_sink_commit_retries_same_key_deduplicates_and_repla
         "the endpoint-scoped (sink URL, policy key) identity commits once"
     );
 
-    let duplicate: String = executor
-        .invoke_and_await_agent_with_key(
-            &caller_component,
-            &agent_id,
-            &invocation_key,
-            "middleware_probe_once",
-            data_value!("logical-call"),
-        )
-        .await?
-        .into_typed()?;
+    // A completed replay does not deliver again.
+    let duplicate = keyed_probe(&chain.executor, &chain.caller, &agent_id, &invocation_key).await?;
     assert_eq!(duplicate, "leaf(logical-call)");
     assert_eq!(
         sink.attempts.lock().unwrap().len(),
         2,
         "completed replay does not contact the sink"
     );
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let audit_starts = gol40_k1_audit_entity_starts(&oplog);
+    let oplog = chain
+        .executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?;
+    let audit_starts = oplog.entity_starts(PublicAgentEntityKind::ToolMiddleware, "audit");
     assert_eq!(audit_starts.len(), 1, "one logical audit entity invocation");
-    sink_task.abort();
     Ok(())
-}
-
-fn gol40_k1_audit_entity_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter_map(|entry| match (&entry.entry, &entry.attribution) {
-            (PublicOplogEntry::Start(parameters), PublicOplogEntryAttribution::Entity(entity))
-                if parameters.function_name == "golem::entity::invoke"
-                    && entity.invocation.entity.kind == PublicAgentEntityKind::ToolMiddleware
-                    && entity.invocation.entity.name == "audit" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .collect()
 }

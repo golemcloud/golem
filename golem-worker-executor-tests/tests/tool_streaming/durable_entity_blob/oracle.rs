@@ -13,19 +13,21 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::Timestamp;
+use golem_common::model::caller::{ClaimVisibility, PublicCaller};
+use golem_common::model::oplog::payload::host_functions::HostFunctionName;
+use golem_common::model::oplog::public_oplog_entry::{
+    AgentInvocationStartedParams, CompletionDeliveredParams, EndParams, StartParams,
+};
+use golem_common::model::oplog::{
+    AgentInitializationParameters, DurableFunctionType, PayloadId, PublicAgentEntity,
+    PublicEntityInvocation, PublicEntityInvocationContext,
+};
 use test_r::test;
 
 // These records exercise the comparison oracle only. They are never submitted as
 // an entity admission or replay history to an executor.
 fn oracle_fixture() -> OplogSnapshot {
-    use golem_common::model::Timestamp;
-    use golem_common::model::oplog::payload::host_functions::HostFunctionName;
-    use golem_common::model::oplog::public_oplog_entry::{
-        AgentInvocationStartedParams, CompletionDeliveredParams, EndParams, StartParams,
-    };
-    use golem_common::model::oplog::{AgentInitializationParameters, DurableFunctionType};
-    use std::collections::BTreeMap;
-
     let timestamp = Timestamp::from(1234_u64);
     let span_id = SpanId::from_string("1").unwrap();
     let parent_id = SpanId::from_string("2").unwrap();
@@ -140,10 +142,7 @@ fn oracle_fixture() -> OplogSnapshot {
                 trace_id,
                 trace_states: Vec::new(),
                 invocation_context: encode_span_data(&context),
-                caller: golem_common::model::caller::PublicCaller::new(
-                    &callers::anonymous(),
-                    golem_common::model::caller::ClaimVisibility::Hidden,
-                ),
+                caller: PublicCaller::new(&callers::anonymous(), ClaimVisibility::Hidden),
             }),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: token,
@@ -301,11 +300,11 @@ oracle_negative_case!(oracle_rejects_recorded_timestamp_change, |snapshot| {
     let OplogEntry::AgentInvocationStarted { timestamp, .. } = &mut snapshot.raw[0] else {
         unreachable!()
     };
-    *timestamp = golem_common::model::Timestamp::from(1235_u64);
+    *timestamp = Timestamp::from(1235_u64);
     let PublicOplogEntry::AgentInvocationStarted(call) = &mut snapshot.public[0].entry else {
         unreachable!()
     };
-    call.timestamp = golem_common::model::Timestamp::from(1235_u64);
+    call.timestamp = Timestamp::from(1235_u64);
 });
 
 oracle_negative_case!(oracle_rejects_removed_record, |snapshot| {
@@ -445,10 +444,10 @@ oracle_negative_case!(oracle_rejects_public_index_discontinuity, |snapshot| {
 });
 
 oracle_negative_case!(oracle_rejects_public_attribution_change, |snapshot| {
-    snapshot.public[0].attribution = PublicOplogEntryAttribution::Entity(
-        golem_common::model::oplog::PublicEntityInvocationContext {
-            invocation: golem_common::model::oplog::PublicEntityInvocation {
-                entity: golem_common::model::oplog::PublicAgentEntity {
+    snapshot.public[0].attribution =
+        PublicOplogEntryAttribution::Entity(PublicEntityInvocationContext {
+            invocation: PublicEntityInvocation {
+                entity: PublicAgentEntity {
                     kind: PublicAgentEntityKind::Tool,
                     name: "wrong entity".into(),
                 },
@@ -457,8 +456,7 @@ oracle_negative_case!(oracle_rejects_public_attribution_change, |snapshot| {
                 operation: None,
             },
             ancestors: Vec::new(),
-        },
-    );
+        });
 });
 
 #[test]
@@ -467,7 +465,7 @@ fn oracle_rejects_late_settlement_record() {
     assert_prefix(&expected, &expected).unwrap();
     let mut actual = expected.clone();
     actual.raw.push(OplogEntry::CompletionDelivered {
-        timestamp: golem_common::model::Timestamp::from(1234_u64),
+        timestamp: Timestamp::from(1234_u64),
         start_index: record_index(1),
     });
     assert!(assert_snapshots_equal(&expected, &actual).is_err());
@@ -480,7 +478,7 @@ fn oracle_rejects_payload_checksum_change() {
         unreachable!()
     };
     *payload = OplogPayload::External {
-        payload_id: golem_common::model::oplog::PayloadId(uuid::Uuid::from_u128(1)),
+        payload_id: PayloadId(uuid::Uuid::from_u128(1)),
         md5_hash: vec![0; 16],
         cached: None,
     };

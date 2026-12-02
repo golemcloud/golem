@@ -6,13 +6,21 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::*;
-use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+use super::support::{
+    RustProviderFixture, agent_caller_text, environment_string_secret, extracted_metadata,
 };
-use golem_service_base::model::agent_secret::AgentSecret;
-use golem_worker_executor_test_utils::callers;
+use super::*;
+use golem_common::model::component::ComponentDto;
+use golem_common::schema::tool::Tool;
 use test_r::{test, timeout};
+
+/// The OIDC issuer of the users that call the matrix agents.
+pub(super) const MATRIX_OIDC_ISSUER: &str = "https://matrix-conformance.test";
+
+/// A user of [`MATRIX_OIDC_ISSUER`] with the subject `subject` and no claims.
+pub(super) fn matrix_user(subject: &str) -> Caller {
+    callers::user_with_claims(MATRIX_OIDC_ISSUER, subject, "{}")
+}
 
 #[derive(Debug, FromSchema)]
 struct MatrixObservation {
@@ -35,8 +43,11 @@ struct MatrixFixture<'a> {
     method: &'static str,
 }
 
-fn oidc_matrix_principal(subject: &str) -> golem_common::model::caller::Caller {
-    callers::user_with_claims("https://matrix-conformance.test", subject, "{}")
+/// The executor of the matrix test and its environment state service.
+struct MatrixHarness {
+    context: TestContext,
+    environment_state: Arc<TestEnvironmentStateService>,
+    executor: TestWorkerExecutor,
 }
 
 fn assert_matrix_observation(
@@ -97,123 +108,75 @@ async fn generated_clients_invoke_every_sdk_provider_and_preserve_runtime_identi
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
-    environment_state.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
+    environment_state.set_agent_secret(environment_string_secret(
+        context.default_environment_id,
+        "secret",
+        "matrix-secret-value",
+    ));
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
+    let harness = MatrixHarness {
+        context,
+        environment_state,
+        executor,
+    };
 
+    let provider = |language, component| MatrixFixture {
+        language,
+        component,
+        agent_type: "",
+        method: "",
+    };
     let providers = [
-        MatrixFixture {
-            language: "rust",
-            component: rust_provider,
-            agent_type: "",
-            method: "",
-        },
-        MatrixFixture {
-            language: "typescript",
-            component: typescript_provider,
-            agent_type: "",
-            method: "",
-        },
-        MatrixFixture {
-            language: "scala",
-            component: scala,
-            agent_type: "",
-            method: "",
-        },
-        MatrixFixture {
-            language: "moonbit",
-            component: moonbit,
-            agent_type: "",
-            method: "",
-        },
-        MatrixFixture {
-            language: "effect",
-            component: effect_provider,
-            agent_type: "",
-            method: "",
-        },
-        MatrixFixture {
-            language: "go",
-            component: go_provider,
-            agent_type: "",
-            method: "",
-        },
+        provider("rust", rust_provider),
+        provider("typescript", typescript_provider),
+        provider("scala", scala),
+        provider("moonbit", moonbit),
+        provider("effect", effect_provider),
+        provider("go", go_provider),
     ];
+    let caller = |language, component, agent_type| MatrixFixture {
+        language,
+        component,
+        agent_type,
+        method: "matrix_core_observation",
+    };
     let callers = [
-        MatrixFixture {
-            language: "rust",
-            component: rust_caller,
-            agent_type: "ToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
-        MatrixFixture {
-            language: "typescript",
-            component: typescript_caller,
-            agent_type: "TsToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
-        MatrixFixture {
-            language: "scala",
-            component: scala,
-            agent_type: "ScalaToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
-        MatrixFixture {
-            language: "moonbit",
-            component: moonbit,
-            agent_type: "MoonBitToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
-        MatrixFixture {
-            language: "effect",
-            component: effect_caller,
-            agent_type: "EffectToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
-        MatrixFixture {
-            language: "go",
-            component: go_caller,
-            agent_type: "GoToolStreamingCaller",
-            method: "matrix_core_observation",
-        },
+        caller("rust", rust_caller, "ToolStreamingCaller"),
+        caller("typescript", typescript_caller, "TsToolStreamingCaller"),
+        caller("scala", scala, "ScalaToolStreamingCaller"),
+        caller("moonbit", moonbit, "MoonBitToolStreamingCaller"),
+        caller("effect", effect_caller, "EffectToolStreamingCaller"),
+        caller("go", go_caller, "GoToolStreamingCaller"),
     ];
 
+    let environment_id = harness.context.default_environment_id;
     let mut stored_providers = Vec::with_capacity(providers.len());
     let mut provider_tools = Vec::with_capacity(providers.len());
     for provider in &providers {
         stored_providers.push(
-            executor
-                .component_dep(&context.default_environment_id, provider.component)
+            harness
+                .executor
+                .component_dep(&environment_id, provider.component)
                 .store()
                 .await?,
         );
-        let path = deps
-            .component_directory
-            .join(format!("{}.wasm", provider.component.wasm_name));
-        provider_tools.push(extract_component_metadata(&path, false, true).await?.tools);
+        provider_tools.push(
+            extracted_metadata(deps, &provider.component.wasm_name)
+                .await?
+                .tools,
+        );
     }
-
     let mut stored_callers = Vec::with_capacity(callers.len());
     for caller in &callers {
         stored_callers.push(
-            executor
-                .component_dep(&context.default_environment_id, caller.component)
+            harness
+                .executor
+                .component_dep(&environment_id, caller.component)
                 .store()
                 .await?,
         );
@@ -221,104 +184,120 @@ async fn generated_clients_invoke_every_sdk_provider_and_preserve_runtime_identi
 
     for (caller_index, caller) in callers.iter().enumerate() {
         for (provider_index, provider) in providers.iter().enumerate() {
-            let caller_component = &stored_callers[caller_index];
-            let provider_component = &stored_providers[provider_index];
-            environment_state.set_tool_deployment(
-                context.default_environment_id,
-                caller_component.id,
-                caller_component.revision,
-                Some(
-                    ToolDeployment::new(context.account_id, provider_component)
-                        .tools(provider_tools[provider_index].clone())
-                        .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
-                        .bound_to(caller.agent_type)
-                        .build(),
-                ),
-            );
-
-            let agent_id = agent_key!(
-                caller.agent_type,
-                format!("matrix-{}-{}", caller.language, provider.language)
-            );
-            let owner_agent_id =
-                crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id)
-                    .agent_id
-                    .to_string();
-            let observation: MatrixObservation = executor
-                .invoke_and_await_agent_as_caller(
-                    caller_component,
-                    &agent_id,
-                    oidc_matrix_principal("matrix-caller-a"),
-                    caller.method,
-                    data_value!(),
-                )
-                .await?
-                .into_typed()?;
-            // The provider sees the user as the original caller and the calling agent as the
-            // immediate one.
-            let calling_agent =
-                crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id);
-            let calling_agent_text = callers::principal_text(
-                &callers::agent_in(
-                    calling_agent.agent_id,
-                    agent_id.agent_type.clone(),
-                    executor
-                        .get_worker_metadata(&calling_agent)
-                        .await?
-                        .fingerprint,
-                    context.default_environment_id,
-                )
-                .immediate,
-            );
-            assert_matrix_observation(
-                &observation,
-                caller.language,
-                provider.language,
-                &format!(
-                    "{}|{calling_agent_text}",
-                    callers::user_text("https://matrix-conformance.test", "matrix-caller-a")
-                ),
-                &owner_agent_id,
-            );
-
-            if provider_index == (caller_index + 1) % providers.len() {
-                let second_observation: MatrixObservation = executor
-                    .invoke_and_await_agent_as_caller(
-                        caller_component,
-                        &agent_id,
-                        oidc_matrix_principal("matrix-caller-b"),
-                        caller.method,
-                        data_value!(),
-                    )
-                    .await?
-                    .into_typed()?;
-                assert_matrix_observation(
-                    &second_observation,
-                    caller.language,
-                    provider.language,
-                    &format!(
-                        "{}|{calling_agent_text}",
-                        callers::user_text("https://matrix-conformance.test", "matrix-caller-b")
-                    ),
-                    &owner_agent_id,
-                );
-                let original = |principal: &str| principal.split('|').next().unwrap().to_string();
-                assert_ne!(
-                    original(&observation.principal),
-                    original(&second_observation.principal),
-                    "matrix[{}->{}].principal must follow the runtime caller",
-                    caller.language,
-                    provider.language
-                );
-                assert_eq!(
-                    observation.owner_agent_id, second_observation.owner_agent_id,
-                    "matrix[{}->{}].ownerAgentId must not follow the runtime caller",
-                    caller.language, provider.language
-                );
-            }
+            run_matrix_pair(
+                &harness,
+                caller,
+                &stored_callers[caller_index],
+                provider,
+                &stored_providers[provider_index],
+                provider_tools[provider_index].clone(),
+                provider_index == (caller_index + 1) % providers.len(),
+            )
+            .await?;
         }
     }
 
+    Ok(())
+}
+
+/// Deploys the tools of `provider` to `caller` and checks the observation of `caller` as one
+/// user. With `rotate_user`, a second user calls too: the principal follows the runtime caller,
+/// and the owner agent does not.
+async fn run_matrix_pair(
+    harness: &MatrixHarness,
+    caller: &MatrixFixture<'_>,
+    caller_component: &ComponentDto,
+    provider: &MatrixFixture<'_>,
+    provider_component: &ComponentDto,
+    provider_tools: Vec<Tool>,
+    rotate_user: bool,
+) -> anyhow::Result<()> {
+    let executor = &harness.executor;
+    let context = &harness.context;
+    harness.environment_state.set_tool_deployment(
+        context.default_environment_id,
+        caller_component.id,
+        caller_component.revision,
+        Some(
+            ToolDeployment::new(context.account_id, provider_component)
+                .tools(provider_tools)
+                .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
+                .bound_to(caller.agent_type)
+                .build(),
+        ),
+    );
+
+    let agent_id = agent_key!(
+        caller.agent_type,
+        format!("matrix-{}-{}", caller.language, provider.language)
+    );
+    let calling_agent = crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id);
+    let owner_agent_id = calling_agent.agent_id.to_string();
+    let observation: MatrixObservation = executor
+        .invoke_and_await_agent_as_caller(
+            caller_component,
+            &agent_id,
+            matrix_user("matrix-caller-a"),
+            caller.method,
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    // The provider sees the user as the original caller and the calling agent as the
+    // immediate one.
+    let calling_agent_text = agent_caller_text(
+        executor,
+        &calling_agent,
+        &agent_id.agent_type,
+        context.default_environment_id,
+    )
+    .await?;
+    assert_matrix_observation(
+        &observation,
+        caller.language,
+        provider.language,
+        &format!(
+            "{}|{calling_agent_text}",
+            callers::user_text(MATRIX_OIDC_ISSUER, "matrix-caller-a")
+        ),
+        &owner_agent_id,
+    );
+
+    if rotate_user {
+        let second_observation: MatrixObservation = executor
+            .invoke_and_await_agent_as_caller(
+                caller_component,
+                &agent_id,
+                matrix_user("matrix-caller-b"),
+                caller.method,
+                data_value!(),
+            )
+            .await?
+            .into_typed()?;
+        assert_matrix_observation(
+            &second_observation,
+            caller.language,
+            provider.language,
+            &format!(
+                "{}|{calling_agent_text}",
+                callers::user_text(MATRIX_OIDC_ISSUER, "matrix-caller-b")
+            ),
+            &owner_agent_id,
+        );
+        let original = |principal: &str| principal.split('|').next().unwrap().to_string();
+        assert_ne!(
+            original(&observation.principal),
+            original(&second_observation.principal),
+            "matrix[{}->{}].principal must follow the runtime caller",
+            caller.language,
+            provider.language
+        );
+        assert_eq!(
+            observation.owner_agent_id, second_observation.owner_agent_id,
+            "matrix[{}->{}].ownerAgentId must not follow the runtime caller",
+            caller.language, provider.language
+        );
+    }
     Ok(())
 }
 
@@ -336,50 +315,25 @@ async fn go_caller_closes_the_stdin_a_tool_does_not_read(
     #[tagged_as("tool_streaming_go_caller")] go_caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let fixture = RustProviderFixture::start(
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        last_unique_id,
+        go_provider,
+        go_caller,
+        TestExecutorOverrides::default(),
     )
     .await?;
-
-    let provider = executor
-        .component_dep(&context.default_environment_id, go_provider)
-        .store()
-        .await?;
-    let provider_tools = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", go_provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?
-    .tools;
-    let caller = executor
-        .component_dep(&context.default_environment_id, go_caller)
-        .store()
-        .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller.id,
-        caller.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &provider)
-                .tools(provider_tools)
-                .bound_to("GoToolStreamingCaller")
-                .build(),
-        ),
+    fixture.deploy(
+        ToolDeployment::new(fixture.context.account_id, &fixture.provider)
+            .tools(fixture.provider_metadata.tools.clone())
+            .bound_to("GoToolStreamingCaller")
+            .build(),
     );
 
     let agent_id = agent_key!("GoToolStreamingCaller", "stdin-released");
-    let released: bool = executor
-        .invoke_and_await_agent(&caller, &agent_id, "stdin_released", data_value!())
+    let released: bool = fixture
+        .executor
+        .invoke_and_await_agent(&fixture.caller, &agent_id, "stdin_released", data_value!())
         .await?
         .into_typed()?;
     assert!(

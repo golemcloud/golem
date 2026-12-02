@@ -6,37 +6,25 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+//! The human approval middleware holds a tool call until an authenticated, owner-bound decision
+//! arrives, and dispatches it at most once.
+
 use super::support::{
-    empty_middleware_parameters, human_approval_middleware_parameters,
-    install_middleware_chain_from_source, rust_provider_deployment,
+    CALLER_AGENT_TYPE, PROBE_TOOL, ProbeChain, ProbeEffectServer, QUIET_WINDOW, agent_type_owner,
+    chain_occurrences_mut, human_approval_middleware_parameters,
 };
-use super::support::{entity_starts, start_probe_effect_server};
 use super::*;
 use golem_human_approval::{
     ApprovalDecision, ApprovalOwner, ApprovalRecord, ApprovalServiceConfig, ApprovalState,
     ApprovalStore,
 };
+use golem_test_framework::dsl::assert_pending_for;
+use golem_test_framework::oplog::OplogView;
 use test_r::test;
+use tokio::sync::mpsc::error::TryRecvError;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("audit_middleware")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("rate_limit_middleware")]
-    PrecompiledComponent
-);
+/// The middleware under test.
+const APPROVAL_MIDDLEWARE: &str = "human-approval";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,9 +105,12 @@ impl ApprovalHarness {
         }
     }
 
+    /// The approval records, once there are at least `expected`.
     async fn pending(&self, expected: usize) -> anyhow::Result<Vec<ApprovalRecord>> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
+        within(
+            SETTLE_TIMEOUT,
+            "approval request",
+            spin_until(SETTLE_TIMEOUT, "approval request", || async {
                 let response = self
                     .client
                     .get(format!("{}/v1/requests", self.service_url))
@@ -131,14 +122,13 @@ impl ApprovalHarness {
                     .json::<Vec<ApprovalRecord>>()
                     .await?;
                 if records.len() >= expected {
-                    return Ok::<_, reqwest::Error>(records);
+                    Ok(Ok(records))
+                } else {
+                    Ok(Err(format!("{} of {expected} requests", records.len())))
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for approval request"))?
-        .map_err(Into::into)
+            }),
+        )
+        .await?
     }
 
     async fn decide(
@@ -178,9 +168,8 @@ impl ApprovalHarness {
     }
 
     async fn completion(&mut self) -> anyhow::Result<PromiseCompletion> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), self.completions.recv())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for approval callback"))?
+        within(SETTLE_TIMEOUT, "approval callback", self.completions.recv())
+            .await?
             .ok_or_else(|| anyhow::anyhow!("approval callback server stopped"))
     }
 }
@@ -192,23 +181,74 @@ impl Drop for ApprovalHarness {
     }
 }
 
-fn configure_approval_parameters(
-    deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
-    definition: &ToolMiddleware,
-    request_url: &str,
-) {
-    deployment
-        .tool_middleware_chains
-        .get_mut(&ToolBindingOwner::AgentType {
-            agent_type_name: agent_type.clone(),
+/// The approval service, the probe chain of [`APPROVAL_MIDDLEWARE`] deployed with the service's
+/// request URL and the `production-change` policy, the probe effect server, and the agent
+/// environment that reaches both.
+struct ApprovalChain {
+    approval: ApprovalHarness,
+    chain: ProbeChain,
+    probe: ProbeEffectServer,
+    env: HashMap<String, String>,
+}
+
+impl ApprovalChain {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let approval = ApprovalHarness::start().await;
+        let mut chain = ProbeChain::start(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            TestExecutorOverrides::default(),
+            &[APPROVAL_MIDDLEWARE],
+        )
+        .await?;
+        chain_occurrences_mut(
+            &mut chain.deployment,
+            &agent_type_owner(CALLER_AGENT_TYPE),
+            PROBE_TOOL,
+        )[0]
+        .parameters = human_approval_middleware_parameters(
+            chain.middleware.definition(APPROVAL_MIDDLEWARE),
+            &approval.request_url,
+            "production-change",
+        );
+        chain.fixture.deploy(chain.deployment.clone());
+        let probe = ProbeEffectServer::start().await?;
+        let mut env = probe.env();
+        env.insert(
+            "GOLEM_HUMAN_APPROVAL_REQUEST_TOKEN".to_string(),
+            "request-token".to_string(),
+        );
+        Ok(Self {
+            approval,
+            chain,
+            probe,
+            env,
         })
-        .unwrap()
-        .get_mut(&ToolName::try_from("middleware-probe").unwrap())
-        .unwrap()
-        .occurrences[0]
-        .parameters =
-        human_approval_middleware_parameters(definition, request_url, "production-change");
+    }
+}
+
+/// Completes the promise of `worker_id` that the approval callback names, with its data.
+async fn complete_approval(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    completion: PromiseCompletion,
+) -> anyhow::Result<()> {
+    executor
+        .complete_promise(
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(worker_id, OplogIndex::from_u64(completion.oplog_idx))
+                .await?,
+            completion.data,
+        )
+        .await
 }
 
 #[test]
@@ -221,60 +261,20 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let mut approval = ApprovalHarness::start().await;
-    setup_probe_chain!(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        &["human-approval"],
-        context,
-        environment_state,
-        executor,
-        provider_component,
-        caller_component,
-        middleware_metadata,
-        agent_type,
-        deployment
-    );
-    let definition = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "human-approval")
-        .unwrap();
-    configure_approval_parameters(
-        &mut deployment,
-        &agent_type,
-        definition,
-        &approval.request_url,
-    );
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let agent_id = agent_key!("ToolStreamingCaller", "human-approval-restart");
+    let ApprovalChain {
+        mut approval,
+        chain,
+        mut probe,
+        env,
+    } = ApprovalChain::start(deps, last_unique_id, provider, caller).await?;
+    let executor = &chain.fixture.executor;
+    let caller_component = &chain.fixture.caller;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "human-approval-restart");
     let worker_id = executor
-        .start_agent_with(
-            &caller_component.id,
-            agent_id.clone(),
-            HashMap::from([
-                (
-                    "GOLEM_HUMAN_APPROVAL_REQUEST_TOKEN".to_string(),
-                    "request-token".to_string(),
-                ),
-                (
-                    "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                    effect_port.to_string(),
-                ),
-            ]),
-            Vec::new(),
-        )
+        .start_agent_with(&caller_component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+        caller_component,
         &agent_id,
         "middleware_probe_once",
         data_value!("approval-restart"),
@@ -284,34 +284,33 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
         requests = approval.pending(1) => requests?,
         result = invocation.as_mut() => anyhow::bail!("approval did not block dispatch: {result:?}"),
     };
+
+    // A pending approval holds the call before dispatch.
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert_eq!(request.state, ApprovalState::Pending);
     assert_eq!(request.request.policy, "production-change");
-    assert_eq!(request.request.tool_name, "middleware-probe");
+    assert_eq!(request.request.tool_name, PROBE_TOOL);
     assert!(
         ["anonymous", "user", "account", "agent", "tool"]
             .contains(&request.request.principal.as_str())
     );
-    assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(probe.effects.try_recv(), Err(TryRecvError::Empty)));
 
+    // The pending approval survives a crash of the owner.
     executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Suspended,
-            std::time::Duration::from_secs(30),
-        )
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     executor.simulated_crash(&worker_id).await?;
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), invocation.as_mut())
-            .await
-            .is_err()
-    );
+    assert_pending_for(
+        &mut invocation.as_mut(),
+        QUIET_WINDOW,
+        "the invocation waits for the approval after the crash",
+    )
+    .await;
     assert_eq!(approval.pending(1).await?.len(), 1);
+
+    // Approval dispatches the call once.
     assert!(
         approval
             .decide(
@@ -325,19 +324,15 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
             .is_success()
     );
     let completion = approval.completion().await?;
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&worker_id, OplogIndex::from_u64(completion.oplog_idx))
-                .await?,
-            completion.data,
-        )
-        .await?;
+    complete_approval(executor, &worker_id, completion).await?;
     let result: String = invocation.await?.into_typed()?;
     assert_eq!(result, "leaf(approval-restart)");
-    assert_eq!(effects.recv().await.as_deref(), Some("approval-restart"));
+    assert_eq!(
+        probe.effects.recv().await.as_deref(),
+        Some("approval-restart")
+    );
 
+    // A repeated approval neither calls back nor dispatches again.
     assert!(
         approval
             .decide(
@@ -350,24 +345,23 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
             .status()
             .is_success()
     );
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            approval.completions.recv()
+    {
+        let mut callback = std::pin::pin!(approval.completions.recv());
+        assert_pending_for(
+            &mut callback,
+            QUIET_WINDOW,
+            "a repeated approval must not call back",
         )
-        .await
-        .is_err()
-    );
-    assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+        .await;
+    }
+    assert!(matches!(probe.effects.try_recv(), Err(TryRecvError::Empty)));
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe").len(),
+        oplog
+            .entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)
+            .len(),
         1
     );
-    effect_server.abort();
     Ok(())
 }
 
@@ -381,60 +375,20 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let mut approval = ApprovalHarness::start().await;
-    setup_probe_chain!(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        &["human-approval"],
-        context,
-        environment_state,
-        executor,
-        provider_component,
-        caller_component,
-        middleware_metadata,
-        agent_type,
-        deployment
-    );
-    let definition = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "human-approval")
-        .unwrap();
-    configure_approval_parameters(
-        &mut deployment,
-        &agent_type,
-        definition,
-        &approval.request_url,
-    );
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let agent_id = agent_key!("ToolStreamingCaller", "human-approval-denied");
+    let ApprovalChain {
+        mut approval,
+        chain,
+        mut probe,
+        env,
+    } = ApprovalChain::start(deps, last_unique_id, provider, caller).await?;
+    let executor = &chain.fixture.executor;
+    let caller_component = &chain.fixture.caller;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "human-approval-denied");
     let worker_id = executor
-        .start_agent_with(
-            &caller_component.id,
-            agent_id.clone(),
-            HashMap::from([
-                (
-                    "GOLEM_HUMAN_APPROVAL_REQUEST_TOKEN".to_string(),
-                    "request-token".to_string(),
-                ),
-                (
-                    "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                    effect_port.to_string(),
-                ),
-            ]),
-            Vec::new(),
-        )
+        .start_agent_with(&caller_component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
+        caller_component,
         &agent_id,
         "middleware_probe_once",
         data_value!("approval-denied"),
@@ -445,6 +399,8 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
         result = invocation.as_mut() => anyhow::bail!("approval did not block dispatch: {result:?}"),
     };
     let request = &requests[0];
+
+    // A decision needs the decision token and the request's owner.
     assert_eq!(
         approval
             .decide(
@@ -471,6 +427,8 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
             .status(),
         reqwest::StatusCode::CONFLICT
     );
+
+    // Denial fails the call without dispatch.
     assert!(
         approval
             .decide(
@@ -484,23 +442,14 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
             .is_success()
     );
     let completion = approval.completion().await?;
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&worker_id, OplogIndex::from_u64(completion.oplog_idx))
-                .await?,
-            completion.data,
-        )
-        .await?;
+    complete_approval(executor, &worker_id, completion).await?;
     let error = invocation
         .await
         .expect_err("denial must fail the invocation");
     assert!(format!("{error:?}").contains("human approval was denied"));
-    assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(probe.effects.try_recv(), Err(TryRecvError::Empty)));
+
+    // A denied request takes no later decision.
     assert_eq!(
         approval
             .decide(
@@ -513,7 +462,167 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
             .status(),
         reqwest::StatusCode::CONFLICT
     );
-    effect_server.abort();
+    Ok(())
+}
+
+/// Starts a detached call of the agent `human-approval-detached`, approves its request and
+/// waits for its effect. Returns the ID of its request.
+async fn approve_detached_call(setup: &mut ApprovalChain) -> anyhow::Result<uuid::Uuid> {
+    let executor = &setup.chain.fixture.executor;
+    let caller_component = &setup.chain.fixture.caller;
+    let detached_id = agent_key!(CALLER_AGENT_TYPE, "human-approval-detached");
+    let detached_worker = executor
+        .start_agent_with(
+            &caller_component.id,
+            detached_id.clone(),
+            setup.env.clone(),
+            Vec::new(),
+        )
+        .await?;
+    executor
+        .invoke_agent(
+            caller_component,
+            &detached_id,
+            "middleware_probe_once",
+            data_value!("approval-detached"),
+        )
+        .await?;
+    let requests = setup.approval.pending(1).await?;
+    let detached = &requests[0];
+    let detached_request_id = detached.request.request_id;
+    assert!(
+        setup
+            .approval
+            .decide(
+                detached,
+                detached.request.owner.clone(),
+                ApprovalState::Approved,
+                "decision-token",
+            )
+            .await
+            .status()
+            .is_success()
+    );
+    let completion = setup.approval.completion().await?;
+    complete_approval(executor, &detached_worker, completion).await?;
+    assert_eq!(
+        setup.probe.effects.recv().await.as_deref(),
+        Some("approval-detached")
+    );
+    Ok(detached_request_id)
+}
+
+/// Starts a call of the agent `human-approval-cancelled`, cancels its pending request and
+/// checks that the call fails. Returns the ID of its request.
+async fn cancel_pending_approval(
+    setup: &mut ApprovalChain,
+    detached_request_id: uuid::Uuid,
+) -> anyhow::Result<uuid::Uuid> {
+    let executor = &setup.chain.fixture.executor;
+    let caller_component = &setup.chain.fixture.caller;
+    let cancelled_id = agent_key!(CALLER_AGENT_TYPE, "human-approval-cancelled");
+    let cancelled_worker = executor
+        .start_agent_with(
+            &caller_component.id,
+            cancelled_id.clone(),
+            setup.env.clone(),
+            Vec::new(),
+        )
+        .await?;
+    let cancelled_invocation = executor.invoke_and_await_agent(
+        caller_component,
+        &cancelled_id,
+        "middleware_probe_once",
+        data_value!("approval-cancelled"),
+    );
+    tokio::pin!(cancelled_invocation);
+    let requests = tokio::select! {
+        requests = setup.approval.pending(2) => requests?,
+        result = cancelled_invocation.as_mut() => anyhow::bail!("cancellation request did not remain pending: {result:?}"),
+    };
+    let cancelled = requests
+        .iter()
+        .find(|record| record.request.request_id != detached_request_id)
+        .unwrap();
+    let cancelled_request_id = cancelled.request.request_id;
+    assert!(
+        setup
+            .approval
+            .decide(
+                cancelled,
+                cancelled.request.owner.clone(),
+                ApprovalState::Cancelled,
+                "decision-token",
+            )
+            .await
+            .status()
+            .is_success()
+    );
+    let completion = setup.approval.completion().await?;
+    complete_approval(executor, &cancelled_worker, completion).await?;
+    assert!(cancelled_invocation.await.is_err());
+    Ok(cancelled_request_id)
+}
+
+/// Starts a call of the agent `human-approval-terminated`, deletes the agent while its request
+/// is pending, abandons the request and checks that it takes no later approval.
+async fn terminate_owner_with_pending_approval(
+    setup: &mut ApprovalChain,
+    detached_request_id: uuid::Uuid,
+    cancelled_request_id: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let executor = &setup.chain.fixture.executor;
+    let caller_component = &setup.chain.fixture.caller;
+    let terminated_id = agent_key!(CALLER_AGENT_TYPE, "human-approval-terminated");
+    let terminated_worker = executor
+        .start_agent_with(
+            &caller_component.id,
+            terminated_id.clone(),
+            setup.env.clone(),
+            Vec::new(),
+        )
+        .await?;
+    let terminated_invocation = executor.invoke_and_await_agent(
+        caller_component,
+        &terminated_id,
+        "middleware_probe_once",
+        data_value!("approval-terminated"),
+    );
+    tokio::pin!(terminated_invocation);
+    let requests = tokio::select! {
+        requests = setup.approval.pending(3) => requests?,
+        result = terminated_invocation.as_mut() => anyhow::bail!("termination request did not remain pending: {result:?}"),
+    };
+    let terminated = requests
+        .iter()
+        .find(|record| {
+            record.request.request_id != detached_request_id
+                && record.request.request_id != cancelled_request_id
+        })
+        .unwrap();
+    executor.delete_worker(&terminated_worker).await?;
+    assert!(terminated_invocation.await.is_err());
+    assert!(
+        setup
+            .approval
+            .abandon(terminated)
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        setup
+            .approval
+            .decide(
+                terminated,
+                terminated.request.owner.clone(),
+                ApprovalState::Approved,
+                "decision-token",
+            )
+            .await
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
     Ok(())
 }
 
@@ -527,188 +636,17 @@ async fn approval_detach_cancel_and_owner_termination_have_distinct_terminals(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let mut approval = ApprovalHarness::start().await;
-    setup_probe_chain!(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        &["human-approval"],
-        context,
-        environment_state,
-        executor,
-        provider_component,
-        caller_component,
-        middleware_metadata,
-        agent_type,
-        deployment
-    );
-    let definition = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "human-approval")
-        .unwrap();
-    configure_approval_parameters(
-        &mut deployment,
-        &agent_type,
-        definition,
-        &approval.request_url,
-    );
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let env = HashMap::from([
-        (
-            "GOLEM_HUMAN_APPROVAL_REQUEST_TOKEN".to_string(),
-            "request-token".to_string(),
-        ),
-        (
-            "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-            effect_port.to_string(),
-        ),
-    ]);
+    let mut setup = ApprovalChain::start(deps, last_unique_id, provider, caller).await?;
 
-    let detached_id = agent_key!("ToolStreamingCaller", "human-approval-detached");
-    let detached_worker = executor
-        .start_agent_with(
-            &caller_component.id,
-            detached_id.clone(),
-            env.clone(),
-            Vec::new(),
-        )
+    let detached_request_id = approve_detached_call(&mut setup).await?;
+    let cancelled_request_id = cancel_pending_approval(&mut setup, detached_request_id).await?;
+    terminate_owner_with_pending_approval(&mut setup, detached_request_id, cancelled_request_id)
         .await?;
-    executor
-        .invoke_agent(
-            &caller_component,
-            &detached_id,
-            "middleware_probe_once",
-            data_value!("approval-detached"),
-        )
-        .await?;
-    let requests = approval.pending(1).await?;
-    let detached = &requests[0];
-    let detached_request_id = detached.request.request_id;
-    assert!(
-        approval
-            .decide(
-                detached,
-                detached.request.owner.clone(),
-                ApprovalState::Approved,
-                "decision-token",
-            )
-            .await
-            .status()
-            .is_success()
-    );
-    let completion = approval.completion().await?;
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&detached_worker, OplogIndex::from_u64(completion.oplog_idx))
-                .await?,
-            completion.data,
-        )
-        .await?;
-    assert_eq!(effects.recv().await.as_deref(), Some("approval-detached"));
 
-    let cancelled_id = agent_key!("ToolStreamingCaller", "human-approval-cancelled");
-    let cancelled_worker = executor
-        .start_agent_with(
-            &caller_component.id,
-            cancelled_id.clone(),
-            env.clone(),
-            Vec::new(),
-        )
-        .await?;
-    let cancelled_invocation = executor.invoke_and_await_agent(
-        &caller_component,
-        &cancelled_id,
-        "middleware_probe_once",
-        data_value!("approval-cancelled"),
-    );
-    tokio::pin!(cancelled_invocation);
-    let requests = tokio::select! {
-        requests = approval.pending(2) => requests?,
-        result = cancelled_invocation.as_mut() => anyhow::bail!("cancellation request did not remain pending: {result:?}"),
-    };
-    let cancelled = requests
-        .iter()
-        .find(|record| record.request.request_id != detached_request_id)
-        .unwrap();
-    let cancelled_request_id = cancelled.request.request_id;
-    assert!(
-        approval
-            .decide(
-                cancelled,
-                cancelled.request.owner.clone(),
-                ApprovalState::Cancelled,
-                "decision-token",
-            )
-            .await
-            .status()
-            .is_success()
-    );
-    let completion = approval.completion().await?;
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(
-                    &cancelled_worker,
-                    OplogIndex::from_u64(completion.oplog_idx),
-                )
-                .await?,
-            completion.data,
-        )
-        .await?;
-    assert!(cancelled_invocation.await.is_err());
-
-    let terminated_id = agent_key!("ToolStreamingCaller", "human-approval-terminated");
-    let terminated_worker = executor
-        .start_agent_with(&caller_component.id, terminated_id.clone(), env, Vec::new())
-        .await?;
-    let terminated_invocation = executor.invoke_and_await_agent(
-        &caller_component,
-        &terminated_id,
-        "middleware_probe_once",
-        data_value!("approval-terminated"),
-    );
-    tokio::pin!(terminated_invocation);
-    let requests = tokio::select! {
-        requests = approval.pending(3) => requests?,
-        result = terminated_invocation.as_mut() => anyhow::bail!("termination request did not remain pending: {result:?}"),
-    };
-    let terminated = requests
-        .iter()
-        .find(|record| {
-            record.request.request_id != detached_request_id
-                && record.request.request_id != cancelled_request_id
-        })
-        .unwrap();
-    executor.delete_worker(&terminated_worker).await?;
-    assert!(terminated_invocation.await.is_err());
-    assert!(approval.abandon(terminated).await.status().is_success());
-    assert_eq!(
-        approval
-            .decide(
-                terminated,
-                terminated.request.owner.clone(),
-                ApprovalState::Approved,
-                "decision-token",
-            )
-            .await
-            .status(),
-        reqwest::StatusCode::CONFLICT
-    );
+    // Only the approved detached call dispatched.
     assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        setup.probe.effects.try_recv(),
+        Err(TryRecvError::Empty)
     ));
-    effect_server.abort();
     Ok(())
 }

@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! A single-Store history in which a host-side response body read interleaves with direct,
+//! Store-holding guest durable calls, replayed from complete and cut prefixes with the body
+//! admission paused or under natural scheduling.
+
 use super::support::{
-    ENTITY_INVOKE_FN, IDEMPOTENCY_KEY_FN, describe_public_entry, incomplete_starts_before,
-    is_start_of, start_with_agent_sockets,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, IDEMPOTENCY_KEY_FN, describe_public_entry,
+    incomplete_starts_before, is_start_of, start_with_agent_sockets,
 };
 use super::*;
 use anyhow::anyhow;
-use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
@@ -37,6 +41,8 @@ const PROBE_CHECKPOINT: &str = "single-store-http-atomic";
 const PROBE_CHECKPOINTS: usize = 8;
 /// How long the replay of the probe history may take.
 const PROBE_REPLAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many fresh agents the test records the probe on before it gives up on the shape.
+const RECORDING_ATTEMPTS: usize = 3;
 
 /// Reaches and releases [`PROBE_CHECKPOINT`] `count` times. `attempt` names the recording or
 /// replay in the failure messages.
@@ -74,6 +80,16 @@ enum SingleStoreProbeGate {
     Admission(ReplayAdmissionStage),
 }
 
+/// A probe agent whose recorded history has the host-side body scope complete before the first
+/// direct idempotency-key call, whose `Start` is at `key_start` and `End` at `key_end`.
+struct RecordedProbe {
+    agent: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    recorded: Vec<PublicOplogEntryWithIndex>,
+    key_start: OplogIndex,
+    key_end: OplogIndex,
+}
+
 /// Records a single-Store history in which a host-side response body read (an accessor durable
 /// call whose scope, `Start` and `End` are appended by a host task) interleaves with direct,
 /// Store-holding guest durable calls (idempotency keys), reverts the worker to the requested
@@ -103,37 +119,61 @@ async fn run_single_store_http_probe(
         .store()
         .await?;
     let mut checkpoints = CrashCheckpointServer::start().await?;
+
+    let probe = record_probe_history(&executor, &component, &mut checkpoints, agent_name).await?;
+    let retained = revert_to_prefix(&executor, &probe, prefix).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    replay_with_gate(
+        &executor,
+        &component,
+        &probe,
+        checkpoints,
+        prefix,
+        retained,
+        gate,
+    )
+    .await?;
+    assert_only_discarded_calls_re_execute(&executor, &probe, prefix, retained).await
+}
+
+/// Records the probe history on a fresh agent until the body scope completes before the first
+/// direct call.
+///
+/// The shape under test has the host-side body scope complete before the guest's first direct
+/// call, so that the gates of the replay (not the recording) decide how the two interleave on
+/// replay. The fixture only yields between dropping the body and the first direct call; a body
+/// task that is still waiting on an oplog commit when the yields run out records its remaining
+/// entries after the direct `Start`. The guest cannot wait for the scope itself (awaiting the
+/// trailers replays identically and would park behind the paused body admission), so the
+/// recording is checked against the precondition and repeated on a fresh agent when it did not
+/// produce the shape. This re-records before any replay; it never retries a replay.
+async fn record_probe_history(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    checkpoints: &mut CrashCheckpointServer,
+    agent_name: &str,
+) -> anyhow::Result<RecordedProbe> {
     let env = checkpoints.agent_env("CALLER");
-    // The shape under test has the host-side body scope complete before the guest's first
-    // direct call, so that the gates below (not the recording) decide how the two interleave on
-    // replay. The fixture only yields between dropping the body and the first direct call; a
-    // body task that is still waiting on an oplog commit when the yields run out records its
-    // remaining entries after the direct `Start`. The guest cannot wait for the scope itself
-    // (awaiting the trailers replays identically and would park behind the paused body
-    // admission), so the recording is checked against the precondition and repeated on a fresh
-    // agent when it did not produce the shape. This re-records before any replay; it never
-    // retries a replay.
-    const RECORDING_ATTEMPTS: usize = 3;
     let mut attempt = 0;
-    let (agent, worker_id, recorded, key_start, key_end) = loop {
+    loop {
         attempt += 1;
         let agent_name = if attempt == 1 {
             agent_name.to_string()
         } else {
             format!("{agent_name}-recording-{attempt}")
         };
-        let agent = agent_key!("ToolStreamingCaller", agent_name);
+        let agent = agent_key!(CALLER_AGENT_TYPE, agent_name);
         let worker_id = executor
             .start_agent_with(&component.id, agent.clone(), env.clone(), Vec::new())
             .await?;
         let invocation = executor.invoke_and_await_agent(
-            &component,
+            component,
             &agent,
             "single_store_http_atomic_probe",
             data_value!(),
         );
         let recording = format!("recording attempt {attempt}");
-        let release = release_checkpoints(&mut checkpoints, PROBE_CHECKPOINTS, &recording);
+        let release = release_checkpoints(checkpoints, PROBE_CHECKPOINTS, &recording);
         let (_result, ()) = tokio::try_join!(invocation, release)?;
         let recorded = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         for entry in &recorded {
@@ -144,25 +184,31 @@ async fn run_single_store_http_probe(
             );
         }
         assert!(
-            !recorded
-                .iter()
-                .any(|entry| is_start_of(&entry.entry, ENTITY_INVOKE_FN)),
+            recorded.starts_of(ENTITY_INVOKE_FN).is_empty(),
             "the probe must not involve entity Stores"
         );
         let key_start = recorded
             .first_index_of(|entry| is_start_of(entry, IDEMPOTENCY_KEY_FN))
             .ok_or_else(|| anyhow!("recorded direct idempotency-key Start was not found"))?;
         let key_end = recorded
-            .first_index_of(|entry| {
-                matches!(entry, PublicOplogEntry::End(params) if params.start_index == key_start)
-            })
+            .call(key_start)
+            .ends
+            .first()
+            .map(|end| end.oplog_index)
             .ok_or_else(|| anyhow!("recorded direct idempotency-key End was not found"))?;
-        let body_read_before_key = recorded.iter().any(|entry| {
-            entry.oplog_index < key_start && is_start_of(&entry.entry, CONSUME_BODY_FN)
-        });
+        let body_read_before_key = recorded
+            .starts_of(CONSUME_BODY_FN)
+            .iter()
+            .any(|entry| entry.oplog_index < key_start);
         let incomplete_before_key = incomplete_starts_before(&recorded, key_start);
         if body_read_before_key && incomplete_before_key.is_empty() {
-            break (agent, worker_id, recorded, key_start, key_end);
+            return Ok(RecordedProbe {
+                agent,
+                worker_id,
+                recorded,
+                key_start,
+                key_end,
+            });
         }
         eprintln!(
             "SINGLE_STORE_PROBE_RECORDING attempt {attempt}: the body scope was not complete before the first direct idempotency-key Start {key_start} (body read recorded before it: {body_read_before_key}, incomplete Starts {incomplete_before_key:?}); recording again on a fresh agent"
@@ -172,23 +218,47 @@ async fn run_single_store_http_probe(
                 "the single-Store probe recording did not complete the body scope before the first direct call in {RECORDING_ATTEMPTS} attempts"
             ));
         }
-    };
+    }
+}
+
+/// Reverts the probe agent to the last index that `prefix` retains, and returns that index, or
+/// `None` for the complete history.
+async fn revert_to_prefix(
+    executor: &TestWorkerExecutor,
+    probe: &RecordedProbe,
+    prefix: SingleStoreProbePrefix,
+) -> anyhow::Result<Option<OplogIndex>> {
     let retained = match prefix {
         SingleStoreProbePrefix::Complete => None,
-        SingleStoreProbePrefix::FirstDirectStart => Some(key_start),
-        SingleStoreProbePrefix::FirstDirectEnd => Some(key_end),
+        SingleStoreProbePrefix::FirstDirectStart => Some(probe.key_start),
+        SingleStoreProbePrefix::FirstDirectEnd => Some(probe.key_end),
     };
     if let Some(retained) = retained {
         executor
             .revert(
-                &worker_id,
+                &probe.worker_id,
                 RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
                     last_oplog_index: retained,
                 }),
             )
             .await?;
     }
-    let executor = executor.restart(Teardown::Drop).await?;
+    Ok(retained)
+}
+
+/// Replays the probe history with a fresh invocation, with the replayed consume-body admission
+/// paused at `gate` until the guest's direct call waits for its recorded resolution. The replay
+/// must return the fresh invocation's result and must not repeat a recorded checkpoint.
+async fn replay_with_gate(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    probe: &RecordedProbe,
+    mut checkpoints: CrashCheckpointServer,
+    prefix: SingleStoreProbePrefix,
+    retained: Option<OplogIndex>,
+    gate: SingleStoreProbeGate,
+) -> anyhow::Result<()> {
+    let worker_id = &probe.worker_id;
     let mut admission_gate = match gate {
         SingleStoreProbeGate::None => None,
         SingleStoreProbeGate::Admission(stage) => Some(executor.gate_next_replay_access_admission(
@@ -202,8 +272,8 @@ async fn run_single_store_http_probe(
         executor.signal_next_direct_replay_wait(&worker_id.agent_id, "generate_idempotency-key");
     let replay = async {
         let invoke = executor.invoke_and_await_agent(
-            &component,
-            &agent,
+            component,
+            &probe.agent,
             "record_native_order",
             data_value!("R"),
         );
@@ -255,7 +325,7 @@ async fn run_single_store_http_probe(
     let replay = match replay {
         Ok(replay) => replay,
         Err(_) => {
-            for entry in executor.get_oplog(&worker_id, OplogIndex::INITIAL).await? {
+            for entry in executor.get_oplog(worker_id, OplogIndex::INITIAL).await? {
                 eprintln!(
                     "SINGLE_STORE_PROBE_TIMEOUT_OPLOG {} {}",
                     entry.oplog_index,
@@ -273,7 +343,21 @@ async fn run_single_store_http_probe(
         repeated_checkpoint.is_none(),
         "replay must not repeat a recorded checkpoint"
     );
-    let replayed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    Ok(())
+}
+
+/// Only the direct calls and body reads that the cut discarded re-execute with a fresh `Start`
+/// after the recorded history.
+async fn assert_only_discarded_calls_re_execute(
+    executor: &TestWorkerExecutor,
+    probe: &RecordedProbe,
+    prefix: SingleStoreProbePrefix,
+    retained: Option<OplogIndex>,
+) -> anyhow::Result<()> {
+    let recorded = &probe.recorded;
+    let replayed = executor
+        .get_oplog(&probe.worker_id, OplogIndex::INITIAL)
+        .await?;
     let last_recorded = recorded
         .last()
         .map(|entry| entry.oplog_index)

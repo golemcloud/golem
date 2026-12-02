@@ -16,19 +16,28 @@
 //! bodies share the locks of SQLite database files. The caller's `sqlite_scenario` method runs
 //! each scenario and returns what the agent and its tool calls observed.
 
+use super::support::{CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustProviderFixture, replay_probe};
 use super::*;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::oplog::HostResponseFileLockAcquire;
 use golem_common::model::oplog::types::SerializableFileLockError;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
+
+/// The host function that acquires a file lock.
+const FILE_LOCK_ACQUIRE_FN: &str = "golem::file-lock::locks::acquire";
+
+/// How long the test waits between two oplog reads while the tool body's acquire starts.
+const ACQUIRE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// An agent that has the `capable-streaming` tool, on its own executor.
 struct SqliteOwner {
-    context: TestContext,
-    environment_state: Arc<TestEnvironmentStateService>,
-    executor: TestWorkerExecutor,
-    caller_component: golem_common::model::component::ComponentDto,
-    agent: golem_common::model::agent::ParsedAgentKey,
-    worker_id: golem_common::model::OwnedAgentId,
+    fixture: RustProviderFixture,
+    agent: ParsedAgentKey,
+    worker_id: OwnedAgentId,
 }
 
 impl SqliteOwner {
@@ -40,103 +49,41 @@ impl SqliteOwner {
         name: &str,
         env: HashMap<String, String>,
     ) -> anyhow::Result<Self> {
-        let context = TestContext::new(last_unique_id);
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment_state.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let provider_component = executor
-            .component_dep(&context.default_environment_id, provider)
-            .store()
-            .await?;
-        let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
-            .store()
-            .await?;
-        let metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", provider.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        environment_state.set_tool_deployment(
-            context.default_environment_id,
-            caller_component.id,
-            caller_component.revision,
-            Some(
-                rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
-                    .bound_to("ToolStreamingCaller")
-                    .build(),
-            ),
-        );
-        let agent = agent_key!("ToolStreamingCaller", name);
-        let worker_id = executor
-            .start_agent_with(&caller_component.id, agent.clone(), env, Vec::new())
+        let fixture =
+            RustProviderFixture::start(deps, last_unique_id, provider, caller, Default::default())
+                .await?;
+        fixture.deploy(fixture.provider_deployment());
+        let agent = agent_key!(CALLER_AGENT_TYPE, name);
+        let worker_id = fixture
+            .executor
+            .start_agent_with(&fixture.caller.id, agent.clone(), env, Vec::new())
             .await?;
         Ok(Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
+            fixture,
             agent,
             worker_id,
         })
     }
 
     async fn scenario(&self, scenario: &str) -> anyhow::Result<Vec<String>> {
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            self.executor.invoke_and_await_agent(
-                &self.caller_component,
+        within(
+            RESTART_CALL_TIMEOUT,
+            format!("the `{scenario}` scenario"),
+            self.fixture.executor.invoke_and_await_agent(
+                &self.fixture.caller,
                 &self.agent,
                 "sqlite_scenario",
                 data_value!(scenario),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("waited 60 s for the `{scenario}` scenario"))??
+        .await??
         .into_typed()
     }
 
     /// Replaces the executor by a new one that has no agent in memory.
-    async fn restart_the_executor(
-        self,
-        deps: &WorkerExecutorTestDependencies,
-    ) -> anyhow::Result<Self> {
-        let Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
-            agent,
-            worker_id,
-        } = self;
-        drop(executor);
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment_state.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
-            agent,
-            worker_id,
-        })
+    async fn restart_the_executor(mut self) -> anyhow::Result<Self> {
+        self.fixture.executor = self.fixture.executor.restart(Teardown::Drop).await?;
+        Ok(self)
     }
 
     /// The acquires in the agent's oplog, in order, with the result each one recorded: `None`
@@ -144,28 +91,21 @@ impl SqliteOwner {
     async fn recorded_acquires(
         &self,
     ) -> anyhow::Result<Vec<Option<Result<(), SerializableFileLockError>>>> {
-        self.executor.commit_oplog(&self.worker_id.agent_id).await?;
-        let oplog = self
-            .executor
+        let executor = &self.fixture.executor;
+        executor.commit_oplog(&self.worker_id.agent_id).await?;
+        let oplog = executor
             .get_oplog(&self.worker_id, OplogIndex::INITIAL)
             .await?;
         oplog
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::file-lock::locks::acquire" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
+            .starts_of(FILE_LOCK_ACQUIRE_FN)
+            .into_iter()
             .map(|start| {
                 oplog
-                    .iter()
+                    .call(start.oplog_index)
+                    .ends
+                    .into_iter()
                     .find_map(|entry| match &entry.entry {
-                        PublicOplogEntry::End(end) if end.start_index == start => {
-                            end.response.as_ref()
-                        }
+                        PublicOplogEntry::End(end) => end.response.as_ref(),
                         _ => None,
                     })
                     .map(|response| {
@@ -181,32 +121,25 @@ impl SqliteOwner {
     /// The agent's next call loads the agent, and the load replays every earlier call, tool
     /// bodies included. The replay must not fail, and the next call must run.
     async fn the_next_call_runs_after_the_replay(&self) -> anyhow::Result<()> {
-        let next_call = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.executor.invoke_and_await_agent(
-                &self.caller_component,
-                &self.agent,
-                "replay_probe",
-                data_value!(),
-            ),
+        let executor = &self.fixture.executor;
+        let next_call = within(
+            RESTART_CALL_TIMEOUT,
+            "the call after the restart",
+            replay_probe(executor, &self.fixture.caller, &self.agent),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("waited 60 s for the call after the restart"));
-        let oplog = self
-            .executor
+        .await;
+        let oplog = executor
             .get_oplog(&self.worker_id, OplogIndex::INITIAL)
             .await?;
         anyhow::ensure!(
-            oplog
-                .iter()
-                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
+            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))) == 0,
             "the replay must not fail: {:?}",
             oplog
                 .iter()
                 .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(next_call??.into_typed::<String>()?, "replayed");
+        assert_eq!(next_call??, "replayed");
         Ok(())
     }
 }
@@ -264,7 +197,7 @@ async fn sqlite_locks_are_shared_by_the_agent_and_its_tool_bodies_and_replay_aft
         "one acquire recorded the cycle: {acquires:?}"
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await?;
     assert_eq!(
         owner.recorded_acquires().await?,
@@ -328,8 +261,8 @@ async fn a_tool_body_waiting_for_the_agents_sqlite_lock_completes_after_a_restar
     .await?;
     let key = IdempotencyKey::fresh();
     let invoke = |owner: &SqliteOwner| {
-        let executor = owner.executor.clone();
-        let component = owner.caller_component.clone();
+        let executor = owner.fixture.executor.clone();
+        let component = owner.fixture.caller.clone();
         let agent = owner.agent.clone();
         let key = key.clone();
         tokio::spawn(async move {
@@ -348,38 +281,35 @@ async fn a_tool_body_waiting_for_the_agents_sqlite_lock_completes_after_a_restar
     // The agent holds its transaction at the checkpoint, and the tool body's acquire waits.
     let invocation = invoke(&owner);
     let checkpoint = checkpoints.reach("sqlite-agent-holds").await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if owner.recorded_acquires().await?.last() == Some(&None) {
-                return Ok::<_, anyhow::Error>(());
+    let what = "the tool body's acquire to start";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        poll_until(SETTLE_TIMEOUT, ACQUIRE_POLL_INTERVAL, what, || async {
+            let acquires = owner.recorded_acquires().await?;
+            if acquires.last() == Some(&None) {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(format!("acquires: {acquires:?}")))
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the tool body's acquire did not start"))??;
+        }),
+    )
+    .await??;
 
     invocation.abort();
     let _ = invocation.await;
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
 
     // The recovered agent still holds its transaction, so the tool body's repaired acquire
     // waits for the commit after the checkpoint.
     let resumed = invoke(&owner);
     owner
+        .fixture
         .executor
-        .complete_promise(
-            &owner.context.default_environment_id,
-            &owner
-                .executor
-                .promise_id(&owner.worker_id, checkpoint.oplog_index)
-                .await?,
-            Vec::new(),
-        )
+        .complete_promise_at(&owner.worker_id, checkpoint.oplog_index)
         .await?;
-    let result: Vec<String> = tokio::time::timeout(Duration::from_secs(60), resumed)
-        .await
-        .map_err(|_| anyhow::anyhow!("waited 60 s for the resumed scenario"))???
+    let result: Vec<String> = within(RESTART_CALL_TIMEOUT, "the resumed scenario", resumed)
+        .await???
         .into_typed()?;
     assert_eq!(result, ["ok", "ok", "agent,tool"]);
     let acquires = owner.recorded_acquires().await?;

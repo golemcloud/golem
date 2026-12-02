@@ -6,32 +6,40 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::support::{
-    empty_middleware_parameters, install_middleware_chain, rust_provider_deployment,
-};
-use super::support::{entity_starts, oidc_principal, start_probe_effect_server};
-use super::*;
-use test_r::test;
+//! The persistent rate-limit middleware admits at most the limit per principal before the leaf
+//! dispatches, and a crash after admission replays without an extra charge or effect.
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("audit_middleware")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("rate_limit_middleware")]
-    PrecompiledComponent
-);
+use super::support::{
+    CALLER_AGENT_TYPE, PROBE_TOOL, ProbeEffectServer, QUIET_WINDOW, RustMiddleware,
+    agent_type_owner, chain_occurrences_mut, empty_middleware_parameters, extracted_metadata,
+    install_middleware_chain, oidc_principal, rust_provider_deployment,
+};
+use super::*;
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_test_framework::dsl::{AgentResult, assert_pending_for};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::active_agents::ActiveAgent;
+use golem_worker_executor::worker::{Worker, WorkerDeletionHook, WorkerDeletionStage};
+use golem_worker_executor_test_utils::{TestWorkerCtx, assert_worker_error};
+use test_r::test;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::error::TryRecvError;
+
+/// The middleware under test.
+const RATE_LIMIT_MIDDLEWARE: &str = "persistent-rate-limit";
+/// The agent type of the rate-limit backend.
+const BACKEND_AGENT_TYPE: &str = "RateLimitBackend";
+/// The rate window of every deployed chain.
+const RATE_WINDOW_MS: u64 = 3_600_000;
+/// The rate window of the changed configuration of `k3_rate_3`.
+const CHANGED_RATE_WINDOW_MS: u64 = 7_200_000;
+/// How long the held supervisor may outlive the unload before its deadline expires.
+const UNLOAD_DEADLINE: Duration = Duration::from_millis(250);
+/// The text of the worker error that an expired unload deadline publishes.
+const UNLOAD_DEADLINE_REACHED: &str = "agent unload deadline reached";
 
 #[derive(Debug, FromSchema)]
 struct RateLimitBackendStats {
@@ -92,7 +100,7 @@ impl AcceptedToolSettlementHook {
 }
 
 #[async_trait::async_trait]
-impl golem_worker_executor::worker::WorkerDeletionHook for AcceptedToolSettlementHook {
+impl WorkerDeletionHook for AcceptedToolSettlementHook {
     async fn before_owner_operation_settlement(&self, owner: &OwnedAgentId) {
         if owner == &self.owner {
             self.settlement_wait.add_permits(1);
@@ -136,8 +144,8 @@ impl golem_worker_executor::worker::WorkerDeletionHook for AcceptedToolSettlemen
     async fn before_stage(
         &self,
         _owner: &OwnedAgentId,
-        _stage: golem_worker_executor::worker::WorkerDeletionStage,
-    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        _stage: WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
         Ok(())
     }
 }
@@ -160,78 +168,265 @@ fn rate_limit_parameters(
     )
 }
 
-macro_rules! setup_rate_limit_chain {
-    ($last:expr, $deps:expr, $provider:expr, $caller:expr, $rate_limit:expr,
-     $policy:expr, $limit:expr,
-     $context:ident, $environment:ident, $executor:ident, $provider_component:ident,
-     $caller_component:ident, $rate_limit_component:ident, $agent_type:ident
-     $(, agent_sockets = $agent_sockets:literal)?) => {
-        let $context = TestContext::new($last);
-        let $environment = Arc::new(TestEnvironmentStateService::default());
-        let overrides = TestExecutorOverrides {
-            environment_state_service: Some($environment.clone()),
-            ..Default::default()
-        };
-        $(let overrides = if $agent_sockets {
-            overrides.with_agent_sockets()
-        } else {
-            overrides
-        };)?
-        let $executor = start_with_overrides($deps, &$context, overrides).await?;
-        let $provider_component = $executor
-            .component_dep(&$context.default_environment_id, $provider)
-            .store()
-            .await?;
-        let $caller_component = $executor
-            .component_dep(&$context.default_environment_id, $caller)
-            .store()
-            .await?;
-        let $rate_limit_component = $executor
-            .component_dep(&$context.default_environment_id, $rate_limit)
-            .store()
-            .await?;
-        let provider_metadata = extract_component_metadata(
-            &$deps
-                .component_directory
-                .join(format!("{}.wasm", $provider.wasm_name)),
-            false,
-            true,
+/// The `stats` of the rate-limit backend `backend_id`.
+async fn backend_stats(
+    executor: &TestWorkerExecutor,
+    rate_limit: &ComponentDto,
+    backend_id: &ParsedAgentKey,
+) -> anyhow::Result<RateLimitBackendStats> {
+    executor
+        .invoke_and_await_agent(rate_limit, backend_id, "stats", data_value!())
+        .await?
+        .into_typed()
+}
+
+/// An executor over a fresh environment state service, the stored provider, caller and
+/// rate-limit middleware, and the deployed chain of [`PROBE_TOOL`] for [`CALLER_AGENT_TYPE`].
+struct RateLimitChain {
+    context: TestContext,
+    environment: Arc<TestEnvironmentStateService>,
+    executor: TestWorkerExecutor,
+    caller: ComponentDto,
+    rate_limit: ComponentDto,
+    rate_limit_middlewares: Vec<ToolMiddleware>,
+    definition: ToolMiddleware,
+    /// The deployed deployment.
+    deployment: ToolDeploymentState,
+}
+
+impl RateLimitChain {
+    /// Starts the executor and stores provider, caller and rate-limit middleware in this order.
+    /// `deployment` holds the provider's tools and no chain yet.
+    async fn store(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        rate_limit: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let environment = Arc::new(TestEnvironmentStateService::default());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            overrides.with_environment_state(&environment),
         )
         .await?;
-        let middleware_metadata = extract_component_metadata(
-            &$deps
-                .component_directory
-                .join(format!("{}.wasm", $rate_limit.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        let definition = middleware_metadata
+        let provider_component = executor
+            .component_dep(&context.default_environment_id, provider)
+            .store()
+            .await?;
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        let rate_limit_component = executor
+            .component_dep(&context.default_environment_id, rate_limit)
+            .store()
+            .await?;
+        let provider_metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+        let rate_limit_metadata = extracted_metadata(deps, &rate_limit.wasm_name).await?;
+        let definition = rate_limit_metadata
             .tool_middlewares
             .iter()
-            .find(|definition| definition.name == "persistent-rate-limit")
-            .expect("persistent rate-limit middleware metadata");
-        let $agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-        let tool_name = ToolName::try_from("middleware-probe").unwrap();
-        let mut deployment = rust_provider_deployment($context.account_id, &$provider_component, provider_metadata.tools).bound_to($agent_type.0.as_str()).build();
+            .find(|definition| definition.name == RATE_LIMIT_MIDDLEWARE)
+            .expect("persistent rate-limit middleware metadata")
+            .clone();
+        let deployment = rust_provider_deployment(
+            context.account_id,
+            &provider_component,
+            provider_metadata.tools,
+        )
+        .bound_to(CALLER_AGENT_TYPE)
+        .build();
+        Ok(Self {
+            context,
+            environment,
+            executor,
+            caller: caller_component,
+            rate_limit: rate_limit_component,
+            rate_limit_middlewares: rate_limit_metadata.tool_middlewares,
+            definition,
+            deployment,
+        })
+    }
+
+    /// Deploys the chain `[persistent-rate-limit(policy, limit, RATE_WINDOW_MS)]`.
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        rate_limit: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        policy: &str,
+        limit: u64,
+    ) -> anyhow::Result<Self> {
+        let mut chain = Self::store(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            rate_limit,
+            overrides,
+        )
+        .await?;
+        let mut deployment = chain.deployment.clone();
+        chain.install_rate_limit(
+            &mut deployment,
+            &chain.rate_limit_middlewares,
+            policy,
+            limit,
+            RATE_WINDOW_MS,
+        );
+        chain.deploy(deployment.clone());
+        chain.deployment = deployment;
+        Ok(chain)
+    }
+
+    /// Also stores the Rust middleware as `golem-it:k3-rate-limit-checkpoint`, and deploys the
+    /// chain `[persistent-rate-limit(policy, limit, RATE_WINDOW_MS),
+    /// k3-rate-limit-pre-leaf-checkpoint]`. The checkpoint parks the call after admission and
+    /// before the leaf.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_checkpoint(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        rate_limit: &PrecompiledComponent,
+        policy: &str,
+        limit: u64,
+    ) -> anyhow::Result<Self> {
+        let mut chain = Self::store(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            rate_limit,
+            TestExecutorOverrides::default(),
+        )
+        .await?;
+        let checkpoint = RustMiddleware::store(
+            &chain.executor,
+            &chain.context.default_environment_id,
+            deps,
+            "golem-it:k3-rate-limit-checkpoint",
+        )
+        .await?;
+        let checkpoint_definition = checkpoint
+            .metadata
+            .tool_middlewares
+            .iter()
+            .find(|definition| definition.name == "k3-rate-limit-pre-leaf-checkpoint")
+            .expect("K3 pre-leaf checkpoint middleware metadata");
+        let mut deployment = chain.deployment.clone();
         install_middleware_chain(
             &mut deployment,
-            &$agent_type,
-            &tool_name,
-            &$rate_limit_component,
-            &middleware_metadata.tool_middlewares,
+            &AgentTypeName(CALLER_AGENT_TYPE.to_string()),
+            &ToolName::try_from(PROBE_TOOL).unwrap(),
+            &checkpoint.component,
+            &checkpoint.metadata.tool_middlewares,
             vec![(
-                definition.name.as_str(),
-                rate_limit_parameters(definition, $policy, $limit, 3_600_000),
+                checkpoint_definition.name.as_str(),
+                empty_middleware_parameters(checkpoint_definition),
             )],
         );
-        $environment.set_tool_deployment(
-            $context.default_environment_id,
-            $caller_component.id,
-            $caller_component.revision,
+        let owner = agent_type_owner(CALLER_AGENT_TYPE);
+        let checkpoint_occurrence =
+            chain_occurrences_mut(&mut deployment, &owner, PROBE_TOOL)[0].clone();
+        chain.install_rate_limit(
+            &mut deployment,
+            &chain.rate_limit_middlewares,
+            policy,
+            limit,
+            RATE_WINDOW_MS,
+        );
+        chain_occurrences_mut(&mut deployment, &owner, PROBE_TOOL).push(checkpoint_occurrence);
+        chain.deploy(deployment.clone());
+        chain.deployment = deployment;
+        Ok(chain)
+    }
+
+    /// Replaces the chain of [`PROBE_TOOL`] on `deployment` with
+    /// `[persistent-rate-limit(policy, limit, window)]`, registering `middlewares` of the
+    /// rate-limit component.
+    fn install_rate_limit(
+        &self,
+        deployment: &mut ToolDeploymentState,
+        middlewares: &[ToolMiddleware],
+        policy: &str,
+        limit: u64,
+        window_milliseconds: u64,
+    ) {
+        install_middleware_chain(
+            deployment,
+            &AgentTypeName(CALLER_AGENT_TYPE.to_string()),
+            &ToolName::try_from(PROBE_TOOL).unwrap(),
+            &self.rate_limit,
+            middlewares,
+            vec![(
+                self.definition.name.as_str(),
+                rate_limit_parameters(&self.definition, policy, limit, window_milliseconds),
+            )],
+        );
+    }
+
+    /// Makes `deployment` the tool deployment of the caller component.
+    fn deploy(&self, deployment: ToolDeploymentState) {
+        self.environment.set_tool_deployment(
+            self.context.default_environment_id,
+            self.caller.id,
+            self.caller.revision,
             Some(deployment),
         );
-    };
+    }
+
+    /// Calls `middleware_probe_once(value)` of `agent_id` as `principal`.
+    async fn probe_as(
+        &self,
+        agent_id: &ParsedAgentKey,
+        principal: Caller,
+        value: String,
+    ) -> anyhow::Result<AgentResult> {
+        self.executor
+            .invoke_and_await_agent_as_caller(
+                &self.caller,
+                agent_id,
+                principal,
+                "middleware_probe_once",
+                data_value!(value),
+            )
+            .await
+    }
+
+    /// The `stats` of the rate-limit backend `backend_id`.
+    async fn backend_stats(
+        &self,
+        backend_id: &ParsedAgentKey,
+    ) -> anyhow::Result<RateLimitBackendStats> {
+        backend_stats(&self.executor, &self.rate_limit, backend_id).await
+    }
+
+    /// The number of `Start`s of [`PROBE_TOOL`] in the oplogs of `workers`.
+    async fn leaf_starts<'w>(
+        &self,
+        workers: impl IntoIterator<Item = &'w OwnedAgentId>,
+    ) -> anyhow::Result<usize> {
+        let mut starts = 0;
+        for worker_id in workers {
+            let oplog = self
+                .executor
+                .get_oplog(worker_id, OplogIndex::INITIAL)
+                .await?;
+            starts += oplog
+                .entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)
+                .len();
+        }
+        Ok(starts)
+    }
 }
 
 #[test]
@@ -245,80 +440,55 @@ async fn rate_1_enforces_boundary_before_dispatch_and_partitions_principals(
     #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    setup_rate_limit_chain!(
-        last_unique_id,
+    let chain = RateLimitChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         rate_limit,
+        TestExecutorOverrides::default(),
         "rate-1",
         3,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        agent_type
-    );
-    let agent_id = agent_key!("ToolStreamingCaller", "rate-1-owner");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent_id.clone())
+    )
+    .await?;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "rate-1-owner");
+    let worker_id = chain
+        .executor
+        .start_agent(&chain.caller.id, agent_id.clone())
         .await?;
     let principal_a = oidc_principal("caller-a");
 
     for ordinal in 1..=3 {
-        let result: String = executor
-            .invoke_and_await_agent_as_caller(
-                &caller_component,
-                &agent_id,
-                principal_a.clone(),
-                "middleware_probe_once",
-                data_value!(format!("a-{ordinal}")),
-            )
+        let result: String = chain
+            .probe_as(&agent_id, principal_a.clone(), format!("a-{ordinal}"))
             .await?
             .into_typed()?;
         assert_eq!(result, format!("leaf(a-{ordinal})"));
     }
-    let rejected = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &agent_id,
-            principal_a,
-            "middleware_probe_once",
-            data_value!("a-4"),
-        )
+    let rejected = chain
+        .probe_as(&agent_id, principal_a, "a-4".to_string())
         .await;
     assert!(rejected.is_err(), "call N+1 must be rejected");
 
-    let independent_agent_id = agent_key!("ToolStreamingCaller", "rate-1-independent-owner");
-    let independent_worker_id = executor
-        .start_agent(&caller_component.id, independent_agent_id.clone())
+    let independent_agent_id = agent_key!(CALLER_AGENT_TYPE, "rate-1-independent-owner");
+    let independent_worker_id = chain
+        .executor
+        .start_agent(&chain.caller.id, independent_agent_id.clone())
         .await?;
-    let independent: String = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
+    let independent: String = chain
+        .probe_as(
             &independent_agent_id,
             oidc_principal("caller-b"),
-            "middleware_probe_once",
-            data_value!("b-1"),
+            "b-1".to_string(),
         )
         .await?
         .into_typed()?;
     assert_eq!(independent, "leaf(b-1)");
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let independent_oplog = executor
-        .get_oplog(&independent_worker_id, OplogIndex::INITIAL)
-        .await?;
     assert_eq!(
-        entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe").len()
-            + entity_starts(
-                &independent_oplog,
-                PublicAgentEntityKind::Tool,
-                "middleware-probe"
-            )
-            .len(),
+        chain
+            .leaf_starts([&worker_id, &independent_worker_id])
+            .await?,
         4,
         "the rejected call must not reach the wrapped tool"
     );
@@ -338,162 +508,142 @@ async fn rate_2_distinct_concurrent_owners_share_one_atomic_principal_limit(
 ) -> anyhow::Result<()> {
     const LIMIT: usize = 11;
     const OWNERS: usize = 32;
-    setup_rate_limit_chain!(
-        last_unique_id,
+    let chain = RateLimitChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         rate_limit,
+        TestExecutorOverrides::default(),
         "rate-2",
         LIMIT as u64,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        agent_type
-    );
-    let mut owners = Vec::with_capacity(OWNERS);
-    for ordinal in 0..OWNERS {
-        let agent_id = agent_key!("ToolStreamingCaller", format!("rate-2-owner-{ordinal}"));
-        let worker_id = executor
-            .start_agent(&caller_component.id, agent_id.clone())
-            .await?;
-        owners.push((agent_id, worker_id));
-    }
+    )
+    .await?;
+    let owners = start_owners(&chain, "rate-2-owner", OWNERS).await?;
 
-    let barrier = Arc::new(tokio::sync::Barrier::new(OWNERS));
-    let caller = oidc_principal("shared-caller");
-    let calls = owners.iter().enumerate().map(|(ordinal, (agent_id, _))| {
-        let barrier = barrier.clone();
-        let caller = caller.clone();
-        let executor = &executor;
-        let caller_component = &caller_component;
-        let agent_id = agent_id.clone();
-        async move {
-            barrier.wait().await;
-            executor
-                .invoke_and_await_agent_as_caller(
-                    caller_component,
-                    &agent_id,
-                    caller,
-                    "middleware_probe_once",
-                    data_value!(format!("owner-{ordinal}")),
-                )
-                .await
-        }
-    });
-    let results = futures::future::join_all(calls).await;
+    let results =
+        probe_concurrently(&chain, &owners, oidc_principal("shared-caller"), "owner").await;
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         LIMIT
     );
 
-    let mut leaf_calls = 0;
-    for (_, worker_id) in &owners {
-        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        leaf_calls += entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe").len();
-    }
-    assert_eq!(leaf_calls, LIMIT, "atomic admission must not lose updates");
+    assert_eq!(
+        chain
+            .leaf_starts(owners.iter().map(|(_, worker_id)| worker_id))
+            .await?,
+        LIMIT,
+        "atomic admission must not lose updates"
+    );
 
-    let backend_id = agent_key!("RateLimitBackend", "rate-2", LIMIT as u64, 3_600_000u64);
-    let stats: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let backend_id = agent_key!(BACKEND_AGENT_TYPE, "rate-2", LIMIT as u64, RATE_WINDOW_MS);
+    let stats = chain.backend_stats(&backend_id).await?;
     assert_eq!(stats.attempts, OWNERS as u64);
     assert_eq!(stats.committed_charges, LIMIT as u64);
     assert_eq!(stats.recorded_decisions, OWNERS as u64);
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("3m")]
-async fn rate_3_crash_after_leaf_effect_replays_without_an_extra_charge_or_effect(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    accepted_supervisor_crash_checkpoint(last_unique_id, deps, provider, caller, rate_limit, false)
-        .await
+/// Starts `count` caller agents named `{prefix}-{ordinal}`, in order.
+async fn start_owners(
+    chain: &RateLimitChain,
+    prefix: &str,
+    count: usize,
+) -> anyhow::Result<Vec<(ParsedAgentKey, OwnedAgentId)>> {
+    let mut owners = Vec::with_capacity(count);
+    for ordinal in 0..count {
+        let agent_id = agent_key!(CALLER_AGENT_TYPE, format!("{prefix}-{ordinal}"));
+        let worker_id = chain
+            .executor
+            .start_agent(&chain.caller.id, agent_id.clone())
+            .await?;
+        owners.push((agent_id, worker_id));
+    }
+    Ok(owners)
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("3m")]
-async fn accepted_supervisor_outlives_unload_deadline_without_restarting_the_owner(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    accepted_supervisor_crash_checkpoint(last_unique_id, deps, provider, caller, rate_limit, true)
-        .await
+/// Calls `middleware_probe_once("{value_prefix}-{ordinal}")` of every owner as `principal`, all
+/// released at once by a barrier.
+async fn probe_concurrently(
+    chain: &RateLimitChain,
+    owners: &[(ParsedAgentKey, OwnedAgentId)],
+    principal: Caller,
+    value_prefix: &str,
+) -> Vec<anyhow::Result<AgentResult>> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(owners.len()));
+    let calls = owners.iter().enumerate().map(|(ordinal, (agent_id, _))| {
+        let barrier = barrier.clone();
+        let principal = principal.clone();
+        async move {
+            barrier.wait().await;
+            chain
+                .probe_as(agent_id, principal, format!("{value_prefix}-{ordinal}"))
+                .await
+        }
+    });
+    futures::future::join_all(calls).await
 }
 
-async fn accepted_supervisor_crash_checkpoint(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    provider: &PrecompiledComponent,
-    caller: &PrecompiledComponent,
-    rate_limit: &PrecompiledComponent,
-    expire_unload: bool,
-) -> anyhow::Result<()> {
-    setup_rate_limit_chain!(
-        last_unique_id,
-        deps,
-        provider,
-        caller,
-        rate_limit,
-        "rate-3",
-        2,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        agent_type,
-        agent_sockets = true
-    );
-    let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
+/// The rate-limit call of `rate_3`, held after its leaf effect while the owner crashed: the
+/// accepted supervisor waits in `before_failed_tool_settlement` after the primary runtime was
+/// disposed.
+struct HeldSupervisor<'a> {
+    probe: ProbeEffectServer,
+    checkpoints: CrashCheckpointServer,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    backend_id: ParsedAgentKey,
+    invocation: LocalBoxFuture<'a, anyhow::Result<AgentResult>>,
+    _original: CrashCheckpoint,
+    _primary_disposal: UnboundedReceiver<usize>,
+    _active: Arc<ActiveAgent<TestWorkerCtx>>,
+    worker: Arc<Worker<TestWorkerCtx>>,
+    hook: Arc<AcceptedToolSettlementHook>,
+    control: AcceptedToolSettlementControl,
+}
+
+/// Calls the probe through `[persistent-rate-limit("rate-3", 2)]`, crashes the owner after the
+/// leaf effect, and holds the accepted supervisor until the primary runtime is disposed and
+/// the owner waits for the operation settlement. With `unload_deadline`, the hook shortens the
+/// unload deadline to it.
+async fn hold_accepted_supervisor(
+    chain: &RateLimitChain,
+    unload_deadline: Option<Duration>,
+) -> anyhow::Result<HeldSupervisor<'_>> {
+    let executor = &chain.executor;
+    let mut probe = ProbeEffectServer::start().await?;
     let mut checkpoints = CrashCheckpointServer::start().await?;
-    let agent_id = agent_key!("ToolStreamingCaller", "rate-3-owner");
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "rate-3-owner");
     let mut primary_disposal = executor.probe_runtime_disposal(
-        &crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id).agent_id,
+        &crate::agent::keyed_agent_id(chain.caller.environment_id, &agent_id).agent_id,
     );
     let worker_id = executor
         .start_agent_with(
-            &caller_component.id,
+            &chain.caller.id,
             agent_id.clone(),
             checkpoints
                 .agent_env("")
                 .into_iter()
-                .chain([(
-                    "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                    effect_port.to_string(),
-                )])
+                .chain(probe.env())
                 .collect::<HashMap<_, _>>(),
             Vec::new(),
         )
         .await?;
-    let invocation = executor.invoke_and_await_agent_as_caller(
-        &caller_component,
-        &agent_id,
-        oidc_principal("replay-caller"),
-        "middleware_probe_once",
-        data_value!("rate-limit-crash(first)"),
-    );
-    tokio::pin!(invocation);
+    let mut invocation = {
+        let agent_id = agent_id.clone();
+        async move {
+            chain
+                .probe_as(
+                    &agent_id,
+                    oidc_principal("replay-caller"),
+                    "rate-limit-crash(first)".to_string(),
+                )
+                .await
+        }
+        .boxed_local()
+    };
     let effect = tokio::select! {
-        effect = effects.recv() => effect.expect("rate-limit leaf effect"),
+        effect = probe.effects.recv() => effect.expect("rate-limit leaf effect"),
         result = invocation.as_mut() => panic!("rate-limit call settled before its leaf checkpoint: {result:?}"),
     };
     assert_eq!(effect, "rate-limit-crash(first)");
@@ -502,11 +652,8 @@ async fn accepted_supervisor_crash_checkpoint(
         result = invocation.as_mut() => panic!("rate-limit call settled before its leaf checkpoint: {result:?}"),
     };
 
-    let backend_id = agent_key!("RateLimitBackend", "rate-3", 2u64, 3_600_000u64);
-    let before: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let backend_id = agent_key!(BACKEND_AGENT_TYPE, "rate-3", 2u64, RATE_WINDOW_MS);
+    let before = chain.backend_stats(&backend_id).await?;
     assert_eq!(before.attempts, 1);
     assert_eq!(before.committed_charges, 1);
 
@@ -515,19 +662,15 @@ async fn accepted_supervisor_crash_checkpoint(
     let worker = active.primary();
     let initial = worker.owner_execution().tool_operation_metadata();
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let leaf_start =
-        entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe")[0].oplog_index;
+    let leaf_start = oplog.entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)[0].oplog_index;
     let original_operation = initial
         .operations
         .iter()
         .find(|operation| operation.start_index == Some(leaf_start))
         .expect("the leaf checkpoint belongs to a real accepted operation")
         .clone();
-    let (hook, control) = AcceptedToolSettlementHook::new(
-        owner.clone(),
-        leaf_start,
-        expire_unload.then_some(Duration::from_millis(250)),
-    );
+    let (hook, control) =
+        AcceptedToolSettlementHook::new(owner.clone(), leaf_start, unload_deadline);
     executor.set_worker_deletion_hook(hook.clone());
     let crash = executor.signal_simulated_crash(&worker_id.agent_id).await?;
     crash.await?;
@@ -535,6 +678,8 @@ async fn accepted_supervisor_crash_checkpoint(
         permit = hook.entered.acquire() => permit?.forget(),
         result = invocation.as_mut() => panic!("call settled before the accepted supervisor hold: {result:?}"),
     }
+
+    // The held supervisor is fenced and owns no entity registration or Store.
     let retained = worker.owner_execution().tool_operation_metadata();
     assert_eq!(
         retained.owner_failure,
@@ -553,72 +698,137 @@ async fn accepted_supervisor_crash_checkpoint(
         }),
         "the held supervisor no longer owns an entity registration or Store"
     );
+
+    // The owner unloads and its primary runtime is destroyed while the supervisor is held.
     hook.unloading.acquire().await?.forget();
-    tokio::time::timeout(Duration::from_secs(30), primary_disposal.recv())
-        .await?
-        .expect("the primary runtime was physically destroyed before supervisor release");
-    tokio::time::timeout(Duration::from_secs(30), hook.settlement_wait.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the primary runtime disposal",
+        primary_disposal.recv(),
+    )
+    .await?
+    .expect("the primary runtime was physically destroyed before supervisor release");
+    within(
+        SETTLE_TIMEOUT,
+        "the owner operation settlement wait",
+        hook.settlement_wait.acquire(),
+    )
+    .await??
+    .forget();
     assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
 
-    if expire_unload {
-        let invocation_failure = tokio::time::timeout(Duration::from_secs(30), invocation.as_mut())
-            .await?
-            .expect_err("the unload deadline must fail the pending invocation");
-        assert!(
-            invocation_failure
-                .to_string()
-                .contains("agent unload deadline reached"),
-            "{invocation_failure}"
-        );
-        let failure = tokio::time::timeout(
-            Duration::from_secs(30),
-            golem_worker_executor::worker::Worker::start_if_needed(worker.clone()),
-        )
-        .await?
-        .expect_err("a real unload deadline must publish CleanupFailed");
-        assert!(
-            failure
-                .to_string()
-                .contains("agent unload deadline reached"),
-            "{failure}"
-        );
-        assert!(executor.resume(&worker_id, false).await.is_err());
-        assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
-        assert_eq!(hook.filesystem_cleanup.available_permits(), 0);
-        let cleanup = worker.wait_for_unload_cleanup();
-        tokio::pin!(cleanup);
-        assert!(
-            futures::FutureExt::now_or_never(cleanup.as_mut()).is_none(),
-            "CleanupFailed retains the original pending cleanup, not just its deadline error"
-        );
-        drop(control);
-        tokio::time::timeout(Duration::from_secs(30), cleanup).await??;
-        hook.filesystem_cleanup.acquire().await?.forget();
-        assert!(
-            worker
-                .owner_execution()
-                .tool_operation_metadata()
-                .operations
-                .is_empty()
-        );
-        assert!(
-            golem_worker_executor::worker::Worker::start_if_needed(worker.clone())
-                .await
-                .is_err()
-        );
-        assert!(executor.resume(&worker_id, false).await.is_err());
-        assert_eq!(
-            executor.instance_load_count(&worker_id.agent_id),
-            1,
-            "late cleanup must not silently restart a failed owner"
-        );
-        drop(checkpoints);
-        effect_server.abort();
-        return Ok(());
-    }
+    Ok(HeldSupervisor {
+        probe,
+        checkpoints,
+        agent_id,
+        worker_id,
+        backend_id,
+        invocation,
+        _original,
+        _primary_disposal: primary_disposal,
+        _active: active,
+        worker,
+        hook,
+        control,
+    })
+}
 
+/// The shortened unload deadline expires while the supervisor is held: the call and the owner
+/// fail, and the late cleanup does not restart the owner.
+async fn expire_unload_deadline(
+    chain: &RateLimitChain,
+    held: HeldSupervisor<'_>,
+) -> anyhow::Result<()> {
+    let executor = &chain.executor;
+    let HeldSupervisor {
+        probe,
+        checkpoints,
+        worker_id,
+        mut invocation,
+        _original,
+        worker,
+        hook,
+        control,
+        ..
+    } = held;
+    let invocation_failure = within(
+        SETTLE_TIMEOUT,
+        "the pending invocation to fail",
+        invocation.as_mut(),
+    )
+    .await?
+    .expect_err("the unload deadline must fail the pending invocation");
+    assert_worker_error!(
+        invocation_failure,
+        WorkerExecutorError::Runtime { details } if details.contains(UNLOAD_DEADLINE_REACHED),
+        "{invocation_failure}"
+    );
+    let failure = within(
+        SETTLE_TIMEOUT,
+        "the owner start to fail",
+        Worker::start_if_needed(worker.clone()),
+    )
+    .await?
+    .expect_err("a real unload deadline must publish CleanupFailed");
+    assert!(
+        matches!(
+            &failure,
+            WorkerExecutorError::Runtime { details } if details.contains(UNLOAD_DEADLINE_REACHED)
+        ),
+        "{failure}"
+    );
+    assert!(executor.resume(&worker_id, false).await.is_err());
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
+    assert_eq!(hook.filesystem_cleanup.available_permits(), 0);
+    let cleanup = worker.wait_for_unload_cleanup();
+    tokio::pin!(cleanup);
+    assert!(
+        cleanup.as_mut().now_or_never().is_none(),
+        "CleanupFailed retains the original pending cleanup, not just its deadline error"
+    );
+
+    // Releasing the supervisor finishes the cleanup without restarting the failed owner.
+    drop(control);
+    within(SETTLE_TIMEOUT, "the unload cleanup", cleanup).await??;
+    hook.filesystem_cleanup.acquire().await?.forget();
+    assert!(
+        worker
+            .owner_execution()
+            .tool_operation_metadata()
+            .operations
+            .is_empty()
+    );
+    assert!(Worker::start_if_needed(worker.clone()).await.is_err());
+    assert!(executor.resume(&worker_id, false).await.is_err());
+    assert_eq!(
+        executor.instance_load_count(&worker_id.agent_id),
+        1,
+        "late cleanup must not silently restart a failed owner"
+    );
+    drop(checkpoints);
+    drop(probe);
+    Ok(())
+}
+
+/// Releasing the supervisor reconstructs the owner, which replays the leaf without repeating
+/// its effect or the charge; a fresh call is charged.
+async fn release_and_replay_without_extra_charge(
+    chain: &RateLimitChain,
+    held: HeldSupervisor<'_>,
+) -> anyhow::Result<()> {
+    let executor = &chain.executor;
+    let HeldSupervisor {
+        mut probe,
+        mut checkpoints,
+        agent_id,
+        worker_id,
+        backend_id,
+        mut invocation,
+        _original,
+        hook,
+        control,
+        ..
+    } = held;
     assert_eq!(hook.filesystem_cleanup.available_permits(), 0);
     assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
     drop(control);
@@ -626,45 +836,93 @@ async fn accepted_supervisor_crash_checkpoint(
         checkpoint = checkpoints.reach("rate-limit-leaf-after-effect") => checkpoint?,
         result = invocation.as_mut() => panic!("rate-limit call settled before its replayed leaf checkpoint: {result:?}"),
     };
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), effects.recv())
-            .await
-            .is_err(),
-        "the committed leaf effect must not repeat during reconstruction"
-    );
+    {
+        let mut effect = std::pin::pin!(probe.effects.recv());
+        assert_pending_for(
+            &mut effect,
+            QUIET_WINDOW,
+            "the committed leaf effect must not repeat during reconstruction",
+        )
+        .await;
+    }
     replay.release().expect("release replayed leaf");
     let result: String = invocation.await?.into_typed()?;
     assert_eq!(result, "leaf(rate-limit-crash(first))");
 
-    let after_replay: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let after_replay = chain.backend_stats(&backend_id).await?;
     assert_eq!(after_replay.attempts, 1);
     assert_eq!(after_replay.committed_charges, 1);
 
-    let fresh: String = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
+    let fresh: String = chain
+        .probe_as(
             &agent_id,
             oidc_principal("replay-caller"),
-            "middleware_probe_once",
-            data_value!("fresh"),
+            "fresh".to_string(),
         )
         .await?
         .into_typed()?;
     assert_eq!(fresh, "leaf(fresh)");
-    let after_fresh: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let after_fresh = chain.backend_stats(&backend_id).await?;
     assert_eq!(after_fresh.attempts, 2);
     assert_eq!(after_fresh.committed_charges, 2);
     assert_eq!(after_fresh.recorded_decisions, 2);
 
     drop(checkpoints);
-    effect_server.abort();
+    drop(probe);
     Ok(())
+}
+
+/// Starts the `rate-3` chain over agent sockets, which the crash checkpoints use.
+async fn start_rate_3_chain(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    rate_limit: &PrecompiledComponent,
+) -> anyhow::Result<RateLimitChain> {
+    RateLimitChain::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        rate_limit,
+        TestExecutorOverrides::default().with_agent_sockets(),
+        "rate-3",
+        2,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn rate_3_crash_after_leaf_effect_replays_without_an_extra_charge_or_effect(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let chain = start_rate_3_chain(last_unique_id, deps, provider, caller, rate_limit).await?;
+    let held = hold_accepted_supervisor(&chain, None).await?;
+    release_and_replay_without_extra_charge(&chain, held).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn accepted_supervisor_outlives_unload_deadline_without_restarting_the_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let chain = start_rate_3_chain(last_unique_id, deps, provider, caller, rate_limit).await?;
+    let held = hold_accepted_supervisor(&chain, Some(UNLOAD_DEADLINE)).await?;
+    expire_unload_deadline(&chain, held).await
 }
 
 #[test]
@@ -681,9 +939,14 @@ async fn k3_rate_configuration_is_part_of_backend_identity(
         .component_dep(&context.default_environment_id, rate_limit)
         .store()
         .await?;
-    let old = agent_key!("RateLimitBackend", "same-policy", 1u64, 3_600_000u64);
-    let changed_limit = agent_key!("RateLimitBackend", "same-policy", 2u64, 3_600_000u64);
-    let changed_window = agent_key!("RateLimitBackend", "same-policy", 1u64, 7_200_000u64);
+    let old = agent_key!(BACKEND_AGENT_TYPE, "same-policy", 1u64, RATE_WINDOW_MS);
+    let changed_limit = agent_key!(BACKEND_AGENT_TYPE, "same-policy", 2u64, RATE_WINDOW_MS);
+    let changed_window = agent_key!(
+        BACKEND_AGENT_TYPE,
+        "same-policy",
+        1u64,
+        CHANGED_RATE_WINDOW_MS
+    );
     assert_ne!(old, changed_limit);
     assert_ne!(old, changed_window);
     assert_ne!(changed_limit, changed_window);
@@ -700,10 +963,7 @@ async fn k3_rate_configuration_is_part_of_backend_identity(
                 )
                 .await?;
         }
-        let stats: RateLimitBackendStats = executor
-            .invoke_and_await_agent(&component, backend, "stats", data_value!())
-            .await?
-            .into_typed()?;
+        let stats = backend_stats(&executor, &component, backend).await?;
         assert_eq!(stats.attempts, 2);
         assert_eq!(stats.recorded_decisions, 2);
         assert_eq!(
@@ -717,142 +977,11 @@ async fn k3_rate_configuration_is_part_of_backend_identity(
     executor
         .invoke_and_await_agent(&component, &old, "admit", data_value!("principal", "first"))
         .await?;
-    let stats: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&component, &old, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let stats = backend_stats(&executor, &component, &old).await?;
     assert_eq!(stats.attempts, 3);
     assert_eq!(stats.recorded_decisions, 2);
     assert_eq!(stats.committed_charges, 1);
     Ok(())
-}
-
-macro_rules! setup_k3_rate_limit_chain_with_checkpoint {
-    ($last:expr, $deps:expr, $provider:expr, $caller:expr, $rate_limit:expr,
-     $policy:expr, $limit:expr,
-     $context:ident, $environment:ident, $executor:ident, $provider_component:ident,
-     $caller_component:ident, $rate_limit_component:ident, $deployment:ident, $definition:ident) => {
-        let $context = TestContext::new($last);
-        let $environment = Arc::new(TestEnvironmentStateService::default());
-        let $executor = start_with_overrides(
-            $deps,
-            &$context,
-            TestExecutorOverrides {
-                environment_state_service: Some($environment.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let $provider_component = $executor
-            .component_dep(&$context.default_environment_id, $provider)
-            .store()
-            .await?;
-        let $caller_component = $executor
-            .component_dep(&$context.default_environment_id, $caller)
-            .store()
-            .await?;
-        let $rate_limit_component = $executor
-            .component_dep(&$context.default_environment_id, $rate_limit)
-            .store()
-            .await?;
-        let checkpoint_component = $executor
-            .component(
-                &$context.default_environment_id,
-                "golem_it_tool_streaming_rust_middleware_release",
-            )
-            .name("golem-it:k3-rate-limit-checkpoint")
-            .store()
-            .await?;
-        let provider_metadata = extract_component_metadata(
-            &$deps
-                .component_directory
-                .join(format!("{}.wasm", $provider.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        let rate_limit_metadata = extract_component_metadata(
-            &$deps
-                .component_directory
-                .join(format!("{}.wasm", $rate_limit.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        let checkpoint_metadata = extract_component_metadata(
-            &$deps
-                .component_directory
-                .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-            false,
-            true,
-        )
-        .await?;
-        let rate_limit_definition = rate_limit_metadata
-            .tool_middlewares
-            .iter()
-            .find(|definition| definition.name == "persistent-rate-limit")
-            .expect("persistent rate-limit middleware metadata");
-        let checkpoint_definition = checkpoint_metadata
-            .tool_middlewares
-            .iter()
-            .find(|definition| definition.name == "k3-rate-limit-pre-leaf-checkpoint")
-            .expect("K3 pre-leaf checkpoint middleware metadata");
-        let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-        let tool_name = ToolName::try_from("middleware-probe").unwrap();
-        let mut deployment = rust_provider_deployment(
-            $context.account_id,
-            &$provider_component,
-            provider_metadata.tools,
-        )
-        .bound_to(agent_type.0.as_str())
-        .build();
-        install_middleware_chain(
-            &mut deployment,
-            &agent_type,
-            &tool_name,
-            &checkpoint_component,
-            &checkpoint_metadata.tool_middlewares,
-            vec![(
-                checkpoint_definition.name.as_str(),
-                empty_middleware_parameters(checkpoint_definition),
-            )],
-        );
-        let checkpoint_occurrence = deployment.tool_middleware_chains
-            [&ToolBindingOwner::AgentType {
-                agent_type_name: agent_type.clone(),
-            }][&tool_name]
-            .occurrences[0]
-            .clone();
-        install_middleware_chain(
-            &mut deployment,
-            &agent_type,
-            &tool_name,
-            &$rate_limit_component,
-            &rate_limit_metadata.tool_middlewares,
-            vec![(
-                rate_limit_definition.name.as_str(),
-                rate_limit_parameters(rate_limit_definition, $policy, $limit, 3_600_000),
-            )],
-        );
-        deployment
-            .tool_middleware_chains
-            .get_mut(&ToolBindingOwner::AgentType {
-                agent_type_name: agent_type,
-            })
-            .unwrap()
-            .get_mut(&tool_name)
-            .unwrap()
-            .occurrences
-            .push(checkpoint_occurrence);
-        let mut $deployment = deployment.clone();
-        let $definition = rate_limit_definition.clone();
-        $environment.set_tool_deployment(
-            $context.default_environment_id,
-            $caller_component.id,
-            $caller_component.revision,
-            Some(deployment),
-        );
-    };
 }
 
 #[test]
@@ -866,76 +995,52 @@ async fn k3_rate_1_capacity_is_independent_between_principals(
     #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    setup_rate_limit_chain!(
-        last_unique_id,
+    let chain = RateLimitChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         rate_limit,
+        TestExecutorOverrides::default(),
         "k3-rate-1-caller",
         1,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        agent_type
-    );
+    )
+    .await?;
     let principal_a = oidc_principal("k3-caller-a");
     let principal_b = oidc_principal("k3-caller-b");
-    let owner_a = agent_key!("ToolStreamingCaller", "k3-rate-1-owner-a");
-    let owner_b = agent_key!("ToolStreamingCaller", "k3-rate-1-owner-b");
-    let worker_a = executor
-        .start_agent(&caller_component.id, owner_a.clone())
+    let owner_a = agent_key!(CALLER_AGENT_TYPE, "k3-rate-1-owner-a");
+    let owner_b = agent_key!(CALLER_AGENT_TYPE, "k3-rate-1-owner-b");
+    let worker_a = chain
+        .executor
+        .start_agent(&chain.caller.id, owner_a.clone())
         .await?;
-    let worker_b = executor
-        .start_agent(&caller_component.id, owner_b.clone())
+    let worker_b = chain
+        .executor
+        .start_agent(&chain.caller.id, owner_b.clone())
         .await?;
 
-    let first_a: String = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &owner_a,
-            principal_a.clone(),
-            "middleware_probe_once",
-            data_value!("owner-a-first"),
-        )
+    let first_a: String = chain
+        .probe_as(&owner_a, principal_a.clone(), "owner-a-first".to_string())
         .await?
         .into_typed()?;
     assert_eq!(first_a, "leaf(owner-a-first)");
 
-    let exhausted_a = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &owner_a,
-            principal_a,
-            "middleware_probe_once",
-            data_value!("owner-a-second"),
-        )
+    let exhausted_a = chain
+        .probe_as(&owner_a, principal_a, "owner-a-second".to_string())
         .await;
     assert!(
         exhausted_a.is_err(),
         "call N+1 for one caller key must fail"
     );
 
-    let first_b: String = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &owner_b,
-            principal_b,
-            "middleware_probe_once",
-            data_value!("owner-b-first"),
-        )
+    let first_b: String = chain
+        .probe_as(&owner_b, principal_b, "owner-b-first".to_string())
         .await?
         .into_typed()?;
     assert_eq!(first_b, "leaf(owner-b-first)");
 
-    let oplog_a = executor.get_oplog(&worker_a, OplogIndex::INITIAL).await?;
-    let oplog_b = executor.get_oplog(&worker_b, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entity_starts(&oplog_a, PublicAgentEntityKind::Tool, "middleware-probe").len()
-            + entity_starts(&oplog_b, PublicAgentEntityKind::Tool, "middleware-probe").len(),
+        chain.leaf_starts([&worker_a, &worker_b]).await?,
         2,
         "the exhausted caller must not consume the independent caller's capacity"
     );
@@ -955,53 +1060,21 @@ async fn k3_rate_2_distinct_owners_contend_on_one_principal_key(
 ) -> anyhow::Result<()> {
     const LIMIT: usize = 11;
     const OWNERS: usize = 32;
-    setup_rate_limit_chain!(
-        last_unique_id,
+    let chain = RateLimitChain::start(
         deps,
+        last_unique_id,
         provider,
         caller,
         rate_limit,
+        TestExecutorOverrides::default(),
         "k3-rate-2-contention",
         LIMIT as u64,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        agent_type
-    );
-    let mut owners = Vec::with_capacity(OWNERS);
-    for ordinal in 0..OWNERS {
-        let agent_id = agent_key!("ToolStreamingCaller", format!("k3-rate-2-owner-{ordinal}"));
-        let worker_id = executor
-            .start_agent(&caller_component.id, agent_id.clone())
-            .await?;
-        owners.push((agent_id, worker_id));
-    }
+    )
+    .await?;
+    let owners = start_owners(&chain, "k3-rate-2-owner", OWNERS).await?;
 
-    let barrier = Arc::new(tokio::sync::Barrier::new(OWNERS));
     let caller = oidc_principal("k3-shared-caller");
-    let calls = owners.iter().enumerate().map(|(ordinal, (agent_id, _))| {
-        let barrier = barrier.clone();
-        let caller = caller.clone();
-        let executor = &executor;
-        let caller_component = &caller_component;
-        let agent_id = agent_id.clone();
-        async move {
-            barrier.wait().await;
-            executor
-                .invoke_and_await_agent_as_caller(
-                    caller_component,
-                    &agent_id,
-                    caller,
-                    "middleware_probe_once",
-                    data_value!(format!("k3-owner-{ordinal}")),
-                )
-                .await
-        }
-    });
-    let results = futures::future::join_all(calls).await;
+    let results = probe_concurrently(&chain, &owners, caller.clone(), "k3-owner").await;
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         LIMIT
@@ -1011,40 +1084,36 @@ async fn k3_rate_2_distinct_owners_contend_on_one_principal_key(
         OWNERS - LIMIT
     );
 
-    let mut leaf_effects = 0;
-    for (_, worker_id) in &owners {
-        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-        leaf_effects +=
-            entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe").len();
-    }
-    assert_eq!(leaf_effects, LIMIT, "only committed charges reach the leaf");
+    assert_eq!(
+        chain
+            .leaf_starts(owners.iter().map(|(_, worker_id)| worker_id))
+            .await?,
+        LIMIT,
+        "only committed charges reach the leaf"
+    );
 
     let backend_id = agent_key!(
-        "RateLimitBackend",
+        BACKEND_AGENT_TYPE,
         "k3-rate-2-contention",
         LIMIT as u64,
-        3_600_000u64
+        RATE_WINDOW_MS
     );
-    let stats: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    let stats = chain.backend_stats(&backend_id).await?;
     assert_eq!(stats.attempts, OWNERS as u64);
     assert_eq!(stats.committed_charges, LIMIT as u64);
     assert_eq!(stats.recorded_decisions, OWNERS as u64);
 
     // The middleware calls the backend as the tool that it wraps, for the original caller.
-    let backend = executor
-        .keyed_agent_id(rate_limit_component.environment_id, &backend_id)?
+    let backend = chain
+        .executor
+        .keyed_agent_id(chain.rate_limit.environment_id, &backend_id)?
         .agent_id;
     let expected = Caller {
-        immediate: golem_worker_executor_test_utils::callers::tool_principal(
-            context.default_environment_id,
-            "middleware-probe",
-        ),
+        immediate: callers::tool_principal(chain.context.default_environment_id, PROBE_TOOL),
         ..caller.clone()
     };
-    let admits = executor
+    let admits = chain
+        .executor
         .recorded_callers(&backend)
         .await
         .into_iter()
@@ -1054,6 +1123,115 @@ async fn k3_rate_2_distinct_owners_contend_on_one_principal_key(
     for (_, recorded) in admits {
         assert_eq!(recorded, expected);
     }
+    Ok(())
+}
+
+/// The call is admitted and charged once, and parked before the leaf: no leaf effect and no
+/// leaf `Start`.
+async fn assert_admitted_before_leaf(
+    chain: &RateLimitChain,
+    probe: &mut ProbeEffectServer,
+    worker_id: &OwnedAgentId,
+    backend_id: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let at_checkpoint = chain.backend_stats(backend_id).await?;
+    assert_eq!(at_checkpoint.attempts, 1);
+    assert_eq!(at_checkpoint.committed_charges, 1);
+    assert_eq!(at_checkpoint.recorded_decisions, 1);
+    assert!(matches!(probe.effects.try_recv(), Err(TryRecvError::Empty)));
+    let before_crash = chain
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        before_crash
+            .entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)
+            .is_empty(),
+        "the leaf must not start before the post-admission checkpoint"
+    );
+    Ok(())
+}
+
+/// Deploys revision 2, whose chain is `[persistent-rate-limit("k3-rate-3-replay", 1,
+/// CHANGED_RATE_WINDOW_MS)]`, without the checkpoint, which only the in-flight call needs.
+fn deploy_changed_rate_limit(chain: &RateLimitChain) {
+    let mut deployment = chain.deployment.clone();
+    deployment.deployment_revision = DeploymentRevision::try_from(2u64).unwrap();
+    for tool in deployment.registered_tools.values_mut() {
+        tool.registration.deployment_revision = deployment.deployment_revision;
+    }
+    for bindings in deployment.tool_bindings.values_mut() {
+        for binding in bindings.values_mut() {
+            binding.deployment_revision = deployment.deployment_revision;
+        }
+    }
+    for middleware in deployment.registered_tool_middlewares.values_mut() {
+        middleware.deployment_revision = deployment.deployment_revision;
+    }
+    chain.install_rate_limit(
+        &mut deployment,
+        std::slice::from_ref(&chain.definition),
+        "k3-rate-3-replay",
+        1,
+        CHANGED_RATE_WINDOW_MS,
+    );
+    chain.deploy(deployment);
+}
+
+/// Recovery dispatched the leaf once and charged no second admission.
+async fn assert_replay_charged_once(
+    chain: &RateLimitChain,
+    worker_id: &OwnedAgentId,
+    backend_id: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let after_replay = chain.backend_stats(backend_id).await?;
+    assert_eq!(
+        after_replay.attempts, 1,
+        "replay is not a new admission attempt"
+    );
+    assert_eq!(after_replay.committed_charges, 1);
+    assert_eq!(after_replay.recorded_decisions, 1);
+    let after_oplog = chain
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        after_oplog
+            .entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)
+            .len(),
+        1,
+        "recovery must dispatch the leaf exactly once"
+    );
+    Ok(())
+}
+
+/// A fresh call is charged to the backend of the changed configuration only.
+async fn assert_fresh_call_uses_changed_configuration(
+    chain: &RateLimitChain,
+    agent_id: &ParsedAgentKey,
+    backend_id: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let fresh: String = chain
+        .probe_as(
+            agent_id,
+            oidc_principal("k3-replay-caller"),
+            "fresh-after-configuration-change".to_string(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(fresh, "leaf(fresh-after-configuration-change)");
+    let changed_backend = agent_key!(
+        BACKEND_AGENT_TYPE,
+        "k3-rate-3-replay",
+        1u64,
+        CHANGED_RATE_WINDOW_MS
+    );
+    let changed_stats = chain.backend_stats(&changed_backend).await?;
+    assert_eq!(changed_stats.attempts, 1);
+    assert_eq!(changed_stats.committed_charges, 1);
+    let old_stats = chain.backend_stats(backend_id).await?;
+    assert_eq!(old_stats.attempts, 1);
+    assert_eq!(old_stats.committed_charges, 1);
     Ok(())
 }
 
@@ -1068,199 +1246,76 @@ async fn k3_rate_3_post_admission_pre_leaf_crash_replays_without_extra_charge_or
     #[tagged_as("rate_limit_middleware")] rate_limit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    setup_k3_rate_limit_chain_with_checkpoint!(
-        last_unique_id,
+    let chain = RateLimitChain::start_with_checkpoint(
         deps,
+        last_unique_id,
         provider,
         caller,
         rate_limit,
         "k3-rate-3-replay",
         2,
-        context,
-        environment,
-        executor,
-        provider_component,
-        caller_component,
-        rate_limit_component,
-        deployment,
-        definition
-    );
-    let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
+    )
+    .await?;
+    let mut probe = ProbeEffectServer::start().await?;
     let mut promises = PromiseCheckpointServer::start().await?;
-    let agent_id = agent_key!("ToolStreamingCaller", "k3-rate-3-owner");
-    let worker_id = executor
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "k3-rate-3-owner");
+    let worker_id = chain
+        .executor
         .start_agent_with(
-            &caller_component.id,
+            &chain.caller.id,
             agent_id.clone(),
             promises
                 .agent_env("MIDDLEWARE")
                 .into_iter()
-                .chain([(
-                    "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                    effect_port.to_string(),
-                )])
+                .chain(probe.env())
                 .collect::<HashMap<_, _>>(),
             Vec::new(),
         )
         .await?;
-    let invocation = executor.invoke_and_await_agent_as_caller(
-        &caller_component,
+    let backend_id = agent_key!(BACKEND_AGENT_TYPE, "k3-rate-3-replay", 2u64, RATE_WINDOW_MS);
+
+    let invocation = chain.executor.invoke_and_await_agent_as_caller(
+        &chain.caller,
         &agent_id,
         oidc_principal("k3-replay-caller"),
         "middleware_probe_once",
         data_value!("lifecycle-effect(k3-pre-leaf)"),
     );
     tokio::pin!(invocation);
-
     let checkpoint = tokio::select! {
-        checkpoint = promises.reach("k3-rate-limit-post-admission-pre-leaf"
-        ) => checkpoint?,
+        checkpoint = promises.reach("k3-rate-limit-post-admission-pre-leaf") => checkpoint?,
         result = invocation.as_mut() => panic!("K3 call settled before post-admission checkpoint: {result:?}"),
     };
-    executor
-        .wait_for_status(
-            &worker_id,
-            AgentStatus::Suspended,
-            std::time::Duration::from_secs(30),
-        )
+    chain
+        .executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
-
-    let backend_id = agent_key!("RateLimitBackend", "k3-rate-3-replay", 2u64, 3_600_000u64);
-    let at_checkpoint: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(at_checkpoint.attempts, 1);
-    assert_eq!(at_checkpoint.committed_charges, 1);
-    assert_eq!(at_checkpoint.recorded_decisions, 1);
-    assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-    let before_crash = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        entity_starts(
-            &before_crash,
-            PublicAgentEntityKind::Tool,
-            "middleware-probe"
-        )
-        .is_empty(),
-        "the leaf must not start before the post-admission checkpoint"
-    );
+    assert_admitted_before_leaf(&chain, &mut probe, &worker_id, &backend_id).await?;
 
     // Fresh calls select the new configuration, but the in-flight occurrence remains pinned.
-    deployment.deployment_revision = DeploymentRevision::try_from(2u64).unwrap();
-    for tool in deployment.registered_tools.values_mut() {
-        tool.registration.deployment_revision = deployment.deployment_revision;
-    }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.deployment_revision = deployment.deployment_revision;
-        }
-    }
-    for middleware in deployment.registered_tool_middlewares.values_mut() {
-        middleware.deployment_revision = deployment.deployment_revision;
-    }
-    // The checkpoint is needed only for the old in-flight call.
-    install_middleware_chain(
-        &mut deployment,
-        &AgentTypeName("ToolStreamingCaller".into()),
-        &ToolName::try_from("middleware-probe").unwrap(),
-        &rate_limit_component,
-        std::slice::from_ref(&definition),
-        vec![(
-            definition.name.as_str(),
-            rate_limit_parameters(&definition, "k3-rate-3-replay", 1, 7_200_000),
-        )],
-    );
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    executor.simulated_crash(&worker_id).await?;
-    let after_crash: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
+    deploy_changed_rate_limit(&chain);
+    chain.executor.simulated_crash(&worker_id).await?;
+    let after_crash = chain.backend_stats(&backend_id).await?;
     assert_eq!(after_crash.attempts, 1);
     assert_eq!(after_crash.committed_charges, 1);
     assert_eq!(after_crash.recorded_decisions, 1);
 
-    executor
-        .complete_promise(
-            &executor.context.default_environment_id,
-            &executor
-                .promise_id(&worker_id, checkpoint.oplog_index)
-                .await?,
-            vec![],
-        )
+    chain
+        .executor
+        .complete_promise_at(&worker_id, checkpoint.oplog_index)
         .await?;
     let result: String = invocation.await?.into_typed()?;
     assert_eq!(result, "leaf(lifecycle-effect(k3-pre-leaf))");
     assert_eq!(
-        effects.recv().await.as_deref(),
+        probe.effects.recv().await.as_deref(),
         Some("lifecycle-effect(k3-pre-leaf)")
     );
-    assert!(matches!(
-        effects.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(probe.effects.try_recv(), Err(TryRecvError::Empty)));
 
-    let after_replay: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(
-        after_replay.attempts, 1,
-        "replay is not a new admission attempt"
-    );
-    assert_eq!(after_replay.committed_charges, 1);
-    assert_eq!(after_replay.recorded_decisions, 1);
-    let after_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        entity_starts(
-            &after_oplog,
-            PublicAgentEntityKind::Tool,
-            "middleware-probe"
-        )
-        .len(),
-        1,
-        "recovery must dispatch the leaf exactly once"
-    );
-
-    let fresh: String = executor
-        .invoke_and_await_agent_as_caller(
-            &caller_component,
-            &agent_id,
-            oidc_principal("k3-replay-caller"),
-            "middleware_probe_once",
-            data_value!("fresh-after-configuration-change"),
-        )
-        .await?
-        .into_typed()?;
-    assert_eq!(fresh, "leaf(fresh-after-configuration-change)");
-    let changed_backend = agent_key!("RateLimitBackend", "k3-rate-3-replay", 1u64, 7_200_000u64);
-    let changed_stats: RateLimitBackendStats = executor
-        .invoke_and_await_agent(
-            &rate_limit_component,
-            &changed_backend,
-            "stats",
-            data_value!(),
-        )
-        .await?
-        .into_typed()?;
-    assert_eq!(changed_stats.attempts, 1);
-    assert_eq!(changed_stats.committed_charges, 1);
-    let old_stats: RateLimitBackendStats = executor
-        .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(old_stats.attempts, 1);
-    assert_eq!(old_stats.committed_charges, 1);
+    assert_replay_charged_once(&chain, &worker_id, &backend_id).await?;
+    assert_fresh_call_uses_changed_configuration(&chain, &agent_id, &backend_id).await?;
 
     drop(promises);
-    effect_server.abort();
+    drop(probe);
     Ok(())
 }

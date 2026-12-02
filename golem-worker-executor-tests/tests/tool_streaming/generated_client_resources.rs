@@ -6,16 +6,49 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::support::rust_provider_deployment;
-use super::*;
-use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+use super::generated_client_matrix::{MATRIX_OIDC_ISSUER, matrix_user};
+use super::support::{
+    ENTITY_INVOKE_FN, agent_caller_text, environment_string_secret, extracted_metadata,
+    merge_deployment, rust_provider_deployment, wait_for_no_active_tool_work,
 };
-use golem_common::model::card::parse_polymorphic_permission;
-use golem_service_base::model::agent_secret::AgentSecret;
-use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{EmulatedWorkerService, WorkerServiceOptions};
+use super::*;
+use golem_common::model::AgentEvent;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::{
+    Card, CardId, CardManagedByRuntimeDerived, InvocationWalletPin, PolymorphicPermissionPattern,
+    StoredCard, parse_permission_fields, parse_polymorphic_permission,
+};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::entity::EntityInvocationRequest;
+use golem_common::model::oplog::HostRequest;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::type_id::TypeId;
+use golem_common::schema::tool::Tool;
+use golem_schema::model::{AgentId as SchemaAgentId, CardId as SchemaCardId};
+use golem_test_framework::dsl::{AgentResult, poll_until};
+use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor_test_utils::{
+    EmulatedWorkerService, Teardown, TestCardService, WorkerServiceOptions,
+};
 use test_r::{test, timeout};
+use tokio::sync::{Semaphore, mpsc};
+
+/// The OIDC subject of the user that calls the resource matrix agents.
+const RESOURCE_USER: &str = "matrix-resource-acceptance";
+
+/// The issuer tool of the Rust provider, which derives a card from the calling agent's wallet.
+const PERMISSION_ISSUER_TOOL: &str = "matrix-permission-issuer";
+
+/// The host function that persists a card derived inside an entity.
+const PERSIST_DERIVED_CARD_FN: &str = "golem::permissions::derive::persist-derived-card";
+
+/// How often the install test reads the stored oplog while it waits for a `CardDerived`.
+const CARD_DERIVED_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long the mutation test waits for the event of the exact snapshot load.
+const SNAPSHOT_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, FromSchema)]
 struct ResourceObservation {
@@ -40,18 +73,25 @@ struct ResourceObservation {
     typed_values: Vec<u32>,
 }
 
-struct Provider<'a> {
+struct ResourceProvider<'a> {
     language: &'static str,
     component: &'a PrecompiledComponent,
     supports_secret: bool,
     supports_named_quota: bool,
 }
 
-struct Caller<'a> {
+struct ResourceCaller<'a> {
     language: &'static str,
     component: &'a PrecompiledComponent,
     agent_type: &'static str,
     supports_named_quota: bool,
+}
+
+/// The stored providers with their tools, and the stored callers, in fixture order.
+struct StoredResourceComponents {
+    providers: Vec<ComponentDto>,
+    provider_tools: Vec<Vec<Tool>>,
+    callers: Vec<ComponentDto>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,21 +102,13 @@ enum ResourceContract {
     TypedStream,
 }
 
-fn root_tool_name(tool: &golem_common::schema::tool::Tool) -> &str {
+fn root_tool_name(tool: &Tool) -> &str {
     tool.commands
         .nodes
         .first()
         .expect("tool definition has a root command")
         .name
         .as_str()
-}
-
-fn oidc_principal() -> golem_common::model::caller::Caller {
-    callers::user_with_claims(
-        "https://matrix-conformance.test",
-        "matrix-resource-acceptance",
-        "{}",
-    )
 }
 
 fn push_eq<T: std::fmt::Debug + PartialEq + ?Sized>(
@@ -101,24 +133,9 @@ async fn assert_cleanup(
     owned_agent_id: &OwnedAgentId,
     path: &str,
 ) -> Result<(), String> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if executor
-                .active_entity_metadata(owned_agent_id)
-                .await
-                .is_none_or(|active| {
-                    active.tool_operations.operations.is_empty()
-                        && active.lane.active_invocation_count == 0
-                        && active.slots.iter().all(|slot| slot.invocations.is_empty())
-                })
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| format!("{path}.cleanup: timed out with active resource state"))
+    wait_for_no_active_tool_work(executor, owned_agent_id, &format!("{path}.cleanup"))
+        .await
+        .map_err(|_| format!("{path}.cleanup: timed out with active resource state"))
 }
 
 fn assert_resource_contract(
@@ -134,10 +151,7 @@ fn assert_resource_contract(
     // one.
     let caller = format!(
         "{}|{calling_agent_text}",
-        callers::user_text(
-            "https://matrix-conformance.test",
-            "matrix-resource-acceptance",
-        )
+        callers::user_text(MATRIX_OIDC_ISSUER, RESOURCE_USER)
     );
     let provider = provider.to_string();
     let owner_agent_id = owner_agent_id.to_string();
@@ -257,7 +271,6 @@ fn assert_resource_contract(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_resource_contract(
     contract: ResourceContract,
     last_unique_id: &LastUniqueId,
@@ -273,52 +286,44 @@ async fn run_resource_contract(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
-    environment_state.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
+    environment_state.set_agent_secret(environment_string_secret(
+        context.default_environment_id,
+        "secret",
+        "matrix-secret-value",
+    ));
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
 
     let providers = [
-        Provider {
+        ResourceProvider {
             language: "rust",
             component: rust_provider,
             supports_secret: true,
             supports_named_quota: true,
         },
-        Provider {
+        ResourceProvider {
             language: "typescript",
             component: typescript_provider,
             supports_secret: true,
             supports_named_quota: false,
         },
-        Provider {
+        ResourceProvider {
             language: "scala",
             component: scala,
             supports_secret: true,
             supports_named_quota: true,
         },
-        Provider {
+        ResourceProvider {
             language: "moonbit",
             component: moonbit,
             supports_secret: true,
             supports_named_quota: true,
         },
-        Provider {
+        ResourceProvider {
             language: "effect",
             component: effect_provider,
             supports_secret: true,
@@ -326,73 +331,40 @@ async fn run_resource_contract(
         },
     ];
     let callers = [
-        Caller {
+        ResourceCaller {
             language: "rust",
             component: rust_caller,
             agent_type: "RustResourceToolStreamingCaller",
             supports_named_quota: true,
         },
-        Caller {
+        ResourceCaller {
             language: "typescript",
             component: typescript_caller,
             agent_type: "TsResourceToolStreamingCaller",
             supports_named_quota: false,
         },
-        Caller {
+        ResourceCaller {
             language: "scala",
             component: scala,
             agent_type: "ScalaResourceToolStreamingCaller",
             supports_named_quota: true,
         },
-        Caller {
+        ResourceCaller {
             language: "moonbit",
             component: moonbit,
             agent_type: "MoonBitResourceToolStreamingCaller",
             supports_named_quota: true,
         },
-        Caller {
+        ResourceCaller {
             language: "effect",
             component: effect_caller,
             agent_type: "EffectToolStreamingCaller",
             supports_named_quota: true,
         },
     ];
-
-    let mut stored_providers = Vec::new();
-    let mut provider_tools = Vec::new();
-    for provider in &providers {
-        stored_providers.push(
-            executor
-                .component_dep(&context.default_environment_id, provider.component)
-                .store()
-                .await?,
-        );
-        provider_tools.push(
-            extract_component_metadata(
-                &deps
-                    .component_directory
-                    .join(format!("{}.wasm", provider.component.wasm_name)),
-                false,
-                true,
-            )
-            .await?
-            .tools,
-        );
-    }
-
-    let mut stored_callers = Vec::new();
-    for caller in &callers {
-        let mut component =
-            executor.component_dep(&context.default_environment_id, caller.component);
-        if matches!(contract, ResourceContract::Permission) {
-            // The Rust issuer tool derives its card from the calling agent's wallet.
-            component = component.grant(
-                caller.agent_type,
-                [parse_polymorphic_permission("card(*) @ * : derive : *").unwrap()],
-            );
-        }
-        stored_callers.push(component.store().await?);
-    }
+    let stored =
+        store_resource_components(&executor, &context, deps, contract, &providers, &callers)
+            .await?;
 
     let mut failures = Vec::new();
     for (caller_index, caller) in callers.iter().enumerate() {
@@ -410,111 +382,34 @@ async fn run_resource_contract(
             }
 
             let path = format!("{}->{}", caller.language, provider.language);
-            let caller_component = &stored_callers[caller_index];
-            let provider_component = &stored_providers[provider_index];
-            let mut deployment = ToolDeployment::new(context.account_id, provider_component)
-                .tools(
-                    provider_tools[provider_index]
-                        .iter()
-                        .filter(|tool| root_tool_name(tool) != "matrix-permission-issuer")
-                        .cloned()
-                        .collect(),
-                )
-                .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
-                .bound_to(caller.agent_type)
-                .build();
-            if matches!(contract, ResourceContract::Permission) {
-                let issuer_definition = provider_tools[0]
-                    .iter()
-                    .find(|tool| root_tool_name(tool) == "matrix-permission-issuer")
-                    .expect("Rust provider exports matrix-permission-issuer")
-                    .clone();
-                let rust_provider_component = &stored_providers[0];
-                let mut issuer_deployment = rust_provider_deployment(
-                    context.account_id,
-                    rust_provider_component,
-                    vec![issuer_definition],
-                )
-                .bound_to(caller.agent_type)
-                .build();
-                for (index, tool) in issuer_deployment.registered_tools.values_mut().enumerate() {
-                    tool.type_id = golem_common::model::type_id::TypeId::try_from(
-                        u32::try_from(deployment.registered_tools.len() + index + 1).unwrap(),
-                    )
-                    .unwrap();
-                }
-                deployment
-                    .registered_tools
-                    .extend(issuer_deployment.registered_tools);
-                for (owner, bindings) in issuer_deployment.tool_bindings {
-                    deployment
-                        .tool_bindings
-                        .entry(owner)
-                        .or_default()
-                        .extend(bindings);
-                }
-            }
+            let caller_component = &stored.callers[caller_index];
             environment_state.set_tool_deployment(
                 context.default_environment_id,
                 caller_component.id,
                 caller_component.revision,
-                Some(deployment),
+                Some(resource_deployment(
+                    contract,
+                    &context,
+                    &stored,
+                    provider_index,
+                    caller.agent_type,
+                )),
             );
             let agent_id = agent_key!(
                 caller.agent_type,
                 format!("resource-acceptance-{}-{provider_index}", caller.language)
             );
-            let worker_id = executor
-                .start_agent(&caller_component.id, agent_id.clone())
-                .await?;
-            let owned_agent_id = worker_id.clone();
-            if owned_agent_id.environment_id != context.default_environment_id {
-                failures.push(format!(
-                    "{path}.environment: invocation escaped its environment"
-                ));
-            }
-
-            let method = match contract {
-                ResourceContract::Secret => "matrix_secret_observation",
-                ResourceContract::Quota => "matrix_quota_observation",
-                ResourceContract::Permission => "matrix_permission_observation",
-                ResourceContract::TypedStream => "matrix_typed_stream_observation",
-            };
-            match executor
-                .invoke_and_await_agent_as_caller(
-                    caller_component,
-                    &agent_id,
-                    oidc_principal(),
-                    method,
-                    data_value!(),
-                )
-                .await
-            {
-                Ok(value) => match value.into_typed::<ResourceObservation>() {
-                    Ok(observation) => assert_resource_contract(
-                        &mut failures,
-                        contract,
-                        &observation,
-                        &path,
-                        provider.language,
-                        &worker_id.agent_id.to_string(),
-                        &callers::principal_text(
-                            &callers::agent_in(
-                                worker_id.agent_id,
-                                agent_id.agent_type.clone(),
-                                executor.get_worker_metadata(&worker_id).await?.fingerprint,
-                                context.default_environment_id,
-                            )
-                            .immediate,
-                        ),
-                    ),
-                    Err(error) => failures.push(format!("{path}.decode: {error:#}")),
-                },
-                Err(error) => failures.push(format!("{path}.invoke: {error:#}")),
-            }
-            if let Err(error) = assert_cleanup(&executor, &owned_agent_id, &path).await {
-                failures.push(error);
-            }
+            observe_resource_pair(
+                &mut failures,
+                &executor,
+                &context,
+                contract,
+                caller_component,
+                &agent_id,
+                &path,
+                provider.language,
+            )
+            .await?;
         }
     }
 
@@ -523,6 +418,162 @@ async fn run_resource_contract(
         "matrix client resource acceptance failures:\n{}",
         failures.join("\n")
     );
+    Ok(())
+}
+
+/// Stores every provider, extracting its tools, then every caller. For the permission contract
+/// each caller may derive cards from its wallet.
+async fn store_resource_components(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    deps: &WorkerExecutorTestDependencies,
+    contract: ResourceContract,
+    providers: &[ResourceProvider<'_>],
+    callers: &[ResourceCaller<'_>],
+) -> anyhow::Result<StoredResourceComponents> {
+    let mut stored_providers = Vec::new();
+    let mut provider_tools = Vec::new();
+    for provider in providers {
+        stored_providers.push(
+            executor
+                .component_dep(&context.default_environment_id, provider.component)
+                .store()
+                .await?,
+        );
+        provider_tools.push(
+            extracted_metadata(deps, &provider.component.wasm_name)
+                .await?
+                .tools,
+        );
+    }
+
+    let mut stored_callers = Vec::new();
+    for caller in callers {
+        let mut component =
+            executor.component_dep(&context.default_environment_id, caller.component);
+        if matches!(contract, ResourceContract::Permission) {
+            // The Rust issuer tool derives its card from the calling agent's wallet.
+            component = component.grant(
+                caller.agent_type,
+                [parse_polymorphic_permission("card(*) @ * : derive : *").unwrap()],
+            );
+        }
+        stored_callers.push(component.store().await?);
+    }
+    Ok(StoredResourceComponents {
+        providers: stored_providers,
+        provider_tools,
+        callers: stored_callers,
+    })
+}
+
+/// The tools of the provider at `provider_index` without the permission issuer, bound to
+/// `agent_type`. For the permission contract it adds the issuer of the Rust provider.
+fn resource_deployment(
+    contract: ResourceContract,
+    context: &TestContext,
+    stored: &StoredResourceComponents,
+    provider_index: usize,
+    agent_type: &str,
+) -> ToolDeploymentState {
+    let mut deployment = ToolDeployment::new(context.account_id, &stored.providers[provider_index])
+        .tools(
+            stored.provider_tools[provider_index]
+                .iter()
+                .filter(|tool| root_tool_name(tool) != PERMISSION_ISSUER_TOOL)
+                .cloned()
+                .collect(),
+        )
+        .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
+        .bound_to(agent_type)
+        .build();
+    if matches!(contract, ResourceContract::Permission) {
+        let issuer_definition = stored.provider_tools[0]
+            .iter()
+            .find(|tool| root_tool_name(tool) == PERMISSION_ISSUER_TOOL)
+            .expect("Rust provider exports matrix-permission-issuer")
+            .clone();
+        let mut issuer_deployment = rust_provider_deployment(
+            context.account_id,
+            &stored.providers[0],
+            vec![issuer_definition],
+        )
+        .bound_to(agent_type)
+        .build();
+        for (index, tool) in issuer_deployment.registered_tools.values_mut().enumerate() {
+            tool.type_id = TypeId::try_from(
+                u32::try_from(deployment.registered_tools.len() + index + 1).unwrap(),
+            )
+            .unwrap();
+        }
+        merge_deployment(&mut deployment, issuer_deployment);
+    }
+    deployment
+}
+
+/// Calls the observation method of `contract` on `agent_id` and adds every mismatch, and a
+/// cleanup that does not finish, to `failures`.
+async fn observe_resource_pair(
+    failures: &mut Vec<String>,
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    contract: ResourceContract,
+    caller_component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    path: &str,
+    provider_language: &str,
+) -> anyhow::Result<()> {
+    let worker_id = executor
+        .start_agent(&caller_component.id, agent_id.clone())
+        .await?;
+    if worker_id.environment_id != context.default_environment_id {
+        failures.push(format!(
+            "{path}.environment: invocation escaped its environment"
+        ));
+    }
+
+    let method = match contract {
+        ResourceContract::Secret => "matrix_secret_observation",
+        ResourceContract::Quota => "matrix_quota_observation",
+        ResourceContract::Permission => "matrix_permission_observation",
+        ResourceContract::TypedStream => "matrix_typed_stream_observation",
+    };
+    match executor
+        .invoke_and_await_agent_as_caller(
+            caller_component,
+            agent_id,
+            matrix_user(RESOURCE_USER),
+            method,
+            data_value!(),
+        )
+        .await
+    {
+        Ok(value) => match value.into_typed::<ResourceObservation>() {
+            Ok(observation) => {
+                let calling_agent_text = agent_caller_text(
+                    executor,
+                    &worker_id,
+                    &agent_id.agent_type,
+                    context.default_environment_id,
+                )
+                .await?;
+                assert_resource_contract(
+                    failures,
+                    contract,
+                    &observation,
+                    path,
+                    provider_language,
+                    &worker_id.agent_id.to_string(),
+                    &calling_agent_text,
+                )
+            }
+            Err(error) => failures.push(format!("{path}.decode: {error:#}")),
+        },
+        Err(error) => failures.push(format!("{path}.invoke: {error:#}")),
+    }
+    if let Err(error) = assert_cleanup(executor, &worker_id, path).await {
+        failures.push(error);
+    }
     Ok(())
 }
 
@@ -600,6 +651,15 @@ struct MoonBitByteEvidence {
     result: String,
 }
 
+/// A provider and caller of one SDK, and the caller method that reports its byte streams.
+struct BytePair<'a> {
+    language: &'static str,
+    provider: &'a PrecompiledComponent,
+    caller: &'a PrecompiledComponent,
+    agent_type: &'static str,
+    method: &'static str,
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("10m")]
@@ -619,63 +679,54 @@ async fn byte_streams_have_exact_tuples_terminals_and_cleanup(
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
 
     let pairs = [
-        (
-            "rust",
-            rust_provider,
-            rust_caller,
-            "ToolStreamingCaller",
-            "rust_provider_terminal_rows",
-        ),
-        (
-            "typescript",
-            typescript_provider,
-            typescript_caller,
-            "TsToolStreamingCaller",
-            "dualOutputDeclaredError",
-        ),
-        (
-            "scala",
-            scala,
-            scala,
-            "ScalaToolStreamingCaller",
-            "dualOutputDeclaredError",
-        ),
-        (
-            "moonbit",
-            moonbit,
-            moonbit,
-            "MoonBitToolStreamingCaller",
-            "dual_output_declared_error",
-        ),
+        BytePair {
+            language: "rust",
+            provider: rust_provider,
+            caller: rust_caller,
+            agent_type: "ToolStreamingCaller",
+            method: "rust_provider_terminal_rows",
+        },
+        BytePair {
+            language: "typescript",
+            provider: typescript_provider,
+            caller: typescript_caller,
+            agent_type: "TsToolStreamingCaller",
+            method: "dualOutputDeclaredError",
+        },
+        BytePair {
+            language: "scala",
+            provider: scala,
+            caller: scala,
+            agent_type: "ScalaToolStreamingCaller",
+            method: "dualOutputDeclaredError",
+        },
+        BytePair {
+            language: "moonbit",
+            provider: moonbit,
+            caller: moonbit,
+            agent_type: "MoonBitToolStreamingCaller",
+            method: "dual_output_declared_error",
+        },
     ];
 
     let mut failures = Vec::new();
-    for (language, provider, caller, agent_type, method) in pairs {
+    for pair in pairs {
         let provider_component = executor
-            .component_dep(&context.default_environment_id, provider)
+            .component_dep(&context.default_environment_id, pair.provider)
             .store()
             .await?;
         let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
+            .component_dep(&context.default_environment_id, pair.caller)
             .store()
             .await?;
-        let tools = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", provider.wasm_name)),
-            false,
-            true,
-        )
-        .await?
-        .tools;
+        let tools = extracted_metadata(deps, &pair.provider.wasm_name)
+            .await?
+            .tools;
         environment_state.set_tool_deployment(
             context.default_environment_id,
             caller_component.id,
@@ -684,135 +735,23 @@ async fn byte_streams_have_exact_tuples_terminals_and_cleanup(
                 ToolDeployment::new(context.account_id, &provider_component)
                     .tools(tools)
                     .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
-                    .bound_to(agent_type)
+                    .bound_to(pair.agent_type)
                     .build(),
             ),
         );
 
-        let agent_id = agent_key!(agent_type, format!("byte-acceptance-{language}"));
+        let agent_id = agent_key!(
+            pair.agent_type,
+            format!("byte-acceptance-{}", pair.language)
+        );
         let worker_id = executor
             .start_agent(&caller_component.id, agent_id.clone())
             .await?;
         let result = executor
-            .invoke_and_await_agent(&caller_component, &agent_id, method, data_value!())
+            .invoke_and_await_agent(&caller_component, &agent_id, pair.method, data_value!())
             .await;
-        match (language, result) {
-            ("rust", Ok(value)) => match value.into_typed::<Vec<String>>() {
-                Ok(rows) => {
-                    if rows.len() != 8 {
-                        failures.push(format!(
-                            "rust.byteTuple: expected 8 cells, got {}: {rows:?}",
-                            rows.len()
-                        ));
-                    } else {
-                        push_eq(
-                            &mut failures,
-                            "rust.declaredTuple",
-                            &rows[..2],
-                            &["marker:".to_string(), "finished".to_string()],
-                        );
-                        if !rows[2].contains("Declared") {
-                            failures.push(format!(
-                                "rust.declaredResult: expected declared error, got {:?}",
-                                rows[2]
-                            ));
-                        }
-                        push_eq(
-                            &mut failures,
-                            "rust.failedAndDroppedTuples",
-                            &rows[3..7],
-                            &[
-                                "marker:".to_string(),
-                                "stream producer failed".to_string(),
-                                "false".to_string(),
-                                "marker:".to_string(),
-                            ],
-                        );
-                        // Reading the marker does not order provider finish against reader drop.
-                        // Either terminal may win while the structured result still succeeds.
-                        if !matches!(rows[7].as_str(), "false" | "true") {
-                            failures.push(format!(
-                                "rust.outputClosed: expected a boolean, got {:?}",
-                                rows[7]
-                            ));
-                        }
-                    }
-                }
-                Err(error) => failures.push(format!("rust.decode: {error:#}")),
-            },
-            ("typescript", Ok(value)) => match value.into_typed::<TypeScriptByteEvidence>() {
-                Ok(evidence) => {
-                    push_eq(
-                        &mut failures,
-                        "typescript.stdout",
-                        &evidence.stdout,
-                        &vec![0, 127, 128, 255],
-                    );
-                    push_eq(
-                        &mut failures,
-                        "typescript.stderr",
-                        &evidence.stderr,
-                        &vec![255, 128, 1, 2],
-                    );
-                    push_eq(
-                        &mut failures,
-                        "typescript.resultTerminal",
-                        &evidence.result_terminal,
-                        &"declared-error".to_string(),
-                    );
-                }
-                Err(error) => failures.push(format!("typescript.decode: {error:#}")),
-            },
-            ("scala", Ok(value)) => match value.into_typed::<ScalaByteEvidence>() {
-                Ok(evidence) => {
-                    push_eq(
-                        &mut failures,
-                        "scala.stdout",
-                        &evidence.stdout,
-                        &vec![0, 127, 255],
-                    );
-                    push_eq(
-                        &mut failures,
-                        "scala.stderr",
-                        &evidence.stderr,
-                        &vec![128, 1, 2],
-                    );
-                    push_eq(
-                        &mut failures,
-                        "scala.resultTerminal",
-                        &evidence.result,
-                        &"declared:dual-expected".to_string(),
-                    );
-                }
-                Err(error) => failures.push(format!("scala.decode: {error:#}")),
-            },
-            ("moonbit", Ok(value)) => match value.into_typed::<MoonBitByteEvidence>() {
-                Ok(evidence) => {
-                    push_eq(
-                        &mut failures,
-                        "moonbit.stdout",
-                        &evidence.stdout,
-                        &b"moon-out:\x00\xff".to_vec(),
-                    );
-                    push_eq(
-                        &mut failures,
-                        "moonbit.stderr",
-                        &evidence.stderr,
-                        &b"moon-err:\x80!".to_vec(),
-                    );
-                    push_eq(
-                        &mut failures,
-                        "moonbit.resultTerminal",
-                        &evidence.result,
-                        &"declared:dual-expected".to_string(),
-                    );
-                }
-                Err(error) => failures.push(format!("moonbit.decode: {error:#}")),
-            },
-            (_, Err(error)) => failures.push(format!("{language}.invoke: {error:#}")),
-            (other, Ok(_)) => failures.push(format!("unexpected byte language {other}")),
-        }
-        if let Err(error) = assert_cleanup(&executor, &worker_id.clone(), language).await {
+        push_byte_evidence_failures(&mut failures, pair.language, result);
+        if let Err(error) = assert_cleanup(&executor, &worker_id, pair.language).await {
             failures.push(error);
         }
     }
@@ -825,6 +764,284 @@ async fn byte_streams_have_exact_tuples_terminals_and_cleanup(
     Ok(())
 }
 
+/// Adds to `failures` every way in which the byte-stream evidence of `language` differs from
+/// the expected tuples and terminals.
+fn push_byte_evidence_failures(
+    failures: &mut Vec<String>,
+    language: &str,
+    result: anyhow::Result<AgentResult>,
+) {
+    match (language, result) {
+        ("rust", Ok(value)) => match value.into_typed::<Vec<String>>() {
+            Ok(rows) => {
+                if rows.len() != 8 {
+                    failures.push(format!(
+                        "rust.byteTuple: expected 8 cells, got {}: {rows:?}",
+                        rows.len()
+                    ));
+                } else {
+                    push_eq(
+                        failures,
+                        "rust.declaredTuple",
+                        &rows[..2],
+                        &["marker:".to_string(), "finished".to_string()],
+                    );
+                    if !rows[2].contains("Declared") {
+                        failures.push(format!(
+                            "rust.declaredResult: expected declared error, got {:?}",
+                            rows[2]
+                        ));
+                    }
+                    push_eq(
+                        failures,
+                        "rust.failedAndDroppedTuples",
+                        &rows[3..7],
+                        &[
+                            "marker:".to_string(),
+                            "stream producer failed".to_string(),
+                            "false".to_string(),
+                            "marker:".to_string(),
+                        ],
+                    );
+                    // Reading the marker does not order provider finish against reader drop.
+                    // Either terminal may win while the structured result still succeeds.
+                    if !matches!(rows[7].as_str(), "false" | "true") {
+                        failures.push(format!(
+                            "rust.outputClosed: expected a boolean, got {:?}",
+                            rows[7]
+                        ));
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("rust.decode: {error:#}")),
+        },
+        ("typescript", Ok(value)) => match value.into_typed::<TypeScriptByteEvidence>() {
+            Ok(evidence) => {
+                push_eq(
+                    failures,
+                    "typescript.stdout",
+                    &evidence.stdout,
+                    &vec![0, 127, 128, 255],
+                );
+                push_eq(
+                    failures,
+                    "typescript.stderr",
+                    &evidence.stderr,
+                    &vec![255, 128, 1, 2],
+                );
+                push_eq(
+                    failures,
+                    "typescript.resultTerminal",
+                    &evidence.result_terminal,
+                    &"declared-error".to_string(),
+                );
+            }
+            Err(error) => failures.push(format!("typescript.decode: {error:#}")),
+        },
+        ("scala", Ok(value)) => match value.into_typed::<ScalaByteEvidence>() {
+            Ok(evidence) => {
+                push_eq(
+                    failures,
+                    "scala.stdout",
+                    &evidence.stdout,
+                    &vec![0, 127, 255],
+                );
+                push_eq(failures, "scala.stderr", &evidence.stderr, &vec![128, 1, 2]);
+                push_eq(
+                    failures,
+                    "scala.resultTerminal",
+                    &evidence.result,
+                    &"declared:dual-expected".to_string(),
+                );
+            }
+            Err(error) => failures.push(format!("scala.decode: {error:#}")),
+        },
+        ("moonbit", Ok(value)) => match value.into_typed::<MoonBitByteEvidence>() {
+            Ok(evidence) => {
+                push_eq(
+                    failures,
+                    "moonbit.stdout",
+                    &evidence.stdout,
+                    &b"moon-out:\x00\xff".to_vec(),
+                );
+                push_eq(
+                    failures,
+                    "moonbit.stderr",
+                    &evidence.stderr,
+                    &b"moon-err:\x80!".to_vec(),
+                );
+                push_eq(
+                    failures,
+                    "moonbit.resultTerminal",
+                    &evidence.result,
+                    &"declared:dual-expected".to_string(),
+                );
+            }
+            Err(error) => failures.push(format!("moonbit.decode: {error:#}")),
+        },
+        (_, Err(error)) => failures.push(format!("{language}.invoke: {error:#}")),
+        (other, Ok(_)) => failures.push(format!("unexpected byte language {other}")),
+    }
+}
+
+/// A card service that holds the first two runtime card creations until the test releases
+/// each, and counts every creation.
+struct CountingCards {
+    calls: AtomicUsize,
+    entered: mpsc::Sender<(CardId, CardManagedByRuntimeDerived)>,
+    release: [Semaphore; 2],
+}
+
+#[async_trait::async_trait]
+impl CardService for CountingCards {
+    async fn record_revoked_cards(&self, ids: &[CardId]) {
+        TestCardService.record_revoked_cards(ids).await;
+    }
+
+    async fn check_cards(
+        &self,
+        ids: Vec<CardId>,
+    ) -> Result<HashMap<CardId, CardState>, WorkerExecutorError> {
+        TestCardService.check_cards(ids).await
+    }
+
+    async fn create_runtime_card(
+        &self,
+        card: StoredCard,
+        provenance: CardManagedByRuntimeDerived,
+    ) -> Result<RuntimeCardCreation, WorkerExecutorError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.release.len() {
+            self.entered
+                .send((card.card_id(), provenance.clone()))
+                .await
+                .unwrap();
+            self.release[call].acquire().await.unwrap().forget();
+        }
+        TestCardService.create_runtime_card(card, provenance).await
+    }
+}
+
+/// The `golem::entity::invoke` `Start` entries of `entries` and their decoded entity requests.
+async fn entity_requests(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    entries: &[OplogEntry],
+) -> anyhow::Result<Vec<(OplogIndex, EntityInvocationRequest)>> {
+    let active = executor.active_agent(owner).await.unwrap();
+    let mut requests = Vec::new();
+    for (offset, entry) in entries.iter().enumerate() {
+        if let OplogEntry::Start {
+            function_name,
+            request: Some(payload),
+            ..
+        } = entry
+            && function_name.to_string() == ENTITY_INVOKE_FN
+        {
+            let HostRequest::EntityInvocation(request) = active
+                .execution()
+                .oplog()
+                .download_payload(payload.clone())
+                .await
+                .map_err(anyhow::Error::msg)?
+            else {
+                panic!("expected entity request")
+            };
+            let metadata = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)?;
+            requests.push((OplogIndex::from_u64(offset as u64 + 1), metadata));
+        }
+    }
+    Ok(requests)
+}
+
+/// The entity requests of the permission issuer tool in `entries`.
+async fn issuers(
+    executor: &TestWorkerExecutor,
+    owner: &OwnedAgentId,
+    entries: &[OplogEntry],
+) -> anyhow::Result<Vec<(OplogIndex, EntityInvocationRequest)>> {
+    Ok(entity_requests(executor, owner, entries)
+        .await?
+        .into_iter()
+        .filter(|(_, request)| request.entity.name() == PERMISSION_ISSUER_TOOL)
+        .collect())
+}
+
+/// The oplog index of the first entry of `entries` that `predicate` accepts. Panics when there
+/// is none.
+fn stored_index_of(entries: &[OplogEntry], predicate: impl Fn(&OplogEntry) -> bool) -> OplogIndex {
+    OplogIndex::from_u64(entries.iter().position(predicate).unwrap() as u64 + 1)
+}
+
+/// The wallet pin of the last `AgentInvocationStarted` of `entries`. Panics when there is none.
+fn last_wallet_pin(entries: &[OplogEntry]) -> &InvocationWalletPin {
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            OplogEntry::AgentInvocationStarted { wallet_pin, .. } => Some(wallet_pin.as_ref()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The `persist-derived-card` `Start` entries inside an entity, in oplog order.
+fn derive_starts(entries: &[OplogEntry]) -> Vec<OplogIndex> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, entry)| {
+            matches!(entry, OplogEntry::Start { function_name, parent_start_index: Some(_), .. }
+                if function_name.to_string() == PERSIST_DERIVED_CARD_FN)
+            .then_some(OplogIndex::from_u64(offset as u64 + 1))
+        })
+        .collect()
+}
+
+/// The two derive calls of the parallel issuance, in the order their `Start` was recorded,
+/// and the cards they derived.
+struct IssuedDerivations {
+    first_derive_start: OplogIndex,
+    second_derive_start: OplogIndex,
+    first_card: CardId,
+    second_card: CardId,
+}
+
+/// The `AgentInvocationStarted` of a primary invocation and its wallet pin.
+struct PrimaryInvocation {
+    start: OplogIndex,
+    wallet_pin: InvocationWalletPin,
+}
+
+fn primary_invocation(recorded: &[OplogEntry], key: &InvocationId) -> PrimaryInvocation {
+    recorded
+        .iter()
+        .enumerate()
+        .find_map(|(offset, entry)| match entry {
+            OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                wallet_pin,
+                ..
+            } if invocation_id == key => Some(PrimaryInvocation {
+                start: OplogIndex::from_u64(offset as u64 + 1),
+                wallet_pin: wallet_pin.as_ref().clone(),
+            }),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The recorded history after both invocations, and the positions that replay checks.
+struct RecordedOrder {
+    recorded: Vec<OplogEntry>,
+    first_parent: OplogIndex,
+    first_audit: OplogIndex,
+    second_audit: OplogIndex,
+    expected_second_card: StoredCard,
+    /// The runtime card creations of the original run.
+    writes: usize,
+}
+
 #[test]
 #[timeout("120s")]
 async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstruction(
@@ -834,103 +1051,18 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::card::{Card, CardId, CardManagedByRuntimeDerived, StoredCard};
-    use golem_common::model::entity::EntityInvocationRequest;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use golem_common::model::oplog::{HostRequest, OplogEntry};
-    use golem_service_base::error::worker_executor::WorkerExecutorError;
-    use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
-    use golem_worker_executor::services::golem_config::SnapshotPolicy;
-    use golem_worker_executor::services::oplog::OplogOps;
-    use golem_worker_executor_test_utils::TestCardService;
-
-    struct CountingCards {
-        calls: AtomicUsize,
-        entered: tokio::sync::mpsc::Sender<(CardId, CardManagedByRuntimeDerived)>,
-        release: [tokio::sync::Semaphore; 2],
-    }
-
-    #[async_trait::async_trait]
-    impl CardService for CountingCards {
-        async fn record_revoked_cards(&self, ids: &[CardId]) {
-            TestCardService.record_revoked_cards(ids).await;
-        }
-
-        async fn check_cards(
-            &self,
-            ids: Vec<CardId>,
-        ) -> Result<HashMap<CardId, CardState>, WorkerExecutorError> {
-            TestCardService.check_cards(ids).await
-        }
-
-        async fn create_runtime_card(
-            &self,
-            card: StoredCard,
-            provenance: CardManagedByRuntimeDerived,
-        ) -> Result<RuntimeCardCreation, WorkerExecutorError> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if call < self.release.len() {
-                self.entered
-                    .send((card.card_id(), provenance.clone()))
-                    .await
-                    .unwrap();
-                self.release[call].acquire().await.unwrap().forget();
-            }
-            TestCardService.create_runtime_card(card, provenance).await
-        }
-    }
-
-    async fn issuers(
-        executor: &TestWorkerExecutor,
-        owner: &OwnedAgentId,
-        entries: &[OplogEntry],
-    ) -> anyhow::Result<Vec<(OplogIndex, EntityInvocationRequest)>> {
-        let active = executor.active_agent(owner).await.unwrap();
-        let mut issuers = Vec::new();
-        for (offset, entry) in entries.iter().enumerate() {
-            if let OplogEntry::Start {
-                function_name,
-                request: Some(payload),
-                ..
-            } = entry
-                && function_name.to_string() == "golem::entity::invoke"
-            {
-                let HostRequest::EntityInvocation(request) = active
-                    .execution()
-                    .oplog()
-                    .download_payload(payload.clone())
-                    .await
-                    .map_err(anyhow::Error::msg)?
-                else {
-                    panic!("expected entity request")
-                };
-                let metadata =
-                    desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)?;
-                if metadata.entity.name() == "matrix-permission-issuer" {
-                    issuers.push((OplogIndex::from_u64(offset as u64 + 1), metadata));
-                }
-            }
-        }
-        Ok(issuers)
-    }
-
     let context = TestContext::new(last_unique_id);
     let environment = Arc::new(TestEnvironmentStateService::default());
-    environment.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
-    let (entered, mut derivations) = tokio::sync::mpsc::channel(2);
+    environment.set_agent_secret(environment_string_secret(
+        context.default_environment_id,
+        "secret",
+        "matrix-secret-value",
+    ));
+    let (entered, mut derivations) = mpsc::channel(2);
     let cards = Arc::new(CountingCards {
         calls: AtomicUsize::new(0),
         entered,
-        release: std::array::from_fn(|_| tokio::sync::Semaphore::new(0)),
+        release: std::array::from_fn(|_| Semaphore::new(0)),
     });
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
@@ -957,14 +1089,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         )
         .store()
         .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
+    let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
     environment.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
@@ -982,7 +1107,6 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     let worker = executor
         .start_agent(&caller_component.id, agent.clone())
         .await?;
-    let owner = worker.clone();
     let id = CardId(uuid::Uuid::from_u128(1));
     let card = StoredCard::Concrete(Card {
         card_id: id,
@@ -1002,105 +1126,26 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             CardManagedByRuntimeDerived {
                 environment_id: context.default_environment_id,
                 agent_id: worker.agent_id,
-                invocation_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                invocation_key: InvocationId(uuid::Uuid::new_v4()),
                 oplog_index: OplogIndex::INITIAL,
             },
         )
         .await?;
     let first = IdempotencyKey::fresh();
     let second = IdempotencyKey::fresh();
-    let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
-    let invocation = executor.invoke_and_await_agent_with_key(
+
+    let issued = issue_while_installing(
+        &executor,
+        &cards,
+        &mut derivations,
         &caller_component,
+        &worker,
         &agent,
         &first,
-        "matrix_parallel_permission_issuance",
-        data_value!(),
-    );
-    let install = async {
-        tokio::time::timeout(Duration::from_secs(20), body.entered()).await?;
-        let (first_card, first_derive) =
-            tokio::time::timeout(Duration::from_secs(20), derivations.recv())
-                .await?
-                .unwrap();
-        executor.commit_oplog(&worker.agent_id).await?;
-        let entries = executor.stored_oplog(&worker.agent_id).await;
-        let derive_starts = |entries: &[OplogEntry]| {
-            entries.iter().enumerate().filter_map(|(offset, entry)| {
-                matches!(entry, OplogEntry::Start { function_name, parent_start_index: Some(_), .. }
-                    if function_name.to_string() == "golem::permissions::derive::persist-derived-card")
-                    .then_some(OplogIndex::from_u64(offset as u64 + 1))
-            }).collect::<Vec<_>>()
-        };
-        let first_starts = derive_starts(&entries);
-        assert_eq!(first_starts.len(), 1);
-        let first_start = first_starts[0];
-        assert_eq!(first_derive.agent_id, worker.agent_id);
-        let issuer = issuers(&executor, &owner, &entries).await?;
-        assert_eq!(issuer.len(), 2);
-        assert!(
-            issuer[0]
-                .1
-                .authority_wallet
-                .iter()
-                .any(|parent| parent.card_id() > id)
-        );
-        assert!(!issuer[0].1.authority_wallet.contains(&card));
-        assert!(!issuer[1].1.authority_wallet.contains(&card));
-        executor
-            .queue_card_install(&worker.agent_id, card.clone())
-            .await?;
-        body.release();
-        let (second_card, second_derive) =
-            tokio::time::timeout(Duration::from_secs(20), derivations.recv())
-                .await?
-                .unwrap();
-        assert_ne!(first_card, second_card);
-        assert_eq!(second_derive.agent_id, worker.agent_id);
-        executor.commit_oplog(&worker.agent_id).await?;
-        let starts = derive_starts(&executor.stored_oplog(&worker.agent_id).await);
-        assert_eq!(starts.len(), 2);
-        assert_eq!(starts[0], first_start);
-        let second_start = starts[1];
-        // Hold the terminal of the body that derives second until the other derivation is
-        // recorded. Otherwise the caller can observe this body's result before the other
-        // derivation ends, and replay then cannot end that derivation while the restart below
-        // holds this body at its audit lookup. The other body waits in the card service, so only
-        // this body can complete first.
-        let mut second_completion = executor
-            .gate_next_live_entity_body_completion(&worker.agent_id, "matrix-permission-issuer");
-        cards.release[1].add_permits(1);
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let entries = executor.stored_oplog(&worker.agent_id).await;
-                if entries.iter().any(|entry| {
-                    matches!(entry, OplogEntry::CardDerived { card, wallet_generation: 1, .. } if card.card_id() == second_card)
-                }) {
-                    assert!(!entries.iter().any(|entry| {
-                        matches!(entry, OplogEntry::End { start_index, .. } if *start_index == first_start)
-                    }));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-        tokio::time::timeout(Duration::from_secs(20), second_completion.entered()).await?;
-        cards.release[0].add_permits(1);
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !executor.stored_oplog(&worker.agent_id).await.iter().any(|entry| {
-                matches!(entry, OplogEntry::CardDerived { card, .. } if card.card_id() == first_card)
-            }) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-        second_completion.release();
-        anyhow::Ok((first_start, second_start, first_card, second_card))
-    };
-    let (result, installed) = tokio::join!(invocation, install);
-    let (derived, second_derived, first_card, second_card) = installed?;
-    assert!(result?.into_typed::<bool>()?);
+        &card,
+        id,
+    )
+    .await?;
     assert!(
         executor
             .invoke_and_await_agent_with_key(
@@ -1114,90 +1159,258 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             .into_typed::<ResourceObservation>()?
             .permission_same_identity
     );
+    let order = assert_recorded_order(
+        &executor, &cards, &worker, &first, &second, &card, id, &issued,
+    )
+    .await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    replay_with_held_audit_lookups(
+        &executor,
+        &cards,
+        &caller_component,
+        &worker,
+        &agent,
+        &issued,
+        &order,
+    )
+    .await?;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let recovered = executor.stored_oplog(&worker.agent_id).await;
+    assert_eq!(&recovered[..order.recorded.len()], &order.recorded);
+    let last_pin = last_wallet_pin(&recovered);
+    assert_eq!(last_pin.wallet_token.generation, 1);
+    assert!(last_pin.pinned_card_ids.contains(&id));
+    // Only the new live invocation derives another card; completed replay must not write one.
+    assert_eq!(cards.calls.load(Ordering::SeqCst), order.writes + 1);
+    let active = executor.active_agent(&worker).await.unwrap();
+    assert!(active.primary().get_wallet_cards().await?.contains(&card));
+    Ok(())
+}
+
+/// Runs `matrix_parallel_permission_issuance` under `first`. While both issuer bodies hold
+/// their derivation in the card service, the card is queued for install; the body that
+/// derives second records its derivation and is held at its completion until the other
+/// derivation is recorded too.
+async fn issue_while_installing(
+    executor: &TestWorkerExecutor,
+    cards: &CountingCards,
+    derivations: &mut mpsc::Receiver<(CardId, CardManagedByRuntimeDerived)>,
+    caller_component: &ComponentDto,
+    worker: &OwnedAgentId,
+    agent: &ParsedAgentKey,
+    first: &IdempotencyKey,
+    card: &StoredCard,
+    id: CardId,
+) -> anyhow::Result<IssuedDerivations> {
+    let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
+    let invocation = executor.invoke_and_await_agent_with_key(
+        caller_component,
+        agent,
+        first,
+        "matrix_parallel_permission_issuance",
+        data_value!(),
+    );
+    let install = async {
+        within(CALL_TIMEOUT, "the first issuer body start", body.entered()).await?;
+        let (first_card, first_derive) = within(
+            CALL_TIMEOUT,
+            "the first card derivation",
+            derivations.recv(),
+        )
+        .await?
+        .unwrap();
+        executor.commit_oplog(&worker.agent_id).await?;
+        let entries = executor.stored_oplog(&worker.agent_id).await;
+        let first_starts = derive_starts(&entries);
+        assert_eq!(first_starts.len(), 1);
+        let first_start = first_starts[0];
+        assert_eq!(first_derive.agent_id, worker.agent_id);
+        let issuer = issuers(executor, worker, &entries).await?;
+        assert_eq!(issuer.len(), 2);
+        assert!(
+            issuer[0]
+                .1
+                .authority_wallet
+                .iter()
+                .any(|parent| parent.card_id() > id)
+        );
+        assert!(!issuer[0].1.authority_wallet.contains(card));
+        assert!(!issuer[1].1.authority_wallet.contains(card));
+        executor
+            .queue_card_install(&worker.agent_id, card.clone())
+            .await?;
+        body.release();
+        let (second_card, second_derive) = within(
+            CALL_TIMEOUT,
+            "the second card derivation",
+            derivations.recv(),
+        )
+        .await?
+        .unwrap();
+        assert_ne!(first_card, second_card);
+        assert_eq!(second_derive.agent_id, worker.agent_id);
+        executor.commit_oplog(&worker.agent_id).await?;
+        let starts = derive_starts(&executor.stored_oplog(&worker.agent_id).await);
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0], first_start);
+        let second_start = starts[1];
+        // Hold the terminal of the body that derives second until the other derivation is
+        // recorded. Otherwise the caller can observe this body's result before the other
+        // derivation ends, and replay then cannot end that derivation while the restart below
+        // holds this body at its audit lookup. The other body waits in the card service, so only
+        // this body can complete first.
+        let mut second_completion = executor
+            .gate_next_live_entity_body_completion(&worker.agent_id, PERMISSION_ISSUER_TOOL);
+        cards.release[1].add_permits(1);
+        let agent_id = &worker.agent_id;
+        poll_until(
+            CALL_TIMEOUT,
+            CARD_DERIVED_POLL_INTERVAL,
+            "the CardDerived of the second card",
+            || async move {
+                let entries = executor.stored_oplog(agent_id).await;
+                if entries.iter().any(|entry| {
+                    matches!(entry, OplogEntry::CardDerived { card, wallet_generation: 1, .. } if card.card_id() == second_card)
+                }) {
+                    assert!(!entries.iter().any(|entry| {
+                        matches!(entry, OplogEntry::End { start_index, .. } if *start_index == first_start)
+                    }));
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err("no CardDerived of the second card".to_string()))
+                }
+            },
+        )
+        .await?;
+        within(
+            CALL_TIMEOUT,
+            "the completion of the second issuer body",
+            second_completion.entered(),
+        )
+        .await?;
+        cards.release[0].add_permits(1);
+        poll_until(
+            CALL_TIMEOUT,
+            CARD_DERIVED_POLL_INTERVAL,
+            "the CardDerived of the first card",
+            || async move {
+                Ok(
+                    if executor.stored_oplog(agent_id).await.iter().any(|entry| {
+                        matches!(entry, OplogEntry::CardDerived { card, .. } if card.card_id() == first_card)
+                    }) {
+                        Ok(())
+                    } else {
+                        Err("no CardDerived of the first card".to_string())
+                    },
+                )
+            },
+        )
+        .await?;
+        second_completion.release();
+        anyhow::Ok(IssuedDerivations {
+            first_derive_start: first_start,
+            second_derive_start: second_start,
+            first_card,
+            second_card,
+        })
+    };
+    let (result, installed) = tokio::join!(invocation, install);
+    let issued = installed?;
+    assert!(result?.into_typed::<bool>()?);
+    Ok(issued)
+}
+
+/// The issuer requests before the install do not hold the card and the one after does; only
+/// the second primary pins the card. The recorded order is: first derive, install queued and
+/// installed, second derive and its audit, first derive end and audit, second body end, then
+/// the second primary.
+async fn assert_recorded_order(
+    executor: &TestWorkerExecutor,
+    cards: &CountingCards,
+    worker: &OwnedAgentId,
+    first: &IdempotencyKey,
+    second: &IdempotencyKey,
+    card: &StoredCard,
+    id: CardId,
+    issued: &IssuedDerivations,
+) -> anyhow::Result<RecordedOrder> {
+    let derived = issued.first_derive_start;
+    let second_derived = issued.second_derive_start;
     executor.commit_oplog(&worker.agent_id).await?;
     let recorded = executor.stored_oplog(&worker.agent_id).await;
-    let issuer = issuers(&executor, &owner, &recorded).await?;
+    let issuer = issuers(executor, worker, &recorded).await?;
     assert_eq!(issuer.len(), 3);
-    assert!(!issuer[0].1.authority_wallet.contains(&card));
-    assert!(!issuer[1].1.authority_wallet.contains(&card));
-    assert!(issuer[2].1.authority_wallet.contains(&card));
-    let primary = |key: &golem_common::model::InvocationId| {
-        recorded
-            .iter()
-            .enumerate()
-            .find_map(|(offset, entry)| match entry {
-                OplogEntry::AgentInvocationStarted {
-                    invocation_id: idempotency_key,
-                    wallet_pin,
-                    ..
-                } if idempotency_key == key => Some((
-                    OplogIndex::from_u64(offset as u64 + 1),
-                    wallet_pin.as_ref().clone(),
-                )),
-                _ => None,
-            })
-            .unwrap()
-    };
-    let p1 = primary(
+    assert!(!issuer[0].1.authority_wallet.contains(card));
+    assert!(!issuer[1].1.authority_wallet.contains(card));
+    assert!(issuer[2].1.authority_wallet.contains(card));
+    let p1 = primary_invocation(
+        &recorded,
         &executor
             .external_invocation_key(
                 &worker.agent_id,
-                &first,
+                first,
                 "matrix_parallel_permission_issuance",
             )
             .await?,
     );
-    let p2 = primary(
+    let p2 = primary_invocation(
+        &recorded,
         &executor
-            .external_invocation_key(&worker.agent_id, &second, "matrix_permission_observation")
+            .external_invocation_key(&worker.agent_id, second, "matrix_permission_observation")
             .await?,
     );
-    assert!(!p1.1.pinned_card_ids.contains(&id));
-    assert!(p2.1.pinned_card_ids.contains(&id));
-    assert_eq!(p2.1.wallet_token.generation, 1);
-    let index_of = |condition: &dyn Fn(&OplogEntry) -> bool| {
-        OplogIndex::from_u64(recorded.iter().position(condition).unwrap() as u64 + 1)
-    };
-    let queued = index_of(
-        &|entry| matches!(entry, OplogEntry::CardEventQueued { event, .. } if event.card_id() == id),
+    assert!(!p1.wallet_pin.pinned_card_ids.contains(&id));
+    assert!(p2.wallet_pin.pinned_card_ids.contains(&id));
+    assert_eq!(p2.wallet_pin.wallet_token.generation, 1);
+
+    let queued = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::CardEventQueued { event, .. } if event.card_id() == id),
     );
-    let installed = index_of(
-        &|entry| matches!(entry, OplogEntry::CardInstalled { card: value, wallet_generation: 1, .. } if value.as_ref() == &card),
+    let installed = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::CardInstalled { card: value, wallet_generation: 1, .. } if value.as_ref() == card),
     );
     let parent_of = |start: OplogIndex| match &recorded[(u64::from(start) - 1) as usize] {
         OplogEntry::Start {
             parent_start_index: Some(parent),
             function_name,
             ..
-        } if function_name.to_string() == "golem::permissions::derive::persist-derived-card" => {
-            *parent
-        }
+        } if function_name.to_string() == PERSIST_DERIVED_CARD_FN => *parent,
         entry => panic!("expected genuine entity derive Start at {start}, got {entry:?}"),
     };
     let first_parent = parent_of(derived);
     let second_parent = parent_of(second_derived);
     assert_ne!(first_parent, second_parent);
-    let clock = index_of(
-        &|entry| matches!(entry, OplogEntry::Start { function_name: HostFunctionName::WallClockNow, parent_start_index: Some(parent), .. } if *parent == second_parent),
+    let clock = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::Start { function_name: HostFunctionName::WallClockNow, parent_start_index: Some(parent), .. } if *parent == second_parent),
     );
-    let first_end = index_of(
-        &|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == derived),
+    let first_end = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == derived),
     );
-    let second_end = index_of(
-        &|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == second_derived),
+    let second_end = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == second_derived),
     );
-    let first_audit = index_of(
-        &|entry| matches!(entry, OplogEntry::CardDerived { card, entity_parent_start_index: Some(parent), wallet_generation: 1, .. } if card.card_id() == first_card && *parent == first_parent),
+    let first_audit = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::CardDerived { card, entity_parent_start_index: Some(parent), wallet_generation: 1, .. } if card.card_id() == issued.first_card && *parent == first_parent),
     );
-    let second_audit = index_of(
-        &|entry| matches!(entry, OplogEntry::CardDerived { card, entity_parent_start_index: Some(parent), wallet_generation: 1, .. } if card.card_id() == second_card && *parent == second_parent),
+    let second_audit = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::CardDerived { card, entity_parent_start_index: Some(parent), wallet_generation: 1, .. } if card.card_id() == issued.second_card && *parent == second_parent),
     );
-    let second_body_end = index_of(
-        &|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == second_parent),
+    let second_body_end = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == second_parent),
     );
     assert_eq!(second_audit, second_end.next());
     assert!(
-        p1.0 < first_parent
+        p1.start < first_parent
             && first_parent < derived
             && derived < queued
             && queued < installed
@@ -1208,7 +1421,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             && second_audit < first_end
             && first_end < first_audit
             && first_audit < second_body_end
-            && second_body_end < p2.0
+            && second_body_end < p2.start
     );
     assert!(
         !recorded
@@ -1221,14 +1434,35 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         OplogEntry::CardDerived { card, .. } => card.as_ref().clone(),
         _ => unreachable!(),
     };
-    executor.shutdown_and_wait_for_invocation_loops().await?;
+    Ok(RecordedOrder {
+        recorded,
+        first_parent,
+        first_audit,
+        second_audit,
+        expected_second_card,
+        writes,
+    })
+}
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let first_claim = executor.gate_entity_reconstruction_claim_at(&worker.agent_id, first_parent);
+/// Replay holds the first issuer body at its claim and both audit lookups: the second
+/// derivation is still pending after its audit is reached, and it settles once the first body
+/// reaches its own audit, without a new card creation.
+async fn replay_with_held_audit_lookups(
+    executor: &TestWorkerExecutor,
+    cards: &CountingCards,
+    caller_component: &ComponentDto,
+    worker: &OwnedAgentId,
+    agent: &ParsedAgentKey,
+    issued: &IssuedDerivations,
+    order: &RecordedOrder,
+) -> anyhow::Result<()> {
+    let second_card = issued.second_card;
+    let first_claim =
+        executor.gate_entity_reconstruction_claim_at(&worker.agent_id, order.first_parent);
     let second_body = executor.gate_next_entity_body_start(&worker.agent_id);
     let invocation = executor.invoke_and_await_agent(
-        &caller_component,
-        &agent,
+        caller_component,
+        agent,
         "matrix_permission_observation",
         data_value!(),
     );
@@ -1236,32 +1470,52 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         let mut first_claim = first_claim;
         let mut second_body = second_body;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(20), first_claim.entered()).await?,
-            first_parent
+            within(
+                CALL_TIMEOUT,
+                "the claim of the first issuer body",
+                first_claim.entered()
+            )
+            .await?,
+            order.first_parent
         );
-        tokio::time::timeout(Duration::from_secs(20), second_body.entered()).await?;
-        let active = executor.active_agent(&owner).await.unwrap();
+        within(
+            CALL_TIMEOUT,
+            "the start of the second issuer body",
+            second_body.entered(),
+        )
+        .await?;
+        let active = executor.active_agent(worker).await.unwrap();
         let execution = active.execution();
         let (horizon, _, _) = execution.test_pending_card_derivation(second_card).await?;
-        let (first_lookup, release_first) =
-            executor.gate_next_runtime_card_audit_lookup(&worker.agent_id, derived);
-        let (second_lookup, release_second) =
-            executor.gate_next_runtime_card_audit_lookup(&worker.agent_id, second_derived);
+        let (first_lookup, release_first) = executor
+            .gate_next_runtime_card_audit_lookup(&worker.agent_id, issued.first_derive_start);
+        let (second_lookup, release_second) = executor
+            .gate_next_runtime_card_audit_lookup(&worker.agent_id, issued.second_derive_start);
         second_body.release();
-        tokio::time::timeout(Duration::from_secs(20), second_lookup).await??;
+        within(
+            CALL_TIMEOUT,
+            "the audit lookup of the second derivation",
+            second_lookup,
+        )
+        .await??;
         let (observed_horizon, cursor, pending) =
             execution.test_pending_card_derivation(second_card).await?;
         assert_eq!(observed_horizon, horizon);
-        assert!(cursor >= second_audit);
-        assert_eq!(pending, Some((expected_second_card, 1)));
+        assert!(cursor >= order.second_audit);
+        assert_eq!(pending, Some((order.expected_second_card.clone(), 1)));
         first_claim.release();
-        tokio::time::timeout(Duration::from_secs(20), first_lookup).await??;
+        within(
+            CALL_TIMEOUT,
+            "the audit lookup of the first derivation",
+            first_lookup,
+        )
+        .await??;
         let (observed_horizon, cursor, pending) =
             execution.test_pending_card_derivation(second_card).await?;
         assert_eq!(observed_horizon, horizon);
-        assert!(cursor >= first_audit);
+        assert!(cursor >= order.first_audit);
         assert_eq!(pending, None);
-        assert_eq!(cards.calls.load(Ordering::SeqCst), writes);
+        assert_eq!(cards.calls.load(Ordering::SeqCst), order.writes);
         release_second.send(()).unwrap();
         release_first.send(()).unwrap();
         anyhow::Ok(())
@@ -1272,354 +1526,346 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             .into_typed::<ResourceObservation>()?
             .permission_same_identity
     );
-    executor.commit_oplog(&worker.agent_id).await?;
-    let recovered = executor.stored_oplog(&worker.agent_id).await;
-    assert_eq!(&recovered[..recorded.len()], &recorded);
-    let last_pin = recovered
-        .iter()
-        .rev()
-        .find_map(|entry| match entry {
-            OplogEntry::AgentInvocationStarted { wallet_pin, .. } => Some(wallet_pin),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(last_pin.wallet_token.generation, 1);
-    assert!(last_pin.pinned_card_ids.contains(&id));
-    // Only the new live invocation derives another card; completed replay must not write one.
-    assert_eq!(cards.calls.load(Ordering::SeqCst), writes + 1);
-    let active = executor.active_agent(&owner).await.unwrap();
-    assert!(active.primary().get_wallet_cards().await?.contains(&card));
     Ok(())
 }
 
 #[test]
 #[timeout("180s")]
-async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
+async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot_oplog_install(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentEvent;
-    use golem_common::model::card::{
-        Card, CardId, CardManagedByRuntimeDerived, PolymorphicPermissionPattern, StoredCard,
-        parse_permission_fields, parse_polymorphic_permission,
-    };
-    use golem_common::model::entity::EntityInvocationRequest;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use golem_common::model::oplog::{HostRequest, OplogEntry};
-    use golem_worker_executor::services::card::CardService;
-    use golem_worker_executor::services::golem_config::SnapshotPolicy;
-    use golem_worker_executor::services::oplog::OplogOps;
+    entity_mutation_reconstructs(last_unique_id, deps, provider, caller, false, false).await
+}
 
-    for snapshot in [false, true] {
-        for revoke in [false, true] {
-            let context = TestContext::new(last_unique_id);
-            let environment = Arc::new(TestEnvironmentStateService::default());
-            let cards = Arc::new(crate::hot_update::SaveHookCardService::default());
-            // Count source sends; the target does not execute in this test.
-            let worker_service = EmulatedWorkerService::start(
-                WorkerServiceOptions::default().accept_card_transfers_without_delivery(),
-            )
-            .await?;
-            let overrides = TestExecutorOverrides {
-                configure: Some(Arc::new(move |config| {
-                    config.oplog.default_snapshotting = if snapshot {
-                        SnapshotPolicy::EveryNInvocation { count: 1 }
-                    } else {
-                        SnapshotPolicy::Disabled
-                    };
-                })),
-                environment_state_service: Some(environment.clone()),
-                create_card_service: Some(Arc::new({
-                    let cards = cards.clone();
-                    move || cards.clone()
-                })),
-                ..Default::default()
-            }
-            .with_worker_service(&worker_service);
-            let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-            let provider_component = executor
-                .component_dep(&context.default_environment_id, provider)
-                .store()
-                .await?;
-            let component = executor
-                .component_dep(&context.default_environment_id, caller)
-                .update_agent_provision_config("WalletRecoveryProbe", |config| {
-                    let grants = &mut config.initial_permissions.lower_bound.positive;
-                    grants
-                        .retain(|grant| !matches!(grant, PolymorphicPermissionPattern::Config(_)));
-                    grants.push(
-                        parse_polymorphic_permission("config(?agent) @ * : read : control")
-                            .unwrap(),
-                    );
-                    // The entity tool runs on this agent's wallet: it revokes the queued card, or
-                    // installs it into the target.
-                    let card_verb = if revoke { "revoke" } else { "install" };
-                    grants.push(
-                        parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *"))
-                            .unwrap(),
-                    );
-                })
-                .store()
-                .await?;
-            let metadata = extract_component_metadata(
-                &deps
-                    .component_directory
-                    .join(format!("{}.wasm", provider.wasm_name)),
-                false,
-                true,
-            )
-            .await?;
-            environment.set_tool_deployment(
-                context.default_environment_id,
-                component.id,
-                component.revision,
-                Some(
-                    rust_provider_deployment(
-                        context.account_id,
-                        &provider_component,
-                        metadata.tools,
-                    )
-                    .bound_to("WalletRecoveryProbe")
-                    .build(),
-                ),
-            );
-            let agent = agent_key!(
-                "WalletRecoveryProbe",
-                format!("mutation-{snapshot}-{revoke}")
-            );
-            let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let owner = worker.clone();
-            let id = CardId::new();
-            let schema_id = golem_schema::model::CardId { uuid: id.0 };
-            let card = StoredCard::Concrete(Card {
-                card_id: id,
-                parent_ids: Vec::new(),
-                lower_positive: vec![
-                    parse_permission_fields("config", "*/*/*/*/*", "*", "read", "probe").unwrap(),
-                ],
-                lower_negative: Vec::new(),
-                upper_positive: Vec::new(),
-                upper_negative: Vec::new(),
-                created_at: jiff::Timestamp::now(),
-                expires_at: None,
-                system_card: false,
-                managed_by: None,
-            });
-            cards
-                .create_runtime_card(
-                    card.clone(),
-                    CardManagedByRuntimeDerived {
-                        environment_id: context.default_environment_id,
-                        agent_id: worker.agent_id,
-                        invocation_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
-                        oplog_index: OplogIndex::INITIAL,
-                    },
-                )
-                .await?;
-            // A card is installed only on an agent that exists.
-            let target = if revoke {
-                None
+#[test]
+#[timeout("180s")]
+async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot_oplog_revoke(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    entity_mutation_reconstructs(last_unique_id, deps, provider, caller, false, true).await
+}
+
+#[test]
+#[timeout("180s")]
+async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot_snapshot_install(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    entity_mutation_reconstructs(last_unique_id, deps, provider, caller, true, false).await
+}
+
+#[test]
+#[timeout("180s")]
+async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot_snapshot_revoke(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    entity_mutation_reconstructs(last_unique_id, deps, provider, caller, true, true).await
+}
+
+/// The `wallet-mutation` entity tool installs a card queued during its body into a target
+/// agent, or with `revoke` revokes it. The mutation reconstructs from the oplog, or with
+/// `snapshot` from the exact snapshot after it, without sending or revoking again.
+async fn entity_mutation_reconstructs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    snapshot: bool,
+    revoke: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    let cards = Arc::new(crate::hot_update::SaveHookCardService::default());
+    // Count source sends; the target does not execute in this test.
+    let worker_service = EmulatedWorkerService::start(
+        WorkerServiceOptions::default().accept_card_transfers_without_delivery(),
+    )
+    .await?;
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.oplog.default_snapshotting = if snapshot {
+                SnapshotPolicy::EveryNInvocation { count: 1 }
             } else {
-                let target = executor
-                    .start_agent(&component.id, agent_key!("WalletRecoveryProbe", "target"))
-                    .await?;
-                Some(golem_schema::model::AgentId {
-                    uuid: target.agent_id.as_uuid(),
-                })
+                SnapshotPolicy::Disabled
             };
-            let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
-            let invocation = executor.invoke_and_await_agent(
-                &component,
-                &agent,
-                "change",
-                data_value!(schema_id, target),
-            );
-            let install = async {
-                tokio::time::timeout(Duration::from_secs(20), body.entered()).await?;
-                executor
-                    .queue_card_install(&worker.agent_id, card.clone())
-                    .await?;
-                body.release();
-                anyhow::Ok(())
-            };
-            let (result, ()) = tokio::try_join!(invocation, install)?;
-            assert_eq!(
-                result.into_typed::<(bool, u64, bool, bool)>()?,
-                (false, 2, true, true)
-            );
-            executor.commit_oplog(&worker.agent_id).await?;
-            let entries = executor.stored_oplog(&worker.agent_id).await;
-            let (entity_start, payload) = entries
-                .iter()
-                .enumerate()
-                .find_map(|(offset, entry)| match entry {
-                    OplogEntry::Start {
-                        function_name,
-                        request: Some(payload),
-                        ..
-                    } if function_name.to_string() == "golem::entity::invoke" => {
-                        Some((OplogIndex::from_u64(offset as u64 + 1), payload.clone()))
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            let active = executor.active_agent(&owner).await.unwrap();
-            let HostRequest::EntityInvocation(request) = active
-                .execution()
-                .oplog()
-                .download_payload(payload)
-                .await
-                .map_err(anyhow::Error::msg)?
-            else {
-                panic!("expected real entity request");
-            };
-            let request = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)?;
-            assert_eq!(request.entity.name(), "wallet-mutation");
-            assert!(
-                !request
-                    .authority_wallet
-                    .iter()
-                    .any(|card| card.card_id() == id)
-            );
-            drop(active);
-            let index_of = |predicate: &dyn Fn(&OplogEntry) -> bool| {
-                OplogIndex::from_u64(entries.iter().position(predicate).unwrap() as u64 + 1)
-            };
-            let installed = index_of(&|entry| {
-                matches!(entry,
-                OplogEntry::CardInstalled { card: value, wallet_generation: 1, .. }
-                    if value.as_ref() == &card)
-            });
-            let clock = index_of(&|entry| {
-                matches!(entry,
-                OplogEntry::Start { function_name: HostFunctionName::WallClockNow,
-                    parent_start_index: Some(parent), .. } if *parent == entity_start)
-            });
-            assert!(entity_start < installed && installed < clock);
-            let mutation_name = if revoke {
-                HostFunctionName::GolemPermissionsRevokePersist
-            } else {
-                HostFunctionName::GolemPermissionsInstallTransfer
-            };
-            assert!(entries.iter().any(|entry| matches!(entry,
-                OplogEntry::Start { function_name, parent_start_index: Some(parent), .. }
-                    if *function_name == mutation_name && *parent == entity_start)));
-            assert_eq!(
-                entries
-                    .iter()
-                    .filter(|entry| match entry {
-                        OplogEntry::CardRevokedCascade {
-                            revoked_card_ids,
-                            local_wallet_generation: 2,
-                            entity_parent_start_index,
-                            ..
-                        } if revoke =>
-                            revoked_card_ids == &[id]
-                                && *entity_parent_start_index == Some(entity_start),
-                        OplogEntry::CardTransferStarted {
-                            card_id,
-                            source_wallet_generation: 2,
-                            entity_parent_start_index,
-                            ..
-                        } if !revoke =>
-                            *card_id == id && *entity_parent_start_index == Some(entity_start),
-                        _ => false,
-                    })
-                    .count(),
-                1
-            );
-            let selected = if snapshot {
-                let selected = executor
-                    .wait_for_snapshot_after(&worker, entity_start, SETTLE_TIMEOUT)
-                    .await?;
-                let records = executor.stored_oplog(&worker.agent_id).await;
-                let OplogEntry::Snapshot {
-                    active_cards,
-                    wallet_generation,
-                    ..
-                } = &records[selected.as_u64() as usize - 1]
-                else {
-                    panic!("expected selected snapshot");
-                };
-                assert_eq!(*wallet_generation, 2);
-                assert!(!active_cards.iter().any(|card| card.card_id() == id));
-                Some(selected)
-            } else {
-                assert_eq!(
-                    executor
-                        .invoke_and_await_agent(
-                            &component,
-                            &agent,
-                            "observe",
-                            data_value!(schema_id),
-                        )
-                        .await?
-                        .into_typed::<(bool, u64, bool, bool)>()?,
-                    (false, 2, true, true)
-                );
-                None
-            };
-            executor.commit_oplog(&worker.agent_id).await?;
-            let recorded = executor.stored_oplog(&worker.agent_id).await;
-            if !snapshot {
-                assert!(
-                    !recorded
-                        .iter()
-                        .any(|entry| matches!(entry, OplogEntry::Snapshot { .. }))
-                );
-                let pin = recorded
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        OplogEntry::AgentInvocationStarted { wallet_pin, .. } => Some(wallet_pin),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert_eq!(pin.wallet_token.generation, 2);
-                assert!(!pin.pinned_card_ids.contains(&id));
-            }
-            let sends = worker_service.card_transfers().len();
-            let revokes = cards.revoke_calls.load(Ordering::SeqCst);
-            assert_eq!(sends, usize::from(!revoke));
-            assert_eq!(revokes, usize::from(revoke));
-            executor.shutdown_and_wait_for_invocation_loops().await?;
-            drop(executor);
-            let executor = start_with_overrides(deps, &context, overrides).await?;
-            let mut events = executor.capture_output(&worker).await?;
-            assert_eq!(
-                executor
-                    .invoke_and_await_agent(&component, &agent, "observe", data_value!(schema_id),)
-                    .await?
-                    .into_typed::<(bool, u64, bool, bool)>()?,
-                (false, 2, true, true)
-            );
-            if let Some(selected) = selected {
-                let loaded = tokio::time::timeout(Duration::from_secs(10), async {
-                    while let Some(event) = events.recv().await {
-                        match AgentEvent::try_from(event) {
-                            Ok(AgentEvent::SnapshotRecoverySucceeded {
-                                snapshot_index, ..
-                            }) => return snapshot_index,
-                            Ok(AgentEvent::SnapshotRecoveryFailed { error, .. }) => {
-                                panic!("snapshot recovery failed: {error}")
-                            }
-                            _ => {}
-                        }
-                    }
-                    panic!("missing exact snapshot load");
-                })
-                .await?;
-                assert_eq!(loaded, selected);
-            }
-            executor.commit_oplog(&worker.agent_id).await?;
-            let recovered = executor.stored_oplog(&worker.agent_id).await;
-            assert_eq!(&recovered[..recorded.len()], &recorded);
-            assert_eq!(worker_service.card_transfers().len(), sends);
-            assert_eq!(cards.revoke_calls.load(Ordering::SeqCst), revokes);
-        }
+        })),
+        environment_state_service: Some(environment.clone()),
+        create_card_service: Some(Arc::new({
+            let cards = cards.clone();
+            move || cards.clone()
+        })),
+        ..Default::default()
     }
+    .with_worker_service(&worker_service);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let provider_component = executor
+        .component_dep(&context.default_environment_id, provider)
+        .store()
+        .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, caller)
+        .update_agent_provision_config("WalletRecoveryProbe", |config| {
+            let grants = &mut config.initial_permissions.lower_bound.positive;
+            grants.retain(|grant| !matches!(grant, PolymorphicPermissionPattern::Config(_)));
+            grants
+                .push(parse_polymorphic_permission("config(?agent) @ * : read : control").unwrap());
+            // The entity tool runs on this agent's wallet: it revokes the queued card, or
+            // installs it into the target.
+            let card_verb = if revoke { "revoke" } else { "install" };
+            grants.push(
+                parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *")).unwrap(),
+            );
+        })
+        .store()
+        .await?;
+    let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+    environment.set_tool_deployment(
+        context.default_environment_id,
+        component.id,
+        component.revision,
+        Some(
+            rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
+                .bound_to("WalletRecoveryProbe")
+                .build(),
+        ),
+    );
+    let agent = agent_key!(
+        "WalletRecoveryProbe",
+        format!("mutation-{snapshot}-{revoke}")
+    );
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let owner = worker.clone();
+    let id = CardId::new();
+    let schema_id = SchemaCardId { uuid: id.0 };
+    let card = StoredCard::Concrete(Card {
+        card_id: id,
+        parent_ids: Vec::new(),
+        lower_positive: vec![
+            parse_permission_fields("config", "*/*/*/*/*", "*", "read", "probe").unwrap(),
+        ],
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: jiff::Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+        managed_by: None,
+    });
+    cards
+        .create_runtime_card(
+            card.clone(),
+            CardManagedByRuntimeDerived {
+                environment_id: context.default_environment_id,
+                agent_id: worker.agent_id,
+                invocation_key: InvocationId(uuid::Uuid::new_v4()),
+                oplog_index: OplogIndex::INITIAL,
+            },
+        )
+        .await?;
+    // A card is installed only on an agent that exists.
+    let target = if revoke {
+        None
+    } else {
+        let target = executor
+            .start_agent(&component.id, agent_key!("WalletRecoveryProbe", "target"))
+            .await?;
+        Some(SchemaAgentId {
+            uuid: target.agent_id.as_uuid(),
+        })
+    };
+
+    let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &agent,
+        "change",
+        data_value!(schema_id, target),
+    );
+    let install = async {
+        within(
+            CALL_TIMEOUT,
+            "the wallet-mutation body start",
+            body.entered(),
+        )
+        .await?;
+        executor
+            .queue_card_install(&worker.agent_id, card.clone())
+            .await?;
+        body.release();
+        anyhow::Ok(())
+    };
+    let (result, ()) = tokio::try_join!(invocation, install)?;
+    assert_eq!(
+        result.into_typed::<(bool, u64, bool, bool)>()?,
+        (false, 2, true, true)
+    );
+
+    executor.commit_oplog(&worker.agent_id).await?;
+    let entries = executor.stored_oplog(&worker.agent_id).await;
+    let (entity_start, payload) = entries
+        .iter()
+        .enumerate()
+        .find_map(|(offset, entry)| match entry {
+            OplogEntry::Start {
+                function_name,
+                request: Some(payload),
+                ..
+            } if function_name.to_string() == ENTITY_INVOKE_FN => {
+                Some((OplogIndex::from_u64(offset as u64 + 1), payload.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let active = executor.active_agent(&owner).await.unwrap();
+    let HostRequest::EntityInvocation(request) = active
+        .execution()
+        .oplog()
+        .download_payload(payload)
+        .await
+        .map_err(anyhow::Error::msg)?
+    else {
+        panic!("expected real entity request");
+    };
+    let request = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)?;
+    assert_eq!(request.entity.name(), "wallet-mutation");
+    assert!(
+        !request
+            .authority_wallet
+            .iter()
+            .any(|card| card.card_id() == id)
+    );
+    drop(active);
+    let installed = stored_index_of(&entries, |entry| {
+        matches!(entry,
+        OplogEntry::CardInstalled { card: value, wallet_generation: 1, .. }
+            if value.as_ref() == &card)
+    });
+    let clock = stored_index_of(&entries, |entry| {
+        matches!(entry,
+        OplogEntry::Start { function_name: HostFunctionName::WallClockNow,
+            parent_start_index: Some(parent), .. } if *parent == entity_start)
+    });
+    assert!(entity_start < installed && installed < clock);
+    let mutation_name = if revoke {
+        HostFunctionName::GolemPermissionsRevokePersist
+    } else {
+        HostFunctionName::GolemPermissionsInstallTransfer
+    };
+    assert!(entries.iter().any(|entry| matches!(entry,
+        OplogEntry::Start { function_name, parent_start_index: Some(parent), .. }
+            if *function_name == mutation_name && *parent == entity_start)));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| match entry {
+                OplogEntry::CardRevokedCascade {
+                    revoked_card_ids,
+                    local_wallet_generation: 2,
+                    entity_parent_start_index,
+                    ..
+                } if revoke =>
+                    revoked_card_ids == &[id] && *entity_parent_start_index == Some(entity_start),
+                OplogEntry::CardTransferStarted {
+                    card_id,
+                    source_wallet_generation: 2,
+                    entity_parent_start_index,
+                    ..
+                } if !revoke => *card_id == id && *entity_parent_start_index == Some(entity_start),
+                _ => false,
+            })
+            .count(),
+        1
+    );
+
+    let selected = if snapshot {
+        let selected = executor
+            .wait_for_snapshot_after(&worker, entity_start, SETTLE_TIMEOUT)
+            .await?;
+        let records = executor.stored_oplog(&worker.agent_id).await;
+        let OplogEntry::Snapshot {
+            active_cards,
+            wallet_generation,
+            ..
+        } = &records[selected.as_u64() as usize - 1]
+        else {
+            panic!("expected selected snapshot");
+        };
+        assert_eq!(*wallet_generation, 2);
+        assert!(!active_cards.iter().any(|card| card.card_id() == id));
+        Some(selected)
+    } else {
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent, "observe", data_value!(schema_id),)
+                .await?
+                .into_typed::<(bool, u64, bool, bool)>()?,
+            (false, 2, true, true)
+        );
+        None
+    };
+    executor.commit_oplog(&worker.agent_id).await?;
+    let recorded = executor.stored_oplog(&worker.agent_id).await;
+    if !snapshot {
+        assert!(
+            !recorded
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Snapshot { .. }))
+        );
+        let pin = last_wallet_pin(&recorded);
+        assert_eq!(pin.wallet_token.generation, 2);
+        assert!(!pin.pinned_card_ids.contains(&id));
+    }
+    let sends = worker_service.card_transfers().len();
+    let revokes = cards.revoke_calls.load(Ordering::SeqCst);
+    assert_eq!(sends, usize::from(!revoke));
+    assert_eq!(revokes, usize::from(revoke));
+
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    let mut events = executor.capture_output(&worker).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent, "observe", data_value!(schema_id),)
+            .await?
+            .into_typed::<(bool, u64, bool, bool)>()?,
+        (false, 2, true, true)
+    );
+    if let Some(selected) = selected {
+        let loaded = within(SNAPSHOT_LOAD_TIMEOUT, "the exact snapshot load", async {
+            while let Some(event) = events.recv().await {
+                match AgentEvent::try_from(event) {
+                    Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                        return snapshot_index;
+                    }
+                    Ok(AgentEvent::SnapshotRecoveryFailed { error, .. }) => {
+                        panic!("snapshot recovery failed: {error}")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("missing exact snapshot load");
+        })
+        .await?;
+        assert_eq!(loaded, selected);
+    }
+    executor.commit_oplog(&worker.agent_id).await?;
+    let recovered = executor.stored_oplog(&worker.agent_id).await;
+    assert_eq!(&recovered[..recorded.len()], &recorded);
+    assert_eq!(worker_service.card_transfers().len(), sends);
+    assert_eq!(cards.revoke_calls.load(Ordering::SeqCst), revokes);
     Ok(())
 }
