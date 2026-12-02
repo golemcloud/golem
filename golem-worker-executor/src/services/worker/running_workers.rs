@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::component::revision_is_not_found;
 use golem_common::model::Timestamp;
+use golem_service_base::model::component::Component;
 use tracing::warn;
 
 /// Why a recovery-index member is stale.
@@ -160,7 +162,7 @@ impl DefaultWorkerService {
                         self.drop_stale_member(key, &running_worker, reason, on_stale)
                             .await?;
                     } else if let Some(identity) = &current
-                        && self.component_revision_is_not_found(identity).await
+                        && revision_is_not_found(&self.create_revision_metadata(identity).await)
                     {
                         skip_agent_without_component(owned_agent_id);
                     } else {
@@ -183,16 +185,15 @@ impl DefaultWorkerService {
         Ok(workers)
     }
 
-    /// Whether the registry does not find the component revision of the agent. The registry
-    /// finds no component of a deleted environment, application or account.
-    async fn component_revision_is_not_found(&self, identity: &ResolvedAgentIdentity) -> bool {
+    /// Looks up the metadata of the component revision that the `Create` entry of the agent names.
+    async fn create_revision_metadata(
+        &self,
+        identity: &ResolvedAgentIdentity,
+    ) -> Result<Component, WorkerExecutorError> {
         let parameters = identity.create_parameters();
-        matches!(
-            self.component_service
-                .get_metadata(parameters.component_id, Some(parameters.component_revision))
-                .await,
-            Err(WorkerExecutorError::ComponentNotFound { .. })
-        )
+        self.component_service
+            .get_metadata(parameters.component_id, Some(parameters.component_revision))
+            .await
     }
 
     /// Requests the delete of the snapshots of the stale member, then removes it from the index.

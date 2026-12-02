@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::component::revision_is_not_found;
 use crate::worker::*;
 use futures::StreamExt;
 
@@ -214,12 +215,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// end when one succeeds, when this generation is no longer cached, when its shard moves to
     /// another executor, or when the executor stops.
     pub(crate) async fn retire_for_deleted_environment(self: &Arc<Self>) {
-        let first = self
-            .interrupt_and_retire(
-                InterruptKind::Interrupt(Timestamp::now_utc()),
-                RetirementReason::Requested,
-            )
-            .await;
+        let (interrupt, reason) = deleted_environment_retirement();
+        let first = self.interrupt_and_retire(interrupt, reason).await;
         if !self.must_retry_deleted_environment_retirement(first).await {
             return;
         }
@@ -228,18 +225,40 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         tokio::spawn(retry_while_failing(shutdown, move || {
             let worker = worker.clone();
             async move {
+                let (interrupt, reason) = deleted_environment_retirement();
                 let result = worker
-                    .retire(
-                        InterruptKind::Interrupt(Timestamp::now_utc()),
-                        RetirementReason::Requested,
-                        StopRequest::RetryFailed,
-                    )
+                    .retire(interrupt, reason, StopRequest::RetryFailed)
                     .await;
                 worker
                     .must_retry_deleted_environment_retirement(result)
                     .await
             }
         }));
+    }
+    /// Retires this generation, which construction published, when the registry does not find
+    /// its component revision. The snapshot of a deletion during construction did not include the
+    /// generation. `instance` is the guard of the worker lifecycle lock. The lookup runs, and the
+    /// retirement is recorded, before this function releases the guard. So no start can begin
+    /// before the retirement.
+    pub(in crate::worker) async fn retire_if_environment_deleted_during_construction(
+        self: &Arc<Self>,
+        instance: MutexGuard<'_, WorkerLifecycle>,
+    ) {
+        let metadata = &self.initial_worker_metadata;
+        let lookup = self
+            .component_service()
+            .get_metadata(
+                metadata.component_id,
+                Some(metadata.last_known_status.component_revision),
+            )
+            .await;
+        if !revision_is_not_found(&lookup) {
+            return;
+        }
+        let (interrupt, reason) = deleted_environment_retirement();
+        self.record_retirement(interrupt, reason);
+        drop(instance);
+        self.retire_for_deleted_environment().await;
     }
     /// Reads the state that [`must_retry`] decides on, and logs a retry.
     async fn must_retry_deleted_environment_retirement(
@@ -555,6 +574,14 @@ impl OwnerRetirement {
     pub(in crate::worker) fn current_stop(&self) -> Option<RetirementStop> {
         self.stop.lock().unwrap().clone()
     }
+}
+
+/// The interrupt and the reason of a retirement for a deleted environment.
+fn deleted_environment_retirement() -> (InterruptKind, RetirementReason) {
+    (
+        InterruptKind::Interrupt(Timestamp::now_utc()),
+        RetirementReason::Requested,
+    )
 }
 
 /// Whether a retirement for a deleted environment is tried again: the try `failed`, the shard of

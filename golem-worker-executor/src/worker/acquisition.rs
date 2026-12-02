@@ -945,21 +945,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         };
                         if published.is_ok() {
                             Self::start_durable_stream_attachment_reconciler(&worker);
-                        }
-                        // A deletion of the environment during construction did not find this
-                        // generation in its snapshot. The lookup runs under the lifecycle lock,
-                        // so no start can begin before the retirement is recorded.
-                        let environment_deleted =
-                            published.is_ok() && worker.component_revision_is_not_found().await;
-                        if environment_deleted {
-                            worker.record_retirement(
-                                InterruptKind::Interrupt(Timestamp::now_utc()),
-                                RetirementReason::Requested,
-                            );
-                        }
-                        drop(instance);
-                        if environment_deleted {
-                            worker.retire_for_deleted_environment().await;
+                            worker
+                                .retire_if_environment_deleted_during_construction(instance)
+                                .await;
+                        } else {
+                            drop(instance);
                         }
                         let resolved = published.is_ok();
                         let _ = sender.send(published);
@@ -1002,20 +992,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         };
         (started, completion.await)
-    }
-    /// Whether the registry does not find the component revision of this published generation.
-    /// The registry finds no component of a deleted environment, application or account.
-    async fn component_revision_is_not_found(&self) -> bool {
-        let metadata = &self.initial_worker_metadata;
-        matches!(
-            self.component_service()
-                .get_metadata(
-                    metadata.component_id,
-                    Some(metadata.last_known_status.component_revision),
-                )
-                .await,
-            Err(WorkerExecutorError::ComponentNotFound { .. })
-        )
     }
     /// The sweep a delivery runs selects from the resolved agents, so one still being built when
     /// the shard left is not in it: it read the assignment before the revoke, opened its oplog at

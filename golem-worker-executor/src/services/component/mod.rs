@@ -582,6 +582,12 @@ pub(crate) fn component_support_error(metadata: &ComponentMetadata) -> Option<&'
     }
 }
 
+/// Whether a lookup of a component revision found no component. The registry finds no component
+/// of a deleted environment, application or account.
+pub(crate) fn revision_is_not_found(lookup: &Result<Component, WorkerExecutorError>) -> bool {
+    matches!(lookup, Err(WorkerExecutorError::ComponentNotFound { .. }))
+}
+
 pub(crate) fn compilation_join_error(error: tokio::task::JoinError) -> WorkerExecutorError {
     if error.is_cancelled() {
         WorkerExecutorError::Interrupted {
