@@ -965,7 +965,7 @@ function renderSidebar() {
   // About
   const ab = $('#pane-about'); ab.replaceChildren();
   const m = state.meta;
-  ab.append(h('h3', null, 'source'), tbl([['mode', LIVE ? 'live (served by golem-cli, loads pages through the API)' : 'static (entries embedded in the page)'], ['agent', m.agentId || ''], ['component', m.componentName || ''], ['component id', m.componentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || ''], ['--from', m.from != null ? m.from : '–'], ['--query', m.query || '–']]),
+  ab.append(h('h3', null, 'source'), tbl([['mode', LIVE ? 'live (served by golem-cli, loads pages through the API)' : 'static (entries embedded in the page)'], ['agent', m.agentId || ''], ['component', m.componentName || ''], ['component id', m.componentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || ''], ['--from', m.from != null ? m.from : '–'], ['--query', m.query || '–'], ['--from-time', m.fromTime || '–'], ['--to-time', m.toTime || '–']]),
     h('h3', null, 'legend'), h('div', null, CATEGORIES.map(c => h('div', { style: 'margin:2px 0' }, h('span', { class: 'badge', style: `--c:${catColor(c)}` }, c), ' ', h('span', { class: 'muted' }, LEGEND[c])))),
     h('h3', null, 'notes'), h('div', { class: 'muted' }, 'Hint entries are not consumed during replay. Entries struck through lie in a region skipped by a JUMP or dropped by a REVERT. A START row is merged with its END / CANCELLED entry; expand it to see stream frames, the end entry and completion markers. Entries executed by a tool entity are nested under the tool invocation.'));
 }
@@ -981,7 +981,7 @@ function normalize(doc) {
   entries.sort((a, b) => a.index - b.index);
   return entries;
 }
-function docMeta(doc) { return { agentId: doc.agentId, componentName: doc.componentName, componentId: doc.componentId, generatedAt: doc.generatedAt, cliVersion: doc.cliVersion, from: doc.from, query: doc.query }; }
+function docMeta(doc) { return { agentId: doc.agentId, componentName: doc.componentName, componentId: doc.componentId, generatedAt: doc.generatedAt, cliVersion: doc.cliVersion, from: doc.from, query: doc.query, fromTime: doc.fromTime, toTime: doc.toTime }; }
 function load(doc) {
   state.meta = doc.entries ? docMeta(doc) : (state.meta.agentId ? state.meta : {});
   state.openKeys.clear();
@@ -1028,7 +1028,7 @@ async function api(path, params) {
 }
 function fetchPage(params) {
   const cursor = params.cursor;
-  return api('api/oplog', { from: params.from, cursorIndex: cursor ? idxOf(cursor.nextOplogIndex) : null, cursorRevision: cursor ? cursor.currentComponentRevision : null, count: state.live.pageSize, query: params.query });
+  return api('api/oplog', { from: params.from, cursorIndex: cursor ? idxOf(cursor.nextOplogIndex) : null, cursorRevision: cursor ? cursor.currentComponentRevision : null, count: state.live.pageSize, query: params.query, fromTime: state.live.fromTime, toTime: state.live.toTime });
 }
 function setLoading(on) { state.live.loading = on; renderLiveBar(); }
 // The API hands out a cursor until a page comes back empty; the agent's last oplog index tells
@@ -1134,7 +1134,7 @@ function renderLiveBar() {
 function initLive(doc) {
   LIVE = true;
   state.meta = docMeta(doc);
-  state.live = { pageSize: Math.max(1, Number(doc.pageSize) || 100), lo: 0, hi: 0, from: doc.from || null, next: null, hasMore: false, serverQuery: doc.query || null, loading: false, follow: false, meta: null };
+  state.live = { pageSize: Math.max(1, Number(doc.pageSize) || 100), lo: 0, hi: 0, from: doc.from || null, next: null, hasMore: false, serverQuery: doc.query || null, fromTime: doc.fromTime || null, toTime: doc.toTime || null, loading: false, follow: false, meta: null };
   $('#livebar').classList.remove('hidden'); $('#sq-wrap').classList.remove('hidden'); $('#btn-load').classList.add('hidden');
   $('#squery').value = state.live.serverQuery || '';
   $('#squery').addEventListener('keydown', ev => { if (ev.key === 'Enter') loadWindow({ from: null, query: ev.target.value.trim() }); });

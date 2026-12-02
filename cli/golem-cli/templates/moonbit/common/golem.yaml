@@ -10,6 +10,11 @@ version:
     hashFallback: true
     staticFallback: "v0.0.0"
 
+localServer:
+  dataDir: .golem/local-server-data
+  # Enable bounded local metrics collection for the TUI.
+  # observability: true
+
 environments:
   local:
     server: local

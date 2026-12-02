@@ -46,6 +46,9 @@ type = "Disabled"
 
 [component_compilation_service.grpc.tls.config]
 
+[local_observability]
+enabled = false
+
 [registry_service]
 bind_address = "127.0.0.1"
 cors_origin_regex = ".*"
@@ -511,6 +514,7 @@ max_inline_oplog_entry_size = 1048576
 max_invocation_context_stack_depth = 1024
 max_oplog_query_page_bytes = 8388608
 max_oplog_query_pages_size = 100
+max_oplog_search_scan_size = 10000
 max_tool_attachment_bytes = 16777216
 tail_work_settle_timeout = "30s"
 
@@ -982,6 +986,9 @@ type = "Disabled"
 # type = "Disabled"
 #
 # [component_compilation_service.grpc.tls.config]
+#
+# [local_observability]
+# enabled = false
 #
 # [registry_service]
 # bind_address = "127.0.0.1"
@@ -1505,6 +1512,7 @@ type = "Disabled"
 # max_invocation_context_stack_depth = 1024
 # max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
+# max_oplog_search_scan_size = 10000
 # max_tool_attachment_bytes = 16777216
 # tail_work_settle_timeout = "30s"
 #

@@ -870,8 +870,10 @@ impl TestDsl for TestWorkerExecutor {
                     environment_id: Some(latest_version.environment_id.into()),
                     cursor,
                     count: 100,
-                    query: query.to_string(),
+                    text: Some(query.to_string()),
                     auth_ctx: Some(self.auth_ctx().into()),
+                    from_timestamp_millis: None,
+                    to_timestamp_millis: None,
                 })
                 .await?
                 .into_inner();

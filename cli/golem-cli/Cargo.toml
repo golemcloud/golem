@@ -16,6 +16,7 @@ workspace = true
 [features]
 default = []
 server-commands = []
+tui-preview = []
 
 [lib]
 harness = false
@@ -31,6 +32,11 @@ path = "tests/lib.rs"
 test = true
 harness = false
 
+[[example]]
+name = "tui-preview"
+path = "examples/tui-preview.rs"
+required-features = ["tui-preview"]
+
 [dependencies]
 golem-api-grpc = { workspace = true }
 golem-client = { workspace = true }
@@ -39,6 +45,7 @@ golem-mcp-import = { workspace = true }
 golem-schema = { workspace = true }
 
 # External deps
+ansi-to-tui = { workspace = true }
 anyhow = { workspace = true }
 applying = { workspace = true }
 async-trait = { workspace = true }
@@ -55,7 +62,7 @@ clap-verbosity-flag = { workspace = true }
 clap_complete = { workspace = true }
 colored = { workspace = true }
 crossbeam-channel = { workspace = true }
-crossterm = { workspace = true }
+crossterm = { workspace = true, features = ["event-stream"] }
 desert_rust = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
@@ -82,6 +89,7 @@ prettyplease = { workspace = true }
 proc-macro2 = { workspace = true }
 prost = { workspace = true }
 quote = { workspace = true }
+ratatui = { workspace = true }
 reedline = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
@@ -127,6 +135,7 @@ unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 version-compare = { workspace = true }
+vt100 = { workspace = true }
 walkdir = { workspace = true }
 wax = { workspace = true }
 webbrowser = { workspace = true }

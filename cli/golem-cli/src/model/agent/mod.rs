@@ -35,6 +35,7 @@ use clap::ValueEnum;
 use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
 use comfy_table::Color as ComfyColor;
+use golem_client::model::ScanCursor;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, UpdateRecord};
@@ -177,6 +178,43 @@ pub enum AgentListMode {
     Durable,
     Ephemeral,
     All,
+}
+
+impl Default for AgentListMode {
+    fn default() -> Self {
+        Self::Durable
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentListRequest {
+    pub environment_reference: Option<EnvironmentReference>,
+    pub agent_type_name: Option<AgentTypeName>,
+    pub component_name: Option<ComponentName>,
+    pub filters: Vec<String>,
+    pub mode: AgentListMode,
+    pub scan_cursor: Option<ScanCursor>,
+    pub page_cursor: Option<AgentListPageCursor>,
+    pub max_count: Option<u64>,
+    pub precise: bool,
+    pub stable_sort: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentListPageCursor {
+    pub components: BTreeMap<String, Option<ScanCursor>>,
+}
+
+impl AgentListPageCursor {
+    pub fn has_more(&self) -> bool {
+        !self.components.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentListPage {
+    pub response: AgentsMetadataResponseView,
+    pub cursor: AgentListPageCursor,
 }
 
 impl Display for AgentListMode {

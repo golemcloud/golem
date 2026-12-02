@@ -81,6 +81,7 @@ pub struct Context {
     manifest_environment_deployment_options: Option<DeploymentOptions>,
     manifest_version_source: Option<AppVersionSource>,
     manifest_local_server: Option<ResolvedLocalServer>,
+    manifest_local_server_source: Option<PathBuf>,
     app_context_config: Option<ApplicationContextConfig>,
     http_batch_size: u64,
     http_parallelism: usize,
@@ -105,7 +106,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub async fn new(
+    pub(crate) async fn new(
         global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
     ) -> anyhow::Result<Self> {
@@ -169,6 +170,11 @@ impl Context {
         }
 
         let app_source_mode = preloaded_app.source_mode;
+        let manifest_local_server_source = preloaded_app
+            .application_preload
+            .as_ref()
+            .and_then(|app| app.local_server.as_ref())
+            .map(|local_server| local_server.source.clone());
         let manifest_local_server = preloaded_app.resolved_local_server;
         let application_preload = preloaded_app.application_preload;
 
@@ -367,6 +373,7 @@ impl Context {
             manifest_environment_deployment_options,
             manifest_version_source,
             manifest_local_server,
+            manifest_local_server_source,
             yes,
             dev_mode: global_flags.dev_mode,
             show_secrets: global_flags.show_secrets,
@@ -445,6 +452,10 @@ impl Context {
         self.environment_reference.as_ref()
     }
 
+    pub fn selected_environment_reference(&self) -> Option<&EnvironmentReference> {
+        self.environment_reference.as_ref()
+    }
+
     pub(crate) fn global_environment_selector(&self) -> Option<&GlobalEnvironmentSelector> {
         self.global_environment_selector.as_ref()
     }
@@ -455,6 +466,10 @@ impl Context {
 
     pub fn manifest_environment(&self) -> Option<&SelectedManifestEnvironment> {
         self.log_context_selection_once();
+        self.manifest_environment.as_ref()
+    }
+
+    pub fn selected_manifest_environment(&self) -> Option<&SelectedManifestEnvironment> {
         self.manifest_environment.as_ref()
     }
 
@@ -470,6 +485,24 @@ impl Context {
 
     pub fn manifest_local_server(&self) -> Option<&ResolvedLocalServer> {
         self.manifest_local_server.as_ref()
+    }
+
+    pub fn manifest_local_server_source(&self) -> Option<&Path> {
+        self.manifest_local_server_source.as_deref()
+    }
+
+    pub fn uses_local_server(&self) -> bool {
+        self.manifest_environment
+            .as_ref()
+            .map(|environment| {
+                environment
+                    .environment
+                    .server
+                    .as_ref()
+                    .map(|server| matches!(server, Server::Builtin(BuiltinServer::Local)))
+                    .unwrap_or(true)
+            })
+            .unwrap_or_else(|| self.profile.name.is_builtin_local())
     }
 
     /// Whether the loaded application manifest has an environment on the built-in local server

@@ -126,16 +126,20 @@ impl CommandHandlerHooks for ServerCommandHandler {
                     }
                 }
             }
-            ServerSubcommand::Clean { config } => {
+            ServerSubcommand::Clean { args } => {
                 let config = load_server_config(
                     ctx.manifest_local_server(),
                     &RunArgs {
-                        config,
+                        config: args.config,
                         ..RunArgs::default()
                     },
                     SnapshotRepositoryKeySource::ValidationOnly,
                 )?;
-                clean_server_data_dir(&ctx, &config).await
+                if args.observability_only {
+                    clean_observability_data(&ctx, &config.data_dir).await
+                } else {
+                    clean_server_data_dir(&ctx, &config).await
+                }
             }
         }
     }
@@ -173,7 +177,6 @@ impl CommandHandlerHooks for ServerCommandHandler {
         true
     }
 }
-
 async fn shutdown_golem_services(
     join_set: &mut JoinSet<anyhow::Result<()>>,
     worker_shutdown: &Shutdown,
@@ -325,6 +328,48 @@ async fn clean_data_dir(ctx: &Arc<Context>, data_dir: &Path) -> anyhow::Result<(
     tokio::fs::remove_dir_all(&data_dir)
         .await
         .map_err(|err| anyhow!("Failed cleaning data dir ({}): {}", data_dir.display(), err))
+}
+
+async fn clean_observability_data(ctx: &Arc<Context>, data_dir: &Path) -> anyhow::Result<()> {
+    let data_dir = resolve_clean_data_dir(data_dir)?;
+    let db_path = data_dir.join("observability.db");
+    if tokio::fs::metadata(&db_path).await.is_err() {
+        log_warn_action(
+            "Nothing to clean",
+            format!(
+                "local metrics database {} does not exist",
+                db_path.display().to_string().log_color_highlight()
+            ),
+        );
+        return Ok(());
+    }
+    if !ctx
+        .interactive_handler()
+        .confirm_clean_local_server_observability(&db_path)?
+    {
+        bail!(NonSuccessfulExit);
+    }
+    log_warn_action(
+        "Cleaning",
+        format!(
+            "local metrics data in {} (components, agents, and oplogs are preserved)",
+            db_path.display().to_string().log_color_highlight()
+        ),
+    );
+    #[cfg(feature = "local-observability")]
+    {
+        crate::observability::clear_store(&db_path).await
+    }
+    #[cfg(not(feature = "local-observability"))]
+    {
+        tokio::fs::remove_file(&db_path).await.map_err(|err| {
+            anyhow!(
+                "Failed cleaning local observability data ({}): {}",
+                db_path.display(),
+                err
+            )
+        })
+    }
 }
 
 /// Resolves when the process receives a shutdown request.

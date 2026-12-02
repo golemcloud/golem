@@ -42,11 +42,13 @@ pub mod context;
 pub mod error;
 pub mod fs;
 pub mod fuzzy;
+pub mod local_observability;
 pub mod log;
 pub mod model;
 pub mod process;
 pub mod sdk_overrides;
 pub mod toon;
+pub mod tui;
 pub mod validation;
 pub mod versions;
 
