@@ -16,8 +16,12 @@ import {
 
 ```moonbit
 let conn = @mysql.DbConnection::open("mysql://user:password@localhost:3306/app")
-  .or_error!("failed to connect to MySQL")
+  .unwrap_or_error()
 ```
+
+The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
+`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+which an `async` function may do.
 
 ## Query Data
 
@@ -27,7 +31,7 @@ MySQL placeholders use `?`.
 let result = conn.query(
   "SELECT ?",
   [@mysql.DbValue::Varchar("hello")],
-).or_error!("query failed")
+).unwrap_or_error()
 
 let row = result.rows[0]
 let value = row.values[0]
@@ -46,19 +50,27 @@ let message = match value {
 ## Execute Statements
 
 ```moonbit
-conn.execute(
+let _ = conn.execute(
   "INSERT INTO notes (id, body) VALUES (?, ?)",
   [@mysql.DbValue::Int(1), @mysql.DbValue::Varchar("hello")],
-).or_error!("insert failed")
+).unwrap_or_error()
 ```
 
 ## Transactions
 
 ```moonbit
-let tx = conn.begin_transaction().or_error!("failed to start transaction")
-tx.execute(
+let tx = conn.begin_transaction().unwrap_or_error()
+let _ = tx.execute(
   "UPDATE notes SET body = ? WHERE id = ?",
   [@mysql.DbValue::Varchar("updated"), @mysql.DbValue::Int(1)],
-).or_error!("update failed")
-tx.commit().or_error!("commit failed")
+).unwrap_or_error()
+tx.commit().unwrap_or_error()
 ```
+
+## Concurrency
+
+Statements on one connection, one transaction or one `DbResultStream` run one at a time, in the
+order the agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel. A stream from `tx.query_stream(...)` holds
+the transaction until `get_next()` returns `None` or the stream is dropped, so read it to the end
+or drop it before you call the next statement of that transaction from the same task.

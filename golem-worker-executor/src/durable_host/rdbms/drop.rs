@@ -18,8 +18,7 @@ use crate::durable_host::concurrent::{
     Resolution, ResolutionOutcome, continue_live_at_natural_tail_end_access,
 };
 use crate::durable_host::durability::{
-    DurableCallTrapContext, TaskRetryContext, mark_durable_call_trap_context,
-    try_trigger_host_trap_retry,
+    DurableCallTrapContext, mark_durable_call_trap_context, try_trigger_host_trap_retry,
 };
 use crate::durable_host::tail_work::TailActivity;
 use crate::services::oplog::OplogOps;
@@ -191,26 +190,22 @@ where
 }
 
 pub(super) async fn detach_recorded_drop<Ctx: WorkerCtx, T: RdbmsType + 'static>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    access: &mut impl crate::durable_host::concurrent::DurableContext<Ctx>,
     tx: &mut RdbmsTransactionEntry<T>,
 ) -> anyhow::Result<()> {
     if !tx.persisted || !matches!(tx.state, RdbmsTransactionState::Reconstructed(_)) {
         return Ok(());
     }
+    let (replay_state, oplog) =
+        access.with_ctx(|ctx| (ctx.state.replay_state.clone(), ctx.state.oplog.clone()));
     let Some(OplogEntry::End {
         response: Some(response),
         ..
-    }) = ctx
-        .state
-        .replay_state
-        .visible_terminal_entry(tx.begin_index)
-        .await?
+    }) = replay_state.visible_terminal_entry(tx.begin_index).await?
     else {
         return Ok(());
     };
-    let response = ctx
-        .state
-        .oplog
+    let response = oplog
         .download_payload(response)
         .await
         .map_err(anyhow::Error::msg)?;
@@ -220,10 +215,8 @@ pub(super) async fn detach_recorded_drop<Ctx: WorkerCtx, T: RdbmsType + 'static>
             outcome: SerializableRdbmsTransactionTerminal::Drop(_),
         })
     ) {
-        let mut protocol = ctx
-            .state
-            .transaction_protocols
-            .remove(&tx.begin_index)
+        let mut protocol = access
+            .with_ctx(|ctx| ctx.state.transaction_protocols.remove(&tx.begin_index))
             .ok_or_else(|| anyhow!("Transaction protocol is not open"))?;
         let replay = protocol
             .replay_end
@@ -250,9 +243,64 @@ where
     T: RdbmsType + 'static,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
-    let (tx, protocol, suppressed, activity) = store.with(|mut access| {
+    // The guest does not wait for the drop: a result stream of this transaction can hold the turn
+    // until the guest drops it. The task waits behind the statements that the lane already runs,
+    // so a dispatched commit, rollback or statement finishes, and its `End` is appended, before
+    // the drop reads the transaction's state. The entry stays in the table until then, so its
+    // handle is not reused and trapped-Store cleanup still finds its open protocol.
+    let (ticket, begin) = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         ctx.observe_function_call(T::durability_transaction_interface(), "drop");
+        ctx.table()
+            .get(&resource)
+            .map(|tx| (tx.lane.ticket(), tx.begin_index))
+    })?;
+    store
+        .spawn(async move |store| {
+            drop_transaction_at_turn(store, get_ctx, resource, ticket)
+                .await
+                .map_err(|error| {
+                    mark_durable_call_trap_context(
+                        error,
+                        DurableCallTrapContext { retry_from: begin },
+                    )
+                })
+                .map_err(wasmtime::Error::from_anyhow)
+        })
+        .map_err(|error| {
+            mark_durable_call_trap_context(
+                error.into(),
+                DurableCallTrapContext { retry_from: begin },
+            )
+        })?;
+    Ok(())
+}
+
+async fn drop_transaction_at_turn<U, D, Ctx, T>(
+    store: &Accessor<U, D>,
+    get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
+    resource: Resource<RdbmsTransactionEntry<T>>,
+    ticket: lane::LaneTicket,
+) -> anyhow::Result<()>
+where
+    U: Send + 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+    T: RdbmsType + 'static,
+    dyn RdbmsService: RdbmsTypeService<T>,
+{
+    let turn = ticket.ready().await;
+    // The Store keeps running the task, and the invocation does not settle, while the queued
+    // drops are recorded.
+    let activity =
+        store.with(|mut access| get_ctx(access.data_mut()).tail_work_tracker().activity());
+    if let Err(error) = super::access::record_queued_drops(store, get_ctx, false).await {
+        // The failure traps the Store; the lane stays closed until then.
+        std::mem::forget(turn);
+        return Err(error);
+    }
+    let (tx, protocol, suppressed) = store.with(|mut access| {
+        let ctx = get_ctx(access.data_mut());
         let tx = ctx.table().delete(resource)?;
         let protocol = if tx.persisted {
             ctx.state.transaction_protocols.remove(&tx.begin_index)
@@ -260,7 +308,7 @@ where
             None
         };
         let suppressed = !tx.persisted || ctx.state.durability_is_suppressed();
-        Ok::<_, anyhow::Error>((tx, protocol, suppressed, ctx.tail_work_tracker().activity()))
+        Ok::<_, anyhow::Error>((tx, protocol, suppressed))
     })?;
     if matches!(tx.state, RdbmsTransactionState::Closed(_)) {
         return Ok(());
@@ -361,25 +409,9 @@ where
         suppressed,
         get_ctx,
         activity,
+        turn,
     };
-    if task.replay.is_some() {
-        // GC can release the handle before later guest calls that precede its recorded End.
-        let begin = task.tx.begin_index;
-        store
-            .spawn(async move |store| task.run(store).await)
-            .map_err(|error| {
-                mark_durable_call_trap_context(
-                    error.into(),
-                    DurableCallTrapContext { retry_from: begin },
-                )
-            })?;
-        Ok(())
-    } else {
-        let begin = task.tx.begin_index;
-        task.finish(store).await.map_err(|error| {
-            mark_durable_call_trap_context(error, DurableCallTrapContext { retry_from: begin })
-        })
-    }
+    task.finish(store).await
 }
 
 struct TransactionDrop<U, Ctx: WorkerCtx, T: RdbmsType + 'static> {
@@ -389,24 +421,8 @@ struct TransactionDrop<U, Ctx: WorkerCtx, T: RdbmsType + 'static> {
     suppressed: bool,
     get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
     activity: TailActivity,
-}
-
-impl<U, Ctx, T> TransactionDrop<U, Ctx, T>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-{
-    async fn run<D: HasData + ?Sized>(self, store: &Accessor<U, D>) -> wasmtime::Result<()> {
-        let begin = self.tx.begin_index;
-        self.finish(store)
-            .await
-            .map_err(|error| {
-                mark_durable_call_trap_context(error, DurableCallTrapContext { retry_from: begin })
-            })
-            .map_err(wasmtime::Error::from_anyhow)
-    }
+    /// The transaction's turn, held until the terminal is recorded.
+    turn: lane::LaneLease,
 }
 
 impl<U, Ctx, T> TransactionDrop<U, Ctx, T>
@@ -424,6 +440,7 @@ where
             suppressed,
             get_ctx,
             activity,
+            turn,
         } = self;
         let begin = tx.begin_index;
         let (replay_state, oplog, worker, service, agent_id) = store.with(|mut access| {
@@ -458,6 +475,8 @@ where
                 }
             }
         }
+        // No statement `End` of the transaction follows its terminal.
+        let _turn = turn;
         let confirmed = replay_state
             .transaction_marker(begin, |e| e.is_rolled_back_remote_transaction(begin))
             .is_some();
@@ -472,24 +491,7 @@ where
             let ctx = get_ctx(access.data_mut());
             // The task may finish during a later guest invocation. Its retry point belongs
             // to this task and SharedDropError, not the guest's ambient retry point.
-            TaskRetryContext {
-                retry_point: begin,
-                retrying_start_index: Some(begin),
-                entity_parent_start_index: ctx.entity_parent_start_index(),
-                invocation_id: ctx.state.get_current_idempotency_key(),
-                environment_state_service: ctx.state.environment_state_service.clone(),
-                environment_id: ctx.state.owned_agent_id.environment_id,
-                default_retry_policy: golem_common::model::NamedRetryPolicy::default_from_config(
-                    &ctx.state.config.retry,
-                ),
-                agent_config_retry_policies: ctx.state.agent_config_retry_policies(),
-                runtime_retry_policy_mutations: ctx.state.retry_policy_mutations(),
-                max_in_function_retry_delay: ctx.state.config.max_in_function_retry_delay,
-                durable_wait: false,
-                current_retry_policy_state: None,
-                retry_properties: rdbms_retry_properties(ctx, "transaction-status", &tx.pool_key),
-                worker: worker.clone(),
-            }
+            transaction_retry_context(ctx, begin, &tx.pool_key)
         });
         let checkpoint_worker = worker.clone();
         let completion = async move {

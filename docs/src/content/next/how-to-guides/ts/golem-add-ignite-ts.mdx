@@ -1,9 +1,9 @@
 # Using Apache Ignite from a TypeScript Agent
 
 The TypeScript SDK ships a typed Apache Ignite 2 helper built on the
-`golem:rdbms/ignite2@1.5.0` host interface. Connection queries and transaction
-commit/rollback return promises. Transaction `query`, `queryValues`, `execute`,
-and `run` are synchronous. Connection `close()` is currently a synchronous no-op;
+`golem:rdbms/ignite2@1.5.0` host interface. Connection `query`, `queryValues`, `execute`,
+`begin` and `transaction`, and transaction `query`, `queryValues`, `execute`, `run`,
+`commit` and `rollback` all return promises; await them. Connection `close()` is currently a synchronous no-op;
 resources are GC-managed, not deterministically released by `close()`. Failures throw a typed `IgniteError`.
 
 ## Imports
@@ -62,3 +62,10 @@ transactions over `TRANSACTIONAL` caches; neither alone guarantees SQL rollback.
 The table above does not configure that cache mode. The upstream
 [JDBC documentation](https://ignite.apache.org/docs/ignite2/2.17.0/SQL/JDBC/jdbc-driver)
 describes a different client path, not this thin-client API.
+
+## Concurrency
+
+Statements on one connection or one transaction run one at a time, in the order the
+agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel, so open one connection per
+independent unit of work when you want to run them concurrently.

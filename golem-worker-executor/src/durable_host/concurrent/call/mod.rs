@@ -419,6 +419,7 @@ pub(crate) struct AccessClaimOptions {
 /// Authorization owned by call initiation, evaluated only after a claim resolves to new work.
 pub(crate) struct AccessPermissionCheck {
     targets: Result<Vec<PermissionTarget>, String>,
+    describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
 
@@ -430,7 +431,24 @@ impl AccessPermissionCheck {
         oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>,
     ) {
         let (decision, receive) = oneshot::channel();
-        (Self { targets, decision }, receive)
+        (
+            Self {
+                targets,
+                describe_denial: None,
+                decision,
+            },
+            receive,
+        )
+    }
+
+    /// Words the denial of an authorization the check made. A denial given as the targets'
+    /// error is already worded and is recorded as it is.
+    pub(crate) fn describing_denial(
+        mut self,
+        describe: impl FnOnce(String) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.describe_denial = Some(Box::new(describe));
+        self
     }
 }
 

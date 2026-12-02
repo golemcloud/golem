@@ -6,9 +6,9 @@ description: "Using golem:rdbms/postgres from a TypeScript Golem agent. Use when
 # Using PostgreSQL from a TypeScript Agent
 
 The TypeScript SDK ships a typed PostgreSQL helper built on the
-`golem:rdbms/postgres@1.5.0` host interface. Connection queries and transaction
-commit/rollback return promises. Transaction `query`, `queryValues`, `execute`,
-and `run` are synchronous. Connection `close()` is currently a synchronous no-op;
+`golem:rdbms/postgres@1.5.0` host interface. Connection `query`, `queryValues`, `execute`,
+`begin` and `transaction`, and transaction `query`, `queryValues`, `execute`, `run`,
+`commit` and `rollback` all return promises; await them. Connection `close()` is currently a synchronous no-op;
 resources are GC-managed, not deterministically released by `close()`. Failures throw a typed
 `PostgresError`; use normal `try` / `catch` handling when needed.
 
@@ -63,7 +63,14 @@ the callback or commit fails, preserving the original error even if rollback fai
 
 ```ts
 await conn.transaction(async (tx) => {
-  tx.execute("UPDATE notes SET body = $1 WHERE id = $2", ["updated", 1]);
-  tx.execute("INSERT INTO audit (note_id) VALUES ($1)", [1]);
+  await tx.execute("UPDATE notes SET body = $1 WHERE id = $2", ["updated", 1]);
+  await tx.execute("INSERT INTO audit (note_id) VALUES ($1)", [1]);
 });
 ```
+
+## Concurrency
+
+Statements on one connection or one transaction run one at a time, in the order the
+agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel, so open one connection per
+independent unit of work when you want to run them concurrently.

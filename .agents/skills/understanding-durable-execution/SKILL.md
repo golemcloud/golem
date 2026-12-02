@@ -4134,8 +4134,9 @@ checks the policy before appending its `Start`. P3 imports that await before the
 (`reserve_invocation_id_before_await`). Test:
 `tests/scope_cards.rs::denied_filesystem_imports_are_recorded_and_replayed_after_restart`.
 
-RDBMS connection query-stream and transaction query, execute and query-stream authorize through
-`start_with_options_and_authorize`, after replay and protocol readiness resolve but before `Start`.
+RDBMS operations authorize through the `permission_check` of `start_access_with_options`
+(`rdbms/access.rs`); the SQL targets are computed outside the Store, and the denial is recorded on
+the `Start` with the `RDBMS permission denied` wording.
 Their denial builders record the same query-execution failure for all database engines.
 SQL authorization analyzes the statement first and checks every extracted table target. A denied
 table check never falls back. Only unsupported analysis checks the explicit `rdbms` verb
@@ -4511,6 +4512,34 @@ threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
   (`SnapshotBoundaryBlocker::HeldFileLock`).
 
 Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
+
+### RDBMS operation lanes
+
+Every `golem:rdbms` function except the `get` methods of `lazy-db-value` and
+`lazy-db-column-type` is an `async func`, implemented as an
+accessor import. Each connection, transaction and result stream keeps a FIFO lane
+(`durable_host/rdbms/lane.rs`):
+
+- **Issue order.** The ticket is taken in the import's first poll, so the lane runs operations in
+  the order the guest issued them, which can differ from `Start` order. Replay reproduces it: a
+  call with a recorded `End` releases its ticket when its terminal resolves (a begin-transaction,
+  whose continuation keeps the turn, waits for it); a call with a recorded `Cancelled` parks with
+  its ticket until the replayed guest drops it again; only an incomplete call waits for its turn
+  and runs live.
+- **Dispatch.** At its turn the session moves into a store task that owns the database call, the
+  in-function retry loop and the `End`; the turn passes on only after the `End` is enqueued, so the
+  database effect order on a lane equals the oplog terminal order.
+- **Drops.** A drop while waiting queues `Cancelled` and gives the place up. Each lane holder calls
+  `record_queued_drops` (drain, and commit when it recorded one) before its effect, so the `Cancelled` is durable first.
+  A drop after dispatch does not stop the call; its completion is discarded.
+- **Streams.** On PostgreSQL and MySQL a transaction stream holds the transaction lane until it
+  ends or is dropped (the driver forces this). On Ignite each `get-next` takes the lane only for
+  itself. Connection-level streams hold no connection lane.
+- **Transaction terminals.** Commit, rollback and the drop terminal wait in the transaction lane;
+  the drop waits in a store task, so no statement `End` follows the `<scope:transaction>` terminal.
+
+Tests: `tests/rdbms_concurrent.rs`, `rdbms_guest::rdbms_postgres_cancelled_*`,
+`rdbms_postgres_repairs_statements_in_issue_order`, and the units in `rdbms::lane`.
 
 ## Streaming invocations
 

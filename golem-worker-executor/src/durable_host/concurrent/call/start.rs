@@ -507,9 +507,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             {
                 Some(match check.targets {
                     Ok(targets) => {
+                        let describe_denial = check.describe_denial;
                         crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
                             .await?
-                            .map_err(|error| error.to_safe_string())
+                            .map_err(|error| {
+                                let denial = error.to_safe_string();
+                                match describe_denial {
+                                    Some(describe) => describe(denial),
+                                    None => denial,
+                                }
+                            })
                     }
                     Err(denial) => Err(denial),
                 })

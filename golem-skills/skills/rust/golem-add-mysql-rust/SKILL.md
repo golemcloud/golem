@@ -7,6 +7,10 @@ description: "Using golem:rdbms/mysql from a Rust Golem agent. Use when the user
 
 `golem-rust` already exposes the host bindings for `golem:rdbms/mysql@1.5.0`, so you do not need an extra crate.
 
+Every connection, transaction and result-stream function is an `async fn` that takes owned
+arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` agent
+method and `.await` each call.
+
 ## Imports
 
 ```rust
@@ -19,7 +23,8 @@ use golem_rust::bindings::golem::rdbms::mysql::{
 ## Open a Connection
 
 ```rust
-let conn = DbConnection::open("mysql://user:password@localhost:3306/app")
+let conn = DbConnection::open("mysql://user:password@localhost:3306/app".to_string())
+    .await
     .map_err(|err| format!("{err:?}"))?;
 ```
 
@@ -34,9 +39,10 @@ MySQL placeholders use `?`.
 ```rust
 let result = conn
     .query(
-        "SELECT ?",
+        "SELECT ?".to_string(),
         vec![DbValue::Varchar("hello".to_string())],
     )
+    .await
     .map_err(|err| format!("{err:?}"))?;
 
 let row = result.rows.first().ok_or("query returned no rows")?;
@@ -58,22 +64,35 @@ let message = match value {
 ```rust
 let affected = conn
     .execute(
-        "INSERT INTO notes (id, body) VALUES (?, ?)",
+        "INSERT INTO notes (id, body) VALUES (?, ?)".to_string(),
         vec![DbValue::Int(1), DbValue::Varchar("hello".to_string())],
     )
+    .await
     .map_err(|err| format!("{err:?}"))?;
 ```
 
 ## Transactions
 
 ```rust
-let tx = conn.begin_transaction().map_err(|err| format!("{err:?}"))?;
+let tx = conn
+    .begin_transaction()
+    .await
+    .map_err(|err| format!("{err:?}"))?;
 
 tx.execute(
-    "UPDATE notes SET body = ? WHERE id = ?",
+    "UPDATE notes SET body = ? WHERE id = ?".to_string(),
     vec![DbValue::Varchar("updated".to_string()), DbValue::Int(1)],
 )
+.await
 .map_err(|err| format!("{err:?}"))?;
 
-tx.commit().map_err(|err| format!("{err:?}"))?;
+tx.commit().await.map_err(|err| format!("{err:?}"))?;
 ```
+
+## Concurrency
+
+Statements on one connection, one transaction or one `DbResultStream` run one at a time, in the
+order the agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel. A stream from `tx.query_stream(...)` holds the
+transaction until `get_next()` returns `None` or the stream is dropped, so read it to the end or
+drop it before you await the next statement of that transaction from the same task.

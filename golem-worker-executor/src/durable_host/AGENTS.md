@@ -163,6 +163,27 @@ recovered Store keeps the locks its history holds and a live waiter waits for th
 records nothing: it has no result, and the guest releases at the same points in every run. A
 Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
 
+## RDBMS operation lanes
+
+The `golem:rdbms` imports are async accessor imports (`rdbms/access.rs`, `rdbms/ops.rs`). Each
+connection, transaction and result stream has one FIFO lane (`rdbms/lane.rs`) in its table entry.
+An operation takes its lane ticket in the import's first poll, before its first await, so lane
+order is the guest's issue order, not `Start` order; replay reproduces it. A replayed call with a
+recorded `End` gives its place up when its terminal resolves, unless its continuation keeps the
+turn (`keep_turn`, begin-transaction), which waits for its turn. A replayed call with a recorded
+`Cancelled` parks with its place until the replayed guest drops it again, as it did live. Only an
+incomplete call waits for its turn and runs live. At its turn the operation moves into a store task that owns the
+database call, its in-function retries and its `End`, and releases the turn only after the `End` is
+enqueued. A guest drop while waiting queues `Cancelled` and gives the place up at once; every lane
+holder (dispatch, commit, rollback, transaction drop) first calls `record_queued_drops`, which
+records queued drops and commits when it recorded one (dispatch can also ask for a commit), so a `Cancelled` is durable before any later effect of the same
+resource. A dispatched call is never stopped by a drop or a cancel request. A failed operation
+forgets its lease, so the lane stays closed until the Store traps. On PostgreSQL and MySQL a
+transaction stream holds the transaction lane until it ends or is dropped; on Ignite each
+`get-next` takes it only for its own call. A transaction drop waits for its turn in a store task,
+never on the guest thread. Tests: `tests/rdbms_concurrent.rs` and the cancellation rows of
+`tests/rdbms_guest.rs`.
+
 ## Durable streams
 
 - The producer's oplog (`StreamRegistered`/`StreamItems`/`StreamTerminal`) and the

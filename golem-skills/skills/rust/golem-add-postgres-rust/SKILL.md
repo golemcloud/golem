@@ -7,6 +7,10 @@ description: "Using golem:rdbms/postgres from a Rust Golem agent. Use when the u
 
 `golem-rust` already exposes the host bindings for `golem:rdbms/postgres@1.5.0`, so you do not need an extra crate.
 
+Every connection, transaction and result-stream function is an `async fn` that takes owned
+arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` agent
+method and `.await` each call.
+
 ## Imports
 
 ```rust
@@ -19,7 +23,8 @@ use golem_rust::bindings::golem::rdbms::postgres::{
 ## Open a Connection
 
 ```rust
-let conn = DbConnection::open("postgres://user:password@localhost:5432/app")
+let conn = DbConnection::open("postgres://user:password@localhost:5432/app".to_string())
+    .await
     .map_err(|err| format!("{err:?}"))?;
 ```
 
@@ -36,9 +41,10 @@ PostgreSQL placeholders use `$1`, `$2`, ...
 ```rust
 let result = conn
     .query(
-        "SELECT $1::text",
+        "SELECT $1::text".to_string(),
         vec![DbValue::Text("hello".to_string())],
     )
+    .await
     .map_err(|err| format!("{err:?}"))?;
 
 let row = result.rows.first().ok_or("query returned no rows")?;
@@ -55,24 +61,37 @@ let message = match value {
 ```rust
 let affected = conn
     .execute(
-        "INSERT INTO notes (id, body) VALUES ($1, $2)",
+        "INSERT INTO notes (id, body) VALUES ($1, $2)".to_string(),
         vec![DbValue::Int4(1), DbValue::Text("hello".to_string())],
     )
+    .await
     .map_err(|err| format!("{err:?}"))?;
 ```
 
 ## Transactions
 
 ```rust
-let tx = conn.begin_transaction().map_err(|err| format!("{err:?}"))?;
+let tx = conn
+    .begin_transaction()
+    .await
+    .map_err(|err| format!("{err:?}"))?;
 
 tx.execute(
-    "UPDATE notes SET body = $1 WHERE id = $2",
+    "UPDATE notes SET body = $1 WHERE id = $2".to_string(),
     vec![DbValue::Text("updated".to_string()), DbValue::Int4(1)],
 )
+.await
 .map_err(|err| format!("{err:?}"))?;
 
-tx.commit().map_err(|err| format!("{err:?}"))?;
+tx.commit().await.map_err(|err| format!("{err:?}"))?;
 ```
 
 Use `rollback()` instead of `commit()` when the operation should be reverted.
+
+## Concurrency
+
+Statements on one connection, one transaction or one `DbResultStream` run one at a time, in the
+order the agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel. A stream from `tx.query_stream(...)` holds the
+transaction until `get_next()` returns `None` or the stream is dropped, so read it to the end or
+drop it before you await the next statement of that transaction from the same task.

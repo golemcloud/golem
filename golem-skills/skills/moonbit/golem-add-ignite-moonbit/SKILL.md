@@ -23,8 +23,12 @@ Ignite uses thin-client URLs like `ignite://host:10800`.
 
 ```moonbit
 let conn = @ignite.DbConnection::open("ignite://127.0.0.1:10800")
-  .or_error!("failed to connect to Ignite")
+  .unwrap_or_error()
 ```
+
+The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
+`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+which an `async` function may do.
 
 ## Query Data
 
@@ -34,7 +38,7 @@ Ignite placeholders use `?`.
 let result = conn.query(
   "SELECT ?",
   [@ignite.DbValue::DbString("hello")],
-).or_error!("query failed")
+).unwrap_or_error()
 
 let row = result.rows[0]
 let value = row.values[0]
@@ -48,14 +52,14 @@ let message = match value {
 ## Execute Statements
 
 ```moonbit
-conn.execute(
+let _ = conn.execute(
   #|CREATE TABLE IF NOT EXISTS notes (
   #|  id INT PRIMARY KEY,
   #|  body VARCHAR
   #|) WITH "CACHE_NAME=notes"
   ,
   [],
-).or_error!("create table failed")
+).unwrap_or_error()
 ```
 
 Include `WITH "CACHE_NAME=..."` when creating tables through Ignite SQL.
@@ -63,10 +67,18 @@ Include `WITH "CACHE_NAME=..."` when creating tables through Ignite SQL.
 ## Transactions
 
 ```moonbit
-let tx = conn.begin_transaction().or_error!("failed to start transaction")
-tx.execute(
+let tx = conn.begin_transaction().unwrap_or_error()
+let _ = tx.execute(
   "INSERT INTO notes (id, body) VALUES (?, ?)",
   [@ignite.DbValue::DbInt(1), @ignite.DbValue::DbString("hello")],
-).or_error!("insert failed")
-tx.commit().or_error!("commit failed")
+).unwrap_or_error()
+tx.commit().unwrap_or_error()
 ```
+
+## Concurrency
+
+Statements on one connection, one transaction or one `DbResultStream` run one at a time, in the
+order the agent issued them: a later statement waits for the earlier ones, it does not fail.
+Statements on different connections run in parallel. On Ignite, a stream from
+`tx.query_stream(...)` does not hold the transaction: another statement of that transaction can
+run between two `get_next()` calls.
