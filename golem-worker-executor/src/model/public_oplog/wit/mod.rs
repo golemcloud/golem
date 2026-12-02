@@ -478,6 +478,7 @@ impl From<golem_common::model::oplog::AgentError> for oplog::WorkerError {
                 })
             }
             AgentError::PermissionDenied(message) => Self::PermanentError(message),
+            AgentError::ReentrantCall(message) => Self::PermanentError(message),
         }
     }
 }

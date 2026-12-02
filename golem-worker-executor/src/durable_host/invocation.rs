@@ -966,6 +966,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            } => Some(RetryDecision::None),
+            TrapType::Error {
                 error: AgentError::StackOverflow,
                 ..
             } => Some(RetryDecision::None),
@@ -1039,6 +1043,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::EphemeralCannotSuspend(_) => "ephemeral-cannot-suspend",
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
+            AgentError::ReentrantCall(_) => "reentrant-call",
         }
     }
 

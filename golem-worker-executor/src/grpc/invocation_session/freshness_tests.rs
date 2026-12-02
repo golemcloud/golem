@@ -1632,6 +1632,18 @@ fn durable_start_failures_use_their_explicit_protocol_reasons() {
             expected
         );
     }
+    let agent_id = golem_common::model::AgentId::from_parts(7, 3);
+    assert_eq!(
+        pre_acceptance_rejection_reason(&WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 1,
+        }),
+        InvocationRejectionReason::PendingBoundFull
+    );
+    assert_eq!(
+        pre_acceptance_rejection_reason(&WorkerExecutorError::reentrant_call(&agent_id)),
+        InvocationRejectionReason::ReentrantCall
+    );
 }
 
 #[test]

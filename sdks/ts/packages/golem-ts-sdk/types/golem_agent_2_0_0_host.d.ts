@@ -207,6 +207,14 @@ declare module 'golem:agent/host@2.0.0' {
   {
     tag: 'cannot-cancel-running'
     val: string
+  } |
+  /**
+   * The call would wait for an invocation of its target that the call itself descends
+   * from, so it would never run. The call was not accepted, or was ended before it started
+   */
+  {
+    tag: 'reentrant-call'
+    val: string
   };
   /**
    * Options of `wasm-rpc.create`

@@ -131,7 +131,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -247,7 +257,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -365,7 +385,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -487,7 +517,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -603,7 +643,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -725,7 +775,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -910,7 +970,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1056,7 +1126,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1196,7 +1276,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1342,7 +1432,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1461,7 +1561,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1624,7 +1734,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1753,7 +1873,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1882,7 +2012,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2005,7 +2145,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2130,7 +2280,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2242,7 +2402,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2407,7 +2577,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2532,7 +2712,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2646,7 +2836,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2762,7 +2962,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2900,7 +3110,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3042,7 +3262,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3172,7 +3402,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3277,7 +3517,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3385,7 +3635,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3556,7 +3816,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3704,7 +3974,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3819,7 +4099,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3931,7 +4221,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
         '429':
-          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:

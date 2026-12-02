@@ -47,7 +47,10 @@ interface host {
       /// The awaited invocation was cancelled before it started
       cancelled(string),
       /// A cancellation found the invocation already running
-      cannot-cancel-running(string)
+      cannot-cancel-running(string),
+      /// The call would wait for an invocation of its target that the call itself descends
+      /// from, so it would never run. The call was not accepted, or was ended before it started
+      reentrant-call(string)
     }
 
     /// Gets the ID of the keyed agent of the given type and constructor parameters, or
