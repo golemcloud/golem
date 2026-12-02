@@ -529,6 +529,79 @@ describe('snapshot — typed state', () => {
     expect((seen as PrincipalRef).equals(creator)).toBe(true);
   });
 
+  it('saves a negative zero and maps keyed by objects or PrincipalRef values next to a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const approver = new PrincipalRef('https://other.example/', 'Subject-2');
+    const name = 'PrincipalSnapshotMapKeys';
+    let seen: { n: number; byObject: Map<{ k: string }, number>; votes: Map<PrincipalRef, number> };
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          n: z.number(),
+          byObject: z.map(z.object({ k: z.string() }), z.number()),
+          votes: z.map(s.principalRef() as unknown as z.ZodType<PrincipalRef>, z.number()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        n: Math.round(-0.4),
+        byObject: new Map([
+          [{ k: 'a' }, 1],
+          [{ k: 'b' }, 2],
+        ]),
+        votes: new Map([
+          [creator, 3],
+          [approver, 4],
+        ]),
+      }),
+      methods: {
+        check() {
+          seen = { n: this.n, byObject: this.byObject, votes: this.votes };
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen!.n).toBe(0);
+    expect([...seen!.byObject]).toEqual([
+      [{ k: 'a' }, 1],
+      [{ k: 'b' }, 2],
+    ]);
+    const votes = [...seen!.votes];
+    expect(votes.map(([, count]) => count)).toEqual([3, 4]);
+    expect(votes[0][0]).toBeInstanceOf(PrincipalRef);
+    expect(votes[0][0].equals(creator)).toBe(true);
+    expect(votes[1][0].equals(approver)).toBe(true);
+  });
+
+  it('refuses at save a state with a marker whose map key loses a key at restore', async () => {
+    const name = 'PrincipalSnapshotChangedMapKey';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          byObject: z.map(z.object({ k: z.string() }), z.number()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+        byObject: new Map([[{ k: 'a', extra: 1 } as { k: string }, 1]]),
+      }),
+      methods: { check() {} },
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs at byObject.0.key.extra',
+    );
+  });
+
   it('refuses at save a state with a marker that holds a key its schema drops', async () => {
     const name = 'PrincipalSnapshotExtraKey';
     defineAgent({

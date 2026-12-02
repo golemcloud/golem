@@ -1040,7 +1040,9 @@ function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unkn
 /**
  * The path of the first difference between saved and restored snapshot state,
  * or `undefined` when they are equal. `PrincipalRef` values compare with
- * `equals`. A key whose value is `undefined` counts as an absent key.
+ * `equals`, and `-0` equals `0`, as JSON keeps no sign of zero. Map entries
+ * compare by position, because the codec keeps their order. A key whose value
+ * is `undefined` counts as an absent key.
  */
 function snapshotStateDifference(
   saved: unknown,
@@ -1048,7 +1050,7 @@ function snapshotStateDifference(
   path: readonly (string | number)[],
 ): string | undefined {
   const here = () => (path.length === 0 ? 'the root' : path.join('.'));
-  if (Object.is(saved, restored)) return undefined;
+  if (Object.is(saved, restored) || saved === restored) return undefined;
   if (
     saved === null ||
     restored === null ||
@@ -1062,11 +1064,13 @@ function snapshotStateDifference(
     return saved.equals(restored as PrincipalRef) ? undefined : here();
   }
   if (saved instanceof Map) {
-    const other = restored as Map<unknown, unknown>;
-    if (saved.size !== other.size) return here();
-    for (const [key, value] of saved) {
-      if (!other.has(key)) return here();
-      const nested = snapshotStateDifference(value, other.get(key), [...path, String(key)]);
+    const left = [...saved];
+    const right = [...(restored as Map<unknown, unknown>)];
+    if (left.length !== right.length) return here();
+    for (let index = 0; index < left.length; index++) {
+      const nested =
+        snapshotStateDifference(left[index][0], right[index][0], [...path, index, 'key']) ??
+        snapshotStateDifference(left[index][1], right[index][1], [...path, index, 'value']);
       if (nested !== undefined) return nested;
     }
     return undefined;
