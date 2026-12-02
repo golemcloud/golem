@@ -175,7 +175,7 @@ const CONNECTION_OUTPUT: (Grant, LooksLike) = (
 const SESSION_READ: (Grant, LooksLike) = (
     grant("invocation", "read", On::TargetInvocations, ""),
     LooksLike::Pending(
-        "remaining GOL-1403 work, after GOL-1297: a seed whose session the caller starts after its grants are installed",
+        "GOL-2246, after GOL-1297: a seed whose session the caller starts after its grants are installed",
     ),
 );
 
@@ -219,7 +219,7 @@ const SESSION_EXEC: &[(Grant, LooksLike)] = &[
     (
         grant("agent", "exec", On::Target, ""),
         LooksLike::Pending(
-            "remaining GOL-1403 work: the session answers the owner's tool start on a missing agent with `NotFound`",
+            "GOL-2246: the session answers the owner's tool start on a missing agent with `NotFound`",
         ),
     ),
     TOOL_INVOKE_RUN,
