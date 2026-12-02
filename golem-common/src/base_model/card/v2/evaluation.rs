@@ -17,7 +17,7 @@
 //! [`Directory`] or from [`Observations`], and every error denies.
 
 use super::containment::{exact_environment, places, resource_contains, resources_disjoint};
-use super::grant::is_domain;
+use super::grant::domain_text_fits;
 use super::{
     AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
     EnvironmentPlace, Grant, InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError,
@@ -275,38 +275,68 @@ fn try_evaluate<'a>(
     Ok(Evaluation::Allow(supports))
 }
 
-/// Whether the part's resource is in the form that matching assumes: a `connect` or a
-/// `prove-identity` names the IP address it resolved, in its canonical text form (D20, D28), a
-/// filesystem path has no `.` or `..` segment, and a domain is in lower case without a trailing
-/// dot.
+/// Whether the part's resource is in the form that matching assumes: the resource kind of the
+/// part's class, a `connect` or a `prove-identity` that names the IP address it resolved, in its
+/// canonical text form, with linked hostnames in lower case and without a trailing dot (D20,
+/// D28), a filesystem path without a `.` or `..` segment, and a domain in its one form.
 fn in_checked_form(part: &Part) -> bool {
+    let class = part.verb.class();
     if matches!(
         part.verb,
         Verb::Network(NetworkVerb::Connect | NetworkVerb::ProveIdentity)
     ) {
         return matches!(
             &part.resource,
-            ResourcePattern::Network(NetworkResourcePattern::SocketAddress { host, .. })
+            ResourcePattern::Network(NetworkResourcePattern::SocketAddress { host, hostnames, .. })
                 if host.parse::<IpAddr>().is_ok_and(|ip| canonical_ip_host(ip) == *host)
+                    && hostnames.iter().all(|name| {
+                        !name.ends_with('.') && *name == name.to_ascii_lowercase()
+                    })
         );
     }
+    if !resource_kind_fits(class, &part.resource) {
+        return false;
+    }
     match &part.resource {
-        ResourcePattern::Text(text)
-            if matches!(
-                part.verb.class(),
-                Class::AccountDomainRegistration
-                    | Class::EnvironmentDomainRegistration
-                    | Class::Domain
-            ) =>
-        {
-            is_domain(text)
-        }
+        ResourcePattern::Text(text) => domain_text_fits(class, text),
         ResourcePattern::Filesystem(FilesystemResourcePattern::Path(path)) => {
             !path.segments.iter().any(|segment| {
                 matches!(segment, FilesystemPathSegmentPattern::Literal(name) if name == "." || name == "..")
             })
         }
         _ => true,
+    }
+}
+
+/// Whether the resource is of the kind that the class's grants name, or names no resource or
+/// every value.
+fn resource_kind_fits(class: Class, resource: &ResourcePattern) -> bool {
+    use ResourcePattern as R;
+    match (class, resource) {
+        (_, R::Any | R::Empty)
+        | (Class::Filesystem, R::Filesystem(_))
+        | (Class::Network, R::Network(_))
+        | (Class::Secret | Class::PrincipalSecret, R::Secret(_))
+        | (Class::Tool, R::Tool(_))
+        | (Class::Oplog, R::Oplog(_))
+        | (Class::Kv, R::Kv(_))
+        | (Class::Blob, R::Blob(_))
+        | (Class::Rdbms, R::Rdbms(_))
+        | (Class::Card, R::Card(_) | R::Pair(_)) => true,
+        (
+            Class::Filesystem
+            | Class::Network
+            | Class::Secret
+            | Class::PrincipalSecret
+            | Class::Tool
+            | Class::Oplog
+            | Class::Kv
+            | Class::Blob
+            | Class::Rdbms
+            | Class::Card,
+            _,
+        ) => false,
+        (_, resource) => matches!(resource, R::Text(_)),
     }
 }
 
@@ -599,6 +629,9 @@ fn resources_apart(except: &ResourcePattern, target: &ResourcePattern) -> bool {
                 )
         }
         (R::Text(a), R::Text(b)) => names_apart(a, b),
+        // An empty request names no resource, so no exception that names one reaches it. An
+        // empty oplog request is the whole oplog and stays reachable.
+        (R::Text(_), R::Empty) => true,
         (except, target) => resources_disjoint(except, target),
     }
 }

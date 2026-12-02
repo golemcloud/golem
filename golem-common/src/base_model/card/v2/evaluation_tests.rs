@@ -436,6 +436,39 @@ fn except_subtracts_from_its_own_card_only() {
             "{except}"
         );
     }
+    let connect_for = |account: &str| Part {
+        target: PartTarget::Account(account.parse().unwrap()),
+        ..connect("93.184.216.34", 443)
+    };
+    let all_of_acme = "network(/acme/**) @ * : connect : *";
+    let not_customer_1 = "network(/acme/customer-1) @ * : connect : *";
+    let open = w.card(5, &[all_of_acme], &[]);
+    let card = w.card(5, &[all_of_acme], &[not_customer_1]);
+    let limit = Limit::new(
+        LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+        vec![w.grant(all_of_acme)],
+        vec![w.grant(not_customer_1)],
+    )
+    .unwrap();
+    for (account, allowed) in [("/acme/customer-2", true), ("/acme/customer-1", false)] {
+        let part = [connect_for(account)];
+        assert_eq!(
+            allows(&w, Some(&me), &[wallet(&card)], &[], &part),
+            allowed,
+            "card {account}"
+        );
+        assert_eq!(
+            allows(
+                &w,
+                Some(&me),
+                &[wallet(&open)],
+                std::slice::from_ref(&limit),
+                &part
+            ),
+            allowed,
+            "limit {account}"
+        );
+    }
     let files = |target: PartTarget| {
         [Part {
             verb: verb(Class::Filesystem, "read"),
@@ -778,6 +811,29 @@ fn an_exception_removes_every_request_that_it_may_overlap() {
         &[],
         &invoke(opaque_status())
     ));
+
+    let account = "account(/acme/customer-1) @ *";
+    let no_postpaid = w.card(
+        23,
+        &[&format!("{account} : * : *")],
+        &[&format!("{account} : * : postpaid")],
+    );
+    for (name, requested, allowed) in [
+        ("update", "", true),
+        ("set-spend-mode", "prepaid", true),
+        ("set-spend-mode", "postpaid", false),
+    ] {
+        let part = [Part {
+            verb: verb(Class::Account, name),
+            target: PartTarget::Account(customer()),
+            resource: resource(Class::Account, requested),
+        }];
+        assert_eq!(
+            allows(&w, Some(&me), &[wallet(&no_postpaid)], &[], &part),
+            allowed,
+            "{name} {requested}"
+        );
+    }
 }
 
 #[test]
@@ -1059,6 +1115,48 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
         } else {
             assert_eq!(child.unwrap_err(), ContainmentError::SourceEnded);
         }
+    }
+
+    let person = Pair::new("https://login.example", "alice");
+    let private = w.card(
+        2,
+        &["filesystem(/acme/**) @ * : read : /data/**"],
+        &["filesystem(?agent) @ * : read : /data/private/**"],
+    );
+    assert_eq!(
+        private
+            .narrow_for(&person, CardId::Stored(Uuid::from_u128(14)), at(NOW), &w)
+            .unwrap_err(),
+        ContainmentError::PlaceholderHasNoValue
+    );
+    let workers_only = w.card(
+        3,
+        &["filesystem(/acme/**) @ * : read : /data/**"],
+        &["filesystem(?agent) @ /acme/customer-1/-/shop/*/Worker(*) : read : /data/private/**"],
+    );
+    let child = workers_only
+        .narrow_for(
+            &w.agent_pair(0),
+            CardId::Stored(Uuid::from_u128(15)),
+            at(NOW),
+            &w,
+        )
+        .unwrap();
+    assert!(
+        child
+            .except
+            .iter()
+            .all(|except| !except.to_string().contains('?'))
+    );
+    let hidden = [w.files(0, "read", "/data/private/x")];
+    for card in [&workers_only, &child] {
+        assert!(!allows(
+            &w,
+            Some(&w.agent_pair(0)),
+            &[wallet(card)],
+            &[],
+            &hidden
+        ));
     }
 
     let (me, other) = (w.agent_pair(0), w.agent_pair(2));
@@ -1573,6 +1671,163 @@ fn wildcard_connects_reach_only_public_addresses() {
     );
     for domain in ["Example.COM", "example.com."] {
         assert_eq!(decide(&domains, register(domain)), refused, "{domain}");
+    }
+
+    let shop = "/acme/customer-1/-/shop/prod";
+    for (class, name) in [
+        (Class::EnvironmentDomainRegistration, "create"),
+        (Class::Domain, "publish"),
+    ] {
+        let owner = format!("{}({shop}) @ *", class.name());
+        let hosts = w.card(
+            3,
+            &[&format!("{owner} : {name} : *")],
+            &[&format!("{owner} : {name} : api.example.com")],
+        );
+        let host = |text: &str| Part {
+            verb: verb(class, name),
+            target: PartTarget::Environment(w.place(SHOP_PROD)),
+            resource: ResourcePattern::Text(text.into()),
+        };
+        for text in [
+            "localhost:9006",
+            "shop.localhost:9006",
+            "api.example.com:8443",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            assert_eq!(decide(&hosts, host(text)), Ok(()), "{name} {text}");
+        }
+        assert_eq!(
+            decide(&hosts, host("api.example.com")),
+            Err(Refusal::NotCovered { part: 0 })
+        );
+        for text in ["API.Example.com", "api.example.com.", "localhost:09006"] {
+            assert_eq!(decide(&hosts, host(text)), refused, "{name} {text}");
+        }
+    }
+
+    let card = w.card(
+        4,
+        &["network(/acme/customer-1) @ * : connect : *:443"],
+        &["network(/acme/customer-1) @ * : connect : internal.example.com:443"],
+    );
+    let linked = |name: &str| Part {
+        resource: ResourcePattern::Network(NetworkResourcePattern::socket_address(
+            "93.184.216.34".parse().unwrap(),
+            443,
+            false,
+            vec![name.into()],
+        )),
+        ..connect("93.184.216.34", 443)
+    };
+    assert_eq!(decide(&card, linked("other.example.com")), Ok(()));
+    assert_eq!(
+        decide(&card, linked("internal.example.com")),
+        Err(Refusal::NotCovered { part: 0 })
+    );
+    for name in ["internal.example.com.", "Internal.example.com"] {
+        assert_eq!(decide(&card, linked(name)), refused, "{name}");
+    }
+}
+
+#[test]
+fn parts_carry_the_resource_kind_of_their_class() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let facts = Facts::of(&w);
+    let env = || PartTarget::Environment(w.place(SHOP_PROD));
+    let text = |value: &str| ResourcePattern::Text(value.into());
+    let cases = [
+        (
+            Class::Kv,
+            "read",
+            env(),
+            resource(Class::Kv, "cache.key"),
+            text("cache.key"),
+        ),
+        (
+            Class::Blob,
+            "read",
+            env(),
+            resource(Class::Blob, "media.a"),
+            resource(Class::Kv, "media.a"),
+        ),
+        (
+            Class::Secret,
+            "reveal",
+            env(),
+            resource(Class::Secret, "api.key"),
+            resource(Class::Kv, "api.key"),
+        ),
+        (
+            Class::Rdbms,
+            "query",
+            env(),
+            resource(Class::Rdbms, "database(shop)"),
+            text("shop"),
+        ),
+        (
+            Class::Oplog,
+            "read",
+            w.agent_target(0),
+            resource(Class::Oplog, "start=0:end=9"),
+            text("0"),
+        ),
+        (
+            Class::Filesystem,
+            "read",
+            w.agent_target(0),
+            resource(Class::Filesystem, "/data/x"),
+            text("/data/x"),
+        ),
+        (
+            Class::Tool,
+            "invoke",
+            w.git(),
+            opaque_status(),
+            text("status"),
+        ),
+        (
+            Class::Card,
+            "inspect",
+            PartTarget::Entity(EntityIdText(w.promise(0, 12))),
+            resource(
+                Class::Card,
+                &CardId::Stored(Uuid::from_u128(900)).to_string(),
+            ),
+            text("card"),
+        ),
+        (
+            Class::Agent,
+            "invoke",
+            w.agent_target(0),
+            text("answer"),
+            resource(Class::Filesystem, "/data/x"),
+        ),
+    ];
+    for (class, name, target, fits, other) in cases {
+        let decide = |resource: ResourcePattern| {
+            let part = [Part {
+                verb: verb(class, name),
+                target: target.clone(),
+                resource,
+            }];
+            match run(&w, &facts, Some(&me), &[], &[], &part, request(None)) {
+                Evaluation::Allow(_) => None,
+                Evaluation::Deny(refusal) => Some(refusal),
+            }
+        };
+        assert_eq!(
+            decide(fits),
+            Some(Refusal::NotCovered { part: 0 }),
+            "{name}"
+        );
+        assert_eq!(
+            decide(other),
+            Some(Refusal::Error(EvaluationError::PartResource)),
+            "{name}"
+        );
     }
 }
 

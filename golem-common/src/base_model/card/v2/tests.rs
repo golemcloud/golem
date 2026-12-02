@@ -912,6 +912,25 @@ fn card_and_domain_resources_have_one_form_per_verb() {
         let text = format!("account.domain-registration(/acme) @ * : create : {resource}");
         assert_eq!(text.trim_end().parse::<Grant>().is_ok(), ok, "{text}");
     }
+    for prefix in [
+        "environment.domain-registration(/acme/**) @ * : create",
+        "domain(/acme/customer-1/**) @ * : publish",
+    ] {
+        for (resource, ok) in [
+            ("api.example.com", true),
+            ("*.shops.acme.com", true),
+            ("localhost:9006", true),
+            ("127.0.0.1", true),
+            ("*", true),
+            ("API.Example.com", false),
+            ("api.example.com.", false),
+            ("localhost:09006", false),
+            ("localhost:99999", false),
+        ] {
+            let text = format!("{prefix} : {resource}");
+            assert_eq!(text.parse::<Grant>().is_ok(), ok, "{text}");
+        }
+    }
 }
 
 #[test]

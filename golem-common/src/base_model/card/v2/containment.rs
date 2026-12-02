@@ -176,9 +176,11 @@ impl Card {
 
     /// The child that installing this card gives the principal with `pair`: each grant whose
     /// recipient admits the principal, with each owner placeholder replaced by the principal's
-    /// value and the principal's exact form as recipient. An exception that admits the principal
-    /// is narrowed the same way; every other exception stays as it is. This card does not change.
-    /// A revoked card, or one whose time bound has ended, gives no child.
+    /// value and the principal's exact form as recipient. Every exception is narrowed the same
+    /// way, whatever its recipient, because an exception removes authority from every holder of
+    /// its card. A placeholder with no value for the principal refuses the child, so a stored
+    /// card holds no placeholder. This card does not change. A revoked card, or one whose time
+    /// bound has ended, gives no child.
     pub fn narrow_for(
         &self,
         pair: &Pair,
@@ -200,13 +202,8 @@ impl Card {
         let except = self
             .except
             .iter()
-            .map(|except| {
-                recipient_admits(except, &holder, directory)
-                    .then(|| narrow_for_holder(except, &holder).ok())
-                    .flatten()
-                    .unwrap_or_else(|| except.clone())
-            })
-            .collect();
+            .map(|except| narrow_for_holder(except, &holder))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut ancestors = self.ancestors.clone();
         ancestors.push(self.id.clone());
         let card = Card {
