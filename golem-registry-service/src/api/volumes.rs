@@ -20,8 +20,10 @@ use crate::services::{
 use golem_common::base_model::volume::{
     Volume, VolumeCreation, VolumeId, VolumeRevision, VolumeUpdate,
 };
+use golem_common::metrics::api::{ApiErrorDetails, RecordedApiRequest};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::poem::NoContentResponse;
+use golem_common::recorded_http_api_request;
 use golem_service_base::{api_tags::ApiTags, model::auth::GolemSecurityScheme};
 use poem::http::StatusCode;
 use poem::{Endpoint, EndpointExt, IntoEndpoint, IntoResponse, Response};
@@ -34,8 +36,42 @@ use poem_openapi::{
 use std::sync::Arc;
 
 pub struct VolumesApi {
-    pub(crate) volumes: Arc<VolumeService>,
-    pub(crate) auth: Arc<AuthService>,
+    volumes: Arc<VolumeService>,
+    auth: Arc<AuthService>,
+}
+
+#[derive(Debug)]
+struct VolumeRequestError {
+    kind: &'static str,
+    expected: bool,
+}
+
+impl ApiErrorDetails for VolumeRequestError {
+    fn trace_error_kind(&self) -> &'static str {
+        self.kind
+    }
+
+    fn is_expected(&self) -> bool {
+        self.expected
+    }
+
+    fn take_cause(&mut self) -> Option<anyhow::Error> {
+        None
+    }
+}
+
+fn record_response<T>(record: RecordedApiRequest, response: ApiResult<T>) -> ApiResult<T> {
+    // The recorder Debug-logs failures; keep response messages and causes out of it.
+    let _ = record.result(
+        response
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| VolumeRequestError {
+                kind: error.trace_error_kind(),
+                expected: error.is_expected(),
+            }),
+    );
+    response
 }
 
 fn with_safe_volume_payload(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
@@ -99,6 +135,10 @@ fn with_safe_volume_query(
 
 #[OpenApi(prefix_path = "/v1", tag = ApiTags::RegistryService, tag = ApiTags::Environment)]
 impl VolumesApi {
+    pub fn new(volumes: Arc<VolumeService>, auth: Arc<AuthService>) -> Self {
+        Self { volumes, auth }
+    }
+
     /// Register a volume in an environment.
     #[oai(
         path = "/envs/:environment_id/volumes",
@@ -112,10 +152,15 @@ impl VolumesApi {
         data: Json<VolumeCreation>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Volume>> {
-        let auth = self.auth.authenticate_token(token.secret()).await?;
-        Ok(Json(
-            self.volumes.create(environment_id.0, data.0, &auth).await?,
-        ))
+        let record = recorded_http_api_request!("create_volume",);
+        let response = async {
+            let auth = self.auth.authenticate_token(token.secret()).await?;
+            Ok(Json(
+                self.volumes.create(environment_id.0, data.0, &auth).await?,
+            ))
+        }
+        .await;
+        record_response(record, response)
     }
 
     /// List active volumes in an environment.
@@ -130,8 +175,13 @@ impl VolumesApi {
         environment_id: Path<EnvironmentId>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Vec<Volume>>> {
-        let auth = self.auth.authenticate_token(token.secret()).await?;
-        Ok(Json(self.volumes.list(environment_id.0, &auth).await?))
+        let record = recorded_http_api_request!("list_volumes",);
+        let response = async {
+            let auth = self.auth.authenticate_token(token.secret()).await?;
+            Ok(Json(self.volumes.list(environment_id.0, &auth).await?))
+        }
+        .await;
+        record_response(record, response)
     }
 
     /// Get the current revision of a named volume.
@@ -147,10 +197,15 @@ impl VolumesApi {
         name: Path<String>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Volume>> {
-        let auth = self.auth.authenticate_token(token.secret()).await?;
-        Ok(Json(
-            self.volumes.get(environment_id.0, &name.0, &auth).await?,
-        ))
+        let record = recorded_http_api_request!("get_volume",);
+        let response = async {
+            let auth = self.auth.authenticate_token(token.secret()).await?;
+            Ok(Json(
+                self.volumes.get(environment_id.0, &name.0, &auth).await?,
+            ))
+        }
+        .await;
+        record_response(record, response)
     }
 
     /// Update a volume. Append a revision only if its configuration changes.
@@ -168,14 +223,19 @@ impl VolumesApi {
         data: Json<VolumeUpdate>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Volume>> {
-        let auth = self.auth.authenticate_token(token.secret()).await?;
-        let mut data = data.0;
-        data.current_revision = checked_revision(data.current_revision)?;
-        Ok(Json(
-            self.volumes
-                .update(environment_id.0, &name.0, id.0, data, &auth)
-                .await?,
-        ))
+        let record = recorded_http_api_request!("update_volume",);
+        let response = async {
+            let auth = self.auth.authenticate_token(token.secret()).await?;
+            let mut data = data.0;
+            data.current_revision = checked_revision(data.current_revision)?;
+            Ok(Json(
+                self.volumes
+                    .update(environment_id.0, &name.0, id.0, data, &auth)
+                    .await?,
+            ))
+        }
+        .await;
+        record_response(record, response)
     }
 
     /// Delete a volume name. This keeps the stored revisions and does not delete files.
@@ -194,17 +254,22 @@ impl VolumesApi {
         revision: Query<VolumeRevision>,
         token: GolemSecurityScheme,
     ) -> ApiResult<NoContentResponse> {
-        let auth = self.auth.authenticate_token(token.secret()).await?;
-        self.volumes
-            .delete(
-                environment_id.0,
-                &name.0,
-                id.0,
-                checked_revision(revision.0)?,
-                &auth,
-            )
-            .await?;
-        Ok(NoContentResponse::NoContent)
+        let record = recorded_http_api_request!("delete_volume",);
+        let response = async {
+            let auth = self.auth.authenticate_token(token.secret()).await?;
+            self.volumes
+                .delete(
+                    environment_id.0,
+                    &name.0,
+                    id.0,
+                    checked_revision(revision.0)?,
+                    &auth,
+                )
+                .await?;
+            Ok(NoContentResponse::NoContent)
+        }
+        .await;
+        record_response(record, response)
     }
 }
 

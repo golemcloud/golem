@@ -115,7 +115,7 @@ impl EnvironmentCommandHandler {
             .await
     }
 
-    pub(super) async fn resolve_environment_with_manifest_creation(
+    pub async fn resolve_environment_with_manifest_creation(
         &self,
         mode: EnvironmentResolveMode,
         allow_create: bool,

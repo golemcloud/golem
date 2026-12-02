@@ -215,10 +215,10 @@ pub fn make_open_api_service(services: &Services) -> OpenApiService<Apis, ()> {
                     services.retry_policy_service.clone(),
                     services.auth_service.clone(),
                 ),
-                VolumesApi {
-                    volumes: services.volume_service.clone(),
-                    auth: services.auth_service.clone(),
-                },
+                VolumesApi::new(
+                    services.volume_service.clone(),
+                    services.auth_service.clone(),
+                ),
             ),
             SecuritySchemesApi::new(
                 services.security_scheme_service.clone(),
