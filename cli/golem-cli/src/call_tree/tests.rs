@@ -29,13 +29,17 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::Query;
-use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitResult;
+use golem_common::model::oplog::host_functions::{
+    GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
+};
+use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationSettledParams, AgentInvocationStartedParams, CreateParams, StartParams,
+    AgentInvocationSettledParams, AgentInvocationStartedParams, CreateParams, EndParams,
+    StartParams,
 };
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, DurableInvocationId, HostRequest, HostRequestGolemRpcInvoke,
-    OplogScan, PublicDurableFunctionType,
+    HostResponse, HostResponseGolemRpcInvocationAccepted, OplogScan, PublicDurableFunctionType,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -202,6 +206,43 @@ impl Oplog {
 
     /// An awaited call of `method_name` on `callee` with the request key `key`.
     fn awaited_call(&mut self, owner: Owner, callee: AgentId, method_name: &str, key: u128) -> u64 {
+        self.agent_call(
+            GolemRpcWasmRpcInvokeAndAwaitResult::FQFN,
+            owner,
+            callee,
+            method_name,
+            key,
+        )
+    }
+
+    /// The `End` of the trigger that started at `start_index`.
+    fn trigger_end(
+        &mut self,
+        start_index: u64,
+        result: Result<OwnedInvocationId, SerializableRpcError>,
+    ) -> u64 {
+        let response =
+            HostResponse::GolemRpcInvocationAccepted(HostResponseGolemRpcInvocationAccepted {
+                result,
+            });
+        self.push(PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::from(0),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(response.into_typed_schema_value().unwrap()),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        }))
+    }
+
+    fn agent_call(
+        &mut self,
+        function_name: &str,
+        owner: Owner,
+        callee: AgentId,
+        method_name: &str,
+        key: u128,
+    ) -> u64 {
         let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
             remote_agent_id: callee,
             request_key: request_key(key),
@@ -213,7 +254,7 @@ impl Oplog {
             scope_card: None,
         });
         self.start(
-            GolemRpcWasmRpcInvokeAndAwaitResult::FQFN,
+            function_name,
             owner,
             request.into_typed_schema_value().unwrap(),
         )
@@ -682,6 +723,70 @@ async fn an_opaque_awaited_callee_shows_only_how_its_caller_called_it() {
                 None,
                 CallTreeNodeState::Opaque
             ),
+        ]
+    );
+}
+
+#[test]
+async fn a_trigger_whose_end_the_walk_did_not_read_is_not_reported_as_not_started() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let receipt = agent(3);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let refused = oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        billing,
+        "charge",
+        0x20,
+    );
+    oplog.trigger_end(
+        refused,
+        Err(SerializableRpcError::Denied {
+            details: "denied".to_string(),
+        }),
+    );
+    let accepted = oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        receipt,
+        "send",
+        0x21,
+    );
+    for _ in 0..3 {
+        oplog.host_call(Owner::Anchor(started), "other work");
+    }
+    // The scan allowance of the server ends before this entry.
+    oplog.trigger_end(accepted, Ok(awaited_id(receipt, "send", 0x21)));
+    oplog.settled(invocation);
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+        (receipt, callee_oplog(receipt, "send", 0x21)),
+    ]);
+    server.scan_entries = 4;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (billing, None, CallTreeNodeState::NotStarted),
+            (receipt, None, CallTreeNodeState::Partial),
         ]
     );
 }

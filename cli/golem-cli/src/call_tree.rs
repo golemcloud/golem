@@ -88,12 +88,12 @@ pub enum CallTreeNodeState {
     /// The walk read the node and every call it made.
     Read,
     /// The scan budget of the server ran out before the walk found the invocation or read all
-    /// of its calls.
+    /// of its calls, or before it read whether the callee accepted a trigger or a schedule.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
     /// The oplog of the agent has no start of the invocation: it is pending or scheduled, or the
-    /// call that should start it was not accepted.
+    /// `End` of the trigger or the schedule records that the callee did not accept the call.
     NotStarted,
     /// The walk reached its node limit before it read the node.
     NotRead,
@@ -115,8 +115,10 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
 enum Target {
     Invocation(OwnedInvocationId),
     Awaited(AgentCall),
-    /// A trigger or a schedule whose `End` the walk has not read, or whose call failed.
+    /// A trigger or a schedule whose `End` records that the callee did not accept the call.
     Unaccepted,
+    /// A trigger or a schedule whose `End` the walk did not read.
+    Unresolved,
     /// A tool invocation, read in the step of the invocation that called it.
     Tool,
 }
@@ -153,9 +155,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 queue.extend(slots[index].children.iter().copied());
                 continue;
             }
-            if matches!(slots[index].target, Target::Unaccepted) {
-                slots[index].node.state = CallTreeNodeState::NotStarted;
-                continue;
+            match slots[index].target {
+                Target::Unaccepted => {
+                    slots[index].node.state = CallTreeNodeState::NotStarted;
+                    continue;
+                }
+                Target::Unresolved => {
+                    slots[index].node.state = CallTreeNodeState::Partial;
+                    continue;
+                }
+                _ => {}
             }
             if read == self.max_nodes {
                 complete = false;
@@ -203,7 +212,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let invocation_id = match &slots[index].target {
             Target::Invocation(invocation_id) => invocation_id.clone(),
             Target::Awaited(call) => call.awaited_invocation_id(fingerprint),
-            Target::Unaccepted | Target::Tool => unreachable!("not read in a step"),
+            Target::Unaccepted | Target::Unresolved | Target::Tool => {
+                unreachable!("not read in a step")
+            }
         };
         slots[index].node.invocation_id = Some(invocation_id.to_string());
         let Ok(search) = self
@@ -291,7 +302,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // invocations, and the custom durable invocations of both.
         let mut anchors = HashMap::from([(start_index, index)]);
         // The trigger and schedule calls whose `End` the walk has not read yet.
-        let mut unaccepted = HashMap::<u64, (usize, AgentCall)>::new();
+        let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
         loop {
@@ -324,7 +335,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     PublicOplogPageEntry::Included(_) => true,
                     PublicOplogPageEntry::Omitted(omitted) => {
                         omitted.entry_type == "Start"
-                            || (omitted.entry_type == "End" && !unaccepted.is_empty())
+                            || (omitted.entry_type == "End" && !unresolved.is_empty())
                     }
                 };
                 if !needed {
@@ -361,12 +372,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                     call.agent_id,
                                     Some(call.method_name.clone()),
                                 ),
-                                Target::Unaccepted,
+                                Target::Unresolved,
                             );
                             if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
                             } else {
-                                unaccepted.insert(entry_index, (child, call));
+                                unresolved.insert(entry_index, (child, call));
                             }
                         } else if start.function_name == GolemEntityInvoke::FQFN {
                             let (call, operation) = entity_operation(&entry.attribution);
@@ -379,14 +390,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         }
                     }
                     PublicOplogEntry::End(end) => {
-                        if let Some((child, call)) = unaccepted.remove(&end.start_index.as_u64())
-                            && let Some(accepted) =
-                                call.accepted_invocation_id(end).map_err(|error| {
-                                    anyhow::anyhow!("oplog entry {entry_index}: {error}")
-                                })?
-                        {
-                            slots[child].node.invocation_id = Some(accepted.to_string());
-                            slots[child].target = Target::Invocation(accepted);
+                        if let Some((child, call)) = unresolved.remove(&end.start_index.as_u64()) {
+                            match call.accepted_invocation_id(end).map_err(|error| {
+                                anyhow::anyhow!("oplog entry {entry_index}: {error}")
+                            })? {
+                                Some(accepted) => {
+                                    slots[child].node.invocation_id = Some(accepted.to_string());
+                                    slots[child].target = Target::Invocation(accepted);
+                                }
+                                None => slots[child].target = Target::Unaccepted,
+                            }
                         }
                     }
                     PublicOplogEntry::AgentInvocationSettled(settled)
