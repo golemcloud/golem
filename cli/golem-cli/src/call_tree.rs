@@ -37,7 +37,9 @@ use golem_common::model::oplog::{
     PublicEntityInvocationOperation, PublicOplogEntry, PublicOplogEntryAttribution,
     PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
-use golem_common::model::{AgentFingerprint, AgentId, InvocationOperation, OwnedInvocationId};
+use golem_common::model::{
+    AgentFingerprint, AgentId, InvocationId, InvocationOperation, OwnedInvocationId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
@@ -187,7 +189,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 &self.environment_id,
                 &agent_id.0,
                 None,
-                1,
+                self.page_size,
                 None,
                 Some(&format!(
                     "agent-invocation-started AND \"{}\"",
@@ -206,7 +208,28 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             slots[index].node.state = CallTreeNodeState::Opaque;
             return Ok(());
         };
-        let Some(started) = search.entries.first() else {
+        // The search matches its terms in any text of an entry, such as the request of a host
+        // call, so the walk takes only the start entry with the invocation's ID.
+        let mut started = None;
+        for page_entry in &search.entries {
+            if let PublicOplogPageEntry::Omitted(omitted) = page_entry
+                && omitted.entry_type != "AgentInvocationStarted"
+            {
+                continue;
+            }
+            let Ok(entry) = self.full_entry(&agent_id, page_entry).await? else {
+                slots[index].node.state = CallTreeNodeState::Opaque;
+                return Ok(());
+            };
+            if let PublicOplogEntry::AgentInvocationStarted(params) = &entry.entry
+                && let Some((id, operation)) = started_invocation(&params.invocation)
+                && id == invocation_id.id()
+            {
+                started = Some((entry.oplog_index.as_u64(), operation));
+                break;
+            }
+        }
+        let Some((start_index, operation)) = started else {
             slots[index].node.state = if search.next.is_some() {
                 CallTreeNodeState::Partial
             } else {
@@ -214,25 +237,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             };
             return Ok(());
         };
-        let Ok(started) = self.full_entry(&agent_id, started).await? else {
-            slots[index].node.state = CallTreeNodeState::Opaque;
-            return Ok(());
-        };
-        let start_index = started.oplog_index.as_u64();
         slots[index].node.start_index = Some(start_index);
-        if let PublicOplogEntry::AgentInvocationStarted(params) = &started.entry {
-            match &params.invocation {
-                PublicAgentInvocation::AgentMethodInvocation(method) => {
-                    slots[index].node.operation = Some(method.method_name.clone());
-                }
-                PublicAgentInvocation::ExternalTool(tool) => {
-                    slots[index].node.operation = Some(InvocationOperation::tool_operation(
-                        &tool.tool_name,
-                        &tool.command_path,
-                    ));
-                }
-                _ => {}
-            }
+        if operation.is_some() {
+            slots[index].node.operation = operation;
         }
         let state = if search.last_index > start_index {
             self.read_calls(
@@ -447,6 +454,29 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 .map(Ok)
                 .or_else(denied),
         }
+    }
+}
+
+/// The ID and the operation of an invocation that an `AgentInvocationStarted` entry starts.
+fn started_invocation(
+    invocation: &PublicAgentInvocation,
+) -> Option<(InvocationId, Option<String>)> {
+    match invocation {
+        PublicAgentInvocation::AgentInitialization(params) => Some((params.invocation_id, None)),
+        PublicAgentInvocation::AgentMethodInvocation(params) => {
+            Some((params.invocation_id, Some(params.method_name.clone())))
+        }
+        PublicAgentInvocation::ExternalTool(params) => Some((
+            params.invocation_id,
+            Some(InvocationOperation::tool_operation(
+                &params.tool_name,
+                &params.command_path,
+            )),
+        )),
+        PublicAgentInvocation::ProcessOplogEntries(params) => Some((params.invocation_id, None)),
+        PublicAgentInvocation::SaveSnapshot(_)
+        | PublicAgentInvocation::LoadSnapshot(_)
+        | PublicAgentInvocation::ManualUpdate(_) => None,
     }
 }
 

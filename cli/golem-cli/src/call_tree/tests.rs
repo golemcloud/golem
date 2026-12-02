@@ -569,3 +569,39 @@ async fn the_calls_of_a_custom_durable_operation_are_children_of_the_invocation(
         ]
     );
 }
+
+#[test]
+async fn a_host_call_that_the_search_matches_is_not_the_start_of_the_invocation() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let missing = Uuid::from_u128(0x11);
+    let mut oplog = Oplog::new(root_agent);
+    for uuid in [invocation, missing] {
+        oplog.host_call(
+            Owner::Anchor(1),
+            &format!("agent-invocation-started {uuid}"),
+        );
+    }
+    let started = oplog.started(invocation, "run");
+    oplog.settled(invocation);
+    let server = FakeServer::new([(root_agent, oplog)]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+    assert_eq!(tree.root.start_index, Some(started));
+    assert_eq!(tree.root.operation.as_deref(), Some("run"));
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(missing)),
+            10,
+        )
+        .await;
+    assert_eq!(tree.root.start_index, None);
+    assert_eq!(tree.root.state, CallTreeNodeState::NotStarted);
+}
