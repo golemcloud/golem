@@ -929,9 +929,11 @@ For an automatic snapshot, Golem logs a warning with the agent and the message, 
 `golem_agent_snapshot_declined_total`, and continues on the same instance without writing a
 snapshot. The next due point tries again. A decline does not invalidate an older usable snapshot.
 A manual snapshot-based update instead fails with the message and keeps the source revision.
-Traps and host errors are not declines; an automatic save that fails this way still reconstructs
-the instance. The SDK save exports currently return `ok` on success; the result contract does not
-change their existing failure behavior.
+Actual Wasm traps and host errors that prevent the guest from returning are not declines; an
+automatic save that fails this way still reconstructs the instance. The TypeScript and Effect SDKs
+convert catchable save exceptions and rejected promises to `err(message)`, whether the rejection
+is a string or an `Error`. This includes Effect failures and defects. These declines leave the
+instance usable; an actual Wasm trap does not.
 
 ## Agent files and snapshots
 
