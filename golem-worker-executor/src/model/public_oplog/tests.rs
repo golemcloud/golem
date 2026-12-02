@@ -3470,6 +3470,7 @@ async fn oplog_searches_read_only_their_range_and_clamp_its_end_to_the_oplog() {
         oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
+        OplogRetention::FULL,
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
@@ -3491,6 +3492,7 @@ async fn oplog_searches_read_only_their_range_and_clamp_its_end_to_the_oplog() {
         oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
+        OplogRetention::FULL,
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
@@ -3634,7 +3636,8 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
     );
 
     // A guest search has the same limit, and still reads no entry after its pinned end.
-    let guest_search = |from, end, revision, query: &Query| {
+    let query = Query::parse("needle").unwrap();
+    let guest_with_revision = |from, revision| {
         search_public_oplog(
             Arc::new(PanicComponentService),
             oplog_service.clone(),
@@ -3646,15 +3649,13 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
             None,
             revision,
             from,
-            Some(end),
+            Some(matching[2]),
             2,
-            query,
+            &query,
             budget,
             ClaimVisibility::Hidden,
         )
     };
-    let query = Query::parse("needle").unwrap();
-    let guest_with_revision = |from, revision| guest_search(from, matching[2], revision, &query);
     let guest = |from: OplogIndex| guest_with_revision(from, ComponentRevision::INITIAL);
     let first = guest(OplogIndex::INITIAL).await.unwrap();
     let indices = |entries: &[PublicOplogEntryWithIndex]| {
@@ -5388,6 +5389,7 @@ async fn a_paged_read_resumes_a_cursor_within_its_range_and_refuses_a_cursor_out
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
+            OplogRetention::FULL,
             Some(OplogCursor {
                 next_oplog_index: next.as_u64(),
                 current_component_revision: 0,
@@ -5466,6 +5468,7 @@ async fn a_remote_search_with_a_start_charges_its_revision_scan_and_continues_it
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
+            OplogRetention::FULL,
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
@@ -5581,6 +5584,7 @@ async fn a_remote_search_with_a_start_charges_its_revision_scan_and_continues_it
         oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
+        OplogRetention::FULL,
         Some(first.clone()),
         with_start,
     )
@@ -5632,6 +5636,7 @@ async fn a_remote_search_of_a_range_after_the_end_of_the_oplog_gives_no_entry_an
             oplog_service.clone(),
             owned_agent_id,
             AgentMode::Durable,
+            OplogRetention::FULL,
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
@@ -5671,6 +5676,7 @@ async fn a_remote_search_reads_at_least_one_batch_of_its_revision_scan_with_a_sp
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
+            OplogRetention::FULL,
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
