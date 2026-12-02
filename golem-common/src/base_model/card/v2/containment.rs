@@ -28,7 +28,7 @@ use crate::base_model::authority::{Class, EntityIdText};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::ResourcePattern as Subsumes;
 use crate::base_model::card::{
-    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern,
+    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern, PortPattern,
 };
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
@@ -597,6 +597,11 @@ fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool 
         // private ones, so no wildcard host contains a named host.
         return false;
     }
+    if star_host_with_ports(parent) && host_other_than_star(child) {
+        // A host of exactly `*` with ports allows no name lookup, and every other host allows
+        // one, so such a host contains only a host of exactly `*`.
+        return false;
+    }
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
         (R::Filesystem(a), R::Filesystem(b)) => Subsumes::subsumes(a, b),
@@ -630,6 +635,21 @@ fn named_network_host(resource: &ResourcePattern) -> bool {
     matches!(
         resource,
         ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) if !host.contains('*')
+    )
+}
+
+fn star_host_with_ports(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, ports })
+            if host == "*" && *ports != PortPattern::Any
+    )
+}
+
+fn host_other_than_star(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) if host != "*"
     )
 }
 

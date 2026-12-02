@@ -300,6 +300,12 @@ fn grants_narrow_and_never_widen() {
         assert!(!w.contains(&connect(wildcard), &connect("10.0.0.1:443")));
     }
     assert!(!w.contains(&connect("*"), &connect("db.example.com")));
+    for ports in ["443", "1-65535"] {
+        let source = connect(&format!("*:{ports}"));
+        assert!(w.contains(&source, &source));
+        assert!(!w.contains(&source, &connect("*.example.com:443")));
+    }
+    assert!(w.contains(&connect("*"), &connect("*:443")));
     assert!(!w.contains("network(/acme) @ * : * : *", &connect("10.0.0.1:443")));
 }
 
