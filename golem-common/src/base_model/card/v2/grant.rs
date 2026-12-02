@@ -161,8 +161,6 @@ fn plain_text(text: &str) -> bool {
         })
 }
 
-/// A domain under an account's wildcard registration: lowercase DNS labels, at least two of
-/// them, with no wildcard and no IP address.
 /// Whether a resource of a domain class is in its one form: a domain under an account's
 /// wildcard registration for `account.domain-registration`, and the canonical spelling of a
 /// registered domain (lower case, no trailing dot, port kept), after an optional leading `*.`
@@ -181,6 +179,8 @@ pub(super) fn domain_text_fits(class: Class, text: &str) -> bool {
     }
 }
 
+/// A domain under an account's wildcard registration: lowercase DNS labels, at least two of
+/// them, with no wildcard and no IP address.
 fn is_domain(text: &str) -> bool {
     let labels: Vec<&str> = text.split('.').collect();
     labels.len() >= 2
