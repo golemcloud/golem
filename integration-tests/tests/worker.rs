@@ -36,6 +36,9 @@ use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, Co
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
 use golem_common::model::{
     AgentFilter, AgentId, AgentStatus, FilterComparator, IdempotencyKey, IdempotencyScope,
     InvocationId, InvocationRequestKey, PromiseId, ScanCursor, StringFilterComparator,
@@ -2447,8 +2450,10 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
 }
 
 /// An agent that cancels its scheduled call on an agent of another executor goes through the
-/// worker service. The target records the cancel with the agent's caller: the user who invoked
-/// the agent as the original requester, and the agent as the immediate one.
+/// worker service. The target records the cancel with the caller of the cancel, not the caller
+/// of the schedule: the owner invokes the agent to schedule the call and another user, with a
+/// permission share, invokes it to cancel the call. That user is the original requester and the
+/// agent is the immediate one.
 #[test]
 #[tracing::instrument]
 #[timeout(120000)]
@@ -2467,6 +2472,35 @@ async fn cross_executor_scheduled_cancel_records_the_user_and_the_agent(
         .store()
         .await?;
     let agents = cross_executor_schedule(deps, &user, &component).await?;
+    let other = deps.user().await?;
+    let prefix = format!(
+        "{}/{}/{}",
+        user.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    let grantee = other.account_email.as_str();
+    user.registry_service_client()
+        .await
+        .create_permission_share(
+            &user.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: other.account_email.clone(),
+                name: PermissionShareName("scheduled-cancel".to_string()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!("environment({prefix}) @ {grantee} : view :"),
+                        format!("component({prefix}/*) @ {grantee} : view : *"),
+                        format!("agent({prefix}/*/*) @ {grantee} : view : *"),
+                        format!("agent({prefix}/*/*) @ {grantee} : invoke : *"),
+                    ],
+                    lower_negative: Vec::new(),
+                    upper_positive: Vec::new(),
+                    upper_negative: Vec::new(),
+                },
+            },
+        )
+        .await?;
     let server = user
         .start_agent(&component.id, agents.server.clone())
         .await?;
@@ -2488,13 +2522,14 @@ async fn cross_executor_scheduled_cancel_records_the_user_and_the_agent(
     .await?;
     let key = scheduled_method_key(&user.get_oplog(&server, OplogIndex::INITIAL).await?)
         .ok_or_else(|| anyhow!("the schedule must be committed in the target oplog"))?;
-    user.invoke_and_await_agent(
-        &component,
-        &agents.client,
-        "cancel_scheduled",
-        data_value!(),
-    )
-    .await?;
+    other
+        .invoke_and_await_agent(
+            &component,
+            &agents.client,
+            "cancel_scheduled",
+            data_value!(),
+        )
+        .await?;
 
     let oplog = user.get_oplog(&server, OplogIndex::INITIAL).await?;
     let record = oplog
@@ -2513,8 +2548,8 @@ async fn cross_executor_scheduled_cancel_records_the_user_and_the_agent(
     };
     assert!(
         matches!(&params.requester.original,
-            PublicPrincipal::Account(account) if account.account_id == user.account_id),
-        "the user who invoked the client is the original requester: {:?}",
+            PublicPrincipal::Account(account) if account.account_id == other.account_id),
+        "the user who asked the client to cancel is the original requester: {:?}",
         params.requester
     );
     assert!(
