@@ -57,23 +57,28 @@ defer again.drop()
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `trigger_` for the callback to avoid deadlocks
 - **Background work**: Enqueue work on another agent without blocking the current agent
 - **Fan-out**: Trigger work on many agents in parallel without waiting for all results
 - **Event-driven patterns**: Notify other agents about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Calling Back the Caller
+
+A trigger does **not** break an RPC cycle. Golem records the call tree of every invocation, and a triggered invocation descends from the invocation that triggered it. When B calls back A, which called or triggered B, Golem refuses the call with the `reentrant-call` RPC error: on a serial agent (the default) always, even after A's invocation finished. Schedule the callback for the current time instead. A scheduled invocation starts a new call tree, so A accepts it and runs it after its current invocation.
 
 ```moonbit
+// In moon.pkg:
+// import { "golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock }
+
 // In AgentA — calls AgentB and waits
 AgentBClient::scoped_upsert("b1", async fn(client) {
   let result = client.do_work(data) // OK: awaited call
   // ...
 })
 
-// In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
+// In AgentB — a callback to AgentA, which is up the call tree, must be scheduled
 AgentAClient::scoped_upsert("a1", async fn(client) {
-  client.trigger_on_work_done(result).drop() // OK: waits only for acceptance
+  // a trigger_ call here fails with reentrant-call
+  client.schedule_on_work_done(@systemClock.now(), result).drop()
 })
 ```
 

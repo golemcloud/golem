@@ -45,21 +45,30 @@ let again = Invocation::<u32>::get(&id);
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `trigger_` for the callback to avoid deadlocks
 - **Background work**: Enqueue work on another agent without blocking the current agent
 - **Fan-out**: Trigger work on many agents in parallel without waiting for all results
 - **Event-driven patterns**: Notify other agents about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Calling Back the Caller
+
+A trigger does **not** break an RPC cycle. Golem records the call tree of every invocation, and a triggered invocation descends from the invocation that triggered it. When B calls back A, which called or triggered B, Golem refuses the call with the `reentrant-call` RPC error: on a serial agent (the default) always, even after A's invocation finished. Schedule the callback for the current time instead. A scheduled invocation starts a new call tree, so A accepts it and runs it after its current invocation. An agent defined with `#[agent_definition(serial = false)]` accepts the call back while it has room for another running invocation.
 
 ```rust
+use golem_rust::ScheduledTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 // In AgentA — calls AgentB and waits
 let b = AgentBClient::upsert("b1".to_string());
 let result = b.do_work(data).await; // OK: awaited call
 
-// In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
+// In AgentB — a callback to serial AgentA, which is up the call tree, must be scheduled
+let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards");
 let a = AgentAClient::upsert("a1".to_string());
-a.trigger_on_work_done(result).await?; // OK: waits only for acceptance
+a.schedule_on_work_done(
+    result,
+    ScheduledTime { seconds: now.as_secs() as i64, nanoseconds: 0 },
+)
+.await?; // a trigger_ call here fails with reentrant-call
 ```
 
 ## CLI Equivalent

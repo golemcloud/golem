@@ -83,11 +83,11 @@ cancellation, store the pending tick's `ID()` in state, cancel it with
 `poller.Tick.Invocation(id).Cancel()`, and use a state flag in `tick` so a tick
 that was not withdrawn exits without doing work or scheduling another tick.
 
-## Scheduling vs immediate self-messaging
+## Scheduling vs triggering yourself
 
 - `Schedule(client, at, in) (*Invocation[Out], error)` — run at a future `time.Time`. Keep `inv.ID()` in state to cancel it in a later invocation: `poller.Tick.Invocation(id).Cancel()` returns `true` when it withdrew the tick, `false` when it already finished. `MustSchedule` panics instead of returning the error.
-- `Trigger(client, in)` / `MustTrigger(client, in)` — enqueue immediately, no delay (use it to advance a state machine to the next step now).
-- **Never self-`Call`** — a synchronous call into the same instance deadlocks (one instance processes one invocation at a time). Self-messaging must use `Trigger` or `Schedule`.
+- `Trigger(client, in)` / `MustTrigger(client, in)` — enqueue immediately on **another** agent. Do not use it on the agent itself.
+- **Self-messaging must use `Schedule`**, with `time.Now()` to run the next step as soon as possible. A scheduled invocation starts a new call tree. A self-`Call` and a self-`Trigger` both descend from the running invocation, so Golem refuses them with a `reentrant-call` RPC error.
 
 ## Key Constraints
 

@@ -44,7 +44,7 @@ func init() {
 }
 ```
 
-`Call` and `MustCall` block until the callee returns. Because a single agent processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) would deadlock — use `Trigger`/`Schedule` for self-messaging (see `golem-recurring-task-go`).
+`Call` and `MustCall` block until the callee returns. A call that descends from one of the target's own invocations, such as a self-call or a call back to an agent that called you, is a **reentrant call**: Golem refuses it at once with a `reentrant-call` RPC error, `Trigger` included, even after the original invocation finished. Use `Schedule` for self-messaging and for calls back up the call tree: a scheduled invocation starts a new call tree (see `golem-recurring-task-go`).
 
 ### Plain vs Result returns
 

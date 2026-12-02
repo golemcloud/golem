@@ -2890,6 +2890,20 @@ handoff, without waiting for storage). Completion does not await the status fold
 reads queued on the same state actor wait behind it. Actual traps and constructor errors go through
 `on_invocation_failure`; decoded outer method errors take the separate path below.
 
+**Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
+`ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the
+payload and outside the same-key comparison; the status fold keeps the target's own subset per
+pending entry (`ancestors_here`). The append job decides admission once, live, after the dedupe
+(`AdmissionPolicy::check_append`): a serial agent refuses any request whose tree lists it with
+`ReentrantCall`; any agent refuses one whose tree lists an invocation held in a synchronous import
+(`HeldInvocations`, held by `upsert` while the created agent's constructor runs); an agent that is
+not serial refuses one only while a listed invocation runs or settles there (or listed agent work
+runs, `AgentWorkWindow`) and the request would wait. Other immediate method and tool requests are
+refused with `PendingBoundFull` (429, `Retry-After`) when the due pending invocations reach the
+bound. The refusal stores nothing, so replay never decides again. Besides the folded status, the
+only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both describe the running
+Store, and a reconstructed Store starts with neither a window nor a hold.
+
 Method Pending and Started share the original `AgentMethodInput` payload: Native values with
 request-local stream ordinals and foreign handles, or PublicJson. HTTP routes encode Native values
 using their deployed compiled input schema before dispatch; public JSON is decoded by the loaded
@@ -3317,6 +3331,8 @@ refusal. Infrastructure errors and interruption leave the call incomplete. Repai
 Start and key. Completed replay returns the recorded success or failure without contacting the
 child; a reconstructed successful handle retains that fingerprint for existing-only reactivation.
 `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and records a separate local binding call. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner.
+
+Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 
 Typed clients in every SDK validate the type parsed from the returned recorded ID before constructing the client. They reuse the returned connection rather than creating another target. Rust and MoonBit expose fallible `bind_self()`, TypeScript and Effect expose `bindSelf()`, Go exposes `BindSelf()`, and Scala generates `bindSelf()`. Use these for constructor self-scheduling. Do not replace the returned recorded ID with a separate current-environment read. Later scheduling still checks the exact method authority. Ephemeral clients without a fixed target remain
 logical per-invocation proxies. Fixed ephemeral handles remain observation/control identities,

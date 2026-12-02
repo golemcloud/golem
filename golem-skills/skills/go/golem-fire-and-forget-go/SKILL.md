@@ -47,8 +47,8 @@ Fanning out is just a loop of `Trigger` calls — each runs independently on its
 
 ## Trigger vs Call
 
-- `Call(c, in) (Out, error)` / `MustCall(c, in) Out` — blocks, returns the result. Use when you need the value. Never self-`Call`.
-- `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications, fan-out, and self-messaging.
+- `Call(c, in) (Out, error)` / `MustCall(c, in) Out` — blocks, returns the result. Use when you need the value. A self-`Call` fails with `reentrant-call`.
+- `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications and fan-out. Do not trigger the agent itself or an agent up the call tree: Golem refuses that call with `reentrant-call`; use `Schedule` (see `golem-recurring-task-go`).
 - To have several awaited calls in flight at once, make each `Call` in its own goroutine (see `golem-parallel-workers-go`).
 
 You can ignore the returned handle for pure fire-and-forget: dropping it only detaches, and the invocation keeps running.

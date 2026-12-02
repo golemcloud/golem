@@ -743,6 +743,7 @@ Invocations still do not run in parallel: one invocation runs until it waits (fo
 - A scope card lent to one invocation stays its own: the other invocations cannot use it, even through a handle in the shared agent value.
 - A [read-only method](/next/develop/read-only-methods) result is cached only when no other invocation could change state while it ran.
 - A call that arrives while the constructor runs starts after the constructor returns.
+- A call that descends from one of the agent's own invocations, such as a call to itself, starts while the agent has room for another running invocation. A serial agent refuses every such call with `reentrant-call`; see [Calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
 - Background work that waits only on state inside the agent, such as a channel or an async mutex that another invocation completes, is not part of a [snapshot](/next/develop/snapshotting). A snapshot can be taken while such work waits, and an agent restored from that snapshot does not run it. Keep state that must survive a snapshot in the agent value that the snapshot saves.
 
 ## Agent configuration

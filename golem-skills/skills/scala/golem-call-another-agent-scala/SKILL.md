@@ -82,4 +82,4 @@ When calling agents defined in a **different component**, the generated client t
 
 ## Avoiding Deadlocks
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both agents. Use `.trigger()` (fire-and-forget) to break cycles. See the `golem-fire-and-forget-scala` skill.
+**Never create RPC cycles** where A calls B and B calls A back. A call that descends from one of the target's own invocations is a **reentrant call**. Golem refuses it at once with the `reentrant-call` RPC error instead of letting it hang, and never retries it. On a serial agent (the default) this holds for every such call, a `.trigger` included, even after the original invocation finished. To call back an agent up the call tree, **schedule** the call for the current time instead: a scheduled invocation starts a new call tree and runs after the agent's current invocation. See the `golem-schedule-future-call-scala` skill.

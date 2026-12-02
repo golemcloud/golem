@@ -130,6 +130,22 @@ not persist a separate invocation, result, or alias; only the miss owner follows
 admission. A trigger returns a handle that observes its invocation by ID, so it admits with
 `requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
+Every outgoing call carries the call tree from `outgoing_ancestors()`: an awaited call, a trigger
+and a create extend the calling invocation's `InvocationAncestors` with (own agent, own
+invocation), or with `AgentWork` from a snapshot save or load; a tool body's call uses its owner
+invocation's tree; a schedule sends an empty tree. The tree is recorded in the call's `Start`
+request, so replay and repair resend the recorded tree. There is no self-call trap: a self-call
+reaches the target's admission like any call, which refuses it with `reentrant-call` where it
+would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
+stays. A synchronous import that waits for another agent must hold the calling invocation for its
+wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+(`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
+`reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
+`rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
+inline, durable-wait or trap choice, on every retry path of invoke-and-await (streaming ones with
+`TaskRetry::AdmissionOnly`) and trigger. Guests see it as `remote-internal-error` only when the
+policy is exhausted.
+
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
 operation starts, including before the guest consumes the result. Their passive remote waits
 can qualify after `rpc_suspend_after`, but every owner participant must also be eligible and

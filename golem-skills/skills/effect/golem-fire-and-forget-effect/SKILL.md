@@ -92,23 +92,22 @@ Do not use `Effect.fork` as a substitute for `.trigger()`: an awaited remote inv
 a fiber is withdrawn or detached when the fiber is interrupted, and it holds the call open. Use the SDK's trigger form when the
 result is intentionally not needed.
 
-## Break an Awaited RPC Cycle
+## Calling Back the Caller
 
-Durable agents process invocations sequentially. If agent A awaits agent B and B then awaits A,
-both can wait forever. Trigger the callback so B does not wait for A to become available:
+A trigger does **not** break an RPC cycle. Golem records the call tree of every invocation, and a triggered invocation descends from the invocation that triggered it. When B calls back A, which called or triggered B, Golem refuses the call with the `reentrant-call` RPC error: on a serial agent (the default) always, even after A's invocation finished. Schedule the callback for the current time instead. A scheduled invocation starts a new call tree, so A accepts it and runs it after its current invocation.
 
 ```typescript
 // Agent A may await work performed by B.
 const worker = yield* AgentB.client.upsert({ name: "b1" });
 const result = yield* worker.doWork({ data });
 
-// While handling that work, B submits the callback but does not await its result.
+// B schedules the callback; a trigger here fails with reentrant-call.
 const caller = yield* AgentA.client.upsert({ name: "a1" });
-yield* caller.onWorkDone.trigger({ result });
+yield* caller.onWorkDone.schedule(new Date(), { result });
 ```
 
 The callback can run only after the currently active invocation on A finishes. Do not read its
-result or assume its side effects are already visible when `.trigger(...)` returns.
+result or assume its side effects are already visible when `.schedule(...)` returns.
 
 ## Background Work and Fan-Out
 
@@ -147,7 +146,6 @@ For a separately deployed component, declare `dependencies.agents` in `golem.yam
 
 ## When to Use
 
-- **Breaking RPC cycles** when a callback must not wait for the original caller
 - **Background work** whose return value and remote domain error are intentionally ignored
 - **Fan-out** to enqueue work on multiple target agents
 - **Event notifications** that should not couple the sender to receiver completion time
