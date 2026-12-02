@@ -97,6 +97,8 @@ pub enum ContainmentError {
     SourceEnded,
     #[error("the lifetime is out of range")]
     LifetimeOutOfRange,
+    #[error("a source network condition lists no network")]
+    EmptySourceNetworks,
     #[error("the grant's recipient does not admit the principal")]
     NotAdmitted,
     #[error("a placeholder has no value for the principal")]
@@ -160,6 +162,9 @@ impl Card {
         }
         let mut conditions = self.conditions.clone();
         for condition in request.conditions {
+            if condition == Condition::SourceNetworks(Vec::new()) {
+                return Err(ContainmentError::EmptySourceNetworks);
+            }
             if !conditions.contains(&condition) {
                 conditions.push(condition);
             }
@@ -1018,7 +1023,7 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal, and none when the exception's recipient does not admit that principal.
+/// that principal.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1032,16 +1037,12 @@ fn except_kept(
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        if !recipient_admits(except, &holder, directory) {
-            // The exception removes nothing from a grant that only this principal uses. A
-            // recipient that still holds a placeholder may admit the principal once resolved.
-            return !super::grant::contains_placeholder(&except.recipient().to_string());
-        }
-        narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
-            child_except
-                .iter()
-                .any(|kept| kept.contains(&narrowed, directory))
-        })
+        recipient_admits(except, &holder, directory)
+            && narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
+                child_except
+                    .iter()
+                    .any(|kept| kept.contains(&narrowed, directory))
+            })
     })
 }
 
