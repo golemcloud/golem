@@ -22,6 +22,8 @@ use golem_common::base_model::agent::{
     AgentIdBinding, AgentIdBindingDetails, AgentMode, AgentTypeName, CorsOptions,
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
+use golem_common::base_model::caller::{GolemSubject, Pair};
+use golem_common::base_model::card::v2;
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
@@ -49,6 +51,7 @@ use golem_common::model::diff::{self, Hashable};
 use golem_common::model::environment::{
     EnvironmentCreation, EnvironmentId, EnvironmentName, EnvironmentUpdate,
 };
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::plan::PlanId;
@@ -85,6 +88,9 @@ use golem_registry_service::repo::account_resource_override::{
 use golem_registry_service::repo::account_usage::{DbAccountUsageRepo, SetMonthlyUsageModeError};
 use golem_registry_service::repo::application::DbApplicationRepo;
 use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
+use golem_registry_service::repo::card_store::{
+    CardStoreRepo, CardStoreRepoError, DbCardStoreRepo,
+};
 use golem_registry_service::repo::component::{ComponentRepo, DbComponentRepo};
 use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
 use golem_registry_service::repo::environment::{
@@ -154,6 +160,7 @@ use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError,
 };
 use golem_registry_service::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
+use golem_registry_service::services::card_store::{CardStoreError, CardStoreService};
 use golem_registry_service::services::component_object_store::ComponentObjectStore;
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
@@ -1702,6 +1709,327 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
             card.card_id()
         );
     }
+}
+
+fn card_store_v2(deps: &Deps) -> (CardStoreService, GolemIssuer) {
+    let issuer = GolemIssuer::generate();
+    let repo: Arc<dyn CardStoreRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
+    };
+    (CardStoreService::new(repo, issuer.clone()), issuer)
+}
+
+fn stored_card_v2(ancestors: Vec<v2::CardId>) -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Stored(Uuid::new_v4()),
+        ancestors,
+        grants: vec!["kv(?env) @ * : read : *".parse().unwrap()],
+        except: Vec::new(),
+        conditions: Vec::new(),
+        bounds: Vec::new(),
+        token_permission: false,
+        confinement: None,
+        revoked_at: None,
+    }
+}
+
+fn derived_card_v2(parents: &[&v2::Card]) -> v2::Card {
+    let mut ancestors: Vec<v2::CardId> = Vec::new();
+    for parent in parents {
+        for id in parent.ancestors.iter().chain([&parent.id]) {
+            if !ancestors.contains(id) {
+                ancestors.push(id.clone());
+            }
+        }
+    }
+    stored_card_v2(ancestors)
+}
+
+fn person_pair() -> Pair {
+    Pair::new("https://login.acme.example", Uuid::new_v4().to_string())
+}
+
+fn tool_pair(issuer: &GolemIssuer) -> Pair {
+    Pair::new(
+        issuer.as_str(),
+        GolemSubject::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        }
+        .to_string(),
+    )
+}
+
+fn agent_v2() -> (AgentId, AgentFingerprint) {
+    (
+        AgentId::from_parts(7, Uuid::new_v4().as_u128() >> 38),
+        AgentFingerprint::new(),
+    )
+}
+
+fn card_ids_v2(cards: Vec<v2::Card>) -> Vec<v2::CardId> {
+    cards.into_iter().map(|card| card.id).collect()
+}
+
+async fn card_store_row_counts(deps: &Deps) -> (i64, i64, i64, i64) {
+    let query = "SELECT (SELECT COUNT(*) FROM stored_cards), (SELECT COUNT(*) FROM wallet_entries), (SELECT COUNT(*) FROM initial_card_revocations), (SELECT COUNT(*) FROM narrowing_revocations)";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_store_row_counts")
+            .fetch_one_as(sqlx::query_as(query))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_store_row_counts")
+            .fetch_one_as(sqlx::query_as(query))
+            .await
+            .unwrap(),
+    }
+}
+
+pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let alice = person_pair();
+    let bob = person_pair();
+    let alice_card = stored_card_v2(Vec::new());
+    let bob_card = stored_card_v2(Vec::new());
+    store.store(alice_card.clone()).await.unwrap();
+    store.store(bob_card.clone()).await.unwrap();
+    store.install(&alice, &alice_card.id).await.unwrap();
+    store.install(&bob, &bob_card.id).await.unwrap();
+
+    assert_eq!(
+        card_ids_v2(store.wallet(&alice).await.unwrap()),
+        vec![alice_card.id.clone()]
+    );
+    assert_eq!(
+        card_ids_v2(store.wallet(&bob).await.unwrap()),
+        vec![bob_card.id.clone()]
+    );
+    assert_eq!(store.wallet(&person_pair()).await.unwrap(), Vec::new());
+    assert_eq!(store.get(&bob_card.id).await.unwrap(), Some(bob_card));
+
+    let tables =
+        "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations')";
+    let indexes: Vec<(String, bool)> = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_store_indexes")
+            .fetch_all_as(sqlx::query_as(&format!(
+                "SELECT i.relname::TEXT, x.indisprimary FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid WHERE t.relname IN {tables}"
+            )))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_store_indexes")
+            .fetch_all_as(sqlx::query_as(&format!(
+                "SELECT l.name, l.origin = 'pk' FROM sqlite_master m JOIN pragma_index_list(m.name) l WHERE m.type = 'table' AND m.name IN {tables}"
+            )))
+            .await
+            .unwrap(),
+    };
+    assert!(indexes.len() >= 4, "{indexes:?}");
+    for (name, primary) in indexes {
+        assert!(primary, "index {name} serves a read that is not by its key");
+    }
+}
+
+pub async fn test_card_store_keeps_one_record_for_two_installations(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let bob = person_pair();
+    let pdf = tool_pair(&issuer);
+    let card = stored_card_v2(Vec::new());
+    let before = card_store_row_counts(deps).await;
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    store.install(&pdf, &card.id).await.unwrap();
+    store.install(&pdf, &card.id).await.unwrap();
+    let after = card_store_row_counts(deps).await;
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 2));
+
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert_eq!(store.wallet(&bob).await.unwrap(), Vec::new());
+    assert_eq!(store.wallet(&pdf).await.unwrap(), vec![card.clone()]);
+    assert_eq!(store.get(&card.id).await.unwrap(), Some(card.clone()));
+
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(store.revoke(&card.id).await.unwrap());
+    for holder in [&bob, &pdf] {
+        let held = store.wallet(holder).await.unwrap();
+        assert_eq!(card_ids_v2(held.clone()), vec![card.id.clone()]);
+        assert!(store.is_revoked(&held[0]).await.unwrap());
+    }
+
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(!store.uninstall(&bob, &card.id).await.unwrap());
+    let record = store.get(&card.id).await.unwrap().unwrap();
+    assert!(record.revoked_at.is_some());
+    assert!(!store.revoke(&card.id).await.unwrap());
+}
+
+pub async fn test_card_store_tombstone_ends_descendants_through_ancestor_lists(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let root = stored_card_v2(Vec::new());
+    let left = derived_card_v2(&[&root]);
+    let right = derived_card_v2(&[&root]);
+    let diamond = derived_card_v2(&[&left, &right]);
+    assert_eq!(
+        diamond.ancestors,
+        vec![root.id.clone(), left.id.clone(), right.id.clone()]
+    );
+    for card in [&root, &left, &right, &diamond] {
+        store.store(card.clone()).await.unwrap();
+    }
+
+    assert!(store.revoke(&left.id).await.unwrap());
+
+    let mut tombstones = Vec::new();
+    for card in [&root, &left, &right, &diamond] {
+        let stored = store.get(&card.id).await.unwrap().unwrap();
+        if stored.revoked_at.is_some() {
+            tombstones.push(stored.id.clone());
+        }
+        assert_eq!(
+            store.is_revoked(&stored).await.unwrap(),
+            card.id == left.id || card.id == diamond.id,
+            "{}",
+            card.id
+        );
+    }
+    assert_eq!(tombstones, vec![left.id.clone()]);
+}
+
+pub async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let (agent_id, fingerprint) = agent_v2();
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(5),
+    };
+    let first = stored_card_v2(vec![initial.clone()]);
+    let second = derived_card_v2(&[&first]);
+    let mut card = derived_card_v2(&[&second]);
+    card.ancestors.insert(1, narrowing.clone());
+    store.store(first.clone()).await.unwrap();
+    store.store(second.clone()).await.unwrap();
+    store.store(card.clone()).await.unwrap();
+
+    let stored = store.get(&card.id).await.unwrap().unwrap();
+    assert_eq!(stored, card);
+    assert_eq!(
+        stored.ancestors,
+        vec![
+            initial.clone(),
+            narrowing,
+            first.id.clone(),
+            second.id.clone()
+        ]
+    );
+    assert!(!store.is_revoked(&stored).await.unwrap());
+
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.is_revoked(&stored).await.unwrap());
+
+    assert!(matches!(
+        store
+            .store(v2::Card {
+                id: initial.clone(),
+                ..stored_card_v2(Vec::new())
+            })
+            .await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+    assert!(matches!(
+        store.install(&person_pair(), &initial).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+    assert!(matches!(
+        store.store(card.clone()).await,
+        Err(CardStoreError::Store(
+            CardStoreRepoError::CardAlreadyExists(_)
+        ))
+    ));
+    assert!(matches!(
+        store
+            .install(&person_pair(), &v2::CardId::Stored(Uuid::new_v4()))
+            .await,
+        Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_)))
+    ));
+}
+
+pub async fn test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let mut chain = vec![stored_card_v2(Vec::new())];
+    for _ in 1..1000 {
+        let next = derived_card_v2(&[chain.last().unwrap()]);
+        chain.push(next);
+    }
+    for card in &chain {
+        store.store(card.clone()).await.unwrap();
+    }
+    let last = store.get(&chain[999].id).await.unwrap().unwrap();
+    assert_eq!(last.ancestors.len(), 999);
+    let before_middle = store.get(&chain[699].id).await.unwrap().unwrap();
+    assert!(!store.is_revoked(&last).await.unwrap());
+
+    assert!(store.revoke(&chain[700].id).await.unwrap());
+    assert!(store.is_revoked(&last).await.unwrap());
+    assert!(!store.is_revoked(&before_middle).await.unwrap());
+
+    assert!(store.revoke(&chain[0].id).await.unwrap());
+    assert!(store.is_revoked(&before_middle).await.unwrap());
+}
+
+pub async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let (agent_id, fingerprint) = agent_v2();
+    let agent = Pair::new(
+        issuer.as_str(),
+        GolemSubject::Agent {
+            agent_id: agent_id.0,
+            fingerprint,
+        }
+        .to_string(),
+    );
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+    let before = card_store_row_counts(deps).await;
+
+    assert!(matches!(
+        store.install(&agent, &card.id).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert!(matches!(
+        store.uninstall(&agent, &card.id).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert!(matches!(
+        store.wallet(&agent).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert_eq!(card_store_row_counts(deps).await, before);
+
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(3),
+    };
+    let derived = stored_card_v2(vec![narrowing.clone()]);
+    assert!(!store.is_revoked(&derived).await.unwrap());
+    assert!(store.revoke(&narrowing).await.unwrap());
+    assert!(!store.revoke(&narrowing).await.unwrap());
+    let after = card_store_row_counts(deps).await;
+    assert_eq!(after, (before.0, before.1, before.2, before.3 + 1));
+    assert!(store.is_revoked(&derived).await.unwrap());
 }
 
 pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {

@@ -25,6 +25,7 @@ use crate::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
 use crate::repo::application::{ApplicationRepo, DbApplicationRepo};
 use crate::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
 use crate::repo::card::{CardRepo, DbCardRepo};
+use crate::repo::card_store::{CardStoreRepo, DbCardStoreRepo};
 use crate::repo::component::{ComponentRepo, DbComponentRepo};
 use crate::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
 use crate::repo::domain_registration::{DbDomainRegistrationRepo, DomainRegistrationRepo};
@@ -63,6 +64,7 @@ use crate::services::application::ApplicationService;
 use crate::services::audit_sink::RegistryAuditSink;
 use crate::services::auth::AuthService;
 use crate::services::card::CardService;
+use crate::services::card_store::CardStoreService;
 use crate::services::component::{ComponentService, ComponentWriteService};
 use crate::services::component_compilation::ComponentCompilationService;
 use crate::services::component_object_store::ComponentObjectStore;
@@ -125,6 +127,7 @@ pub struct Services {
     pub application_service: Arc<ApplicationService>,
     pub auth_service: Arc<AuthService>,
     pub card_service: Arc<CardService>,
+    pub card_store_service: Arc<CardStoreService>,
     pub component_compilation_service: Arc<dyn ComponentCompilationService>,
     pub component_resolver_service: Arc<ComponentResolverService>,
     pub component_service: Arc<ComponentService>,
@@ -169,6 +172,7 @@ struct Repos {
     agent_secret_repo: Arc<dyn AgentSecretRepo>,
     application_repo: Arc<dyn ApplicationRepo>,
     card_repo: Arc<dyn CardRepo>,
+    card_store_repo: Arc<dyn CardStoreRepo>,
     component_repo: Arc<dyn ComponentRepo>,
     registry_change_repo: Arc<dyn RegistryChangeRepo>,
     deployment_repo: Arc<dyn DeploymentRepo>,
@@ -401,6 +405,11 @@ impl Services {
             component_object_store.clone(),
             environment_service.clone(),
             deployment_service.clone(),
+        ));
+
+        let card_store_service = Arc::new(CardStoreService::new(
+            repos.card_store_repo.clone(),
+            golem_issuer.clone(),
         ));
 
         let card_service = Arc::new(CardService::new(
@@ -676,6 +685,7 @@ impl Services {
             application_service,
             auth_service,
             card_service,
+            card_store_service,
             component_compilation_service,
             component_resolver_service,
             component_service,
@@ -763,6 +773,7 @@ async fn make_repos(
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
             let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
+            let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -778,6 +789,7 @@ async fn make_repos(
                 agent_secret_repo,
                 application_repo,
                 card_repo: card_repo.clone(),
+                card_store_repo,
                 component_repo,
                 registry_change_repo,
                 deployment_repo,
@@ -846,6 +858,7 @@ async fn make_repos(
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
             let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
+            let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -861,6 +874,7 @@ async fn make_repos(
                 agent_secret_repo,
                 application_repo,
                 card_repo: card_repo.clone(),
+                card_store_repo,
                 component_repo,
                 registry_change_repo,
                 deployment_repo,
