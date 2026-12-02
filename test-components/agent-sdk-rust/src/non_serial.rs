@@ -382,6 +382,9 @@ impl SharedTally for SharedTallyImpl {
         if let Some(release) = release {
             await_promise(&release).await;
         }
+        self.probe_reports
+            .borrow_mut()
+            .push(format!("read {}", Self::read_caller()));
         Self::call_probe(&self.probe_reports, probe).await
     }
 
@@ -390,6 +393,9 @@ impl SharedTally for SharedTallyImpl {
         spawn_local(async move {
             await_promise(&release).await;
             golem_rust::wasip3::clocks::monotonic_clock::wait_for(10_000_000).await;
+            reports
+                .borrow_mut()
+                .push(format!("read {}", Self::read_caller()));
             Self::call_probe(&reports, probe).await;
         });
         "returned".to_string()
@@ -742,6 +748,15 @@ pub trait SharedTallyStreamCaller {
 
     /// Calls `count_to` on `SharedTally(tally)` and collects the stream it returns.
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64>;
+
+    /// Returns a stream at once. Its producer, which runs after this method returned, calls
+    /// `caller_summary` on `InvocationContextProbe(probe)`, writes what the probe saw and closes
+    /// the stream.
+    fn probe_stream(&self, probe: String) -> AgentStream<String>;
+
+    /// Calls `probe_stream` on `SharedTallyStreamCaller(target)` and collects the stream it
+    /// returns.
+    async fn collect_probe_stream(&self, target: String, probe: String) -> Vec<String>;
 }
 
 struct SharedTallyStreamCallerImpl;
@@ -782,6 +797,30 @@ impl SharedTallyStreamCaller for SharedTallyStreamCallerImpl {
     async fn collect_count(&self, tally: String, release: Option<PromiseId>, n: u64) -> Vec<u64> {
         SharedTallyClient::upsert(tally)
             .count_to(release, n)
+            .await
+            .collect()
+            .await
+            .expect("the output stream is read to its end")
+    }
+
+    fn probe_stream(&self, probe: String) -> AgentStream<String> {
+        let (mut writer, output) = AgentStream::new();
+        spawn_local(async move {
+            let summary = InvocationContextProbeClient::upsert(probe)
+                .caller_summary()
+                .await;
+            writer
+                .write_one(summary)
+                .await
+                .expect("the output stream accepts the probe's summary");
+            writer.close().await.expect("the output stream closes");
+        });
+        output
+    }
+
+    async fn collect_probe_stream(&self, target: String, probe: String) -> Vec<String> {
+        SharedTallyStreamCallerClient::upsert(target)
+            .probe_stream(probe)
             .await
             .collect()
             .await
