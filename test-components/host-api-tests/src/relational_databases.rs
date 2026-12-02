@@ -104,6 +104,36 @@ pub trait RelationalDatabases {
         address: String,
         table: String,
     ) -> Result<String, String>;
+    /// Creates the promise that `postgres_cancelled_transaction_statement` waits on.
+    async fn create_gate(&self) -> golem_rust::PromiseId;
+    /// A transaction statement waits behind a statement that blocks on the advisory lock
+    /// `hashtext(table)`. Once `gate` completes, the guest drops the waiting statement, runs a
+    /// connection statement, awaits the blocked one, inserts 1 and commits.
+    async fn postgres_cancelled_transaction_statement(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String>;
+    /// Three connection statements: one blocked on the advisory lock `hashtext(table)`, then
+    /// inserts of 2 and 3 waiting behind it. Once `gate` completes, the guest drops the insert
+    /// of 2, writes a line to stdout and awaits the other two, with no other durable call.
+    async fn postgres_cancelled_connection_statement(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String>;
+    /// A transaction inserts 1 and opens a result stream, which holds the transaction's turn.
+    /// An insert of 2 and an insert of 3 that takes the advisory lock `hashtext(table)` wait
+    /// behind the stream. Once `gate` completes, the guest drops the insert of 2 and then the
+    /// stream, with no durable call in between, awaits the insert of 3 and commits.
+    async fn postgres_cancelled_statement_behind_stream(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String>;
 }
 
 /// Polls an import once, so the host issues it, and returns it while it is still pending.
@@ -114,6 +144,18 @@ async fn issued<F: std::future::Future>(future: F) -> std::pin::Pin<Box<F>> {
     poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Pending => Poll::Ready(()),
         Poll::Ready(_) => panic!("the import completed before the guest dropped it"),
+    })
+    .await;
+    future
+}
+
+/// Polls an import once, so the host issues it, and returns it.
+async fn started<F: std::future::Future + Unpin>(mut future: F) -> F {
+    use std::future::poll_fn;
+    use std::task::Poll;
+    poll_fn(|cx| {
+        let _ = std::pin::Pin::new(&mut future).poll(cx);
+        Poll::Ready(())
     })
     .await;
     future
@@ -728,6 +770,102 @@ impl RelationalDatabases for RelationalDatabasesImpl {
         Ok(format!("{scenario}:{outcome}"))
     }
 
+    async fn create_gate(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise()
+    }
+
+    async fn postgres_cancelled_transaction_statement(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String> {
+        let error = |error: PostgresDbError| format!("{error:?}");
+        let insert = |id: u32| format!("INSERT INTO {table} (id) VALUES ({id})");
+        let connection = PostgresDbConnection::open(address).await.map_err(error)?;
+        let transaction = connection.begin_transaction().await.map_err(error)?;
+        let first = issued(transaction.execute(
+            format!("SELECT pg_advisory_xact_lock(hashtext('{table}'))"),
+            vec![],
+        ))
+        .await;
+        let waiting = issued(transaction.execute(insert(2), vec![])).await;
+        golem_rust::await_promise(&gate).await;
+        drop(waiting);
+        // The next durable call records the `Cancelled` of the dropped statement.
+        connection
+            .execute("SELECT 1".to_string(), vec![])
+            .await
+            .map_err(error)?;
+        first.await.map_err(error)?;
+        transaction
+            .execute(insert(1), vec![])
+            .await
+            .map_err(error)?;
+        transaction.commit().await.map_err(error)?;
+        Ok(String::new())
+    }
+
+    async fn postgres_cancelled_connection_statement(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String> {
+        let error = |error: PostgresDbError| format!("{error:?}");
+        let insert = |id: u32| format!("INSERT INTO {table} (id) VALUES ({id})");
+        let connection = PostgresDbConnection::open(address).await.map_err(error)?;
+        let first = issued(connection.execute(
+            format!("SELECT pg_advisory_xact_lock(hashtext('{table}'))"),
+            vec![],
+        ))
+        .await;
+        let dropped = issued(connection.execute(insert(2), vec![])).await;
+        let next = issued(connection.execute(insert(3), vec![])).await;
+        golem_rust::await_promise(&gate).await;
+        drop(dropped);
+        println!("dropped the waiting statement");
+        first.await.map_err(error)?;
+        next.await.map_err(error)?;
+        Ok(String::new())
+    }
+
+    async fn postgres_cancelled_statement_behind_stream(
+        &self,
+        address: String,
+        table: String,
+        gate: golem_rust::PromiseId,
+    ) -> Result<String, String> {
+        let error = |error: PostgresDbError| format!("{error:?}");
+        let insert = |id: u32| format!("INSERT INTO {table} (id) VALUES ({id})");
+        let connection = PostgresDbConnection::open(address).await.map_err(error)?;
+        let transaction = connection.begin_transaction().await.map_err(error)?;
+        transaction
+            .execute(insert(1), vec![])
+            .await
+            .map_err(error)?;
+        let stream = transaction
+            .query_stream("SELECT generate_series(1, 1000)".to_string(), vec![])
+            .await
+            .map_err(error)?;
+        stream.get_next().await.map_err(error)?;
+        let dropped = issued(transaction.execute(insert(2), vec![])).await;
+        let next = issued(transaction.execute(
+            format!(
+                "INSERT INTO {table} (id) SELECT 3 \
+                 FROM (SELECT pg_advisory_xact_lock(hashtext('{table}'))) AS lock"
+            ),
+            vec![],
+        ))
+        .await;
+        golem_rust::await_promise(&gate).await;
+        drop(dropped);
+        drop(stream);
+        next.await.map_err(error)?;
+        transaction.commit().await.map_err(error)?;
+        Ok(String::new())
+    }
+
     async fn postgres_executions(&self, statements: Vec<Statement>) -> Result<String, String> {
         let address = get_postgres_db_url()?;
         let connection = PostgresDbConnection::open(address.clone())
@@ -841,9 +979,26 @@ impl RelationalDatabases for RelationalDatabasesImpl {
             .begin_transaction()
             .await
             .map_err(|e| e.to_string())?;
+        // An agent whose name ends with `-sibling` runs a statement on a second connection
+        // concurrently with each statement of the transaction.
+        let sibling = if self._name.ends_with("-sibling") {
+            Some(
+                PostgresDbConnection::open(address.clone())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         let mut results: Vec<String> = Vec::with_capacity(statements.len());
 
         for statement in statements.into_iter() {
+            let concurrent = match &sibling {
+                Some(sibling) => {
+                    Some(started(Box::pin(sibling.execute("SELECT 1".to_string(), vec![]))).await)
+                }
+                None => None,
+            };
             let params = statement
                 .params
                 .into_iter()
@@ -914,6 +1069,9 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 }
             }
 
+            if let Some(concurrent) = concurrent {
+                concurrent.await.map_err(|e| e.to_string())?;
+            }
             if let Some(s) = statement.sleep {
                 do_sleep(s);
             }
@@ -1014,9 +1172,26 @@ impl RelationalDatabases for RelationalDatabasesImpl {
             .begin_transaction()
             .await
             .map_err(|e| e.to_string())?;
+        // An agent whose name ends with `-sibling` runs a statement on a second connection
+        // concurrently with each statement of the transaction.
+        let sibling = if self._name.ends_with("-sibling") {
+            Some(
+                MysqlDbConnection::open(address.clone())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         let mut results: Vec<String> = Vec::with_capacity(statements.len());
 
         for statement in statements.into_iter() {
+            let concurrent = match &sibling {
+                Some(sibling) => {
+                    Some(started(Box::pin(sibling.execute("SELECT 1".to_string(), vec![]))).await)
+                }
+                None => None,
+            };
             let params = statement
                 .params
                 .into_iter()
@@ -1059,6 +1234,9 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 }
             }
 
+            if let Some(concurrent) = concurrent {
+                concurrent.await.map_err(|e| e.to_string())?;
+            }
             if let Some(s) = statement.sleep {
                 do_sleep(s);
             }

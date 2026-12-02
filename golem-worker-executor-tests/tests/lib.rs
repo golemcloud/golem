@@ -75,6 +75,7 @@ pub mod owner_tool_isolation;
 mod panic_watch;
 pub mod permission_cards_scala;
 mod persistent_storage;
+pub mod rdbms_concurrent;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
@@ -170,6 +171,7 @@ tag_suite!(keyvalue, group1);
 tag_suite!(in_function_retry, in_function_retry);
 tag_suite!(http, group1);
 tag_suite!(external_durable_stream, group1);
+tag_suite!(rdbms_concurrent, group1);
 tag_suite!(rdbms_guest, group1);
 
 tag_suite!(hot_update, group2);
