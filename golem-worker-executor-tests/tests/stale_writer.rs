@@ -21,8 +21,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, ShardEpoch};
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
@@ -185,7 +183,11 @@ async fn stale_writer_takeover(
     success.release();
     let answer = within(SETTLE_TIMEOUT, "the waiting invocation", &mut waiter).await??;
     let error = answer.expect_err("a fenced completion must never publish success to its waiter");
-    assert_worker_error!(error, WorkerExecutorError::ShardingNotReady);
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("ShardingNotReady") || error.contains("Sharding not ready"),
+        "{error}"
+    );
     poll_until(
         SETTLE_TIMEOUT,
         Duration::from_millis(10),

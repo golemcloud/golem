@@ -228,7 +228,7 @@ async fn p2_udp_taken_port_after_replay_reports_connection_reset(
     drop(session.executor.take());
     let squatter = within(
         WAIT,
-        format!("the old executor never released {local}"),
+        format!("the old executor to release {local}"),
         async {
             loop {
                 match UdpSocket::bind(local).await {

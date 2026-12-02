@@ -15,12 +15,9 @@
 use super::count_oplog_errors_containing;
 use super::http_servers::{HeldAttemptServer, StatusRetryServer, WithheldRetryServer};
 use crate::Tracing;
-use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{AgentStatus, IdempotencyKey};
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, assert_pending_for, within};
 use golem_worker_executor_test_utils::{
@@ -318,12 +315,7 @@ async fn p3_status_retry_header_wait_observes_interrupt(
     )
     .await?
     .expect_err("interruption must not produce an HTTP result");
-    assert_worker_error!(
-        error,
-        WorkerExecutorError::Interrupted {
-            kind: InterruptKind::Interrupt(_)
-        }
-    );
+    assert!(error.to_string().contains("Interrupted via the Golem API"));
     executor
         .wait_for_status(&worker_id, AgentStatus::Interrupted, INTERRUPT_TIMEOUT)
         .await?;

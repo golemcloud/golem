@@ -13,15 +13,12 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{OplogErrorKind, OplogIndex, PublicOplogEntry};
 use golem_common::model::retry_policy::RetryPolicyState;
 use golem_common::model::{
     AgentStatus, NamedRetryPolicy, Predicate, PredicateValue, RetryConfig, RetryPolicy,
 };
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::within;
 use golem_worker_executor_test_utils::{
@@ -328,11 +325,12 @@ async fn interrupt_worker_during_delayed_recovery_retry(
         .await?;
 
     let result = within(Duration::from_secs(5), "the invocation", invocation).await??;
-    assert_worker_error!(
-        result.expect_err("the interrupt fails the invocation"),
-        WorkerExecutorError::Interrupted {
-            kind: InterruptKind::Interrupt(_)
-        }
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Interrupted via the Golem API")
     );
 
     Ok(())

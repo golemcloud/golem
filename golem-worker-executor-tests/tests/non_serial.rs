@@ -22,15 +22,12 @@ use golem_api_grpc::proto::golem::worker::{
     input_stream_item, invocation_request, invocation_response, invocation_session_result,
 };
 use golem_common::model::AgentStatus;
-use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{poll_until, within};
@@ -2304,7 +2301,7 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         b.to_string().contains("trap_when_released traps"),
         "B gets its trap: {b}"
     );
-    let a = within(SETTLE_TIMEOUT, "A kept waiting after B's trap", a)
+    let a = within(SETTLE_TIMEOUT, "the result of A after B's trap", a)
         .await??
         .expect_err("B's trap stops A");
     assert!(
@@ -2390,17 +2387,14 @@ async fn an_interrupt_stops_every_running_invocation(
     for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
         let result = within(
             SETTLE_TIMEOUT,
-            format!("invocation {amount} kept waiting after the interrupt"),
+            format!("the result of invocation {amount} after the interrupt"),
             waiter,
         )
         .await??;
         let error = result.expect_err("the interrupt stops the invocation");
-        assert_worker_error!(
-            error,
-            WorkerExecutorError::Interrupted {
-                kind: InterruptKind::Interrupt(_)
-            },
-            "invocation {amount} gets the interrupt"
+        assert!(
+            error.to_string().contains("Interrupted via the Golem API"),
+            "invocation {amount} gets the interrupt: {error}"
         );
     }
 
@@ -2447,17 +2441,14 @@ async fn an_interrupt_stops_invocations_that_wait_on_in_guest_state(
     for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
         let result = within(
             SETTLE_TIMEOUT,
-            format!("invocation {amount} kept waiting after the interrupt"),
+            format!("the result of invocation {amount} after the interrupt"),
             waiter,
         )
         .await??;
         let error = result.expect_err("the interrupt stops the invocation");
-        assert_worker_error!(
-            error,
-            WorkerExecutorError::Interrupted {
-                kind: InterruptKind::Interrupt(_)
-            },
-            "invocation {amount} gets the interrupt"
+        assert!(
+            error.to_string().contains("Interrupted via the Golem API"),
+            "invocation {amount} gets the interrupt: {error}"
         );
     }
 

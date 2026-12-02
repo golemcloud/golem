@@ -21,7 +21,6 @@ use crate::Tracing;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationLifecycleState, InvocationSummary,
 };
-use golem_common::model::InterruptKind;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
@@ -31,8 +30,6 @@ use golem_common::model::{
     AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, RetryConfig,
 };
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::dsl::within;
@@ -761,12 +758,9 @@ fn never_suspending() -> TestExecutorOverrides {
 /// interrupt.
 fn assert_failed_by_interrupt(queued: anyhow::Result<anyhow::Result<u64>>) {
     match queued {
-        Ok(Err(error)) => assert_worker_error!(
-            error,
-            WorkerExecutorError::Interrupted {
-                kind: InterruptKind::Interrupt(_)
-            },
-            "the interrupt fails the invocation queued behind the drain"
+        Ok(Err(error)) => assert!(
+            format!("{error:#}").contains("Interrupted via the Golem API"),
+            "the interrupt fails the invocation queued behind the drain: {error:#}"
         ),
         other => panic!("the interrupt fails the invocation queued behind the drain: {other:?}"),
     }
@@ -1773,7 +1767,7 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
     let invoke = async |executor: &TestWorkerExecutor, method: &str| {
         within(
             RESULT_WAIT,
-            format!("{method} did not return within {RESULT_WAIT:?}"),
+            format!("the result of {method}"),
             executor.invoke_and_await_agent(
                 &agents.component,
                 &agents.worker,
@@ -1982,7 +1976,7 @@ async fn a_dropped_call_replays_before_the_result(
     }
     let completions = within(
         RESULT_WAIT,
-        format!("the agent did not replay drop_unfinished_wait within {RESULT_WAIT:?}"),
+        "the replay of drop_unfinished_wait",
         agents.completions(&executor),
     )
     .await??;
