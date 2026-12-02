@@ -7,20 +7,17 @@
 //     http://license.golem.cloud/LICENSE
 
 use crate::Tracing;
+use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
 
 use golem_common::agent_key;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{
-    IdempotencyKey, PromiseId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
-};
+use golem_common::model::{IdempotencyKey, PromiseId, ScheduleId, ScheduledAction, ShardId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::serialization::deserialize;
 use golem_common::{data_value, model::AgentStatus};
 use golem_test_framework::dsl::TestDsl;
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-};
+use golem_worker_executor::storage::scheduler::SchedulerStorageError;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
@@ -32,7 +29,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -60,20 +56,15 @@ async fn run_retirement_during_insert(
         deps,
         &context,
         TestExecutorOverrides {
-            wrap_scheduler_storage: Some(Arc::new({
-                let entered = entered.clone();
-                let release = release.clone();
-                let armed = armed.clone();
-                move |inner| {
-                    Arc::new(InsertGate {
-                        inner,
-                        position: InsertGatePosition::Before,
-                        armed: armed.clone(),
-                        entered: entered.clone(),
-                        release: release.clone(),
-                    })
-                }
-            })),
+            wrap_scheduler_storage: Some(
+                Arc::new(InsertGate {
+                    position: InsertGatePosition::Before,
+                    armed: armed.clone(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                })
+                .wrap_scheduler_storage(),
+            ),
             ..Default::default()
         },
     )
@@ -372,7 +363,6 @@ enum InsertGatePosition {
 }
 
 struct InsertGate {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
     position: InsertGatePosition,
     armed: Arc<AtomicBool>,
     entered: Arc<Notify>,
@@ -386,19 +376,10 @@ impl Debug for InsertGate {
 }
 
 #[async_trait]
-impl SchedulerStorage for InsertGate {
-    async fn reschedule(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        due: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.reschedule(id, owner, due, now).await
-    }
-
+impl SchedulerStorageDecorator for InsertGate {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
         due: jiff::Timestamp,
         shard: ShardId,
@@ -413,64 +394,12 @@ impl SchedulerStorage for InsertGate {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        let result = self.inner.insert(id, due, shard, action).await;
+        let result = inner.insert(id, due, shard, action).await;
         if gate && !matches!(self.position, InsertGatePosition::Before) {
             self.entered.notify_one();
             self.release.notified().await;
         }
         result
-    }
-
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-    async fn ack(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.ack(id, owner, now).await
     }
 }
 
@@ -484,20 +413,15 @@ async fn run_insert_race(
     let release = Arc::new(Notify::new());
     let armed = Arc::new(AtomicBool::new(false));
     let overrides = TestExecutorOverrides {
-        wrap_scheduler_storage: Some(Arc::new({
-            let entered = entered.clone();
-            let release = release.clone();
-            let armed = armed.clone();
-            move |inner| {
-                Arc::new(InsertGate {
-                    inner,
-                    position,
-                    armed: armed.clone(),
-                    entered: entered.clone(),
-                    release: release.clone(),
-                })
-            }
-        })),
+        wrap_scheduler_storage: Some(
+            Arc::new(InsertGate {
+                position,
+                armed: armed.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            })
+            .wrap_scheduler_storage(),
+        ),
         ..Default::default()
     };
     let context = TestContext::new(last_unique_id);

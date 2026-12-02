@@ -17,6 +17,7 @@
 //! execution commits `Restart` before any guest code, and after that it is fail-stop.
 
 use crate::Tracing;
+use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
 
 use golem_common::model::account::AccountId;
@@ -66,7 +67,6 @@ const CLIENT: &str = "scheduled-ephemeral-owner";
 /// original, and records which of these duplicates the scheduler acknowledged.
 #[derive(Debug)]
 struct DuplicateWakes {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
     delay: jiff::SignedDuration,
     duplicates: Arc<Mutex<Vec<ScheduleId>>>,
     acknowledged: Arc<Mutex<Vec<ScheduleId>>>,
@@ -77,47 +77,37 @@ impl DuplicateWakes {
         delay: jiff::SignedDuration,
         acknowledged: Arc<Mutex<Vec<ScheduleId>>>,
     ) -> TestExecutorOverrides {
-        let duplicates = Arc::new(Mutex::new(Vec::new()));
         TestExecutorOverrides {
-            wrap_scheduler_storage: Some(Arc::new(move |inner| {
+            wrap_scheduler_storage: Some(
                 Arc::new(DuplicateWakes {
-                    inner,
                     delay,
-                    duplicates: duplicates.clone(),
-                    acknowledged: acknowledged.clone(),
+                    duplicates: Arc::new(Mutex::new(Vec::new())),
+                    acknowledged,
                 })
-            })),
+                .wrap_scheduler_storage(),
+            ),
             ..Default::default()
         }
     }
 }
 
 #[async_trait]
-impl SchedulerStorage for DuplicateWakes {
-    async fn reschedule(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        due: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.reschedule(id, owner, due, now).await
-    }
-
+impl SchedulerStorageDecorator for DuplicateWakes {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
         due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
-        self.inner.insert(id, due, shard, action).await?;
+        inner.insert(id, due, shard, action).await?;
         if matches!(
             deserialize::<ScheduledAction>(action).unwrap(),
             ScheduledAction::WakeInvocation { .. }
         ) {
             let duplicate = ScheduleId::fresh();
-            self.inner
+            inner
                 .insert(duplicate, due + self.delay, shard, action)
                 .await?;
             self.duplicates.lock().unwrap().push(duplicate);
@@ -125,59 +115,14 @@ impl SchedulerStorage for DuplicateWakes {
         Ok(())
     }
 
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-
     async fn ack(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: uuid::Uuid,
         now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        let acknowledged = self.inner.ack(id, owner, now).await?;
+        let acknowledged = inner.ack(id, owner, now).await?;
         if acknowledged && self.duplicates.lock().unwrap().contains(id) {
             self.acknowledged.lock().unwrap().push(*id);
         }
