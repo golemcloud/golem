@@ -15,6 +15,7 @@
 //! Preview 3 UDP sockets across a crash and a replay.
 
 use super::*;
+use golem_test_framework::dsl::within;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -252,19 +253,22 @@ async fn p3_udp_taken_port_after_replay_reports_connection_broken(
     // The dropped executor releases the agent's native socket asynchronously; take the port as
     // soon as it is free.
     drop(session.executor.take());
-    let _squatter = tokio::time::timeout(WAIT, async {
-        loop {
-            match UdpSocket::bind(local).await {
-                Ok(socket) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    tokio::time::sleep(Duration::from_millis(50)).await
+    let _squatter = within(
+        WAIT,
+        format!("the old executor never released {local}"),
+        async {
+            loop {
+                match UdpSocket::bind(local).await {
+                    Ok(socket) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    Err(error) => panic!("binding the recorded port failed: {error}"),
                 }
-                Err(error) => panic!("binding the recorded port failed: {error}"),
             }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the old executor never released {local}"))?;
+        },
+    )
+    .await?;
     session.restart_executor().await?;
     let sent: Result<(), String> = session
         .call(
@@ -357,7 +361,7 @@ async fn p3_udp_disconnect_replays_from_the_entry(
     session.finish().await
 }
 
-async fn local_address(session: &Session<'_>, slot: &str) -> anyhow::Result<String> {
+async fn local_address(session: &Session, slot: &str) -> anyhow::Result<String> {
     session
         .call::<Result<String, String>>("p3_udp_local_address", data_value!(slot.to_string()))
         .await?

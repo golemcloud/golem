@@ -15,6 +15,7 @@
 //! Preview 2 TCP sockets across a crash and a replay.
 
 use super::*;
+use golem_test_framework::dsl::within;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -233,7 +234,7 @@ async fn p2_tcp_blocking_splice_sends_all_bytes_before_it_returns(
         .call("p2_tcp_blocking_splice_file", data_value!(port, LEN as u32))
         .await?;
     assert_eq!(spliced, Ok(LEN as u64));
-    let received = tokio::time::timeout(WAIT, peer).await???;
+    let received = within(WAIT, "peer", peer).await???;
     let expected: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
     assert_eq!(received.len(), LEN, "the peer got every spliced byte");
     assert!(received == expected, "the peer got the bytes in order");
@@ -609,7 +610,7 @@ async fn p2_tcp_peer_reset_before_finish_connect_does_not_trap(
         )
         .await?;
     assert_eq!(started, Ok(()));
-    let (stream, _) = tokio::time::timeout(WAIT, resetting.accept()).await??;
+    let (stream, _) = within(WAIT, "accept", resetting.accept()).await??;
     stream.set_zero_linger()?;
     drop(stream);
     tokio::time::sleep(Duration::from_millis(200)).await;

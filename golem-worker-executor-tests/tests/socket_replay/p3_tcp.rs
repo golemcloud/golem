@@ -15,6 +15,7 @@
 //! Preview 3 TCP sockets across a crash and a replay.
 
 use super::*;
+use golem_test_framework::dsl::within;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -193,7 +194,7 @@ async fn p3_tcp_bind_and_configured_options_replay_without_native_bind(
     }
     session.restart_executor().await?;
     // Occupy the recorded endpoint before reconstruction. Replaying bind must not touch it.
-    let _occupied = tokio::time::timeout(WAIT, async {
+    let _occupied = within(WAIT, "kind", async {
         loop {
             match TcpListener::bind(address).await {
                 Ok(listener) => break Ok::<_, std::io::Error>(listener),
@@ -350,7 +351,7 @@ async fn p3_tcp_receive_in_flight_at_a_crash_completes_with_connection_broken(
         })
     };
     // The waiting read has its own chunk Start once the guest asked for more bytes.
-    tokio::time::timeout(WAIT, async {
+    within(WAIT, "the read never started to wait", async {
         loop {
             session
                 .executor()
@@ -372,8 +373,7 @@ async fn p3_tcp_receive_in_flight_at_a_crash_completes_with_connection_broken(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .map_err(|_| anyhow::anyhow!("the read never started to wait"))??;
+    .await??;
 
     session
         .executor()
@@ -640,20 +640,20 @@ async fn p3_tcp_send_kept_across_invocations_is_lost_after_replay(
         .await?;
 
     let quick = Duration::from_secs(10);
-    let opened = tokio::time::timeout(
+    let opened = within(
         quick,
+        "opening the send stream held the invocation",
         session.call::<Result<(), String>>("p3_tcp_open_send", data_value!("a".to_string())),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("opening the send stream held the invocation"))??;
+    .await??;
     assert_eq!(opened, Ok(()));
     for part in [b"one".to_vec(), b"two".to_vec()] {
-        let written = tokio::time::timeout(
+        let written = within(
             quick,
+            "a write held the invocation",
             session.call::<Result<u32, String>>("p3_tcp_write", data_value!("a".to_string(), part)),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("a write held the invocation"))??;
+        .await??;
         assert_eq!(written, Ok(3));
     }
     peer.wait_until("both writes arrive", |connections| {
@@ -846,22 +846,27 @@ async fn p3_tcp_send_cancels_a_write_the_peer_holds_back(
     )?;
     assert_eq!(connected, Ok(()));
 
-    let sent: Result<(u64, String, Result<(), String>), String> = tokio::time::timeout(
+    let sent: Result<(u64, String, Result<(), String>), String> = within(
         Duration::from_secs(60),
+        "the cancelled write waited for the peer",
         session.call(
             "p3_tcp_send_until_held_back",
             data_value!("a".to_string(), 65536u32, 500u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the cancelled write waited for the peer"))??;
+    .await??;
     let (accepted, ending, result) = sent.map_err(anyhow::Error::msg)?;
     assert_eq!(ending, "cancelled");
     assert_eq!(result, Ok(()));
     assert!(accepted > 0, "the peer's buffers take the first writes");
 
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), peer.read_to_end(&mut received)).await??;
+    within(
+        Duration::from_secs(30),
+        "read to end",
+        peer.read_to_end(&mut received),
+    )
+    .await??;
     assert_eq!(
         received.len() as u64,
         accepted,

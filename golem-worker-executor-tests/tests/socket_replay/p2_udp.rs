@@ -15,6 +15,7 @@
 //! Preview 2 UDP sockets across a crash and a replay.
 
 use super::*;
+use golem_test_framework::dsl::within;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -225,19 +226,22 @@ async fn p2_udp_taken_port_after_replay_reports_connection_reset(
     assert_eq!(bound, Ok(()));
 
     drop(session.executor.take());
-    let squatter = tokio::time::timeout(WAIT, async {
-        loop {
-            match UdpSocket::bind(local).await {
-                Ok(socket) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    tokio::time::sleep(Duration::from_millis(50)).await
+    let squatter = within(
+        WAIT,
+        format!("the old executor never released {local}"),
+        async {
+            loop {
+                match UdpSocket::bind(local).await {
+                    Ok(socket) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    Err(error) => panic!("binding the recorded port failed: {error}"),
                 }
-                Err(error) => panic!("binding the recorded port failed: {error}"),
             }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the old executor never released {local}"))?;
+        },
+    )
+    .await?;
     session.restart_executor().await?;
     let checked: Result<u64, String> = session
         .call("p2_udp_check_send", data_value!("u".to_string()))

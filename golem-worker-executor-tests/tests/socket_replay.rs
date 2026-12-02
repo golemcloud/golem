@@ -22,6 +22,31 @@
 //! the durable sockets plan, the test says so and names the ticket that changes it.
 
 use crate::Tracing;
+use golem_common::model::agent::{
+    ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget, UpdateRecord,
+};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::{OplogIndex, OwnedAgentId};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
+use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{TestDsl, poll_until};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::{
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use test_r::inherit_test_dep;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
+
 #[cfg(target_os = "linux")]
 mod platform {
     pub(super) fn assert_write_reset(error: &str) {
@@ -40,29 +65,6 @@ mod platform {
     pub(super) fn assert_read_reset(_read: &Result<Vec<u8>, String>) {}
 }
 
-use golem_common::model::agent::{
-    ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget, UpdateRecord,
-};
-use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{OplogIndex, OwnedAgentId};
-use golem_common::schema::{FromSchema, TypedSchemaValue};
-use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
-use golem_worker_executor::services::golem_config::SnapshotPolicy;
-use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
-};
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use test_r::inherit_test_dep;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::Notify;
-use tokio_util::task::AbortOnDropHandle;
-
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
@@ -73,6 +75,8 @@ inherit_test_dep!(Tracing);
 
 const AGENT_TYPE: &str = "SocketSession";
 const WAIT: Duration = Duration::from_secs(30);
+/// How often the session checks the oplog and the metadata while it waits.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// One accepted connection of a [`TcpPeer`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -209,9 +213,12 @@ impl UdpPeer {
 
     async fn receive(&self) -> anyhow::Result<(Vec<u8>, SocketAddr)> {
         let mut buffer = [0u8; 1024];
-        let (len, source) = tokio::time::timeout(WAIT, self.socket.recv_from(&mut buffer))
-            .await
-            .map_err(|_| anyhow::anyhow!("the UDP peer received no datagram"))??;
+        let (len, source) = within(
+            WAIT,
+            "the UDP peer received no datagram",
+            self.socket.recv_from(&mut buffer),
+        )
+        .await??;
         Ok((buffer[..len].to_vec(), source))
     }
 
@@ -231,10 +238,7 @@ impl UdpPeer {
     }
 }
 
-struct Session<'a> {
-    deps: &'a WorkerExecutorTestDependencies,
-    context: &'a TestContext,
-    overrides: TestExecutorOverrides,
+struct Session {
     executor: Option<TestWorkerExecutor>,
     component: ComponentDto,
     agent_id: ParsedAgentKey,
@@ -256,15 +260,15 @@ fn sockets_and_snapshots() -> TestExecutorOverrides {
     .with_agent_sockets()
 }
 
-impl<'a> Session<'a> {
+impl Session {
     async fn start(
-        deps: &'a WorkerExecutorTestDependencies,
-        context: &'a TestContext,
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
         component: &PrecompiledComponent,
         overrides: TestExecutorOverrides,
         name: &str,
     ) -> anyhow::Result<Self> {
-        let executor = start_with_overrides(deps, context, overrides.clone()).await?;
+        let executor = start_with_overrides(deps, context, overrides).await?;
         let component = executor
             .component_dep(&context.default_environment_id, component)
             .store()
@@ -274,9 +278,6 @@ impl<'a> Session<'a> {
             .start_agent(&component.id, agent_id.clone())
             .await?;
         Ok(Self {
-            deps,
-            context,
-            overrides,
             executor: Some(executor),
             component,
             agent_id,
@@ -303,9 +304,8 @@ impl<'a> Session<'a> {
     /// rebuilds the agent from its oplog. A simulated crash would not do for an idle agent: it
     /// restarts only a running one.
     async fn restart_executor(&mut self) -> anyhow::Result<()> {
-        drop(self.executor.take());
-        self.executor =
-            Some(start_with_overrides(self.deps, self.context, self.overrides.clone()).await?);
+        let executor = self.executor.take().expect("executor is running");
+        self.executor = Some(executor.restart(Teardown::Drop).await?);
         Ok(())
     }
 
@@ -319,78 +319,73 @@ impl<'a> Session<'a> {
             .collect())
     }
 
+    async fn public_oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.executor()
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+            .await
+    }
+
     async fn starts(&self, function_name: &str) -> anyhow::Result<usize> {
-        Ok(self
-            .oplog()
-            .await?
-            .iter()
-            .filter(|entry| {
-                matches!(entry, PublicOplogEntry::Start(start) if start.function_name == function_name)
-            })
-            .count())
+        Ok(self.public_oplog().await?.starts_of(function_name).len())
     }
 
     async fn snapshots(&self) -> anyhow::Result<usize> {
-        Ok(self
-            .oplog()
-            .await?
-            .iter()
-            .filter(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
-            .count())
+        Ok(self.public_oplog().await?.snapshot_indexes().len())
     }
 
     /// Waits until the oplog holds more than `count` snapshots. The invocation loop takes the
     /// snapshot after it returned the result of the invocation.
     async fn wait_for_snapshot_after(&self, count: usize) -> anyhow::Result<usize> {
-        tokio::time::timeout(WAIT, async {
-            loop {
+        poll_until(
+            WAIT,
+            POLL_INTERVAL,
+            format!("a snapshot after {count}"),
+            || async {
                 let snapshots = self.snapshots().await?;
-                if snapshots > count {
-                    return Ok::<_, anyhow::Error>(snapshots);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+                Ok(if snapshots > count {
+                    Ok(snapshots)
+                } else {
+                    Err(format!("{snapshots} snapshots"))
+                })
+            },
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("no snapshot after {count}"))?
     }
 
     /// Waits until the oplog holds a snapshot after the start of the latest invocation of
     /// `method`, and gives the number of snapshots. A snapshot of an earlier invocation, such as
     /// the initialization, does not count.
     async fn wait_for_snapshot_after_call(&self, method: &str) -> anyhow::Result<usize> {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let oplog = self.oplog().await?;
-                let start = oplog.iter().rposition(|entry| {
-                    matches!(entry, PublicOplogEntry::AgentInvocationStarted(started)
-                        if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(invocation)
-                            if invocation.method_name == method))
-                });
-                if let Some(start) = start
-                    && oplog[start..]
-                        .iter()
-                        .any(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
-                {
-                    return Ok::<_, anyhow::Error>(
-                        oplog
-                            .iter()
-                            .filter(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
-                            .count(),
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+        poll_until(
+            WAIT,
+            POLL_INTERVAL,
+            format!("a snapshot after the latest call of {method}"),
+            || async {
+                let oplog = self.public_oplog().await?;
+                let start = oplog
+                    .method_starts(method)
+                    .last()
+                    .map(|start| start.oplog_index);
+                let snapshots = oplog.snapshot_indexes();
+                Ok(match start {
+                    Some(start) if snapshots.iter().any(|snapshot| *snapshot > start) => {
+                        Ok(snapshots.len())
+                    }
+                    _ => Err(format!("{} snapshots", snapshots.len())),
+                })
+            },
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("no snapshot after the latest call of {method}"))?
     }
 
     /// Waits for the outcome of the latest update attempt: `Ok` with nothing for a successful
     /// update, `Err` with the details of a failed one.
     async fn update_outcome(&self, attempts_before: usize) -> anyhow::Result<Result<(), String>> {
-        tokio::time::timeout(WAIT, async {
-            loop {
+        poll_until(
+            WAIT,
+            POLL_INTERVAL,
+            "the outcome of the update attempt",
+            || async {
                 let metadata = self.executor().get_worker_metadata(&self.worker_id).await?;
                 let outcomes = metadata
                     .updates
@@ -403,14 +398,13 @@ impl<'a> Session<'a> {
                         UpdateRecord::PendingUpdate(_) => None,
                     })
                     .collect::<Vec<_>>();
-                if outcomes.len() > attempts_before {
-                    return Ok::<_, anyhow::Error>(outcomes[attempts_before].clone());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+                Ok(outcomes
+                    .get(attempts_before)
+                    .cloned()
+                    .ok_or_else(|| format!("{} outcomes", outcomes.len())))
+            },
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("the update attempt never finished"))?
     }
 
     async fn finish(self) -> anyhow::Result<()> {
@@ -430,13 +424,13 @@ fn received(slot: &str, data: &[u8]) -> (String, Vec<u8>) {
 }
 
 /// Whether the public oplog shows `bytes`, as text or as a byte list.
-async fn oplog_shows(session: &Session<'_>, bytes: &[u8]) -> anyhow::Result<bool> {
+async fn oplog_shows(session: &Session, bytes: &[u8]) -> anyhow::Result<bool> {
     let rendered = format!("{:?}", session.oplog().await?);
     Ok(rendered.contains(std::str::from_utf8(bytes)?) || rendered.contains(&format!("{bytes:?}")))
 }
 
 async fn send_to(
-    session: &Session<'_>,
+    session: &Session,
     slot: &str,
     port: Option<u16>,
     data: &[u8],
