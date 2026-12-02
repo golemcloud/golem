@@ -1052,7 +1052,7 @@ fn may_overlap(a: &Grant, b: &Grant, directory: &dyn Directory) -> bool {
         )
 }
 
-fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
+pub(super) fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
     match (a, b) {
         (
             ResourcePattern::Filesystem(FilesystemResourcePattern::Path(a)),

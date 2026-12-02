@@ -16,7 +16,7 @@
 //! evaluator does no I/O and reads no clock. Every fact that the cards do not hold comes from a
 //! [`Directory`] or from [`Observations`], and every error denies.
 
-use super::containment::{exact_environment, places, resource_contains};
+use super::containment::{exact_environment, places, resource_contains, resources_disjoint};
 use super::grant::is_domain;
 use super::{
     AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
@@ -31,8 +31,10 @@ use crate::base_model::authority::{
 use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
 use crate::base_model::card::{
-    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern,
-    ToolPatternError, ToolResourcePattern, canonical_ip_host,
+    BlobResourcePattern, FilesystemPathSegmentPattern, FilesystemResourcePattern,
+    KvResourcePattern, NetworkResourcePattern, OplogResourcePattern, RdbmsResourcePattern,
+    SecretKeySegmentPattern, SecretResourcePattern, ToolPatternError, ToolResourcePattern,
+    canonical_ip_host,
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
@@ -517,6 +519,12 @@ fn resource_may_match(
     observations: &dyn Observations,
 ) -> Result<bool, EvaluationError> {
     Ok(match (except, &part.resource) {
+        (
+            _,
+            ResourcePattern::Any
+            | ResourcePattern::Tool(ToolResourcePattern::AnyInvocation)
+            | ResourcePattern::Network(NetworkResourcePattern::Any),
+        ) => true,
         (ResourcePattern::Network(except), ResourcePattern::Network(target)) => {
             except.denies(target)
         }
@@ -524,12 +532,80 @@ fn resource_may_match(
             ResourcePattern::Tool(ToolResourcePattern::Invocation(except)),
             ResourcePattern::Tool(ToolResourcePattern::Request(target)),
         ) => except.possibly_matches(target)?,
-        (_, ResourcePattern::Any) => true,
         (ResourcePattern::Card(named), ResourcePattern::Card(target)) => {
             revoke_reaches(named, target, part.verb, observations)?
         }
-        (except, target) => resource_contains(except, target),
+        (except, target) => !resources_apart(except, target),
     })
+}
+
+/// Whether no value of the requested resource is a value of the exception's resource. Every
+/// answer that the patterns cannot settle is `false`, so the exception removes the request.
+/// Containment keeps its own, coarser answer in [`resources_disjoint`].
+fn resources_apart(except: &ResourcePattern, target: &ResourcePattern) -> bool {
+    use ResourcePattern as R;
+    match (except, target) {
+        (
+            R::Kv(KvResourcePattern::StoreKey {
+                store: a,
+                key_pattern: x,
+            }),
+            R::Kv(KvResourcePattern::StoreKey {
+                store: b,
+                key_pattern: y,
+            }),
+        )
+        | (
+            R::Blob(BlobResourcePattern::BucketKey {
+                bucket: a,
+                key_pattern: x,
+            }),
+            R::Blob(BlobResourcePattern::BucketKey {
+                bucket: b,
+                key_pattern: y,
+            }),
+        ) => names_apart(a, b) || names_apart(x, y),
+        (R::Secret(SecretResourcePattern::Key(a)), R::Secret(SecretResourcePattern::Key(b))) => {
+            let glob = |segment: &SecretKeySegmentPattern| {
+                matches!(segment, SecretKeySegmentPattern::GlobStar)
+            };
+            !a.segments.iter().any(glob)
+                && !b.segments.iter().any(glob)
+                && (a.segments.len() != b.segments.len()
+                    || a.segments.iter().zip(&b.segments).any(|pair| {
+                        matches!(
+                            pair,
+                            (SecretKeySegmentPattern::Literal(x), SecretKeySegmentPattern::Literal(y))
+                                if x != y
+                        )
+                    }))
+        }
+        (
+            R::Oplog(OplogResourcePattern::Range { start: s1, end: e1 }),
+            R::Oplog(OplogResourcePattern::Range { start: s2, end: e2 }),
+        ) => e1.unwrap_or(u64::MAX) < s2.unwrap_or(0) || e2.unwrap_or(u64::MAX) < s1.unwrap_or(0),
+        (R::Rdbms(a), R::Rdbms(b)) => {
+            let database = |pattern: &RdbmsResourcePattern| match pattern {
+                RdbmsResourcePattern::Table { database, .. }
+                | RdbmsResourcePattern::Database { database } => database.clone(),
+            };
+            names_apart(&database(a), &database(b))
+                || matches!(
+                    (a, b),
+                    (
+                        RdbmsResourcePattern::Table { schema: s1, table: t1, .. },
+                        RdbmsResourcePattern::Table { schema: s2, table: t2, .. },
+                    ) if names_apart(s1, s2) || names_apart(t1, t2)
+                )
+        }
+        (R::Text(a), R::Text(b)) => names_apart(a, b),
+        (except, target) => resources_disjoint(except, target),
+    }
+}
+
+/// Whether two names that may hold `*` wildcards can never be equal.
+fn names_apart(a: &str, b: &str) -> bool {
+    !a.contains('*') && !b.contains('*') && a != b
 }
 
 /// A card ID names that card. For `revoke` it also names every card whose ancestor list holds

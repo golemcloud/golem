@@ -566,6 +566,221 @@ fn except_subtracts_from_its_own_card_only() {
 }
 
 #[test]
+fn an_exception_removes_every_request_that_it_may_overlap() {
+    let w = world();
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let shop = "/acme/customer-1/-/shop/prod";
+    let env = || PartTarget::Environment(w.place(SHOP_PROD));
+    let oplog = format!("oplog({id}) @ *");
+    let rows = [
+        (
+            format!("kv({shop}) @ *"),
+            Class::Kv,
+            "read",
+            env(),
+            "cache.secret",
+            "cache.**",
+            true,
+        ),
+        (
+            format!("kv({shop}) @ *"),
+            Class::Kv,
+            "read",
+            env(),
+            "cache.secret",
+            "cache.user-1",
+            false,
+        ),
+        (
+            format!("kv({shop}) @ *"),
+            Class::Kv,
+            "read",
+            env(),
+            "cache.secret",
+            "other.**",
+            false,
+        ),
+        (
+            format!("blob({shop}) @ *"),
+            Class::Blob,
+            "read",
+            env(),
+            "media.secret",
+            "media.**",
+            true,
+        ),
+        (
+            format!("blob({shop}) @ *"),
+            Class::Blob,
+            "read",
+            env(),
+            "media.secret",
+            "other.**",
+            false,
+        ),
+        (
+            format!("secret({shop}) @ *"),
+            Class::Secret,
+            "reveal",
+            env(),
+            "db.password",
+            "db.*",
+            true,
+        ),
+        (
+            format!("secret({shop}) @ *"),
+            Class::Secret,
+            "reveal",
+            env(),
+            "db.password",
+            "api.key",
+            false,
+        ),
+        (
+            oplog.clone(),
+            Class::Oplog,
+            "read",
+            w.agent_target(0),
+            "start=0:end=100",
+            "",
+            true,
+        ),
+        (
+            oplog.clone(),
+            Class::Oplog,
+            "read",
+            w.agent_target(0),
+            "start=0:end=100",
+            "start=50:end=150",
+            true,
+        ),
+        (
+            oplog.clone(),
+            Class::Oplog,
+            "read",
+            w.agent_target(0),
+            "start=0:end=100",
+            "start=100:end=200",
+            true,
+        ),
+        (
+            oplog.clone(),
+            Class::Oplog,
+            "read",
+            w.agent_target(0),
+            "start=0:end=100",
+            "start=200:end=300",
+            false,
+        ),
+        (
+            format!("rdbms({shop}) @ *"),
+            Class::Rdbms,
+            "query",
+            env(),
+            "shop.public.secrets",
+            "database(shop)",
+            true,
+        ),
+        (
+            format!("rdbms({shop}) @ *"),
+            Class::Rdbms,
+            "query",
+            env(),
+            "shop.public.secrets",
+            "shop.public.*",
+            true,
+        ),
+        (
+            format!("rdbms({shop}) @ *"),
+            Class::Rdbms,
+            "query",
+            env(),
+            "shop.public.secrets",
+            "shop.public.orders",
+            false,
+        ),
+        (
+            format!("rdbms({shop}) @ *"),
+            Class::Rdbms,
+            "query",
+            env(),
+            "shop.public.secrets",
+            "database(billing)",
+            false,
+        ),
+        (
+            format!("environment.domain-registration({shop}) @ *"),
+            Class::EnvironmentDomainRegistration,
+            "create",
+            env(),
+            "*.example.com",
+            "api.example.com",
+            true,
+        ),
+        (
+            format!("environment.domain-registration({shop}) @ *"),
+            Class::EnvironmentDomainRegistration,
+            "create",
+            env(),
+            "shop.example.com",
+            "api.example.com",
+            false,
+        ),
+    ];
+    for (prefix, class, name, target, except, requested, removed) in rows {
+        let part = [Part {
+            verb: verb(class, name),
+            target,
+            resource: resource(class, requested),
+        }];
+        let open = w.card(20, &[&format!("{prefix} : {name} : *")], &[]);
+        let card = w.card(
+            21,
+            &[&format!("{prefix} : {name} : *")],
+            &[&format!("{prefix} : {name} : {except}")],
+        );
+        assert!(
+            allows(&w, Some(&me), &[wallet(&open)], &[], &part),
+            "{requested}"
+        );
+        assert_eq!(
+            allows(&w, Some(&me), &[wallet(&card)], &[], &part),
+            !removed,
+            "{prefix} except {except}, request {requested}"
+        );
+    }
+
+    let git = "tool(/acme/customer-1/-/shop/prod/git) @ *";
+    let no_push = w.card(
+        22,
+        &[&format!("{git} : invoke : *")],
+        &[&format!("{git} : invoke : push")],
+    );
+    let invoke = |resource| {
+        [Part {
+            verb: verb(Class::Tool, "invoke"),
+            target: w.git(),
+            resource,
+        }]
+    };
+    assert!(!allows(
+        &w,
+        Some(&me),
+        &[wallet(&no_push)],
+        &[],
+        &invoke(ResourcePattern::Tool(ToolResourcePattern::AnyInvocation))
+    ));
+    assert!(allows(
+        &w,
+        Some(&me),
+        &[wallet(&no_push)],
+        &[],
+        &invoke(opaque_status())
+    ));
+}
+
+#[test]
 fn a_limit_grant_whose_placeholder_has_no_value_allows_nothing() {
     let w = world();
     let account = w.account_pair(0);
