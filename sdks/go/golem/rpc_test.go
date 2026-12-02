@@ -207,7 +207,6 @@ func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 		{"internal", host.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
 		{"conflict", host.MakeRpcErrorConflict("the key is current"), RemoteConflict},
 		{"cancelled", host.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
-		{"cannot cancel running", host.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
 		{"reentrant call", host.MakeRpcErrorReentrantCall("self"), RemoteReentrantCall},
 	} {
 		err := rpcErrorToGo("agent-1", "charge", tc.in)

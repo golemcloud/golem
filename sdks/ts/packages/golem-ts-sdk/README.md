@@ -545,9 +545,9 @@ started the invocation, or a caller with the applicable management permission, c
 `status()`, `awaitResult()` or `cancel()` it. Dropping the handle, or aborting `awaitResult`
 through its `signal`, only detaches: the invocation keeps running. `trigger` and `schedule`
 reject methods with stream inputs or outputs and never send a scope card. `cancel()` withdraws an
-invocation that has not started and resolves to `false` when it already finished or was already cancelled; cancelling a
-running invocation is not supported and rejects with a `cannot-cancel-running`
-`RemoteCallError`. Rebuild a handle from a stored ID with `Invocation.get(id, Def.methods.add)`,
+invocation that has not started, and records a cancel request for a running one, which its code
+observes; both resolve to `true`. It resolves to `false` when the invocation already finished
+and its background work ended, or was already withdrawn. Rebuild a handle from a stored ID with `Invocation.get(id, Def.methods.add)`,
 whose method spec decodes the result. Invocation metadata is only part of awaited results.
 
 ## Runtime tool reflection

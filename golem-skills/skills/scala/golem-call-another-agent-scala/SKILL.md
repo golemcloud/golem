@@ -56,7 +56,7 @@ The signatures above describe durable targets with stream-free methods. Ephemera
 
 An awaited call cannot be cancelled from Scala: a `Future` has no cancel. To cancel work before it starts, trigger or schedule it and cancel its handle.
 
-Failures arrive as a failed `Future` with `golem.runtime.rpc.AgentRpcException`, whose `error: AgentRpcError` tells the cases apart: `Denied`, `NotFound`, `Cancelled`, `CannotCancelRunning`, `RemoteInternal`, `Conflict`, and the agent-domain errors.
+Failures arrive as a failed `Future` with `golem.runtime.rpc.AgentRpcException`, whose `error: AgentRpcError` tells the cases apart: `Denied`, `NotFound`, `Cancelled`, `RemoteInternal`, `Conflict`, and the agent-domain errors.
 
 ## Other Call Modes
 
@@ -70,7 +70,7 @@ val triggered: Future[Invocation[Int]] = counter.increment.trigger()
 val scheduled: Future[Invocation[Int]] = counter.increment.scheduleAt(Datetime.afterSeconds(60))
 ```
 
-The handle has `id`, `status()`, `awaitResult()` and `cancel()`. The ID is a locator, not authority: only the starter or a caller with the applicable management permission can observe or cancel the invocation. Dropping the handle only detaches, and a running invocation cannot be cancelled (`AgentRpcError.CannotCancelRunning`). See the `golem-fire-and-forget-scala` and `golem-schedule-future-call-scala` skills.
+The handle has `id`, `status()`, `awaitResult()` and `cancel()`. The ID is a locator, not authority: only the starter or a caller with the applicable management permission can observe or cancel the invocation. Dropping the handle only detaches, and `cancel()` on a running invocation records a cancel request, which its code observes. See the `golem-fire-and-forget-scala` and `golem-schedule-future-call-scala` skills.
 
 ## Agents Without a Key
 

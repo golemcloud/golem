@@ -58,7 +58,7 @@ const run = await counter.increment.schedule(Datetime.fromDate(new Date(Date.now
 const withdrawn = await run.cancel();
 ```
 
-`cancel()` resolves to `true` when it withdrew the invocation, `false` when it already finished or was already cancelled, and rejects with a `cannot-cancel-running` `RemoteCallError` when it is running. Awaiting a cancelled invocation with `run.awaitResult()` rejects with `cancelled`.
+`cancel()` resolves to `true` when it withdrew the invocation, or recorded a cancel request for a running one, which its code observes; `false` when it already finished or was already withdrawn. Awaiting a cancelled invocation with `run.awaitResult()` rejects with `cancelled`.
 
 To cancel from a later invocation of the same agent, keep `run.id.toString()` in agent state and rebuild the handle without a remote call:
 

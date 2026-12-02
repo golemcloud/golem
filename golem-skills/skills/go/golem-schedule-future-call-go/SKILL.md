@@ -70,7 +70,7 @@ func init() {
 		if id, ok := ctx.State.pending.Get(); ok {
 			// false when it already finished or was already canceled
 			if _, err := counter.Increment.Invocation(id).Cancel(); err != nil {
-				panic(err) // kind golem.RemoteCannotCancelRunning while it runs
+				panic(err)
 			}
 			ctx.State.pending = golem.None[golem.InvocationID]()
 		}
@@ -79,7 +79,7 @@ func init() {
 }
 ```
 
-`Cancel()` returns `(bool, error)`: `true` when it withdrew the invocation, `false` when the invocation already finished or was already canceled, and a `*golem.RemoteCallError` of kind `golem.RemoteCannotCancelRunning` when it is running. `AwaitResult()` on a canceled invocation fails with kind `golem.RemoteCancelled`. The ID only locates the invocation: only the agent that scheduled it, or a caller with management permission, may observe or cancel it.
+`Cancel()` returns `(bool, error)`: `true` when it withdrew the invocation, or when the invocation is running and `Cancel()` recorded a cancel request that its code observes; `false` when the invocation already finished or was already canceled. `AwaitResult()` on a canceled invocation fails with kind `golem.RemoteCancelled`. The ID only locates the invocation: only the agent that scheduled it, or a caller with management permission, may observe or cancel it.
 
 ## Scheduling a future call to itself
 

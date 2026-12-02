@@ -102,18 +102,16 @@ fn not_found_is_recorded_for_every_operation() {
 }
 
 #[test]
-fn cancel_records_its_decision_and_a_running_refusal() {
-    assert_eq!(
-        cancel_outcome(Ok(success(invocation_handle_success::Result::Cancelled(
-            false
-        ))))
-        .unwrap(),
-        Ok(false)
-    );
-    assert!(matches!(
-        cancel_outcome(Err(WorkerExecutorError::CannotCancelRunningInvocation)).unwrap(),
-        Err(RpcError::CannotCancelRunning { .. })
-    ));
+fn cancel_records_its_decision() {
+    for decided in [false, true] {
+        assert_eq!(
+            cancel_outcome(Ok(success(invocation_handle_success::Result::Cancelled(
+                decided
+            ))))
+            .unwrap(),
+            Ok(decided)
+        );
+    }
 }
 
 #[test]

@@ -9,7 +9,7 @@ description: "Calling another agent and awaiting the result in a MoonBit Golem p
 
 The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each agent, enabling agent-to-agent communication via RPC. An awaited call blocks the calling agent until the target agent returns a result.
 
-Cancelling the task that makes an awaited call withdraws the invocation on a best-effort basis while it has not started; once it runs, it keeps running. To withdraw work later, start it with `trigger_<m>` and call the handle's `cancel()`, which raises `RpcError::CannotCancelRunning` while the invocation runs.
+Cancelling the task that makes an awaited call withdraws the invocation on a best-effort basis while it has not started; once it runs, it keeps running. To withdraw work later, start it with `trigger_<m>` and call the handle's `cancel()`, which records a cancel request that the invocation's code observes while it runs.
 
 ## Getting a Client (Scoped)
 

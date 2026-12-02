@@ -1864,10 +1864,10 @@
     },
     "invocation.cancel": {
       "type": "object",
-      "description": "The invocation after `golem invocation cancel`: its state is `cancelled` when the cancel took effect, or the state that kept it from being cancelled.",
+      "description": "The invocation after `golem invocation cancel`, or after it ended with `--await`: its state is `cancelled` when a pending or scheduled invocation was withdrawn. A started invocation keeps its state and has `cancelRequested` set until it and its background work end.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation cancel",
-      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "$type": { "const": "invocation.cancel" },
         "invocationId": { "type": "string" },
@@ -1877,7 +1877,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -10804,7 +10805,7 @@
     },
     "InvocationSummary": {
       "type": "object",
-      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "invocationId": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
@@ -10813,7 +10814,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },

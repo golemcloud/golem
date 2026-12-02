@@ -33,8 +33,6 @@ pub(all) enum AgentRpcError {
   /// The awaited invocation was cancelled: withdrawn before it started, or
   /// ended early because a cancel request reached it.
   Cancelled(String)
-  /// A cancellation found the invocation already running.
-  CannotCancelRunning(String)
   /// The call would wait for an invocation of its target that the call itself
   /// descends from, so it would never run.
   ReentrantCall(String)
@@ -86,8 +84,6 @@ fn rpc_error(error : @agentHost.RpcError) -> ReflectError {
       RemoteInternalError(message) => AgentRpcError::RemoteInternal(message)
       Conflict(message) => AgentRpcError::Conflict(message)
       Cancelled(message) => AgentRpcError::Cancelled(message)
-      CannotCancelRunning(message) =>
-        AgentRpcError::CannotCancelRunning(message)
       ReentrantCall(message) => AgentRpcError::ReentrantCall(message)
       RemoteAgentError(error) =>
         match error {

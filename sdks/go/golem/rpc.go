@@ -384,11 +384,8 @@ const (
 	// key, or the agent at the ID that a key derives has another key.
 	RemoteConflict
 	// RemoteCancelled means the awaited invocation was withdrawn before it
-	// started.
+	// started, or ended early because a cancel request reached it.
 	RemoteCancelled
-	// RemoteCannotCancelRunning means a cancellation found the invocation
-	// already running, which cannot be withdrawn.
-	RemoteCannotCancelRunning
 	// RemoteReentrantCall means the call would wait for an invocation of its
 	// target that the call itself descends from, so it would never run.
 	RemoteReentrantCall
@@ -398,8 +395,6 @@ func (k RemoteCallErrorKind) String() string {
 	switch k {
 	case RemoteCancelled:
 		return "cancelled"
-	case RemoteCannotCancelRunning:
-		return "cannot cancel running"
 	case RemoteReentrantCall:
 		return "reentrant call"
 	case RemoteDenied:
@@ -461,8 +456,6 @@ func rpcErrorToGo(target, method string, e host.RpcError) error {
 		err.Kind, err.Message = RemoteConflict, e.Conflict()
 	case host.RpcErrorCancelled:
 		err.Kind, err.Message = RemoteCancelled, e.Cancelled()
-	case host.RpcErrorCannotCancelRunning:
-		err.Kind, err.Message = RemoteCannotCancelRunning, e.CannotCancelRunning()
 	case host.RpcErrorReentrantCall:
 		err.Kind, err.Message = RemoteReentrantCall, e.ReentrantCall()
 	default:

@@ -16278,6 +16278,51 @@ mod tests {
         assert!(got.result.is_none());
     }
 
+    /// A cancel that the executor accepts after the invocation's result reaches its settling
+    /// background work, so it is a request, and the summary keeps the recorded result. A
+    /// withdrawal leaves the invocation cancelled, with no code left to observe a request.
+    #[test]
+    async fn an_accepted_cancel_is_a_request_unless_it_withdrew_the_invocation() {
+        use crate::api::invocation::InvocationState;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind as ProtoKind, InvocationLifecycleState as ProtoState,
+        };
+        for (state, expected_state, requested) in [
+            (ProtoState::Completed, InvocationState::Completed, true),
+            (ProtoState::Cancelled, InvocationState::Cancelled, false),
+        ] {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(harness.component_revision);
+            let invocation_id = golem_common::model::InvocationId(Uuid::new_v4());
+            let owned = golem_common::model::OwnedInvocationId::new(
+                harness.some_agent_id().agent_id,
+                invocation_id,
+            );
+            *harness.worker_client.invocation_summary.lock().unwrap() = Some(
+                invocation_summary_proto(invocation_id, state, ProtoKind::Method, None),
+            );
+
+            let cancellation = harness
+                .worker_service
+                .cancel_invocation_by_id(
+                    harness.environment_id,
+                    &owned,
+                    AuthCtx::system(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(cancellation.summary.state, expected_state);
+            assert_eq!(
+                cancellation.requested, requested,
+                "an accepted cancel of a {expected_state:?} invocation"
+            );
+        }
+    }
+
     #[test]
     fn a_typeless_owner_keeps_the_1_6_check() {
         use golem_common::model::card::recipient::RecipientPattern;

@@ -100,9 +100,9 @@ func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 	}
 }
 
-// Cancel tells a withdrawn invocation from one that had already ended, and
-// fails for a running one.
-func TestAnInvocationCancelsOnlyBeforeItStarts(t *testing.T) {
+// Cancel tells a withdrawn or requested invocation from one that had already
+// ended, and reports a host failure as a RemoteCallError.
+func TestAnInvocationCancelReportsTheHostAnswer(t *testing.T) {
 	script := &scriptedInvocation{cancel: witTypes.Ok[bool, host.RpcError](true)}
 	inv := newInvocation(script.ops(), "charge", decodeOutput[Unit])
 	if ok, err := inv.Cancel(); !ok || err != nil {
@@ -112,9 +112,9 @@ func TestAnInvocationCancelsOnlyBeforeItStarts(t *testing.T) {
 	if ok, err := inv.Cancel(); ok || err != nil {
 		t.Fatalf("a repeated Cancel() = %v, %v; want false", ok, err)
 	}
-	script.cancel = witTypes.Err[bool](host.MakeRpcErrorCannotCancelRunning("running"))
-	if ok, err := inv.Cancel(); ok || remoteKind(t, err) != RemoteCannotCancelRunning {
-		t.Fatalf("cancelling a running invocation gave %v, %v", ok, err)
+	script.cancel = witTypes.Err[bool](host.MakeRpcErrorDenied("not the starter"))
+	if ok, err := inv.Cancel(); ok || remoteKind(t, err) != RemoteDenied {
+		t.Fatalf("a denied Cancel() gave %v, %v", ok, err)
 	}
 }
 

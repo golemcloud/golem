@@ -414,10 +414,6 @@ pub enum RpcError {
     Cancelled {
         details: String,
     },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
-        details: String,
-    },
     /// The call would wait for an invocation of its target that it descends from.
     ReentrantCall {
         details: String,
@@ -443,9 +439,6 @@ impl From<SerializableRpcError> for RpcError {
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
-            SerializableRpcError::CannotCancelRunning { details } => {
-                Self::CannotCancelRunning { details }
-            }
             SerializableRpcError::ReentrantCall { details } => Self::ReentrantCall { details },
         }
     }
@@ -466,9 +459,6 @@ impl From<RpcError> for SerializableRpcError {
             }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
-            RpcError::CannotCancelRunning { details } => {
-                SerializableRpcError::CannotCancelRunning { details }
-            }
             RpcError::ReentrantCall { details } => SerializableRpcError::ReentrantCall { details },
         }
     }
@@ -487,9 +477,6 @@ impl Display for RpcError {
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
-            RpcError::CannotCancelRunning { details } => {
-                write!(f, "Cannot cancel a running invocation: {details}")
-            }
             RpcError::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
@@ -542,11 +529,6 @@ impl From<WorkerExecutorError> for RpcError {
             error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
                 details: error.to_string(),
             },
-            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
-                RpcError::CannotCancelRunning {
-                    details: error.to_string(),
-                }
-            }
             WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
             error @ WorkerExecutorError::PendingBoundFull {
                 retry_after_seconds,
@@ -590,7 +572,6 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
             WitRpcError::Conflict(details) => Self::Conflict { details },
             WitRpcError::Cancelled(details) => Self::Cancelled { details },
-            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             WitRpcError::ReentrantCall(details) => Self::ReentrantCall { details },
             WitRpcError::RemoteAgentError(err) => {
                 match golem_common::schema::agent::wit::decode_agent_error(err) {
@@ -616,7 +597,6 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             | RpcError::PendingBoundFull { details, .. } => Self::RemoteInternalError(details),
             RpcError::Conflict { details } => Self::Conflict(details),
             RpcError::Cancelled { details } => Self::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
             RpcError::ReentrantCall { details } => Self::ReentrantCall(details),
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
