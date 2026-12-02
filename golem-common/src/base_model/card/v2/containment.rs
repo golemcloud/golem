@@ -103,6 +103,10 @@ pub enum ContainmentError {
     PlaceholderHasNoValue,
     #[error("the principal has no exact recipient form")]
     NoExactRecipient,
+    #[error("the grant records another lifetime of the principal's agent")]
+    AgentLifetimeConflict,
+    #[error("the grant for the principal would allow more than the grant")]
+    NarrowingWidens,
     #[error(transparent)]
     Invalid(#[from] ParseError),
 }
@@ -354,7 +358,9 @@ impl Grant {
     }
 
     /// This grant for the principal with `pair` alone: each placeholder takes the principal's
-    /// value, and the recipient becomes the principal's exact form.
+    /// value, and the recipient becomes the principal's exact form. The result is always
+    /// inside this grant: a narrowing that would cover more, such as a wildcard verb that
+    /// covers more verbs for the resolved owner, is refused.
     pub fn narrow_for(
         &self,
         pair: &Pair,
@@ -364,7 +370,11 @@ impl Grant {
         if !recipient_admits(self, &holder, directory) {
             return Err(ContainmentError::NotAdmitted);
         }
-        narrow_for_holder(self, &holder)
+        let narrowed = narrow_for_holder(self, &holder)?;
+        if !self.contains(&narrowed, directory) {
+            return Err(ContainmentError::NarrowingWidens);
+        }
+        Ok(narrowed)
     }
 }
 
@@ -983,13 +993,20 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
         grant.resource().clone(),
     )?;
     narrowed.agent_fingerprints = grant.agent_fingerprints.clone();
+    // One map holds the fingerprints of the owner and the recipient, so a grant that records
+    // another lifetime of the holder's agent cannot name the holder as well.
     if let Holder::Agent {
         agent_id,
         fingerprint,
         ..
     } = holder
+        && *narrowed
+            .agent_fingerprints
+            .entry(*agent_id)
+            .or_insert(*fingerprint)
+            != *fingerprint
     {
-        narrowed.agent_fingerprints.insert(*agent_id, *fingerprint);
+        return Err(ContainmentError::AgentLifetimeConflict);
     }
     Ok(narrowed)
 }
@@ -1122,7 +1139,7 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal.
+/// that principal, and none when the exception's recipient does not admit that principal.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1136,21 +1153,29 @@ fn except_kept(
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        recipient_admits(except, &holder, directory)
-            && narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
-                child_except
-                    .iter()
-                    .any(|kept| kept.contains(&narrowed, directory))
-            })
+        if !recipient_admits(except, &holder, directory) {
+            // The exception removes nothing from a grant that only this principal uses. A
+            // recipient that still holds a placeholder may admit the principal once resolved.
+            return !super::grant::contains_placeholder(&except.recipient().to_string());
+        }
+        narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
+            child_except
+                .iter()
+                .any(|kept| kept.contains(&narrowed, directory))
+        })
     })
 }
 
 fn condition_kept(condition: &Condition, kept: &[Condition]) -> bool {
     match condition {
         Condition::SourceNetworks(source) => kept.iter().any(|kept| match kept {
-            Condition::SourceNetworks(child) => child
-                .iter()
-                .all(|network| source.iter().any(|outer| outer.0.contains(&network.0))),
+            // An empty list is refused, so no reading of it can lift the source's limit.
+            Condition::SourceNetworks(child) => {
+                !child.is_empty()
+                    && child
+                        .iter()
+                        .all(|network| source.iter().any(|outer| outer.0.contains(&network.0)))
+            }
         }),
     }
 }
