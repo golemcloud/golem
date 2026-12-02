@@ -49,8 +49,9 @@ fn skip_unreadable_agent(owned_agent_id: &OwnedAgentId, error: &WorkerExecutorEr
 
 /// Logs that recovery leaves the agent as it is, because the registry does not find its component
 /// revision, for example because its environment is deleted. The member stays in the recovery
-/// index, and the agent keeps its oplog and its filesystem snapshots. After a restore, the next
-/// shard assignment change or the next call resumes the agent.
+/// index, and the agent keeps its oplog and its filesystem snapshots. After a restore, an
+/// `Interrupted` agent runs again at its next call. An agent with another tracked status resumes
+/// at the next shard assignment change or at its next call.
 fn skip_agent_without_component(owned_agent_id: &OwnedAgentId) {
     warn!(
         agent_id = %owned_agent_id,

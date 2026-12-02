@@ -1392,8 +1392,7 @@ impl AttemptFailure {
 /// What shard-assignment recovery does with one worker's computed status: `Ok(Some)` to restart
 /// it, `Ok(None)` to skip it, `Err` to fail the whole assignment.
 ///
-/// The same distinction `enum_workers_at_key` draws for the scan itself. The scan also skips an
-/// agent whose component revision the registry does not find, because its environment is deleted:
+/// The same distinction `enum_workers_at_key` draws for the scan itself:
 ///
 /// - `Ok(None)` from the status computation means the oplog is gone - a delete that raced the
 ///   index read. There is nothing to resume, so that one agent is skipped.
@@ -1405,6 +1404,9 @@ impl AttemptFailure {
 ///   restart policy retries. Recovery is idempotent - a worker restarted on an earlier attempt is
 ///   simply found running on the next - so re-running the whole scan is safe. The restart that
 ///   follows a computed status is treated the same way by the caller.
+///
+/// The scan also skips an agent whose component revision the registry does not find, because its
+/// environment, application or account is deleted.
 ///
 /// Every storage read on this path has already had the key-value retry budget, which is sized to
 /// outlast an AWS failover, so what arrives here as `Err` is what outlived that budget. A worker
