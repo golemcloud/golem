@@ -53,7 +53,9 @@ use golem_common::model::error::{ErrorBody, ErrorsBody, ForbiddenErrorBody};
 use golem_common::model::security_scheme::SecuritySchemeId;
 use golem_common::{IntoAnyhow, SafeDisplay};
 use golem_service_base::model::auth::AuthorizationError;
-use golem_service_base::model::auth::denial::{DenialRenderer, FORBIDDEN_MESSAGE, UnknownId};
+use golem_service_base::model::auth::denial::{
+    DenialRenderer, FORBIDDEN_MESSAGE, SELF_TARGET_MESSAGE, UnknownId,
+};
 use poem_openapi::ApiResponse;
 use poem_openapi::payload::Json;
 use std::sync::Arc;
@@ -381,6 +383,7 @@ impl From<AuthorizationError> for ApiError {
             | AuthorizationError::PermissionEvaluationFailed { .. } => {
                 RegistryDenials.forbidden(None)
             }
+            AuthorizationError::SelfTarget => RegistryDenials.self_target(),
             other => Self::forbidden(api::error_code::AUTH_FORBIDDEN, other.to_safe_string()),
         }
     }
@@ -411,6 +414,13 @@ impl DenialRenderer for RegistryDenials {
             code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
             cause: None,
         }))
+    }
+
+    fn self_target(&self) -> ApiError {
+        ApiError::bad_request(
+            api::error_code::SELF_TARGET,
+            SELF_TARGET_MESSAGE.to_string(),
+        )
     }
 }
 
@@ -2659,6 +2669,29 @@ mod tests {
                 other => panic!("{kind:?}: expected 404, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_self_target_refusal_is_the_registrys_bad_request() {
+        use golem_common::model::authority::Denial;
+        use golem_service_base::model::auth::denial::{DenialRenderer, SELF_TARGET_MESSAGE};
+
+        fn body(error: ApiError) -> serde_json::Value {
+            match error {
+                ApiError::BadRequest(body) => serde_json::to_value(&body.0).unwrap(),
+                other => panic!("expected 400, got {other:?}"),
+            }
+        }
+
+        let rendered = body(RegistryDenials.render(&Denial::SelfTarget, &[]));
+        assert_eq!(
+            rendered,
+            serde_json::json!({"errors": [SELF_TARGET_MESSAGE], "code": "SELF_TARGET"})
+        );
+        assert_eq!(
+            body(ApiError::from(AuthorizationError::SelfTarget)),
+            rendered
+        );
     }
 
     #[test]
