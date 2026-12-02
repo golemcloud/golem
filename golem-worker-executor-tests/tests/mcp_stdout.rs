@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::mcp_import::{McpImport, McpImportSource};
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{IdempotencyKey, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_mcp_import::tool::{Limits, ProjectedTool};
@@ -23,7 +23,7 @@ use golem_service_base::clients::registry::McpRuntimeCredential;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -352,14 +352,18 @@ async fn projects_only_streamable_content(
         );
     }
     let oplog = agent.oplog(executor).await?;
-    let mcp_starts = oplog.starts_of(MCP_CALL);
-    let starts = mcp_starts.len();
-    let ends = mcp_starts
-        .iter()
-        .map(|start| oplog.call(start.oplog_index).ends.len())
-        .sum::<usize>();
-    assert_eq!((starts, ends), (6, 6));
+    six_mcp_calls_with_six_ends(&oplog).check();
     Ok(())
+}
+
+/// Six `MCP_CALL` calls, with six `End` entries between them.
+fn six_mcp_calls_with_six_ends(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(oplog)
+        .count(format!("{MCP_CALL} Start"), Count::exactly(6), |entry| {
+            matches!(entry, PublicOplogEntry::Start(start) if start.function_name == MCP_CALL)
+        })
+        .calls(Calls::named(MCP_CALL))
+        .total(Terminals::exactly(6).ends_only())
 }
 
 /// Cancels the MCP invocation of tool `name` while it is held at its checkpoint; the result

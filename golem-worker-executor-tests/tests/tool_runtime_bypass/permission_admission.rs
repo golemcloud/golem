@@ -64,7 +64,9 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::invocation_error::{InvocationError, InvocationErrorExt};
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{
+    Boundary, Calls, Forbid, OplogRules, OplogView, Terminals, Until,
+};
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
 use golem_worker_executor::storage::scheduler::SchedulerStorageError;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
@@ -541,57 +543,32 @@ fn rejection_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
         .collect()
 }
 
-/// Returns the entity invocation and invocation-rejected `Start`s that have no `End` or
-/// `Cancelled`, and fails when one has more than one terminal.
-fn unterminated_entity_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == ENTITY_INVOKE
-                    || is_invocation_rejected(&start.function_name) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .filter(|start| {
-            let terminals = oplog.call(*start).terminal_count();
-            assert!(
-                terminals <= 1,
-                "entity invocation {start} has {terminals} terminals"
-            );
-            terminals == 0
-        })
-        .collect()
+/// Fails unless every entity invocation and invocation-rejected `Start` has exactly one `End`
+/// or `Cancelled`.
+fn assert_entity_starts_terminated(oplog: &[PublicOplogEntryWithIndex]) {
+    entity_starts_terminated(oplog).check();
+}
+
+fn entity_starts_terminated(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(oplog)
+        .calls(Calls::named(ENTITY_INVOKE).or(Calls::name_ends_with("invocation-rejected")))
+        .each_has(Terminals::exactly(1))
 }
 
 /// Fails when a positional record (`Start`, `End` or `Cancelled`) follows the last
 /// `AgentInvocationFinished` before the next invocation starts.
 fn assert_no_positional_records_after_last_finished(oplog: &[PublicOplogEntryWithIndex]) {
-    let Some(finished) = oplog
-        .iter()
-        .rposition(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-    else {
-        panic!("no invocation has finished");
-    };
-    for entry in oplog[finished + 1..]
-        .iter()
-        .take_while(|entry| !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    {
-        assert!(
-            !matches!(
-                entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            ),
-            "positional record {} follows AgentInvocationFinished at {}: {:?}",
-            entry.oplog_index,
-            oplog[finished].oplog_index,
-            entry.entry
-        );
-    }
+    no_positional_records_after_last_finished(oplog).check();
+}
+
+fn no_positional_records_after_last_finished(
+    oplog: &[PublicOplogEntryWithIndex],
+) -> OplogRules<'_> {
+    OplogRules::of(oplog).nothing_after(
+        Boundary::LastFinished,
+        Until::NextInvocationStarted,
+        Forbid::START_END_CANCELLED,
+    )
 }
 
 async fn wait_for_effect(fixture: &PermissionFixture, prefix: &str) -> anyhow::Result<String> {
@@ -688,7 +665,7 @@ impl HistoryBeforeCrash {
             entity_starts(&self.oplog, PERMISSION_PROBE).count(),
             "the restart started a new leaf invocation for a recorded call"
         );
-        assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+        assert_entity_starts_terminated(&oplog);
         Ok(())
     }
 }
@@ -773,7 +750,7 @@ async fn underlying_admission_denies_middleware_rewritten_command_and_argument(
         1,
         "a denied Underlying call started the provider"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(())
 }
 
@@ -822,7 +799,7 @@ async fn adapter_needs_caller_owned_grants_for_outer_and_inner_representations(
     assert_eq!(permission_effects(&fixture), vec!["permission/read/public"]);
     let oplog = owner_oplog(&fixture).await?;
     assert_eq!(entity_starts(&oplog, PERMISSION_PROBE).count(), 1);
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(())
 }
 
@@ -906,10 +883,7 @@ async fn underlying_admission_composes_the_inherited_invocation_scope(
         permission_effects(&fixture),
         vec!["permission/read/public", "permission/delete/public"]
     );
-    assert_eq!(
-        unterminated_entity_starts(&owner_oplog(&fixture).await?),
-        Vec::new()
-    );
+    assert_entity_starts_terminated(&owner_oplog(&fixture).await?);
     Ok(())
 }
 
@@ -955,7 +929,7 @@ async fn revocation_between_underlying_calls(
     );
     let oplog = owner_oplog(&fixture).await?;
     assert_eq!(entity_starts(&oplog, PERMISSION_PROBE).count(), 1);
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(key)
 }
 
@@ -1224,7 +1198,7 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
         1,
         "the descendant started after recovery must leave a durable rejection"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }
@@ -1669,7 +1643,7 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
         middleware_start < queued_at && queued_at < revoked_at && revoked_at < delete_start,
         "the middleware must consume the scope root revocation before starting its delete"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }
@@ -1747,7 +1721,7 @@ async fn structural_wildcards_and_denials_apply_to_ambient_and_underlying_calls(
         ]
     );
     let oplog = owner_oplog(&fixture).await?;
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }

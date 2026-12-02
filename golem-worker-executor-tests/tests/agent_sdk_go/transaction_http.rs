@@ -20,9 +20,9 @@ use crate::transactions::SagaPeer;
 use golem_common::data_value;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start,
@@ -200,28 +200,29 @@ async fn recover_after_restart(
         SAGA_SENDS,
         "repair must reuse the interrupted HTTP Start"
     );
-    let finished = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-        PublicOplogEntry::AgentInvocationFinished(done)
-            if done.method_name.as_deref() == Some("transaction-callback"))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(finished.len(), 1);
-    for entry in &oplog {
-        if matches!(&entry.entry, PublicOplogEntry::Start(_)) {
-            assert!(entry.oplog_index < finished[0].oplog_index);
-            assert!(
-                oplog.iter().any(|terminal| match &terminal.entry {
-                    PublicOplogEntry::End(end) => end.start_index == entry.oplog_index,
-                    PublicOplogEntry::Cancelled(end) => end.start_index == entry.oplog_index,
-                    _ => false,
-                }),
-                "unsettled Start: {entry:?}"
-            );
-        }
-    }
+    callback_settled_once(&oplog).check();
     executor.check_oplog_is_queryable(&http.id).await?;
     Ok(())
+}
+
+fn is_callback_finished(entry: &PublicOplogEntry) -> bool {
+    matches!(entry, PublicOplogEntry::AgentInvocationFinished(done)
+        if done.method_name.as_deref() == Some("transaction-callback"))
+}
+
+/// The repaired `transaction-callback` invocation finishes once, and every `Start` comes before
+/// its `AgentInvocationFinished` and has an `End` or `Cancelled`.
+fn callback_settled_once(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    let rules = OplogRules::of(oplog)
+        .count(
+            "transaction-callback AgentInvocationFinished",
+            Count::exactly(1),
+            is_callback_finished,
+        )
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1));
+    match oplog.first_index_of(is_callback_finished) {
+        Some(finished) => rules.calls(Calls::all()).each_before(finished),
+        None => rules,
+    }
 }

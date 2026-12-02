@@ -35,7 +35,7 @@ use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within,
 };
 use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer, read_request_headers};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::{
     HttpClientConfig, HttpClientEnabledConfig, OplogConfig,
 };
@@ -1106,12 +1106,10 @@ async fn run_overlapping_sends_completing_out_of_order(
 /// enforced: all 16 send `Start` entries precede every send `End` entry, and the `End` order is
 /// not the `Start` order.
 fn assert_sends_overlap_and_complete_out_of_order(oplog: &[PublicOplogEntryWithIndex]) {
+    OplogRules::of(oplog)
+        .ended_calls("http::client::send", 16)
+        .check();
     let sends = partition_starts(oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, 16, 0),
-        "all 16 concurrent sends must complete with an End: {sends:?}"
-    );
     let send_starts: HashSet<_> = sends.ended.iter().copied().collect();
     let max_start_index = *sends.ended.iter().max().unwrap();
     let ends_in_oplog_order: Vec<_> = oplog
@@ -1398,6 +1396,53 @@ impl TerminalCounts {
     }
 }
 
+/// Rules on the `Start` entries of one host function, by how their calls end.
+trait CallOutcomes {
+    /// `count` `Start` entries of `function`, each with one `End` and no `Cancelled`.
+    fn ended_calls(self, function: &str, count: usize) -> Self;
+    /// `count` `Start` entries of `function`, each with one `Cancelled` and no `End`.
+    fn cancelled_calls(self, function: &str, count: usize) -> Self;
+    /// `count` `Start` entries of `function`, none with an `End` or a `Cancelled`.
+    fn open_calls(self, function: &str, count: usize) -> Self;
+    /// No `Start` entry of `function`.
+    fn no_calls(self, function: &str) -> Self;
+}
+
+impl CallOutcomes for OplogRules<'_> {
+    fn ended_calls(self, function: &str, count: usize) -> Self {
+        starts_of_function(self, function, count)
+            .calls(Calls::named(function))
+            .each_has(Terminals::exactly(1).ends_only().no_cancelled())
+    }
+
+    fn cancelled_calls(self, function: &str, count: usize) -> Self {
+        starts_of_function(self, function, count)
+            .calls(Calls::named(function))
+            .each_has(Terminals::exactly(1))
+            .calls(Calls::named(function))
+            .each_has(Terminals::none().ends_only())
+    }
+
+    fn open_calls(self, function: &str, count: usize) -> Self {
+        starts_of_function(self, function, count)
+            .calls(Calls::named(function))
+            .each_has(Terminals::none())
+    }
+
+    fn no_calls(self, function: &str) -> Self {
+        starts_of_function(self, function, 0)
+    }
+}
+
+fn starts_of_function<'a>(rules: OplogRules<'a>, function: &str, count: usize) -> OplogRules<'a> {
+    let name = function.to_string();
+    rules.count(
+        format!("{function} Start"),
+        Count::exactly(count),
+        move |entry| matches!(entry, PublicOplogEntry::Start(start) if start.function_name == name),
+    )
+}
+
 /// Every `Start` of the response-body recorder, which the host spawns for the guest's
 /// consume-body call, is numbered under the closest `AgentInvocationStarted` before it: the
 /// invocation that was running when the recorder recorded it.
@@ -1504,25 +1549,12 @@ fn assert_cancelled_send_spans(oplog: &[PublicOplogEntryWithIndex], outcome: Pub
 /// terminated by an `End` persisting the `Cancelled` chunk marker — no orphaned
 /// `Start` anywhere.
 fn assert_cancelled_body_read_entries(oplog: &[PublicOplogEntryWithIndex], expected_reads: usize) {
-    let sends = partition_starts(oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, expected_reads, 0),
-        "each send must complete with an End: {sends:?}"
-    );
-    let bodies = partition_starts(oplog, "http::types::response::consume-body");
-    assert_eq!(
-        bodies.counts(),
-        TerminalCounts::new(0, expected_reads, 0),
-        "each consume-body parent must complete with an End: {bodies:?}"
-    );
+    OplogRules::of(oplog)
+        .ended_calls("http::client::send", expected_reads)
+        .ended_calls("http::types::response::consume-body", expected_reads)
+        .ended_calls("http::types::response::consume-body-chunk", expected_reads)
+        .check();
     let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-    assert_eq!(
-        chunks.counts(),
-        TerminalCounts::new(0, expected_reads, 0),
-        "each guest-cancelled chunk read must complete with an End carrying the Cancelled \
-         marker: {chunks:?}"
-    );
     let chunk_ended = chunks.ended;
 
     let expected_marker: HostResponse = HostResponseP3HttpClientConsumeBodyChunk {
@@ -1718,26 +1750,14 @@ fn assert_discarded_body_chunk_entries(
     expected_runs: usize,
     expected_chunk_bytes: &[u8],
 ) -> Vec<DiscardedChunkEntries> {
-    let sends = partition_starts(oplog, "http::client::send");
     // Each run performs three sends: /gated-body, /cancel-signal and
     // /cancel-done, all completing normally.
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, expected_runs * 3, 0),
-        "each send must complete with an End: {sends:?}"
-    );
-    let bodies = partition_starts(oplog, "http::types::response::consume-body");
-    assert_eq!(
-        bodies.counts(),
-        TerminalCounts::new(0, expected_runs, 0),
-        "each consume-body parent must complete with an End: {bodies:?}"
-    );
+    OplogRules::of(oplog)
+        .ended_calls("http::client::send", expected_runs * 3)
+        .ended_calls("http::types::response::consume-body", expected_runs)
+        .ended_calls("http::types::response::consume-body-chunk", expected_runs)
+        .check();
     let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-    assert_eq!(
-        chunks.counts(),
-        TerminalCounts::new(0, expected_runs, 0),
-        "each gated chunk read must complete with an End persisting the Data chunk: {chunks:?}"
-    );
 
     let expected_chunk: HostResponse = HostResponseP3HttpClientConsumeBodyChunk {
         chunk: SerializableP3HttpBodyChunk::Data(expected_chunk_bytes.to_vec()),
@@ -2001,14 +2021,10 @@ async fn outgoing_http_recovers_missing_consume_body_scope_start(
     let before_restart = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        partition_starts(&before_restart, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0)
-    );
-    assert_eq!(
-        partition_starts(&before_restart, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 0, 0)
-    );
+    OplogRules::of(&before_restart)
+        .ended_calls("http::client::send", 1)
+        .no_calls("http::types::response::consume-body")
+        .check();
 
     gate.abort_append();
     drop(gate);
@@ -2037,15 +2053,10 @@ async fn outgoing_http_recovers_missing_consume_body_scope_start(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the body re-issue must not record a second guest-visible send"
-    );
-    assert_eq!(
-        partition_starts(&oplog, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 1, 0)
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .ended_calls("http::types::response::consume-body", 1)
+        .check();
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
     drop(executor);
@@ -2220,15 +2231,10 @@ async fn run_until_consume_body_scope_end(
     let before_restart = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        partition_starts(&before_restart, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0)
-    );
-    assert_eq!(
-        partition_starts(&before_restart, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 0, 1),
-        "the consume-body scope must have a committed Start but no End before the crash"
-    );
+    OplogRules::of(&before_restart)
+        .ended_calls("http::client::send", 1)
+        .open_calls("http::types::response::consume-body", 1)
+        .check();
 
     gate.abort_append();
     drop(gate);
@@ -2266,18 +2272,10 @@ async fn recover_incomplete_consume_body_scope(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the retained recovery must not record a second guest-visible send"
-    );
-    let bodies = partition_starts(&oplog, "http::types::response::consume-body");
-    assert_eq!(
-        bodies.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the pre-crash consume-body scope continues live under its recorded Start and \
-         completes with an End; no second scope and no incomplete leftover: {bodies:?}"
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .ended_calls("http::types::response::consume-body", 1)
+        .check();
     assert_eq!(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Revert(_))),
         0,
@@ -2591,18 +2589,12 @@ fn completion_delivered_index(
 }
 
 fn assert_cancel_signal_precedes_body_delivery(oplog: &[PublicOplogEntryWithIndex]) {
+    OplogRules::of(oplog)
+        .ended_calls("http::client::send", 2)
+        .ended_calls("http::types::response::consume-body-chunk", 1)
+        .check();
     let sends = partition_starts(oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, 2, 0),
-        "the body and cancellation-signal sends must complete: {sends:?}"
-    );
     let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-    assert_eq!(
-        chunks.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the cancelled read must retain its completed Data child: {chunks:?}"
-    );
 
     let signal_delivery = completion_delivered_index(oplog, sends.ended[1])
         .expect("the cancellation-signal send must be delivered");
@@ -2841,13 +2833,9 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(1, 0, 0),
-        "the dropped pending GET must record exactly one Cancelled terminal: \
-         {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .cancelled_calls("http::client::send", 1)
+        .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);
 
     executor.check_oplog_is_queryable(&client.worker_id).await?;
@@ -2880,12 +2868,9 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(2, 0, 0),
-        "both cancelled GET sends must retain their Cancelled terminals: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .cancelled_calls("http::client::send", 2)
+        .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);
 
     executor.check_oplog_is_queryable(&client.worker_id).await?;
@@ -2996,12 +2981,9 @@ async fn outgoing_http_post_cancel_before_replay_start_admission(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(2, 0, 0),
-        "the replayed and fresh sends must retain Start + Cancelled pairs: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .cancelled_calls("http::client::send", 2)
+        .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);
 
     drop(executor);
@@ -3086,13 +3068,9 @@ async fn outgoing_http_post_cancel_records_cancelled_and_replays(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(1, 0, 0),
-        "the dropped pending non-idempotent send must record exactly one Start + \
-         Cancelled pair: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .cancelled_calls("http::client::send", 1)
+        .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);
 
     executor.check_oplog_is_queryable(&client.worker_id).await?;
@@ -3127,13 +3105,9 @@ async fn outgoing_http_post_cancel_records_cancelled_and_replays(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(2, 0, 0),
-        "the replayed and the fresh cancelled non-idempotent sends must both record \
-         Start + Cancelled pairs: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .cancelled_calls("http::client::send", 2)
+        .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);
     assert_eq!(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
@@ -3449,20 +3423,11 @@ async fn interrupt_parked_send(
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
     let send_start = parked.send_start;
-    assert!(
-        before_resume.iter().all(|entry| !matches!(
-            &entry.entry,
-            PublicOplogEntry::End(end) if end.start_index == send_start
-        )),
-        "the captured send Start must have no End before resume"
-    );
-    assert!(
-        before_resume.iter().all(|entry| !matches!(
-            &entry.entry,
-            PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == send_start
-        )),
-        "the captured send Start must have no Cancelled terminal before resume"
-    );
+    // The captured send Start has no End and no Cancelled before the resume.
+    OplogRules::of(&before_resume)
+        .calls(Calls::at(&[send_start]))
+        .each_has(Terminals::none())
+        .check();
     assert_eq!(
         invocation_starts_after(&before_resume, before_invocation),
         vec![parked.invocation_start],
@@ -3514,20 +3479,6 @@ async fn resume_parked_invocation(
     );
     let send_start = parked.send_start;
     let send_starts = send_starts_after(&after_resume, before_invocation);
-    let ended_starts = after_resume
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => Some(end.start_index),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let cancelled_starts = after_resume
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Cancelled(cancelled) => Some(cancelled.start_index),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
     let revert_regions = after_resume
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -3540,11 +3491,11 @@ async fn resume_parked_invocation(
         vec![send_start],
         "replay must settle the captured send Start without inventing another identity"
     );
-    assert!(
-        ended_starts.contains(&send_start),
-        "the retained replay of the captured send Start must carry the End"
-    );
-    assert!(!cancelled_starts.contains(&send_start));
+    // The retained replay of the captured send Start carries the End, and no Cancelled.
+    OplogRules::of(&after_resume)
+        .calls(Calls::at(&[send_start]))
+        .each_has(Terminals::at_least(1).ends_only().no_cancelled())
+        .check();
     assert!(
         revert_regions
             .iter()
@@ -3821,13 +3772,9 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the failed send must be recorded as exactly one Start completed by an End — not \
-         cancelled, not orphaned: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .check();
 
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
@@ -3922,12 +3869,9 @@ async fn outgoing_http_full_response_is_replayed_without_network(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
-    let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the successful send must be recorded as a completed Start/End pair: {sends:?}"
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .check();
 
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
@@ -4071,19 +4015,15 @@ async fn ignored_trailers_replay(
     .await??;
 
     // One consume-body parent; with a cancelled body, a data read and a cancelled read persist.
+    OplogRules::of(&oplog)
+        .ended_calls("http::types::response::consume-body", 1)
+        .check();
     let parents = partition_starts(&oplog, "http::types::response::consume-body");
-    assert_eq!(
-        parents.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "{parents:?}"
-    );
     let chunks = partition_starts(&oplog, "http::types::response::consume-body-chunk");
     if cancel_body {
-        assert_eq!(
-            chunks.counts(),
-            TerminalCounts::new(0, 2, 0),
-            "data and cancelled reads must persist"
-        );
+        OplogRules::of(&oplog)
+            .ended_calls("http::types::response::consume-body-chunk", 2)
+            .check();
         let cancelled = chunks.ended[1];
         let expected: HostResponse = HostResponseP3HttpClientConsumeBodyChunk {
             chunk: SerializableP3HttpBodyChunk::Cancelled,
@@ -4230,12 +4170,10 @@ async fn outgoing_http_contains_idempotency_key(
     let oplog = executor
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .check();
     let sends = partition_starts(&oplog, "http::client::send");
-    assert_eq!(
-        sends.counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the request must have exactly one completed durable send: {sends:?}"
-    );
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
     // The injected key is derived from the invocation idempotency key and the send's own

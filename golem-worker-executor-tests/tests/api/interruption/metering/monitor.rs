@@ -257,7 +257,7 @@ mod retries {
         PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
     };
     use golem_test_framework::dsl::spin_until;
-    use golem_test_framework::oplog::OplogView;
+    use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
     use pretty_assertions::assert_eq;
     use test_r::test;
     use tokio::sync::broadcast::error::TryRecvError;
@@ -398,14 +398,17 @@ mod retries {
             .wait_for_status(&id, AgentStatus::Suspended, GATE_TIMEOUT)
             .await?;
         let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        assert_eq!(started_with_key(&oplog, &stored_key), 1);
+        OplogRules::of(&oplog)
+            .invocation(Key::Method(stored_key))
+            .started(Count::exactly(1))
+            .and()
+            .count("Suspend", Count::exactly(1), |entry| {
+                matches!(entry, PublicOplogEntry::Suspend(_))
+            })
+            .check();
         assert_eq!(
             count_agent_invocation_pair_since(&oplog, OplogIndex::INITIAL),
             (2, 1)
-        );
-        assert_eq!(
-            oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Suspend(_))),
-            1
         );
         assert!(oplog.iter().all(|entry| !matches!(
             &entry.entry,
@@ -435,17 +438,12 @@ mod retries {
             count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL),
             (2, 2)
         );
-        assert_eq!(started_with_key(&recovered, &stored_key), 1);
+        OplogRules::of(&recovered)
+            .invocation(Key::Method(stored_key))
+            .started(Count::exactly(1))
+            .and()
+            .check();
         quota.shutdown();
         Ok(())
-    }
-
-    /// The number of `AgentInvocationStarted` entries of the method invocation `key`.
-    fn started_with_key(entries: &[PublicOplogEntryWithIndex], key: &InvocationId) -> usize {
-        entries.count_of(|entry| {
-            matches!(entry, PublicOplogEntry::AgentInvocationStarted(start)
-                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if &method.invocation_id == key))
-        })
     }
 }

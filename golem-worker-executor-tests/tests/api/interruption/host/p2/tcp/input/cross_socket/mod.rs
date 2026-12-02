@@ -1,7 +1,7 @@
 mod completion;
 
 use super::*;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use test_r::test;
 
 macro_rules! cross_case {
@@ -440,12 +440,20 @@ fn cross_setup(
         "expected {expected} completed connect polls, got {polls:?}"
     );
     for entry in entries {
-        ensure!(!matches!(entry.entry, PublicOplogEntry::Cancelled(_)));
         if let PublicOplogEntry::Start(start) = &entry.entry {
             ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-            let terminals = entries.call(entry.oplog_index).terminal_count();
-            ensure!(terminals == 1 || (start.function_name == INPUT && terminals == 0));
         }
     }
+    OplogRules::of(entries)
+        .calls(Calls::matching("non-input Start", |_, start| {
+            start.function_name != INPUT
+        }))
+        .each_has(Terminals::exactly(1))
+        .calls(Calls::named(INPUT))
+        .each_has(Terminals::at_most(1))
+        .count("Cancelled", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Cancelled(_))
+        })
+        .ensure()?;
     Ok(polls)
 }

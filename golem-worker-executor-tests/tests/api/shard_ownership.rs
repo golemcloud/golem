@@ -13,20 +13,22 @@
 // limitations under the License.
 
 use super::support::{
-    DeletionStageHook, TEST_SHARD_MANAGER, assign_shard_zero, method_invocation_pair,
+    DeletionStageHook, TEST_SHARD_MANAGER, assign_shard_zero, old_method_invocation_pair,
     promise_id_from_value, revoke_shard_zero,
 };
 use super::*;
+use anyhow::Context as _;
 use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
+use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{
     CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, assert_pending_for, poll_until, within,
 };
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
@@ -368,12 +370,29 @@ async fn a_caller_is_answered_when_its_agents_shard_comes_back(
     let oplog = executor
         .get_oplog(&parked.agent_id, OplogIndex::INITIAL)
         .await?;
-    assert_eq!(
-        method_invocation_pair(&oplog, "await_promise"),
-        (1, 1),
-        "the retry under the same idempotency key must be answered from the recorded run, not \
-         by executing await_promise a second time"
-    );
+    OplogRules::of(&oplog)
+        .invocation(Key::matching("await_promise invocations", |invocation| {
+            matches!(invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                if method.method_name.replace('-', "_") == "await_promise")
+        }))
+        .started(Count::exactly(1))
+        .and()
+        .count(
+            "AgentInvocationFinished of await_promise",
+            Count::exactly(1),
+            |entry| {
+                matches!(entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                if finished
+                    .method_name
+                    .as_deref()
+                    .is_some_and(|name| name.replace('-', "_") == "await_promise"))
+            },
+        )
+        .ensure()
+        .context(
+            "the retry under the same idempotency key must be answered from the recorded run, \
+             not by executing await_promise a second time",
+        )?;
     Ok(())
 }
 

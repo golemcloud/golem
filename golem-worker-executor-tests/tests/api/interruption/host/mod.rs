@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntryWithIndex};
-use golem_test_framework::oplog::OplogShape;
+use golem_test_framework::oplog::{Count, Key, OplogRules, OplogShape};
 
 mod blob_filesystem;
 mod blob_mutations;
@@ -24,30 +24,19 @@ test_r::tag_suite!(rpc, group5);
 test_r::tag_suite!(sleep, group5);
 test_r::tag_suite!(websocket, group5);
 
-/// Fails unless the method invocation `key` started once and finished `finished` times.
+/// Fails unless the method invocation `key` started once and its segment holds `finished`
+/// `AgentInvocationFinished` entries.
 pub(super) fn assert_invocation(
     entries: &[PublicOplogEntryWithIndex],
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<()> {
-    let mut current = false;
-    let mut started = 0;
-    let mut terminals = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                started += usize::from(current);
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => terminals += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        started == 1 && terminals == finished,
-        "invocation {key}: {started} Started/{terminals} Finished"
-    );
-    Ok(())
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()
 }
 
 /// Fails unless the history is settled with no failed invocation, cancellation or error hint.

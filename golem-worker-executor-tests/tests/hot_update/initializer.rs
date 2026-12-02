@@ -17,6 +17,7 @@ use golem_common::model::agent::AgentMetadataDto;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::regions::OplogRegion;
 use golem_test_framework::dsl::within;
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor_test_utils::recovered_snapshot;
 use golem_worker_executor_test_utils::{AgentInitializationEnqueueGateHandle, Teardown};
 use pretty_assertions::assert_eq;
@@ -1211,17 +1212,21 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
     let bootstrap = successful_update
         .bootstrap
         .expect("the target initializer made durable calls");
-    assert!(
-        !oplog.iter().any(|entry| {
-            record < entry.oplog_index
-                && entry.oplog_index < strategy
-                && matches!(
-                    entry.entry,
-                    PublicOplogEntry::AgentInvocationStarted(_) | PublicOplogEntry::Start(_)
-                )
-        }),
-        "no invocation and no durable call lies between the record {record} and the strategy entry {strategy}"
-    );
+    // No invocation and no durable call lies between the record and the strategy entry.
+    OplogRules::of(&oplog)
+        .count_indexed(
+            "AgentInvocationStarted or Start between the record and the strategy",
+            Count::exactly(0),
+            move |entry| {
+                record < entry.oplog_index
+                    && entry.oplog_index < strategy
+                    && matches!(
+                        entry.entry,
+                        PublicOplogEntry::AgentInvocationStarted(_) | PublicOplogEntry::Start(_)
+                    )
+            },
+        )
+        .check();
     assert_eq!(
         starts_in(&oplog, bootstrap.start..=bootstrap.end),
         INITIALIZER_CALLS

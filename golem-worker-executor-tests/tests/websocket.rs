@@ -29,7 +29,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{
     GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, within,
 };
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{
     AgentInitializationEnqueueGateHandle, ExecutorTest, LastUniqueId, PrecompiledComponent,
     ReplayAdmissionStage, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -3440,17 +3440,17 @@ fn assert_contention_receives_incomplete(oplog: &[PublicOplogEntryWithIndex]) {
         2,
         "expected exactly one receive and one receive-with-timeout Start, got {starts:?}"
     );
-    for (start, function) in starts {
-        let call = oplog.call(start);
-        assert!(
-            call.ends.is_empty(),
-            "the interrupted round must leave the {function} Start at {start:?} without an End"
-        );
-        assert!(
-            call.cancellations.is_empty(),
-            "the interrupted round must leave the {function} Start at {start:?} without a Cancelled"
-        );
-    }
+    let starts = starts
+        .into_iter()
+        .map(|(start, _)| start)
+        .collect::<Vec<_>>();
+    OplogRules::of(oplog)
+        .calls(Calls::matching(
+            "the contention receives",
+            move |entry, _| starts.contains(&entry.oplog_index),
+        ))
+        .each_has(Terminals::none())
+        .check();
 }
 
 /// Asserts the contention run's completed oplog keeps the durable session
@@ -3514,22 +3514,15 @@ fn assert_contention_receive_correlation(oplog: &[PublicOplogEntryWithIndex]) {
 /// incomplete: exactly one `Start`, with no `End` and no `Cancelled`
 /// referencing it.
 fn assert_single_websocket_call_incomplete(oplog: &[PublicOplogEntryWithIndex], function: &str) {
-    let starts = starts_of_websocket_function(oplog, function);
-    assert_eq!(
-        starts.len(),
-        1,
-        "expected exactly one {function} Start, got {starts:?}"
-    );
-    let start = starts[0];
-    let call = oplog.call(start);
-    assert!(
-        call.ends.is_empty(),
-        "the interrupted {function} Start at {start:?} must have no End"
-    );
-    assert!(
-        call.cancellations.is_empty(),
-        "the interrupted {function} Start at {start:?} must have no Cancelled"
-    );
+    OplogRules::of(oplog)
+        .count(
+            format!("{function} Start"),
+            Count::exactly(1),
+            start_of(function),
+        )
+        .calls(Calls::named(function))
+        .each_has(Terminals::none())
+        .check();
 }
 
 /// Asserts the given websocket client function's single durable call kept its
@@ -3542,23 +3535,21 @@ fn assert_single_websocket_call_incomplete(oplog: &[PublicOplogEntryWithIndex], 
 /// guest-facing delivery boundary, which the receive correlation asserts
 /// cover.
 fn assert_single_websocket_call_completed(oplog: &[PublicOplogEntryWithIndex], function: &str) {
-    let starts = starts_of_websocket_function(oplog, function);
-    assert_eq!(
-        starts.len(),
-        1,
-        "expected exactly one {function} Start, got {starts:?}"
-    );
-    let start = starts[0];
-    let call = oplog.call(start);
-    assert_eq!(
-        call.ends.len(),
-        1,
-        "expected exactly one End for the {function} Start at {start:?}"
-    );
-    assert!(
-        call.cancellations.is_empty(),
-        "expected no Cancelled for the {function} Start at {start:?}"
-    );
+    OplogRules::of(oplog)
+        .count(
+            format!("{function} Start"),
+            Count::exactly(1),
+            start_of(function),
+        )
+        .calls(Calls::named(function))
+        .each_has(Terminals::exactly(1).ends_only().no_cancelled())
+        .check();
+}
+
+/// Accepts the `Start` entries of the host function `function`.
+fn start_of(function: &str) -> impl Fn(&PublicOplogEntry) -> bool + 'static {
+    let function = function.to_string();
+    move |entry| matches!(entry, PublicOplogEntry::Start(start) if start.function_name == function)
 }
 
 /// The post-reconnect payloads both receives collect together, sorted so the

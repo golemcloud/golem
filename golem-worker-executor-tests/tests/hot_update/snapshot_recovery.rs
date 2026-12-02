@@ -22,6 +22,7 @@ use golem_common::model::card::{
 use golem_common::model::oplog::{AgentError, PublicOplogEntryWithIndex};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_test_framework::dsl::within;
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::card::CardService;
 use golem_worker_executor_test_utils::recovered_snapshot;
 use golem_worker_executor_test_utils::{Teardown, assert_worker_error};
@@ -466,12 +467,16 @@ async fn snapshot_a_large_input(
         .wait_for_snapshot_after(worker_id, write_start, SETTLE_TIMEOUT)
         .await?;
     let before = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        before
-            .iter()
-            .all(|entry| entry.oplog_index <= snapshot_index
-                || !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    );
+    OplogRules::of(&before)
+        .count_indexed(
+            "AgentInvocationStarted after the snapshot",
+            Count::exactly(0),
+            move |entry| {
+                entry.oplog_index > snapshot_index
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+            },
+        )
+        .check();
     let saved = executor
         .get_worker_metadata(worker_id)
         .await?

@@ -8,7 +8,7 @@ use golem_common::model::oplog::{
     HostResponseP3MonotonicClockUnit, HostResponsePollResult, PublicAgentInvocation,
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepRecord {
@@ -45,26 +45,21 @@ pub(super) fn invocation(
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<OplogIndex> {
-    let mut current = false;
-    let mut starts = Vec::new();
-    let mut ends = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                if current {
-                    starts.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => ends += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        starts.len() == 1 && ends == finished,
-        "{key}: {starts:?} Started/{ends} Finished"
-    );
-    Ok(starts[0])
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
+    let start = entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if &method.invocation_id == key))
+        })
+        .expect("the rules require one Started of the invocation");
+    Ok(start.oplog_index)
 }
 
 fn deliveries(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> Vec<OplogIndex> {
@@ -270,38 +265,40 @@ pub(super) fn sleep_record(
 }
 
 pub(super) fn settled(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<()> {
-    ensure!(
-        entries
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
-            .count()
-            == 1,
-        "only the accepted monthly stop may suspend this invocation"
-    );
-    let last_finish = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("Finished")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => ensure!(
-                entry.oplog_index < last_finish
-                    && entries.call(entry.oplog_index).terminal_count() == 1,
-                "unsettled Start: {entry:?}"
-            ),
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last_finish),
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::Error(_)
-            | PublicOplogEntry::Interrupted(_)
-            | PublicOplogEntry::Exited(_) => {
-                anyhow::bail!("unexpected terminal: {entry:?}")
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    let last = entries
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .context("Finished")?;
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::exactly(1))
+        .count_indexed(
+            "Start or End at or after last",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .count(
+            "Cancelled, Error, Interrupted or Exited",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::Error(_)
+                        | PublicOplogEntry::Interrupted(_)
+                        | PublicOplogEntry::Exited(_)
+                )
+            },
+        )
+        .count("Suspend", Count::exactly(1), |entry| {
+            matches!(entry, PublicOplogEntry::Suspend(_))
+        })
+        .ensure()
 }
 
 #[cfg(test)]

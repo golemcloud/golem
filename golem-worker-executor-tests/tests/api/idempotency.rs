@@ -14,11 +14,12 @@
 
 use super::support::promise_id_from_value;
 use super::*;
+use anyhow::Context as _;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::{IdempotencyScope, OwnedInvocationId};
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
@@ -100,11 +101,12 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
         .expect_err("changed input must not reuse the accepted invocation");
     assert_idempotency_conflict(&conflict, "changed input under the same key");
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        oplog.count_of(|entry| is_method_start_of(entry, final_key)),
-        1,
-        "the repeated and the conflicting request must not start the invocation again"
-    );
+    OplogRules::of(&oplog)
+        .invocation(Key::Method(final_key))
+        .started(Count::exactly(1))
+        .and()
+        .ensure()
+        .context("the repeated and the conflicting request must not start the invocation again")?;
 
     let contents = executor
         .invoke_and_await_agent(&component, &repo_id, "list", data_value!())
@@ -281,53 +283,17 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         .into_typed::<u32>()?;
     assert_eq!(next_result, 33);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        oplog.count_of(|entry| is_method_start_of(entry, final_key)),
-        1,
-        "the duplicate after the restart must not start the invocation again"
-    );
+    OplogRules::of(&oplog)
+        .invocation(Key::Method(final_key))
+        .started(Count::exactly(1))
+        .and()
+        .ensure()
+        .context("the duplicate after the restart must not start the invocation again")?;
 
     // Every terminal names the invocation that started before it, across the restart.
-    let mut started_invocation_id = None;
-    let mut started = 0;
-    let mut finished = 0;
-    for entry in &oplog {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(parameters) => {
-                started_invocation_id = match &parameters.invocation {
-                    PublicAgentInvocation::AgentInitialization(init) => Some(init.invocation_id),
-                    PublicAgentInvocation::AgentMethodInvocation(method) => {
-                        Some(method.invocation_id)
-                    }
-                    PublicAgentInvocation::ExternalTool(tool) => Some(tool.invocation_id),
-                    PublicAgentInvocation::ProcessOplogEntries(process) => {
-                        Some(process.invocation_id)
-                    }
-                    PublicAgentInvocation::SaveSnapshot(_)
-                    | PublicAgentInvocation::LoadSnapshot(_)
-                    | PublicAgentInvocation::ManualUpdate(_) => None,
-                };
-                if started_invocation_id.is_some() {
-                    started += 1;
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(parameters) => {
-                if let Some(started_invocation_id) = &started_invocation_id {
-                    assert_eq!(
-                        &parameters.invocation_id, started_invocation_id,
-                        "AgentInvocationFinished at {} names another invocation",
-                        entry.oplog_index
-                    );
-                    finished += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(
-        finished, started,
-        "every started invocation must finish exactly once"
-    );
+    OplogRules::of(&oplog)
+        .finished_names_preceding_started()
+        .check();
     assert!(
         oplog.iter().any(|entry| matches!(&entry.entry,
             PublicOplogEntry::AgentInvocationFinished(parameters)
@@ -530,12 +496,4 @@ async fn measured_duplicate_reads(
         "a changed request after the invocation completed",
     );
     Ok(reads)
-}
-
-/// Whether `entry` is the `AgentInvocationStarted` of the agent method invocation `invocation_id`.
-fn is_method_start_of(entry: &PublicOplogEntry, invocation_id: InvocationId) -> bool {
-    matches!(entry,
-        PublicOplogEntry::AgentInvocationStarted(parameters)
-            if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                if method.invocation_id == invocation_id))
 }

@@ -26,7 +26,9 @@ use golem_common::model::mcp_import::{McpImport, McpImportSource};
 use golem_common::model::oplog::payload::types::{
     SerializableToolDiscoverySnapshot, SerializableToolRpcError,
 };
-use golem_common::model::oplog::{AgentError, OplogIndex};
+use golem_common::model::oplog::{
+    AgentError, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::tool::{
     CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
     ToolDeploymentState, ToolName, ToolProvisionConfig, ToolSource,
@@ -49,7 +51,7 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::mcp_import::McpImportObservation;
 use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
@@ -2126,13 +2128,7 @@ async fn dynamic_tool_invalid_params_forces_refresh_to_distinguish_removal_from_
         .executor
         .get_oplog(&agent.id, OplogIndex::INITIAL)
         .await?;
-    for (name, expected) in [(MCP_CALL, 2), (MCP_PRESENCE, 2)] {
-        let starts = oplog.starts_of(name);
-        assert_eq!(starts.len(), expected, "{name}");
-        for start in starts {
-            assert_eq!(oplog.call(start.oplog_index).ends.len(), 1, "{name}");
-        }
-    }
+    mcp_calls_ended_once(&oplog).check();
     assert_eq!(mcp.calls(), 2);
 
     // A complete replay without the upstream or MCP metadata.
@@ -2163,6 +2159,20 @@ async fn dynamic_tool_invalid_params_forces_refresh_to_distinguish_removal_from_
         "completed rejection replay acquired credentials"
     );
     Ok(())
+}
+
+/// Two `MCP_CALL` and two `MCP_PRESENCE` calls, each with exactly one `End`.
+fn mcp_calls_ended_once(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    [MCP_CALL, MCP_PRESENCE]
+        .into_iter()
+        .fold(OplogRules::of(oplog), |rules, name| {
+            rules
+                .count(format!("{name} Start"), Count::exactly(2), move |entry| {
+                    matches!(entry, PublicOplogEntry::Start(start) if start.function_name == name)
+                })
+                .calls(Calls::named(name))
+                .each_has(Terminals::exactly(1).ends_only())
+        })
 }
 
 /// The refresh after the invalid-params answer runs out of quota, so the agent suspends with

@@ -19,12 +19,12 @@ use super::support::{
     ATTACHMENT_ACQUIRE_RETRY_DELAY, ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE,
     ENTITY_INVOKE_FN, RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService,
     RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
-    assert_cancelled_open_call_history, assert_each_invocation_finished_once, assert_evidence,
-    describe_public_entry, empty_middleware_parameters, extracted_metadata,
-    install_middleware_chain, is_start_of, native_deployment_state, native_streaming_definition,
-    nearest_entity_body, parameterized_middleware_parameters, rust_provider_deployment,
-    start_held_websocket_peer, start_with_agent_sockets, wait_for_active_tool_operations,
-    wait_for_promise_checkpoint_to_await,
+    assert_cancelled_open_call_history, assert_evidence, describe_public_entry,
+    empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
+    native_deployment_state, native_streaming_definition, nearest_entity_body,
+    old_assert_each_invocation_finished_once, parameterized_middleware_parameters,
+    rust_provider_deployment, start_held_websocket_peer, start_with_agent_sockets,
+    wait_for_active_tool_operations, wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use axum::routing::MethodRouter;
@@ -42,7 +42,7 @@ use golem_mcp_import::transport::PROTOCOL_VERSION;
 use golem_service_base::clients::registry::McpRuntimeCredential;
 use golem_test_framework::dsl::{AgentResult, assert_pending_for, poll_until, spin_until};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, Forbid, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{
     NativeReplayUpgradeProbe, ReplayAdmissionGateHandle, RpcCheckpoint, Teardown,
 };
@@ -161,17 +161,9 @@ async fn assert_fresh_probe_settled(
         format!("the replay kept the recorded history (restart {restart})"),
     );
     let settled = fresh_invocation_settled(&oplog[fresh..]).unwrap();
-    assert!(
-        !oplog.iter().any(|entry| entry.oplog_index > settled
-            && matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            )),
-        "no positional entry follows the fresh invocation's settlement at {settled} \
-         (restart {restart})"
-    );
+    OplogRules::of(&oplog)
+        .no_entries_after_index(settled, Forbid::START_END_CANCELLED)
+        .check();
     Ok(oplog)
 }
 
@@ -527,15 +519,11 @@ async fn nested_guest_traps_isolate_children_and_settle_parent_descendants(
                 "trapped Store context must be physically disposed before owner completion"
             );
         }
-        if is_start_of(&entry.entry, ENTITY_INVOKE_FN) {
-            assert_eq!(
-                oplog.call(entry.oplog_index).terminal_count(),
-                1,
-                "the entity Start at {} has one terminal",
-                entry.oplog_index
-            );
-        }
     }
+    OplogRules::of(&oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::exactly(1))
+        .check();
     assert_eq!(trapped, 3);
     drop(checkpoints);
     drop(promises);
@@ -1316,20 +1304,11 @@ fn assert_reverted_cancelled_mcp_body_history(oplog: &[PublicOplogEntryWithIndex
         oplog.call(in_flight[0]).terminal_count() <= 1,
         "the in-flight MCP call has at most one terminal"
     );
-    for entry in oplog {
-        if let PublicOplogEntry::Start(start) = &entry.entry
-            && entry.oplog_index != in_flight[0]
-        {
-            assert_eq!(
-                oplog.call(entry.oplog_index).terminal_count(),
-                1,
-                "the Start of {} at {} has one terminal",
-                start.function_name,
-                entry.oplog_index
-            );
-        }
-    }
-    assert_each_invocation_finished_once(oplog);
+    OplogRules::of(oplog)
+        .calls(Calls::all().except(in_flight[0]))
+        .each_has(Terminals::exactly(1))
+        .each_invocation_finished(Count::exactly(1))
+        .check();
 }
 
 /// Checks the settled history of `cancelled_tool_body_with_in_flight_mcp_call_recovers_after_restart`:
@@ -1375,18 +1354,11 @@ fn assert_cancelled_mcp_body_history(oplog: &[PublicOplogEntryWithIndex]) {
         "the native MCP body closes its in-flight call with one End: {in_flight_call:?}"
     );
 
-    for entry in oplog {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
-            let index = entry.oplog_index;
-            assert!(
-                oplog.call(index).terminal_count() > 0,
-                "the Start of {} at {index} has no terminal",
-                start.function_name
-            );
-        }
-    }
-
-    assert_each_invocation_finished_once(oplog);
+    OplogRules::of(oplog)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1))
+        .each_invocation_finished(Count::exactly(1))
+        .check();
 }
 
 /// A Wasm tool body connects a WebSocket, keeps a `receive` in flight, pauses at a promise
@@ -2126,14 +2098,13 @@ async fn typed_tool_output_stream_waits_for_its_producer(
     let oplog = executor
         .get_oplog(&direct_worker, OplogIndex::INITIAL)
         .await?;
-    let entity_starts = oplog.starts_of(ENTITY_INVOKE_FN);
-    assert!(
-        !entity_starts.is_empty()
-            && entity_starts
-                .iter()
-                .all(|start| oplog.call(start.oplog_index).ends.is_empty()),
-        "the tool entity must remain unterminated while its producer gate is blocked"
-    );
+    OplogRules::of(&oplog)
+        .count("entity Start", Count::at_least(1), |entry| {
+            is_start_of(entry, ENTITY_INVOKE_FN)
+        })
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::none().ends_only())
+        .check();
     executor
         .complete_promise_at(&direct_worker, provider.promise.oplog_index)
         .await?;
@@ -2287,20 +2258,12 @@ async fn typed_tool_output_stream_through_nonidentity_middleware_survives_restar
         .executor
         .get_oplog(&decorated_worker, OplogIndex::INITIAL)
         .await?;
-    let entity_starts = oplog.starts_of(ENTITY_INVOKE_FN);
-    let entity_ends = entity_starts
-        .iter()
-        .map(|start| oplog.call(start.oplog_index).ends.len())
-        .sum::<usize>();
-    assert_eq!(
-        entity_starts.len(),
-        3,
-        "universal middleware, typed middleware, and provider execute once each"
-    );
-    assert_eq!(
-        entity_ends, 3,
-        "universal middleware, typed middleware, and provider terminate once each"
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .count(Count::exactly(3))
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .total(Terminals::exactly(3).ends_only())
+        .check();
     assert!(provider_checkpoints.try_next().is_none());
     assert!(caller_checkpoints.try_next().is_none());
     drop(provider_checkpoints);
@@ -2559,12 +2522,10 @@ async fn typed_tool_output_tcp_atomic_checkpoint_survives_executor_restart(
         .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
     assert_eq!(entity_starts.len(), 3);
-    assert!(
-        entity_starts
-            .iter()
-            .all(|start| before_crash.call(*start).ends.is_empty()),
-        "no entity result may become visible before the producer finishes"
-    );
+    OplogRules::of(&before_crash)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::none().ends_only())
+        .check();
 
     invocation.abort();
     let _ = invocation.await;
@@ -2602,14 +2563,10 @@ async fn typed_tool_output_tcp_atomic_checkpoint_survives_executor_restart(
         .executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?;
-    let entity_ends = entity_starts
-        .iter()
-        .map(|start| oplog.call(*start).ends.len())
-        .sum::<usize>();
-    assert_eq!(
-        entity_ends, 3,
-        "every middleware and provider layer settles once"
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::at(&entity_starts))
+        .total(Terminals::exactly(3).ends_only())
+        .check();
     assert!(provider_checkpoints.try_next().is_none());
     assert!(caller_checkpoints.try_next().is_none());
     drop(provider_checkpoints);
@@ -2762,13 +2719,13 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
             .executor
             .get_oplog(&worker_id, OplogIndex::INITIAL)
             .await?;
-        let starts = oplog.starts_of(ENTITY_INVOKE_FN);
-        let ends = starts
-            .iter()
-            .map(|start| oplog.call(start.oplog_index).ends.len())
-            .sum::<usize>();
-        assert_eq!(starts.len(), if decorated { 3 } else { 1 });
-        assert_eq!(ends, starts.len());
+        let layers = if decorated { 3 } else { 1 };
+        OplogRules::of(&oplog)
+            .calls(Calls::named(ENTITY_INVOKE_FN))
+            .count(Count::exactly(layers))
+            .calls(Calls::named(ENTITY_INVOKE_FN))
+            .total(Terminals::exactly(layers).ends_only())
+            .check();
     }
     if let Some(unexpected) = provider_checkpoints.try_next() {
         panic!("unexpected provider checkpoint after reconstruction: {unexpected:?}");

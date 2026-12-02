@@ -5,9 +5,10 @@ mod initialization {
     use super::*;
     use golem_common::model::InterruptKind;
     use golem_common::model::agent::InvocationFreshnessDisposition;
+    use golem_common::model::oplog::PublicOplogEntryWithIndex;
     use golem_common::model::oplog::{AgentError, OplogEntry, OplogErrorKind};
     use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
-    use golem_test_framework::oplog::OplogView;
+    use golem_test_framework::oplog::{Count, OplogRules, OplogView};
     use golem_worker_executor::services::UsesAllDeps;
     use golem_worker_executor::worker::Worker;
     use pretty_assertions::assert_eq;
@@ -202,11 +203,10 @@ mod initialization {
                 1
             );
             let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            assert_eq!(recovered.invocation_starts().len(), 2);
-            assert_eq!(
-                recovered.count_of(|e| matches!(e, PublicOplogEntry::AgentInvocationFinished(_))),
-                2
-            );
+            OplogRules::of(&recovered)
+                .invocation_starts(Count::exactly(2))
+                .finished(Count::exactly(2))
+                .check();
         } else {
             assert!(
                 matches!(

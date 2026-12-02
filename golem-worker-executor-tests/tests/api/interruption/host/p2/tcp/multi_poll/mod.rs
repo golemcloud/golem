@@ -8,7 +8,6 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
-use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, MonthlyCapacity};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor::workerctx::default::Context as WorkerContext;

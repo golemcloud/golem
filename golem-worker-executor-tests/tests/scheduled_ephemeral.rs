@@ -44,6 +44,7 @@ use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
 use golem_worker_executor::worker::target::ResolvedTarget;
@@ -507,7 +508,6 @@ fn scheduled_key(oplog: &[PublicOplogEntryWithIndex]) -> Option<golem_common::mo
 struct Shape {
     restarts: usize,
     scheduled_starts: usize,
-    starts: usize,
     cancellations: usize,
 }
 
@@ -524,7 +524,6 @@ fn shape(oplog: &[PublicOplogEntryWithIndex]) -> Shape {
                     PublicAgentInvocation::AgentMethodInvocation(method)
                         if Some(&method.invocation_id) == key.as_ref()))
         }),
-        starts: count(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         cancellations: count(&|entry| {
             matches!(entry, PublicOplogEntry::CancelPendingInvocation(_))
         }),
@@ -600,8 +599,10 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
         scheduled_key(&before).is_some(),
         "the schedule must commit in the target oplog"
     );
-    let before = shape(&before);
-    assert_eq!((before.restarts, before.starts), (0, 0));
+    assert_eq!(shape(&before).restarts, 0);
+    OplogRules::of(&before)
+        .invocation_starts(Count::exactly(0))
+        .check();
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
     let executor = executor.restart(Teardown::Drop).await?;
     assert_inspection_is_answered(&executor, &target).await?;
@@ -699,12 +700,16 @@ async fn cancelled_scheduled_ephemeral_target_case(
 
     sleep_until(due + jiff::SignedDuration::from_secs(5)).await;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    let oplog = shape(&executor.get_oplog(&target, OplogIndex::INITIAL).await?);
+    let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    let oplog = shape(&entries);
     assert_eq!(
-        (oplog.restarts, oplog.starts, oplog.cancellations),
-        (0, 0, 2),
+        (oplog.restarts, oplog.cancellations),
+        (0, 2),
         "the cancellation must withdraw both the method and the constructor reservation"
     );
+    OplogRules::of(&entries)
+        .invocation_starts(Count::exactly(0))
+        .check();
     Ok(())
 }
 
@@ -861,7 +866,8 @@ async fn lost_schedule_response_case(
         // Starting the target now would run its constructor and use it up before the schedule.
         assert_inspection_is_answered(&executor, &created).await?;
     }
-    let pending_before_loss = shape(&executor.get_oplog(&created, OplogIndex::INITIAL).await?);
+    let pending_before_loss_entries = executor.get_oplog(&created, OplogIndex::INITIAL).await?;
+    let pending_before_loss = shape(&pending_before_loss_entries);
     invocation.abort();
     let _ = invocation.await;
     let executor = executor.restart(Teardown::Drop).await?;
@@ -877,10 +883,10 @@ async fn lost_schedule_response_case(
         ),
     )
     .await??;
-    assert_eq!(
-        (pending_before_loss.restarts, pending_before_loss.starts),
-        (0, 0)
-    );
+    assert_eq!(pending_before_loss.restarts, 0);
+    OplogRules::of(&pending_before_loss_entries)
+        .invocation_starts(Count::exactly(0))
+        .check();
 
     let schedules = schedules.lock().unwrap().clone();
     assert_eq!(schedules.len(), 2, "{schedules:?}");
@@ -961,12 +967,14 @@ async fn scheduled_ephemeral_target_lost_after_it_began_never_runs(
         scheduled_key(&oplog).is_some(),
         "the scheduled invocation must still be pending"
     );
-    let oplog = shape(&oplog);
     assert_eq!(
-        (oplog.restarts, oplog.starts),
-        (1, 0),
+        shape(&oplog).restarts,
+        1,
         "the begun marker must be committed before guest code runs"
     );
+    OplogRules::of(&oplog)
+        .invocation_starts(Count::exactly(0))
+        .check();
     Ok(())
 }
 
@@ -1005,8 +1013,10 @@ async fn deleted_scheduled_ephemeral_target_is_not_recreated_by_its_wake(
     let target = ephemeral_target(&executor, &component).await?;
     let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
     assert!(scheduled_key(&oplog).is_some());
-    let oplog = shape(&oplog);
-    assert_eq!((oplog.restarts, oplog.starts), (0, 0));
+    assert_eq!(shape(&oplog).restarts, 0);
+    OplogRules::of(&oplog)
+        .invocation_starts(Count::exactly(0))
+        .check();
     executor.delete_worker(&target).await?;
 
     release.cancel();

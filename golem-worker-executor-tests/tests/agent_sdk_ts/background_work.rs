@@ -17,10 +17,10 @@
 
 use crate::Tracing;
 use golem_common::model::PromiseId;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
 };
@@ -100,7 +100,7 @@ async fn ts_method_returns_before_its_background_work_and_settles_after_it(
     let finished = indexes(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)));
     let settled = indexes(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_)));
     let promises = indexes(&creates_promise);
-    assert_eq!(finished.len(), 2, "{oplog:#?}");
+    OplogRules::of(&oplog).finished(Count::exactly(2)).check();
     assert_eq!(promises.len(), 2, "{oplog:#?}");
     // The release is created before the result; the background promise between the
     // result and the settlement.

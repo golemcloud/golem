@@ -20,6 +20,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::within;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -28,7 +29,9 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
 };
 
 use golem_common::agent_key;
-use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::{IdempotencyKey, PromiseId, ScheduleId, ScheduledAction, ShardId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::serialization::deserialize;
@@ -671,13 +674,8 @@ async fn status_follows_threshold_commits_while_the_invocation_runs(
     )
     .await?;
     assert_eq!(covered.status, AgentStatus::Running);
-    assert!(
-        !executor
-            .get_oplog(&worker_id, before.next())
-            .await?
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-    );
+    let oplog = executor.get_oplog(&worker_id, before.next()).await?;
+    OplogRules::of(&oplog).finished(Count::exactly(0)).check();
 
     executor
         .complete_promise(

@@ -51,7 +51,7 @@ use golem_service_base::model::MonthlyResourcePolicy;
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
 use golem_worker_executor::services::resource_limits::{
@@ -696,10 +696,7 @@ async fn a2a_handler_that_throws_fails_only_its_invocation(
         "a throwing handler must fail its invocation with its error"
     );
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFailed(_))),
-        1
-    );
+    OplogRules::of(&oplog).failed(Count::exactly(1)).check();
     assert_ne!(
         executor.get_worker_metadata(&worker).await?.status,
         AgentStatus::Failed,
@@ -1037,11 +1034,7 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
             .any(|start| held.call(start.oplog_index).ends.is_empty()),
         "the host must be waiting for real response-body I/O"
     );
-    assert!(
-        !held
-            .iter()
-            .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-    );
+    OplogRules::of(&held).failed(Count::exactly(0)).check();
     assert!(method_invocation_starts(&held, queued_id).is_empty());
     release_body.notify_one();
     let error = failure
@@ -1091,13 +1084,9 @@ async fn stream_method_failure_settles_active_http_tail_before_publication_and_r
         "reconstruction must reuse the completed HTTP effect"
     );
     let reconstructed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        reconstructed
-            .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-            .count(),
-        1
-    );
+    OplogRules::of(&reconstructed)
+        .failed(Count::exactly(1))
+        .check();
     Ok(())
 }
 
@@ -1141,13 +1130,8 @@ async fn method_failure_repairs_an_incomplete_tail_without_repeating_completed_e
     executor
         .invoke_agent_with_key(&component, &agent, &queued, "value", data_value!())
         .await?;
-    assert!(
-        !executor
-            .get_oplog(&worker, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    OplogRules::of(&oplog).failed(Count::exactly(0)).check();
     let executor = executor.crash_at_gate(gate).await?;
     let failure = executor
         .invoke_and_await_agent_with_key(
@@ -1262,13 +1246,8 @@ async fn ephemeral_method_failure_keeps_archived_results(
             .await?;
         gate.entered().await;
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert!(
-            !executor
-                .get_oplog(&worker, OplogIndex::INITIAL)
-                .await?
-                .iter()
-                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-        );
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogRules::of(&oplog).failed(Count::exactly(0)).check();
         executor = executor.crash_at_gate(gate).await?;
     }
     let failure = executor
@@ -1634,13 +1613,8 @@ async fn fatal_control_stays_fatal(
             executor.get_worker_metadata(&worker).await?.status,
             AgentStatus::Failed
         );
-        assert!(
-            !executor
-                .get_oplog(&worker, OplogIndex::INITIAL)
-                .await?
-                .iter()
-                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
-        );
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogRules::of(&oplog).failed(Count::exactly(0)).check();
     }
     Ok(())
 }
@@ -3046,7 +3020,7 @@ async fn ephemeral_agent_fails_terminally_instead_of_restarting_after_live_metho
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .map(|entry| entry.oplog_index)
         .collect();
-    assert_eq!(finishes.len(), 1, "{oplog:#?}");
+    OplogRules::of(&oplog).finished(Count::exactly(1)).check();
     assert!(finishes[0] < method_start, "only the constructor finished");
     assert!(
         oplog.iter().any(|entry| entry.oplog_index > method_start

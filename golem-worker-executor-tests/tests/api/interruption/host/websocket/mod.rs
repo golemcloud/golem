@@ -10,12 +10,13 @@ mod timed_receive;
 use super::*;
 use anyhow::{Context as _, ensure};
 use golem_common::model::agent::AgentMode;
+use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
     OplogEntry, OplogErrorKind, PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{InterruptKind, InvocationId};
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
-use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogShape, OplogView, Terminals};
 use golem_worker_executor::services::HasWebSocketConnectionPool;
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, MonthlyCapacity};
 use golem_worker_executor::worker::Worker;
@@ -105,38 +106,50 @@ fn receive_start(
         connects.len() == 1 && connects[0] < starts[0],
         "one prior connect Start"
     );
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(start) => {
-                if entry.oplog_index == starts[0] {
-                    ensure!(
-                        start.parent_start_index.is_none() && start.observational_owner.is_none()
-                    );
-                    ensure!(matches!(
-                        start.durable_function_type,
-                        PublicDurableFunctionType::WriteRemote(_)
-                    ));
-                    ensure!(start.request.is_some());
-                }
-                ensure!(
-                    entries.call(entry.oplog_index).terminal_count()
-                        == if entry.oplog_index == starts[0] {
-                            terminals
-                        } else {
-                            1
-                        }
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => {
-                anyhow::bail!("no invented terminal or revert: {entry:?}")
-            }
-            _ => {}
-        }
+    let receive = starts[0];
+    for start in starts_at(entries, receive) {
+        ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
+        ensure!(matches!(
+            start.durable_function_type,
+            PublicDurableFunctionType::WriteRemote(_)
+        ));
+        ensure!(start.request.is_some());
     }
-    assert_receive_terminal(entries, starts[0], terminals)?;
-    Ok(starts[0])
+    OplogRules::of(entries)
+        .calls(Calls::matching("the receive Start", move |entry, _| {
+            entry.oplog_index == receive
+        }))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::all().except(receive))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
+    assert_receive_terminal(entries, receive, terminals)?;
+    Ok(receive)
+}
+
+fn starts_at(
+    entries: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+) -> impl Iterator<Item = &StartParams> {
+    entries
+        .iter()
+        .filter(move |entry| entry.oplog_index == index)
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) => Some(start),
+            _ => None,
+        })
 }
 
 /// A durable or ephemeral `connect_and_receive_first` whose untimed receive is open, with no

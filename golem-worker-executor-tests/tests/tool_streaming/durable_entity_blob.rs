@@ -34,7 +34,7 @@ use golem_common::model::{AgentId, AgentInvocationPayload};
 use golem_common::schema::tool::Tool;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use golem_test_framework::dsl::GATE_TIMEOUT;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor::services::active_agents::ActiveAgent;
 use golem_worker_executor::services::blob_store::{
@@ -722,35 +722,39 @@ fn read_window(
     input: &TypedSchemaValue,
     finished: usize,
 ) -> anyhow::Result<Window> {
-    let matches = |invocation: &PublicAgentInvocation| {
-        matches!(invocation,
-        PublicAgentInvocation::ExternalTool(call) if &call.invocation_id == key
-            && call.tool_name == "clock-race" && call.command_path == ["write-blob"] && &call.input == input)
-    };
-    let mut accepted = 0;
-    let mut invocations = Vec::new();
-    let mut current = false;
-    let mut completions = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::PendingAgentInvocation(call) if matches(&call.invocation) => {
-                accepted += 1
-            }
-            PublicOplogEntry::AgentInvocationStarted(call) => {
-                current = matches(&call.invocation);
-                if current {
-                    invocations.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => completions += 1,
-            _ => {}
+    let matches = {
+        let key = *key;
+        let input = input.clone();
+        move |invocation: &PublicAgentInvocation| {
+            matches!(invocation,
+            PublicAgentInvocation::ExternalTool(call) if call.invocation_id == key
+                && call.tool_name == "clock-race" && call.command_path == ["write-blob"] && call.input == input)
         }
-    }
-    ensure!(
-        accepted == 1 && invocations.len() == 1 && completions == finished,
-        "key {key}: {accepted} accepted, {invocations:?} Started, {completions} Finished"
-    );
-    let invocation = invocations[0];
+    };
+    OplogRules::of(entries)
+        .count("PendingAgentInvocation of the key", Count::exactly(1), {
+            let matches = matches.clone();
+            move |entry| {
+                matches!(entry, PublicOplogEntry::PendingAgentInvocation(call)
+                    if matches(&call.invocation))
+            }
+        })
+        .invocation(Key::matching(
+            format!("the write-blob call of {key}"),
+            matches.clone(),
+        ))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
+    let invocation = entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(call)
+                if matches(&call.invocation))
+        })
+        .expect("the key's invocation started once")
+        .oplog_index;
     let starts = |name: &str, parent| {
         entries
             .iter()

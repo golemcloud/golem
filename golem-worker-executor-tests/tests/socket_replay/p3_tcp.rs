@@ -16,6 +16,7 @@
 
 use super::*;
 use golem_test_framework::dsl::{spin_until, within};
+use golem_test_framework::oplog::{Calls, Count, OplogRules, Terminals};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -875,25 +876,15 @@ async fn p3_tcp_send_cancels_a_write_the_peer_holds_back(
         .executor()
         .get_oplog(&session.worker_id, OplogIndex::INITIAL)
         .await?;
-    let chunks = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start)
-            if start.function_name == "sockets::types::tcp-socket::send-chunk")
+    // The accepted writes and the cancelled one are recorded, and each has an End.
+    OplogRules::of(&oplog)
+        .count("send-chunk Start", Count::at_least(2), |entry| {
+            matches!(entry, PublicOplogEntry::Start(start)
+                if start.function_name == "sockets::types::tcp-socket::send-chunk")
         })
-        .map(|entry| entry.oplog_index)
-        .collect::<Vec<_>>();
-    assert!(
-        chunks.len() >= 2,
-        "the accepted writes and the cancelled one are recorded"
-    );
-    for start in &chunks {
-        assert!(
-            oplog.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::End(end) if end.start_index == *start)),
-            "the send-chunk child at {start} has a terminal"
-        );
-    }
+        .calls(Calls::named("sockets::types::tcp-socket::send-chunk"))
+        .each_has(Terminals::at_least(1).ends_only())
+        .check();
 
     session.restart_executor().await?;
     let _: Vec<(String, Vec<u8>)> = session.call("received", data_value!()).await?;

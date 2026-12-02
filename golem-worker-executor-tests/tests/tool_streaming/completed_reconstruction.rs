@@ -44,7 +44,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentId, InterruptKind, InvocationRequestKey};
 use golem_test_framework::dsl::{assert_pending_for, poll_until};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{
     CrashCheckpoint, EntityReconstructionBodyGateHandle, Teardown,
 };
@@ -2038,9 +2038,20 @@ fn assert_replayed_reconstruction_invocation_settled(
     method_name: &str,
     entity_start: OplogIndex,
 ) {
+    OplogRules::of(oplog)
+        .invocation(Key::matching(format!("{method_name} invocations"), {
+            let method_name = method_name.to_string();
+            move |invocation| {
+                matches!(invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name.replace('-', "_") == method_name)
+            }
+        }))
+        .started(Count::exactly(1))
+        .and()
+        .check();
     let started = oplog
         .iter()
-        .filter(|entry| {
+        .find(|entry| {
             matches!(
                 &entry.entry,
                 PublicOplogEntry::AgentInvocationStarted(started)
@@ -2051,61 +2062,48 @@ fn assert_replayed_reconstruction_invocation_settled(
                     )
             )
         })
-        .map(|entry| entry.oplog_index)
-        .collect::<Vec<_>>();
-    assert_eq!(started.len(), 1, "{method_name} must start exactly once");
-    let started = started[0];
+        .expect("the invocation started")
+        .oplog_index;
+    OplogRules::of(oplog)
+        .count_indexed(
+            format!("AgentInvocationFinished after the {method_name} start"),
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > started
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
     let finished = oplog
         .iter()
-        .filter(|entry| {
+        .find(|entry| {
             entry.oplog_index > started
                 && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
         })
-        .map(|entry| entry.oplog_index)
-        .collect::<Vec<_>>();
-    assert_eq!(finished.len(), 1, "{method_name} must finish exactly once");
-    let finished = finished[0];
-    let terminals_of = |start: OplogIndex| {
-        oplog
-            .iter()
-            .filter(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == start,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-                _ => false,
-            })
-            .map(|entry| entry.oplog_index)
-            .collect::<Vec<_>>()
-    };
-    let entity_terminals = terminals_of(entity_start);
-    assert_eq!(
-        entity_terminals.len(),
-        1,
-        "the entity Start {entity_start} must settle exactly once"
-    );
-    assert!(entity_terminals[0] < finished);
-    for entry in oplog
-        .iter()
-        .filter(|entry| entry.oplog_index > started && entry.oplog_index < finished)
-    {
-        if matches!(entry.entry, PublicOplogEntry::Start(_)) {
-            let terminals = terminals_of(entry.oplog_index);
-            assert_eq!(
-                terminals.len(),
-                1,
-                "Start {} of {method_name} must have exactly one terminal",
-                entry.oplog_index
-            );
-            assert!(terminals[0] < finished);
-        }
-    }
-    assert!(
-        oplog.iter().all(|entry| entry.oplog_index < finished
-            || !matches!(
-                entry.entry,
-                PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
-            )),
-        "no positional Start or End may follow the finish of {method_name}"
-    );
+        .expect("the invocation finished")
+        .oplog_index;
+    let recorded = || Calls::after(started).and(Calls::before(finished));
+    OplogRules::of(oplog)
+        .calls(Calls::at(&[entity_start]))
+        .each_has(Terminals::exactly(1))
+        .calls(Calls::at(&[entity_start]))
+        .terminals_before(finished)
+        .calls(recorded())
+        .each_has(Terminals::exactly(1))
+        .calls(recorded())
+        .terminals_before(finished)
+        .count_indexed(
+            "Start or End at or after finished",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= finished
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .check();
 }
 
 async fn run_completed_reconstruction_exclusive_p2_case(

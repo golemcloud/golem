@@ -78,39 +78,39 @@ pub(super) fn connect_start(
         starts_named(entries, RECEIVE).len() == terminals,
         "unexpected receive Start count for connect terminal count {terminals}"
     );
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(start) => {
-                if entry.oplog_index == starts[0] {
-                    ensure!(
-                        start.parent_start_index.is_none() && start.observational_owner.is_none()
-                    );
-                    ensure!(matches!(
-                        start.durable_function_type,
-                        PublicDurableFunctionType::WriteRemote(_)
-                    ));
-                    ensure!(start.request.is_some());
-                }
-                let expected = if entry.oplog_index == starts[0] {
-                    terminals
-                } else if start.function_name == RECEIVE {
-                    receive_terminals
-                } else {
-                    1
-                };
-                ensure!(
-                    entries.call(entry.oplog_index).terminal_count() == expected,
-                    "unexpected call terminal: {entry:?}"
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => {
-                anyhow::bail!("no fabricated terminal or revert: {entry:?}")
-            }
-            _ => {}
-        }
+    let connect = starts[0];
+    for start in starts_at(entries, connect) {
+        ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
+        ensure!(matches!(
+            start.durable_function_type,
+            PublicDurableFunctionType::WriteRemote(_)
+        ));
+        ensure!(start.request.is_some());
     }
+    OplogRules::of(entries)
+        .calls(Calls::matching("the connect Start", move |entry, _| {
+            entry.oplog_index == connect
+        }))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::named(RECEIVE).except(connect))
+        .each_has(Terminals::exactly(receive_terminals))
+        .calls(Calls::matching("other Start", move |entry, start| {
+            entry.oplog_index != connect && start.function_name != RECEIVE
+        }))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
     let call = entries.call(starts[0]);
     ensure!(call.terminal_count() == terminals);
     ensure!(call.ends.len() == terminals && call.deliveries.len() == terminals);

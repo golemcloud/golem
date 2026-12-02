@@ -32,7 +32,7 @@ use golem_common::schema::render::from_json_value;
 use golem_common::schema::tool::Tool;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::assert_pending_for;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
 use std::fmt::Debug;
 use std::future::Future;
@@ -1953,18 +1953,19 @@ async fn check_probe_transfer(
 
     let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     for function_name in ["http::client::send", "http::types::response::consume-body"] {
-        let starts = oplog.starts_of(function_name);
         assert_eq!(
-            starts.len(),
+            oplog.starts_of(function_name).len(),
             2,
             "expected discovery and transfer {function_name} calls"
         );
-        for start in starts {
-            assert!(oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start.oplog_index)
-            }));
-        }
     }
+    OplogRules::of(&oplog)
+        .calls(
+            Calls::named("http::client::send")
+                .or(Calls::named("http::types::response::consume-body")),
+        )
+        .each_has(Terminals::at_least(1).ends_only())
+        .check();
     assert!(oplog.iter().all(|entry| {
         !matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name.starts_with("sockets::"))
     }));
@@ -2922,16 +2923,15 @@ async fn aggregate_clocks_through_tool_entities_suspend_after_short_result(
         .map(|entry| entry.oplog_index)
         .collect();
     assert_eq!(entity_starts.len(), 2);
-    assert_eq!(
-        parked
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::End(params) if entity_starts.contains(&params.start_index)
-            ))
-            .count(),
-        1,
-        "the short producer must finish before the remaining aggregate wait unloads"
-    );
+    OplogRules::of(&parked)
+        .count("End of a parked entity Start", Count::exactly(1), {
+            let entity_starts = entity_starts.clone();
+            move |entry| {
+                matches!(entry, PublicOplogEntry::End(params)
+                        if entity_starts.contains(&params.start_index))
+            }
+        })
+        .check();
     let result = within(
         CLOCK_RESULT_TIMEOUT,
         "the resumed clock invocation to reach its result",

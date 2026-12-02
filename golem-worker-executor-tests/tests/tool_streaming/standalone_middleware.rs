@@ -38,7 +38,7 @@ use golem_common::model::tool::ToolActivationSnapshot;
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentInvocation, InvocationRequestOperation};
 use golem_common::serialization::deserialize;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor_test_utils::standalone_tool::AttachedToolSession;
 use golem_worker_executor_test_utils::{AgentInitializationEnqueueGateHandle, Teardown};
@@ -624,7 +624,10 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
-    assert!(incomplete_starts_before(&oplog, OplogIndex::from_u64(u64::MAX)).is_empty());
+    OplogRules::of(&oplog)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1).after_start())
+        .check();
     OplogShape::of(&oplog).assert_settled();
     assert_eq!(accepted_activation(&executor, &owner).await?, original_pin);
     processor_effects

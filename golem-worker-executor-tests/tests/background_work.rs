@@ -34,7 +34,7 @@ use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::dsl::within;
 use golem_test_framework::dsl::{AgentResult, TestDsl};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -491,24 +491,36 @@ async fn assert_each_settled_once(
             .iter()
             .all(|(invocation, _)| !settled_of(&oplog, invocation).is_empty());
         if all_settled || tokio::time::Instant::now() >= deadline {
-            for (invocation, finished) in results {
-                let settled = settled_of(&oplog, &invocation);
-                assert_eq!(
-                    settled.len(),
-                    1,
-                    "the invocation {invocation} of {agent_id} settles exactly once"
-                );
-                assert!(
-                    settled[0] > finished,
-                    "the invocation {invocation} of {agent_id} settles at {} after its result at \
-                     {finished}",
-                    settled[0]
-                );
-            }
+            each_settled_once(&oplog).check();
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Each invocation with an `AgentInvocationFinished` has exactly one `AgentInvocationSettled`,
+/// and it comes after the result.
+fn each_settled_once(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    let finished: Vec<InvocationId> = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationFinished(params) => Some(params.invocation_id),
+            _ => None,
+        })
+        .collect();
+    finished.into_iter().fold(
+        OplogRules::of(oplog).finished_then_settled(),
+        |rules, id| {
+            rules.count(
+                format!("AgentInvocationSettled of {id}"),
+                Count::exactly(1),
+                move |entry| {
+                    matches!(entry, PublicOplogEntry::AgentInvocationSettled(params)
+                        if params.invocation_id == id)
+                },
+            )
+        },
+    )
 }
 
 /// The invocation IDs of every started `method` invocation, in order.

@@ -35,7 +35,7 @@ use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{AgentError, HostResponseToolAttachmentClosed, OplogPayload};
 use golem_test_framework::dsl::{assert_pending_for, poll_until};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, Teardown, assert_worker_error};
 use test_r::{test, timeout};
@@ -974,13 +974,10 @@ async fn rust_generated_client_raw_modes_settle_and_replay_without_repeated_effe
         .await?;
     let raw_entity_starts = raw_oplog.starts_of(ENTITY_INVOKE_FN);
     assert!(raw_entity_starts.len() >= 9, "{raw_oplog:#?}");
-    for start in &raw_entity_starts {
-        let start = start.oplog_index;
-        assert!(
-            raw_oplog.call(start).terminal_count() > 0,
-            "raw lifecycle entity Start {start} was not settled"
-        );
-    }
+    OplogRules::of(&raw_oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::at_least(1))
+        .check();
     executor.simulated_crash(&raw_worker_id).await?;
     let _: String = executor
         .invoke_and_await_agent(
@@ -1502,19 +1499,17 @@ async fn guest_trap_preserves_a_blocked_same_tool_sibling_and_drains_cleanup(
         2,
         "the trapped operation and its already-running blocked sibling must both be durable"
     );
-    assert!(
-        oplog.iter().all(|entry| {
-            !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled)
-                if entity_starts.contains(&cancelled.start_index))
-        }),
-        "an unrelated sibling must not be cancelled"
-    );
-    assert_eq!(
-        oplog.count_of(|entry| {
-            matches!(entry, PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index))
-        }),
-        2
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::at(&entity_starts))
+        .each_has(Terminals::none().cancelled_only())
+        .count("End of a sibling entity Start", Count::exactly(2), {
+            let entity_starts = entity_starts.clone();
+            move |entry| {
+                matches!(entry, PublicOplogEntry::End(end)
+                    if entity_starts.contains(&end.start_index))
+            }
+        })
+        .check();
     assert_eq!(destroyed, entity_starts);
     assert_eq!(
         oplog
@@ -1591,19 +1586,17 @@ async fn run_isolated_trap_sibling_lifecycle_case(
     let mut sorted_starts = entity_starts.clone();
     sorted_starts.sort();
     assert_eq!(destroyed, sorted_starts);
-    assert!(
-        oplog.iter().all(|entry| {
-            !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled)
-                if entity_starts.contains(&cancelled.start_index))
-        }),
-        "the unrelated {lifecycle} sibling must not be cancelled"
-    );
-    assert_eq!(
-        oplog.count_of(|entry| {
-            matches!(entry, PublicOplogEntry::End(end) if entity_starts.contains(&end.start_index))
-        }),
-        2
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::at(&entity_starts))
+        .each_has(Terminals::none().cancelled_only())
+        .count("End of a sibling entity Start", Count::exactly(2), {
+            let entity_starts = entity_starts.clone();
+            move |entry| {
+                matches!(entry, PublicOplogEntry::End(end)
+                    if entity_starts.contains(&end.start_index))
+            }
+        })
+        .check();
     assert_eq!(
         oplog
             .iter()

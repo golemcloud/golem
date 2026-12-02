@@ -6,7 +6,7 @@ use golem_common::model::oplog::OplogEntry;
 use golem_common::model::{RdbmsPoolKey, TransactionId};
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor::services::rdbms::ignite::IgniteType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
@@ -696,11 +696,11 @@ impl CompletionStop {
             held.call(start).terminal_count() == 0
                 && count_agent_invocation_pair_since(&held, OplogIndex::INITIAL) == (2, 1)
         );
-        ensure!(
-            !held
-                .iter()
-                .any(|e| matches!(e.entry, PublicOplogEntry::Cancelled(_)))
-        );
+        OplogRules::of(&held)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
         Ok(start)
     }
 
@@ -740,11 +740,11 @@ impl CompletionStop {
             stopped.call(start).terminal_count() == 1,
             "provider completion must retain its real End: {stopped:#?}"
         );
-        ensure!(
-            !stopped
-                .iter()
-                .any(|e| matches!(e.entry, PublicOplogEntry::Cancelled(_)))
-        );
+        OplogRules::of(&stopped)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
         let expected: Vec<String> = if operation == Operation::Commit {
             ["tx-statement", "pre-commit", "commit", "cleanup"]
                 .into_iter()

@@ -14,7 +14,7 @@ use super::support::{
 use super::*;
 use golem_common::model::oplog::PublicEntityCallMode;
 use golem_test_framework::dsl::assert_pending_for;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::{CrashCheckpoint, EntityReconstructionBodyGateHandle};
 use std::fmt::Debug;
 use std::pin::Pin;
@@ -166,19 +166,12 @@ fn assert_race_terminals(oplog: &[PublicOplogEntryWithIndex]) {
         3,
         "cancelled, detached, and successful siblings are admitted"
     );
-    assert!(
-        leaf_starts
-            .iter()
-            .all(|start| oplog.call(*start).terminal_count() > 0),
-        "every admitted sibling must have settled before the parent result"
-    );
-    assert_eq!(
-        leaf_starts
-            .iter()
-            .map(|start| oplog.call(*start).cancellations.len())
-            .sum::<usize>(),
-        1
-    );
+    OplogRules::of(oplog)
+        .calls(Calls::entity(PublicAgentEntityKind::Tool, PROBE_TOOL))
+        .each_has(Terminals::at_least(1))
+        .calls(Calls::entity(PublicAgentEntityKind::Tool, PROBE_TOOL))
+        .total(Terminals::exactly(1).cancelled_only())
+        .check();
     let finished = oplog
         .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .expect("race invocation finished");

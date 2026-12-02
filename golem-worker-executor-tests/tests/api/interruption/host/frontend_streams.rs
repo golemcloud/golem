@@ -16,6 +16,7 @@ use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, TypedSchemaV
 use golem_schema::proto::golem::common::Uuid as ProtoUuid;
 use golem_test_framework::dsl::invocation_session::InvocationStartBuilder;
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::{HasOplog, HasOplogService};
 use golem_worker_executor::workerctx::default::Context;
@@ -236,11 +237,11 @@ impl QuietStdinSession {
         worker.retained_cleanup_for_test().await?;
         refresh.await?;
         let stopped = quota.executor.get_oplog(id, OplogIndex::INITIAL).await?;
-        ensure!(
-            !stopped
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::Cancelled(_)))
-        );
+        OplogRules::of(&stopped)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
         let tip = worker.oplog().current_oplog_index().await;
         let entries = worker
             .oplog()

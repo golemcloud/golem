@@ -165,23 +165,26 @@ pub(super) fn operation_start(
         "historical Connect must remain completed"
     );
     ensure!(entries.call(start).terminal_count() == terminals);
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => ensure!(
-                entries.call(entry.oplog_index).terminal_count()
-                    == if entry.oplog_index == start {
-                        terminals
-                    } else {
-                        1
-                    },
-                "unexpected Start terminal: {entry:?}"
-            ),
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => anyhow::bail!("invented terminal: {entry:?}"),
-            _ => {}
-        }
-    }
+    OplogRules::of(entries)
+        .calls(Calls::matching("the operation Start", move |entry, _| {
+            entry.oplog_index == start
+        }))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::all().except(start))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
     let call = entries.call(start);
     ensure!(
         call.deliveries.len() == deliveries,

@@ -14,7 +14,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::PublicDurableFunctionType;
 use golem_common::model::oplog::public_oplog_entry::{CancelledParams, EndParams, StartParams};
 use golem_schema::Empty;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
 use std::io::ErrorKind;
 use test_r::test;
@@ -1173,70 +1173,37 @@ fn describe_history(history: &[PublicOplogEntryWithIndex]) -> String {
         .join("\n")
 }
 
+/// Checks a collector owner's history: invocations run one at a time and the last one finishes;
+/// every `Start` has exactly one terminal unless its cancelled entity body abandoned it; and every
+/// `Start`, `End` and `Cancelled` has an index below the last `AgentInvocationFinished`.
 fn assert_collector_history_settled(history: &[PublicOplogEntryWithIndex]) {
     let last_finished = history
         .iter()
         .rfind(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .expect("the owner has completed an invocation")
         .oplog_index;
-    let mut open_invocation = None;
-    for entry in history {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(_) => {
-                assert!(open_invocation.replace(entry.oplog_index).is_none());
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) => {
-                assert!(open_invocation.take().is_some());
-            }
-            PublicOplogEntry::Start(start) => {
-                let terminals = history
-                    .iter()
-                    .filter(|terminal| match &terminal.entry {
-                        PublicOplogEntry::End(end) => end.start_index == entry.oplog_index,
-                        PublicOplogEntry::Cancelled(cancelled) => {
-                            cancelled.start_index == entry.oplog_index
-                        }
-                        _ => false,
-                    })
-                    .count();
-                if terminals == 0 {
-                    assert!(
-                        collector_call_abandoned_by_entity(history, entry),
-                        "unsettled Start {} ({}) has no owning entity cancellation; parent={:?}",
-                        entry.oplog_index,
-                        start.function_name,
-                        start.parent_start_index,
-                    );
-                } else {
-                    assert_eq!(
-                        terminals,
-                        1,
-                        "duplicated terminal for Start {} ({}): {:?}",
-                        entry.oplog_index,
-                        start.function_name,
-                        history
-                            .iter()
-                            .filter_map(|terminal| match &terminal.entry {
-                                PublicOplogEntry::End(end)
-                                    if end.start_index == entry.oplog_index =>
-                                    Some((terminal.oplog_index, "End")),
-                                PublicOplogEntry::Cancelled(cancelled)
-                                    if cancelled.start_index == entry.oplog_index =>
-                                    Some((terminal.oplog_index, "Cancelled")),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    );
-                }
-                assert!(entry.oplog_index < last_finished);
-            }
-            PublicOplogEntry::End(_) | PublicOplogEntry::Cancelled(_) => {
-                assert!(entry.oplog_index < last_finished);
-            }
-            _ => {}
-        }
-    }
-    assert!(open_invocation.is_none());
+    let owned = history.to_vec();
+    OplogRules::of(history)
+        .serial_invocations()
+        .calls(Calls::matching(
+            "Starts that no cancelled entity abandoned",
+            move |entry, _| !collector_call_abandoned_by_entity(&owned, entry),
+        ))
+        .each_has(Terminals::exactly(1))
+        .calls(Calls::all())
+        .each_before(last_finished)
+        .count_indexed(
+            "End or Cancelled at or after last_finished",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last_finished
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::End(_) | PublicOplogEntry::Cancelled(_)
+                    )
+            },
+        )
+        .check();
 }
 
 fn collector_call_abandoned_by_entity(

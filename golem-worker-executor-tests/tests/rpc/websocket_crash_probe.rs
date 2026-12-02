@@ -4,6 +4,7 @@ use golem_common::model::durable_stream::{
     StreamConsumerItemValueRecord, StreamConsumerObservation,
 };
 use golem_test_framework::dsl::count_agent_invocation_pair_since;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, Terminals};
 use golem_worker_executor_test_utils::InvocationSession;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -346,7 +347,28 @@ impl SessionCompletion {
 /// The session ran one invocation after `boundary`, journaled one guest read per input, and
 /// settled every call; an internal clock read has no guest delivery marker.
 fn check_journal(entries: &[PublicOplogEntryWithIndex], boundary: OplogIndex) {
-    assert_eq!(count_agent_invocation_pair_since(entries, boundary), (1, 1));
+    OplogRules::of(entries)
+        .count_indexed(
+            "AgentInvocationStarted after the boundary",
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > boundary
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+            },
+        )
+        .count_indexed(
+            "AgentInvocationFinished after the boundary",
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > boundary
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1))
+        .check();
 
     let after_boundary: Vec<_> = entries
         .iter()
@@ -364,21 +386,15 @@ fn check_journal(entries: &[PublicOplogEntryWithIndex], boundary: OplogIndex) {
     assert_ne!(guest_values[0].source_offset, guest_values[1].source_offset);
 
     for entry in entries {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
+        if let PublicOplogEntry::Start(start) = &entry.entry
+            && start.function_name.ends_with("monotonic-clock::now")
+            && start.parent_start_index.is_some()
+        {
+            let call = entries.call(entry.oplog_index);
             assert!(
-                has_terminal(entries, entry.oplog_index),
-                "unsettled Start at {}",
-                entry.oplog_index
+                call.deliveries.is_empty() && call.discards.is_empty(),
+                "internal clock read must not have a guest delivery marker"
             );
-            if start.function_name.ends_with("monotonic-clock::now")
-                && start.parent_start_index.is_some()
-            {
-                let call = entries.call(entry.oplog_index);
-                assert!(
-                    call.deliveries.is_empty() && call.discards.is_empty(),
-                    "internal clock read must not have a guest delivery marker"
-                );
-            }
         }
     }
 }

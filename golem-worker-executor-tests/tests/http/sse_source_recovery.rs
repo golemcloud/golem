@@ -246,16 +246,10 @@ async fn recover_event_source(
         0,
         "recovery must not roll back any history"
     );
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the send completes under its recorded Start; it is not recorded twice"
-    );
-    assert_eq!(
-        partition_starts(&oplog, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 1, 0),
-        "the open body completes under its recorded Start"
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .ended_calls("http::types::response::consume-body", 1)
+        .check();
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     // A fresh invocation after one more reconstruction replays the repaired history, including

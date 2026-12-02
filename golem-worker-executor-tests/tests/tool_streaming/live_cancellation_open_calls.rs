@@ -23,7 +23,7 @@ use super::support::{
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_test_framework::dsl::poll_until;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -436,16 +436,10 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
             "the {name} at {start} has one terminal, a Cancelled: {found:?}"
         );
     }
-    for entry in &live {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
-            assert!(
-                live.call(entry.oplog_index).terminal_count() > 0,
-                "the Start of {} at {} has no terminal",
-                start.function_name,
-                entry.oplog_index
-            );
-        }
-    }
+    OplogRules::of(&live)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1))
+        .check();
     executor.delete_worker(&cancelled.worker_id).await?;
     Ok(())
 }

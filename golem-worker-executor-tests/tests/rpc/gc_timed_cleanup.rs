@@ -5,7 +5,7 @@
 
 use super::*;
 use golem_common::schema::IntoSchema;
-use golem_test_framework::oplog::OplogShape;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogShape, Terminals};
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::test;
@@ -212,15 +212,22 @@ fn starts_named<'a>(
     })
 }
 
-/// The settled-history rules every test in this file checks: no `wasm-rpc::drop` call, every
-/// `SpanClosed` refers to a `wasm-rpc::upsert` span, and the shared settled-history invariants.
-/// `settled_later` names the retained calls whose terminal a later invocation records.
+/// The settled-history rules every test in this file checks: no `wasm-rpc::drop` call, a
+/// finished invocation, the shared settled-history invariants, and every `SpanClosed` refers to
+/// a `wasm-rpc::upsert` span. `settled_later` names the retained calls whose terminal a later
+/// invocation records.
 fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex], settled_later: &[OplogIndex]) {
-    assert_eq!(
-        starts_named(oplog, WASM_RPC_DROP).count(),
-        0,
-        "releasing a client must not record a durable call"
-    );
+    OplogRules::of(oplog)
+        .settled_history(|shape| {
+            settled_later.iter().fold(shape, |shape, start| {
+                shape.settled_by_later_invocation(*start)
+            })
+        })
+        .count("wasm-rpc::drop Start", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Start(start) if start.function_name == WASM_RPC_DROP)
+        })
+        .finished(Count::at_least(1))
+        .check();
     let clients = starts_named(oplog, WASM_RPC_NEW).collect::<HashSet<_>>();
     for entry in oplog {
         if let PublicOplogEntry::SpanClosed(params) = &entry.entry {
@@ -234,18 +241,6 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex], settled_later: &[
             );
         }
     }
-    assert!(
-        oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))),
-        "the history has a finished invocation"
-    );
-    settled_later
-        .iter()
-        .fold(OplogShape::of(oplog), |shape, start| {
-            shape.settled_by_later_invocation(*start)
-        })
-        .assert_settled();
 }
 
 /// A suspended invocation that a restart replays with the heap restored from the last snapshot.
@@ -1164,12 +1159,16 @@ async fn cache_futures_replay_drop_in_an_earlier_invocation(
         panic!("two invocations required")
     };
     assert!(history.last_index_of(is_snapshot).unwrap() < abandon);
-    assert!(
-        history
-            .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(_)))
-            .all(|entry| entry.oplog_index > dropping)
-    );
+    OplogRules::of(&history)
+        .count_indexed(
+            "Cancelled at or before dropping",
+            Count::exactly(0),
+            move |entry| {
+                entry.oplog_index <= dropping
+                    && matches!(entry.entry, PublicOplogEntry::Cancelled(_))
+            },
+        )
+        .check();
     let abandoned_calls = history
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -1464,13 +1463,16 @@ async fn completed_drop_original_run(
         })
         .map(|entry| entry.oplog_index)
         .collect::<HashSet<_>>();
-    assert_eq!(pending.len(), case.expected_pending);
-    assert!(
-        pending
-            .iter()
-            .all(|start| a_started < *start && *start < a_settled),
-        "{name}: A's drain records its pending Starts before A settles"
-    );
+    // A's drain records its pending Starts before A settles.
+    let listed = pending.iter().copied().collect::<Vec<_>>();
+    OplogRules::of(&original)
+        .calls(Calls::at(&listed))
+        .count(Count::exactly(case.expected_pending))
+        .calls(Calls::at(&listed))
+        .each_after(a_started)
+        .calls(Calls::at(&listed))
+        .each_before(a_settled)
+        .check();
 
     let before = caller
         .executor
@@ -1557,41 +1559,41 @@ async fn completed_drop_first_repair(
         .unwrap();
     let b_settlements = settlements_of(&repaired, &b_invocation);
     assert_eq!(b_settlements.len(), 1, "{name}: B settles once");
-    let b_settled = b_settlements[0];
     assert_eq!(
         settlements_of(&repaired, &a_invocation),
         vec![a_settled],
         "{name}: A keeps its one settlement"
     );
 
-    // Fresh B gives each pending Start of A exactly one terminal, before C starts.
-    for start in pending {
-        let call = repaired.call(*start);
-        let terminals = call
-            .ends
-            .iter()
-            .chain(&call.cancellations)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            terminals.len(),
-            1,
-            "{name}: exactly one terminal for original Start {start}"
-        );
-        assert!(
-            b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < c_started,
-            "{name}: the parked cleanup repairs after B starts and before C starts \
-             (terminal at {}, B started at {}, finished at {}, settled at {b_settled}, \
-             C started at {c_started})",
-            terminals[0].oplog_index,
-            b_started[0],
-            b_finished[0]
-        );
-        assert!(if case.suffix == "fill" {
-            matches!(&terminals[0].entry, PublicOplogEntry::End(_))
-        } else {
-            matches!(&terminals[0].entry, PublicOplogEntry::Cancelled(_))
-        });
-    }
+    // Fresh B gives each pending Start of A exactly one terminal, an End for a fill and a
+    // Cancelled otherwise, after B starts and before C starts.
+    let repair_kind = if case.suffix == "fill" {
+        Terminals::exactly(1).ends_only()
+    } else {
+        Terminals::exactly(1).cancelled_only()
+    };
+    let b_start = b_started[0];
+    let terminal_of_pending = {
+        let pending = pending.clone();
+        move |entry: &PublicOplogEntryWithIndex| match &entry.entry {
+            PublicOplogEntry::End(end) => pending.contains(&end.start_index),
+            PublicOplogEntry::Cancelled(cancelled) => pending.contains(&cancelled.start_index),
+            _ => false,
+        }
+    };
+    OplogRules::of(&repaired)
+        .calls(Calls::at(pending))
+        .each_has(Terminals::exactly(1))
+        .calls(Calls::at(pending))
+        .each_has(repair_kind)
+        .calls(Calls::at(pending))
+        .terminals_before(c_started)
+        .count_indexed(
+            "terminal of a pending Start at or before B's start",
+            Count::exactly(0),
+            move |entry| entry.oplog_index <= b_start && terminal_of_pending(entry),
+        )
+        .check();
     assert_eq!(
         repaired
             .iter()
@@ -1644,13 +1646,11 @@ async fn completed_drop_second_replay(
     let name = case.name;
     assert!(caller.inspect().await?.restored);
     let second = caller.oplog().await?;
-    for start in &original.pending {
-        assert_eq!(
-            second.call(*start).terminal_count(),
-            1,
-            "{name}: the second replay must not append another terminal"
-        );
-    }
+    // The second replay appends no other terminal.
+    OplogRules::of(&second)
+        .calls(Calls::at(&original.pending))
+        .each_has(Terminals::exactly(1))
+        .check();
     let after_second = caller
         .executor
         .invoke_and_await_typed::<Option<String>>(

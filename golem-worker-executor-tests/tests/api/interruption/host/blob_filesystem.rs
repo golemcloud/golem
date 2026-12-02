@@ -3,7 +3,7 @@ use anyhow::ensure;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor_test_utils::{BlobStoreExistsGate, FailingBlobStoreService};
 use test_r::test;
 
@@ -140,11 +140,11 @@ async fn pending_stop(
         );
         let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(stopped.call(start).terminal_count() == 0);
-        ensure!(
-            !stopped
-                .iter()
-                .any(|entry| matches!(entry.entry, PublicOplogEntry::Cancelled(_)))
-        );
+        OplogRules::of(&stopped)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
         let history = target.raw_history().await?;
         let errors = history.errors();
         if durable {

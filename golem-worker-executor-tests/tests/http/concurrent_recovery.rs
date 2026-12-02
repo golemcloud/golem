@@ -539,16 +539,10 @@ fn assert_call_local_recovery(run: &RecoveredRun) {
         0,
         "call-local recovery must not roll back any history"
     );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 2, 0),
-        "both sends complete under their recorded Starts; no send is recorded twice"
-    );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 2, 0),
-        "each of the two response bodies is consumed under one recorded scope"
-    );
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 2)
+        .ended_calls("http::types::response::consume-body", 2)
+        .check();
     assert_eq!(
         run.recovered.gets, 1,
         "the sibling GET keeps its recorded outcome and is not re-issued"
@@ -672,14 +666,17 @@ async fn reconstruct_upload_completion(
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
     if retain {
-        assert_eq!(
-            uploads.counts(),
-            TerminalCounts::new(0, 0, 0),
-            "polling a completion blocked on an unconsumed response must not start durable transmission work"
-        );
+        // Polling a completion blocked on an unconsumed response starts no durable transmission
+        // work.
+        OplogRules::of(&oplog)
+            .no_calls("http::types::request::body-transmission")
+            .check();
     } else {
         assert!(!uploads.ended.is_empty());
-        assert!(uploads.incomplete.is_empty());
+        OplogRules::of(&oplog)
+            .calls(Calls::named("http::types::request::body-transmission"))
+            .each_has(Terminals::exactly(1))
+            .check();
     }
     if cancel {
         assert!(oplog.iter().any(|entry| matches!(&entry.entry,
@@ -728,12 +725,10 @@ async fn reconstruct_upload_completion(
     };
     if recipient {
         let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        OplogRules::of(&oplog)
+            .ended_calls("http::types::request::body-transmission", 1)
+            .check();
         let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
-        assert_eq!(
-            uploads.counts(),
-            TerminalCounts::new(0, 1, 0),
-            "the demanded recipient completes durably after its source is released"
-        );
         let deliveries = oplog.count_of(|entry| matches!(entry,
             PublicOplogEntry::CompletionDelivered(delivered) if uploads.ended.contains(&delivered.start_index)
         ));
@@ -943,8 +938,10 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogRules::of(&oplog)
+        .ended_calls("http::types::request::body-transmission", 1)
+        .check();
     let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
-    assert_eq!(uploads.counts(), TerminalCounts::new(0, 1, 0));
     let upload = uploads.ended[0];
     let end = oplog
         .first_index_of(
@@ -1388,19 +1385,12 @@ async fn post_crash_corrupt_recording_completes_original_scope_with_typed_loss(
         (1, 1),
         "owner loss must not repeat either effect"
     );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 2, 0)
-    );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 2, 0)
-    );
-    assert!(
-        partition_starts(&run.oplog, "http::types::response::consume-body-chunk")
-            .incomplete
-            .is_empty()
-    );
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 2)
+        .ended_calls("http::types::response::consume-body", 2)
+        .calls(Calls::named("http::types::response::consume-body-chunk"))
+        .each_has(Terminals::exactly(1))
+        .check();
     assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
@@ -1432,15 +1422,11 @@ async fn post_crash_corrupt_recording_delivers_loss_through_a_new_first_child(
         ))
     );
     assert_eq!((run.recovered.posts, run.recovered.gets), (1, 1));
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 3, 0)
-    );
-    assert!(
-        partition_starts(&run.oplog, "http::types::response::consume-body")
-            .incomplete
-            .is_empty()
-    );
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 3)
+        .calls(Calls::named("http::types::response::consume-body"))
+        .each_has(Terminals::exactly(1))
+        .check();
     assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
@@ -1513,10 +1499,9 @@ async fn incomplete_send_resumes_a_body_kept_open_until_response_read(
     assert_eq!(result, "200 early-body transmit=Ok(())");
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        TerminalCounts::new(0, 1, 0)
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .check();
     assert_eq!(revert_count(&oplog), 0);
     drop(executor);
     drop(server);
@@ -1603,11 +1588,10 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
         })
         .unwrap();
     assert!(!before.call(last_child).deliveries.is_empty());
-    assert!(
-        partition_starts(&before, "http::types::response::consume-body-chunk")
-            .incomplete
-            .is_empty()
-    );
+    OplogRules::of(&before)
+        .calls(Calls::named("http::types::response::consume-body-chunk"))
+        .each_has(Terminals::exactly(1))
+        .check();
     let send_start = before
         .iter()
         .find_map(|entry| {
@@ -1666,11 +1650,19 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     drop(executor);
     let executor = start(deps, &context).await?;
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(
-        partition_starts(&entries, "http::types::response::consume-body")
-            .ended
-            .contains(&parent)
-    );
+    // The parent is a consume-body Start completed by one End, and no consume-body Start has
+    // more than one terminal.
+    let bodies = Calls::named("http::types::response::consume-body");
+    OplogRules::of(&entries)
+        .calls(bodies.clone())
+        .each_has(Terminals::at_most(1))
+        .calls(bodies.and(Calls::matching("the parent", move |entry, _| {
+            entry.oplog_index == parent
+        })))
+        .count(Count::at_least(1))
+        .calls(Calls::at(&[parent]))
+        .each_has(Terminals::exactly(1).ends_only().no_cancelled())
+        .check();
     let result = within(
         SETTLE_TIMEOUT,
         "a fresh invocation after reconstruction",
@@ -1824,16 +1816,12 @@ async fn cancelling_response_reconstruction_does_not_wait_for_peer_headers(
     .await?;
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        partition_starts(&entries, "http::client::send").counts(),
-        TerminalCounts::new(0, 3, 0)
-    );
-    assert_eq!(
-        partition_starts(&entries, "http::types::response::consume-body").counts(),
-        TerminalCounts::new(0, 1, 0)
-    );
+    OplogRules::of(&entries)
+        .ended_calls("http::client::send", 3)
+        .ended_calls("http::types::response::consume-body", 1)
+        .ended_calls("http::types::response::consume-body-chunk", 1)
+        .check();
     let chunks = partition_starts(&entries, "http::types::response::consume-body-chunk");
-    assert_eq!(chunks.counts(), TerminalCounts::new(0, 1, 0));
     let expected: HostResponse = HostResponseP3HttpClientConsumeBodyChunk {
         chunk: SerializableP3HttpBodyChunk::Cancelled,
     }

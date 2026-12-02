@@ -27,6 +27,7 @@ use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::serialization::{decode, serialize};
@@ -34,6 +35,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
@@ -717,14 +719,9 @@ async fn count_based_revert_of_an_invocation_with_background_work(
             resolved_tail,
             "the oplog tail moved after the resolution"
         );
-        assert_eq!(
-            settled
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-                .count(),
-            3,
-            "no invocation started after add_after_release"
-        );
+        OplogRules::of(&settled)
+            .invocation_starts(Count::exactly(3))
+            .check();
     }
 
     let response = executor

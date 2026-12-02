@@ -22,7 +22,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::HasOplogService;
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::TestWorkerCtx;
@@ -173,10 +173,17 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
     for start in &schedule.primary_waits {
         assert_incomplete(&oplog, *start);
     }
-    assert!(
-        !oplog.iter().any(|entry| entry.oplog_index > schedule.parent
-            && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-    );
+    let parent = schedule.parent;
+    OplogRules::of(&oplog)
+        .count_indexed(
+            "AgentInvocationFinished after the parent Start",
+            Count::exactly(0),
+            move |entry| {
+                entry.oplog_index > parent
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
     assert_no_error_entries(&oplog, "the oplog after the child settled");
 
     // The silent peer answers, and the primary invocation finishes.
@@ -187,8 +194,17 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
     for start in schedule.primary_waits {
         assert!(has_end(&oplog, start));
     }
-    assert!(oplog.iter().any(|entry| entry.oplog_index > schedule.child
-        && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))));
+    let child = schedule.child;
+    OplogRules::of(&oplog)
+        .count_indexed(
+            "AgentInvocationFinished after the child Start",
+            Count::at_least(1),
+            move |entry| {
+                entry.oplog_index > child
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
     assert_no_error_entries(&oplog, "the oplog after the primary finished");
     drop(silent_peer);
     Ok(())

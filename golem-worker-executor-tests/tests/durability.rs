@@ -35,7 +35,7 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -2632,12 +2632,10 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
         .iter()
         .filter(|entry| entry.oplog_index > oplog_before_recovery)
         .collect();
-    assert!(
-        recovery_entries
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Start(_))),
-        "snapshot loading and suffix replay must not add durable host-call entries"
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::all())
+        .each_before(oplog_before_recovery.next())
+        .check();
     assert!(
         recovery_entries.iter().all(|entry| !matches!(
             &entry.entry,

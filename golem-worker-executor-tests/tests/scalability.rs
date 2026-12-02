@@ -29,7 +29,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{
     AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, within,
 };
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Boundary, Count, Forbid, OplogRules, OplogView, Until};
 use golem_worker_executor::services::golem_config::{MemoryConfig, OplogConfig};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -1095,48 +1095,17 @@ async fn oplog_archive_scheduled_when_worker_fails(
         .expect("the original failed invocation");
     assert_settled_history(&recovered[..failed_start], &settled_keys);
     let failed = &recovered[failed_start..];
-    assert_eq!(
-        failed.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
-        1,
-    );
-    assert!(
-        failed
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-    );
-    let error = failed
-        .iter()
-        .rposition(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-        .expect("the failed invocation must retain its error");
-    let pending_calls =
-        failed
-            .iter()
-            .enumerate()
-            .fold(HashSet::new(), |mut pending, (position, entry)| {
-                match &entry.entry {
-                    PublicOplogEntry::Start(_) => {
-                        assert!(position < error, "Start after failure");
-                        assert!(pending.insert(entry.oplog_index), "duplicate host Start");
-                    }
-                    PublicOplogEntry::End(end) => {
-                        assert!(position < error, "End after failure");
-                        assert!(pending.remove(&end.start_index), "End without unique Start");
-                    }
-                    PublicOplogEntry::Cancelled(cancelled) => {
-                        assert!(position < error, "Cancelled after failure");
-                        assert!(
-                            pending.remove(&cancelled.start_index),
-                            "Cancelled without unique Start"
-                        );
-                    }
-                    _ => {}
-                }
-                pending
-            });
-    assert!(
-        pending_calls.is_empty(),
-        "unfinished calls before the guest trap"
-    );
+    failed_invocation_rules(failed).check();
 
     Ok(())
+}
+
+/// The failed invocation starts once and does not finish, and each of its host calls starts
+/// and ends exactly once before its last `Error`.
+fn failed_invocation_rules(failed: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(failed)
+        .invocation_starts(Count::exactly(1))
+        .finished(Count::exactly(0))
+        .nothing_after(Boundary::LastError, Until::End, Forbid::START_END_CANCELLED)
+        .calls_pair_up()
 }

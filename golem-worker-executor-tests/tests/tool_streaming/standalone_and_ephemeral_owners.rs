@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::*;
 use golem_common::model::{AgentId, AgentInvocation};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
@@ -1028,7 +1028,10 @@ async fn verify_ambiguous_retry_after_restart(
         recovered.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
-    assert!(incomplete_starts_before(&recovered, OplogIndex::from_u64(u64::MAX)).is_empty());
+    OplogRules::of(&recovered)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1).after_start())
+        .check();
     OplogShape::of(&recovered).assert_settled();
     Ok(())
 }

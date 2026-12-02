@@ -37,7 +37,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
@@ -794,16 +794,25 @@ async fn executor_refuses_an_invocation_with_no_caller(
     );
 
     let oplog = executor.get_oplog(&probe_id, oplog_before).await?;
-    assert!(
-        oplog
-            .iter()
-            .filter(|entry| entry.oplog_index > oplog_before)
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))),
-        "the refused invocation must not write an AgentInvocationStarted entry"
-    );
+    no_invocation_started_after(&oplog, oplog_before).check();
 
     drop(executor);
     Ok(())
+}
+
+/// No `AgentInvocationStarted` has an oplog index greater than `index`.
+fn no_invocation_started_after(
+    oplog: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+) -> OplogRules<'_> {
+    OplogRules::of(oplog).count_indexed(
+        format!("AgentInvocationStarted after {index}"),
+        Count::exactly(0),
+        move |entry| {
+            entry.oplog_index > index
+                && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+        },
+    )
 }
 
 #[test]

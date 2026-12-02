@@ -15,7 +15,7 @@ use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, poll_until};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::active_agents::{ActiveAgent, ActiveAgentEntityMetadata};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::worker::{EvictionClass, Worker};
@@ -856,11 +856,10 @@ fn assert_cascade_terminals(oplog: &[PublicOplogEntryWithIndex], destroyed: &[Op
             .count(),
         1
     );
-    for start in starts {
-        let call = oplog.call(start);
-        assert_eq!(call.ends.len(), 1);
-        assert!(call.cancellations.is_empty());
-    }
+    OplogRules::of(oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN).and(Calls::after(invocation_start)))
+        .each_has(Terminals::exactly(1).ends_only().no_cancelled())
+        .check();
     assert_eq!(
         oplog
             .iter()

@@ -11,7 +11,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
 use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, MonthlyCapacity};
 use request_tasks::{
     RequestTask, finish_input_test, join_request, request_is_finished, start_refresh,
@@ -251,21 +251,20 @@ fn input_setup(
         inputs.len() == 1,
         "exactly one TCP input Start: {entries:#?}"
     );
+    let input = inputs[0];
     for entry in entries {
-        ensure!(
-            !matches!(entry.entry, PublicOplogEntry::Cancelled(_)),
-            "setup must finish with End"
-        );
         if let PublicOplogEntry::Start(start) = &entry.entry {
             ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-            ensure!(
-                entry.oplog_index == inputs[0]
-                    || entries.call(entry.oplog_index).terminal_count() == 1,
-                "setup Start must be completed: {entry:?}"
-            );
         }
     }
-    Ok((polls[0], inputs[0]))
+    OplogRules::of(entries)
+        .calls(Calls::all().except(input))
+        .each_has(Terminals::exactly(1))
+        .count("Cancelled", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Cancelled(_))
+        })
+        .ensure()?;
+    Ok((polls[0], input))
 }
 
 fn starts_of(entries: &[PublicOplogEntryWithIndex], function_name: &str) -> Vec<OplogIndex> {

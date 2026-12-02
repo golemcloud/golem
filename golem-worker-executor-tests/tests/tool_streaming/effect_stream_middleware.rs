@@ -14,7 +14,7 @@ use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::CancelledParams;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use std::panic::catch_unwind;
 use test_r::{test, timeout};
 
@@ -160,14 +160,10 @@ fn is_under_universal_middleware(entry: &PublicOplogEntryWithIndex) -> bool {
 
 /// Panics unless every entity `Start` has exactly one `End` or `Cancelled` terminal.
 fn assert_every_start_settled(oplog: &[PublicOplogEntryWithIndex]) {
-    for start in oplog.starts_of(ENTITY_INVOKE_FN) {
-        let start = start.oplog_index;
-        assert_eq!(
-            oplog.call(start).terminal_count(),
-            1,
-            "entity Start {start} must have exactly one End or Cancelled terminal"
-        );
-    }
+    OplogRules::of(oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::exactly(1))
+        .check();
 }
 
 /// Runs `chunk_m_runtime_observation`, checks the observation, and waits until the runtime

@@ -329,29 +329,3 @@ pub(super) async fn unload_when_idle(
     })
     .await
 }
-
-/// The `AgentInvocationStarted` and `AgentInvocationFinished` entries of `method`, counted as
-/// `(started, finished)`. Method names compare with `-` read as `_`.
-pub(super) fn method_invocation_pair(
-    oplog: &[PublicOplogEntryWithIndex],
-    method: &str,
-) -> (usize, usize) {
-    let is_method = |name: &str| name.replace('-', "_") == method;
-    let started = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(&params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(invocation)
-                        if is_method(&invocation.method_name)))
-        })
-        .count();
-    let finished = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
-                if params.method_name.as_deref().is_some_and(is_method))
-        })
-        .count();
-    (started, finished)
-}

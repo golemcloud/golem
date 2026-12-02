@@ -30,7 +30,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::debug_render::debug_render_oplog_entry;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, spin_until};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
@@ -858,14 +858,17 @@ async fn check_span_cut(
         ),
         1
     );
-    for entry in &visible {
-        if let PublicOplogEntry::Start(start) = &entry.entry
-            && start.function_name.starts_with("golem::api::context")
-        {
-            assert_eq!(visible.call(entry.oplog_index).ends.len(), 1);
-        }
-    }
+    context_calls_ended_once(&visible).check();
     Ok(())
+}
+
+/// Each `golem::api::context` call has exactly one `End`.
+fn context_calls_ended_once(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(oplog)
+        .calls(Calls::matching("golem::api::context*", |_, start| {
+            start.function_name.starts_with("golem::api::context")
+        }))
+        .each_has(Terminals::exactly(1).ends_only())
 }
 
 #[test]
@@ -1044,14 +1047,7 @@ async fn get_oplog_with_api_changing_updates(
     let _ = executor.check_oplog_is_queryable(&worker_id).await;
 
     // The constructor and each of the three method invocations end with a settlement entry.
-    assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationSettled(_)))
-            .count(),
-        4,
-        "unexpected oplog: {oplog:#?}"
-    );
+    OplogRules::of(&oplog).settled(Count::exactly(4)).check();
     assert_eq!(oplog.len(), 20, "unexpected oplog: {oplog:#?}");
 
     Ok(())
@@ -1097,14 +1093,7 @@ async fn get_oplog_starting_with_updated_component(
 
     assert_eq!(result.into_typed::<u64>()?, 11);
     // The constructor and the method invocation each end with a settlement entry.
-    assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationSettled(_)))
-            .count(),
-        2,
-        "unexpected oplog: {oplog:#?}"
-    );
+    OplogRules::of(&oplog).settled(Count::exactly(2)).check();
     assert_eq!(oplog.len(), 13, "unexpected oplog: {oplog:#?}");
 
     Ok(())

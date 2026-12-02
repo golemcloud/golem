@@ -14,6 +14,7 @@
 
 use super::support::promise_id_from_value;
 use super::*;
+use anyhow::Context as _;
 use golem_api_grpc::proto::golem::worker::{
     AgentTarget, InvocationFreshnessDisposition, InvocationStart, InvocationStatus, agent_target,
 };
@@ -24,7 +25,7 @@ use golem_common::model::{AgentInvocation, InvocationRequestKey};
 use golem_common::schema::IntoSchema;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, poll_until, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
@@ -915,20 +916,13 @@ async fn cancelling_pending_invocations(
         .await?
         .into_typed::<u64>()?;
     assert_eq!(value_after_restart, 12);
-    let cancelled_starts = executor
-        .get_oplog(&worker_id, OplogIndex::INITIAL)
-        .await?
-        .count_of(|entry| {
-            matches!(entry,
-                PublicOplogEntry::AgentInvocationStarted(parameters)
-                    if matches!(&parameters.invocation,
-                        PublicAgentInvocation::AgentMethodInvocation(method)
-                            if method.invocation_id == stored_ik2))
-        });
-    assert_eq!(
-        cancelled_starts, 0,
-        "a cancelled invocation must never start"
-    );
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogRules::of(&oplog)
+        .invocation(Key::Method(stored_ik2))
+        .started(Count::exactly(0))
+        .and()
+        .ensure()
+        .context("a cancelled invocation must never start")?;
     Ok(())
 }
 

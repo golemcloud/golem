@@ -87,45 +87,45 @@ fn timed_receive_start(
         connects.len() == 1 && connects[0] < starts[0],
         "one prior connect Start"
     );
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(start) => {
-                if entry.oplog_index == starts[0] {
-                    ensure!(
-                        start.parent_start_index.is_none() && start.observational_owner.is_none()
-                    );
-                    ensure!(matches!(
-                        start.durable_function_type,
-                        PublicDurableFunctionType::WriteRemote(_)
-                    ));
-                    let request = start
-                        .request
-                        .as_ref()
-                        .context("timed receive request missing")?;
-                    ensure!(
-                        format!("{request:?}").contains("300000"),
-                        "wrong timed receive duration: {request:?}"
-                    );
-                }
-                ensure!(
-                    entries.call(entry.oplog_index).terminal_count()
-                        == if entry.oplog_index == starts[0] {
-                            terminals
-                        } else {
-                            1
-                        }
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => {
-                anyhow::bail!("no invented terminal or revert: {entry:?}")
-            }
-            _ => {}
-        }
+    let receive = starts[0];
+    for start in starts_at(entries, receive) {
+        ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
+        ensure!(matches!(
+            start.durable_function_type,
+            PublicDurableFunctionType::WriteRemote(_)
+        ));
+        let request = start
+            .request
+            .as_ref()
+            .context("timed receive request missing")?;
+        ensure!(
+            format!("{request:?}").contains("300000"),
+            "wrong timed receive duration: {request:?}"
+        );
     }
-    assert_receive_terminal(entries, starts[0], terminals)?;
-    Ok(starts[0])
+    OplogRules::of(entries)
+        .calls(Calls::matching(
+            "the timed receive Start",
+            move |entry, _| entry.oplog_index == receive,
+        ))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::all().except(receive))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
+    assert_receive_terminal(entries, receive, terminals)?;
+    Ok(receive)
 }
 
 /// A durable or ephemeral `receive_with_timeout_test` whose timed receive is open, with no peer

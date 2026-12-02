@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Read-only queries over a public oplog and the settled-history check built on them.
+//! Read-only queries over a public oplog, the settled-history check and the shape rules built on
+//! them.
 
+mod rules;
 mod shape;
 mod view;
 
+pub use rules::{
+    Boundary, CallRules, Calls, Count, Forbid, InvocationRules, Key, OplogRules, Terminals, Until,
+};
 pub use shape::OplogShape;
 pub use view::{CallRecord, InvocationRecord, OplogView};

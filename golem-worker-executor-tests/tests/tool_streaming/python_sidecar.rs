@@ -18,7 +18,7 @@ use super::support::{
 use super::*;
 use golem_api_grpc::proto::golem::worker::{ExternalToolInvocation, stream_terminal};
 use golem_common::model::component::ComponentDto;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
 
@@ -150,30 +150,27 @@ async fn owner_filesystem_survives_reconstruction(
         3,
         "completed replay must not record another owner invocation"
     );
-    for (index, start) in invocation_starts.iter().enumerate() {
-        let next = invocation_starts.get(index + 1);
-        assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| {
-                    entry.oplog_index > *start
-                        && next.is_none_or(|next| entry.oplog_index < *next)
+    invocation_starts
+        .iter()
+        .enumerate()
+        .fold(OplogRules::of(&oplog), |rules, (index, start)| {
+            let (start, next) = (*start, invocation_starts.get(index + 1).copied());
+            rules.count_indexed(
+                format!("AgentInvocationFinished of the owner invocation started at {start}"),
+                Count::exactly(1),
+                move |entry| {
+                    entry.oplog_index > start
+                        && next.is_none_or(|next| entry.oplog_index < next)
                         && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                })
-                .count(),
-            1,
-            "each owner invocation must finish once"
-        );
-    }
-    let entity_starts = oplog.starts_of(ENTITY_INVOKE_FN);
-    assert_eq!(entity_starts.len(), 3);
-    for start in entity_starts {
-        assert_eq!(
-            oplog.call(start.oplog_index).ends.len(),
-            1,
-            "each Python entity must settle once"
-        );
-    }
+                },
+            )
+        })
+        .check();
+    assert_eq!(oplog.starts_of(ENTITY_INVOKE_FN).len(), 3);
+    OplogRules::of(&oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::exactly(1).ends_only())
+        .check();
     Ok(())
 }
 

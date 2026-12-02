@@ -24,13 +24,16 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
 use golem_common::model::durable_stream::StreamTerminal;
-use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{poll_until, within};
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
@@ -1749,20 +1752,37 @@ async fn assert_each_invocation_finished_once(
     agent_id: &OwnedAgentId,
 ) -> anyhow::Result<()> {
     let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
-    for (id, ..) in observed_invocations(executor, agent_id).await? {
-        let finished = oplog
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    &entry.entry,
-                    PublicOplogEntry::AgentInvocationFinished(params)
-                        if format!("{}.{}", agent_id.agent_id, params.invocation_id) == id
-                )
-            })
-            .count();
-        assert_eq!(finished, 1, "{id} finished once");
-    }
+    let ids: Vec<String> = observed_invocations(executor, agent_id)
+        .await?
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
+    each_invocation_finished_once(&oplog, agent_id, &ids).check();
     Ok(())
+}
+
+/// Each invocation in `ids`, as the guest reports it (`<agent uuid>.<id>`), has exactly one
+/// `AgentInvocationFinished`.
+fn each_invocation_finished_once<'a>(
+    oplog: &'a [PublicOplogEntryWithIndex],
+    agent_id: &OwnedAgentId,
+    ids: &[String],
+) -> OplogRules<'a> {
+    ids.iter().fold(OplogRules::of(oplog), |rules, id| {
+        let agent = agent_id.agent_id.to_string();
+        let id = id.clone();
+        rules.count(
+            format!("AgentInvocationFinished of {id}"),
+            Count::exactly(1),
+            move |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::AgentInvocationFinished(params)
+                        if format!("{agent}.{}", params.invocation_id) == id
+                )
+            },
+        )
+    })
 }
 
 /// Overlapping invocations change named retry policies, released in reverse start order: A sets

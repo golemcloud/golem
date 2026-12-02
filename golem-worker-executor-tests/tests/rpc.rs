@@ -67,7 +67,7 @@ use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor::services::direct_invocation_auth::{
@@ -3167,14 +3167,10 @@ async fn streaming_output_retains_invocation_context_during_live_and_replay(
                 .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))),
             "the producer records no error"
         );
-        assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-                .count(),
-            1 + 3 * (attempt + 1),
-            "initialization and each gate/stream/scalar invocation finish exactly once"
-        );
+        // Initialization and each gate, stream and scalar invocation finish exactly once.
+        OplogRules::of(&oplog)
+            .finished(Count::exactly(1 + 3 * (attempt + 1)))
+            .check();
         if attempt == 0 {
             executor = executor.restart(Teardown::Shutdown).await?;
         }
@@ -3996,16 +3992,13 @@ async fn streaming_output_resume_restores_exact_cursors(
         )
         .map_err(anyhow::Error::msg)?,
     );
-    let starts = executor
+    let final_oplog = executor
         .get_oplog(&final_agent_id, OplogIndex::INITIAL)
-        .await?
-        .into_iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .count();
-    assert_eq!(
-        starts, 2,
-        "expected initialization plus one method start; ResumeAttach must not execute again"
-    );
+        .await?;
+    // The initialization and one method start; ResumeAttach does not execute again.
+    OplogRules::of(&final_oplog)
+        .invocation_starts(Count::exactly(2))
+        .check();
     Ok(())
 }
 
@@ -5131,20 +5124,10 @@ async fn session_failure_causes_survive_executor_restart(
                         .contains("method gave up with an input stream"),
                     "{live_failure:?}"
                 );
-                assert_eq!(
-                    oplog
-                        .iter()
-                        .filter(|entry| matches!(
-                            entry.entry,
-                            PublicOplogEntry::AgentInvocationFailed(_)
-                        ))
-                        .count(),
-                    1
-                );
-                assert!(oplog.iter().any(|entry| matches!(
-                    entry.entry,
-                    PublicOplogEntry::AgentInvocationSettled(_)
-                )));
+                OplogRules::of(&oplog)
+                    .failed(Count::exactly(1))
+                    .settled(Count::at_least(1))
+                    .check();
                 assert!(
                     !oplog
                         .iter()
@@ -9584,16 +9567,9 @@ async fn typescript_early_output_drop_releases_streaming_cleanup_before_next_inv
             .then_some(position)
         })
         .ok_or_else(|| anyhow!("target ping has no Started entry"))?;
-    assert!(
-        oplog[transform_finished + 1..ping_started]
-            .iter()
-            .all(|entry| !matches!(
-                entry.entry,
-                PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
-            )),
-        "stream cleanup appended positional durable calls after the streaming invocation finished: {:#?}",
-        &oplog[transform_finished..=ping_started]
-    );
+    OplogRules::of(&oplog[transform_finished + 1..ping_started])
+        .count("Start or End", Count::exactly(0), is_start_or_end)
+        .check();
     assert!(
         oplog[transform_finished + 1..ping_started]
             .iter()
@@ -9622,15 +9598,14 @@ async fn typescript_early_output_drop_releases_streaming_cleanup_before_next_inv
             .then_some(position)
         })
         .ok_or_else(|| anyhow!("subsequent invocation has no Finished entry"))?;
-    assert!(
-        oplog[ping_finished + 1..].iter().all(|entry| !matches!(
-            entry.entry,
-            PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
-        )),
-        "positional durable calls were appended after the final Finished entry: {:#?}",
-        &oplog[ping_finished..]
-    );
+    OplogRules::of(&oplog[ping_finished + 1..])
+        .count("Start or End", Count::exactly(0), is_start_or_end)
+        .check();
     Ok(())
+}
+
+fn is_start_or_end(entry: &PublicOplogEntry) -> bool {
+    matches!(entry, PublicOplogEntry::Start(_) | PublicOplogEntry::End(_))
 }
 
 #[test]
@@ -11129,12 +11104,10 @@ async fn rpc_result_journal_survives_a_crash_before_the_referring_terminal(
         assert_eq!(reference.index, journals[0].0);
         assert_eq!(reference.session_key, journals[0].1.session_key);
         let public = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
-        let rpc_starts = public.iter().filter_map(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::invoke_and_await"
-        ).then_some(entry.oplog_index)).collect::<Vec<_>>();
-        assert!(public.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::End(end) if rpc_starts.contains(&end.start_index)
-        )));
+        OplogRules::of(&public)
+            .calls(Calls::named("golem::rpc::wasm-rpc::invoke_and_await"))
+            .any_has(Terminals::at_least(1).ends_only())
+            .check();
         assert_eq!(
             executor
                 .invoke_and_await_agent(

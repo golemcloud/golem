@@ -19,7 +19,7 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::host_response_from_typed_schema_value;
 use golem_common::model::oplog::payload::HostResponse;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use test_r::test;
 
 /// The agent type of the Rust caller whose tool calls pass the secret-policy chain.
@@ -317,14 +317,20 @@ fn assert_secret_host_calls_replay_once(
         .iter()
         .map(|entry| entry.oplog_index)
         .collect::<BTreeSet<_>>();
-    for start in config_starts.into_iter().chain(reveal_starts) {
-        assert_eq!(
-            replayed_oplog.call(start.oplog_index).terminal_count(),
-            1,
-            "completed secret host call {} must replay exactly once",
-            start.oplog_index
-        );
-    }
+    OplogRules::of(replayed_oplog)
+        .calls(Calls::matching(
+            "middleware config and reveal host calls",
+            |entry, start| {
+                (start.function_name.contains("config") || start.function_name.contains("reveal"))
+                    && matches!(
+                        &entry.attribution,
+                        PublicOplogEntryAttribution::Entity(entity)
+                            if entity.invocation.entity.kind == PublicAgentEntityKind::ToolMiddleware
+                    )
+            },
+        ))
+        .each_has(Terminals::exactly(1))
+        .check();
     reveal_start_indices
 }
 

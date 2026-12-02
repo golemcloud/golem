@@ -31,7 +31,9 @@ use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, C
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryAttribution};
+use golem_common::model::oplog::{
+    OplogIndex, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+};
 use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
 use golem_common::model::tool::{
     ConfigKeyScope, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess,
@@ -52,7 +54,7 @@ use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, Typ
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaService, UnlimitedQuotaService};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
@@ -656,14 +658,10 @@ async fn universal_results_are_validated_and_valid_stream_transformation_survive
         .executor
         .get_oplog(&fixture.owner_id, OplogIndex::INITIAL)
         .await?;
-    for start in oplog.starts_of(ENTITY_INVOKE) {
-        let start = start.oplog_index;
-        assert_eq!(
-            oplog.call(start).terminal_count(),
-            1,
-            "entity invocation {start} leaked after result validation"
-        );
-    }
+    OplogRules::of(&oplog)
+        .calls(Calls::named(ENTITY_INVOKE))
+        .each_has(Terminals::exactly(1))
+        .check();
     Ok(())
 }
 

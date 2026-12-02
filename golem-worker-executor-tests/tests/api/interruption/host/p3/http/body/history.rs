@@ -5,7 +5,9 @@ use golem_common::model::oplog::{
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
-use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_test_framework::oplog::{
+    Calls, Count, Key, OplogRules, OplogShape, OplogView, Terminals,
+};
 
 pub(super) const SEND: &str = "http::client::send";
 const BODY: &str = "http::types::response::consume-body";
@@ -33,26 +35,21 @@ pub(super) fn assert_invocation(
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<OplogIndex> {
-    let mut current = false;
-    let mut started = Vec::new();
-    let mut terminals = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                if current {
-                    started.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => terminals += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        started.len() == 1 && terminals == finished,
-        "invocation {key}: {started:?} Started/{terminals} Finished"
-    );
-    Ok(started[0])
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
+    let start = entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if &method.invocation_id == key))
+        })
+        .expect("the rules require one Started of the invocation");
+    Ok(start.oplog_index)
 }
 
 fn end_and_delivery(
@@ -191,22 +188,22 @@ fn inspect_pending(
     for open in [pending.parent, pending.next] {
         assert_open(entries, open)?;
     }
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_)
-                if ![pending.parent, pending.next].contains(&entry.oplog_index) =>
-            {
-                ensure!(
-                    entries.call(entry.oplog_index).terminal_count() == 1,
-                    "unexpected additional open Start: {entry:?}"
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Interrupted(_) => anyhow::bail!("unexpected terminal: {entry:?}"),
-            _ => {}
-        }
-    }
+    OplogRules::of(entries)
+        .calls(Calls::all().except(pending.parent).except(pending.next))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Interrupted",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Interrupted(_)
+                )
+            },
+        )
+        .ensure()?;
     Ok(Some(pending))
 }
 

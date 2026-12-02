@@ -1,6 +1,6 @@
 //! A real executor restart selects a different disposal schedule through snapshot load.
 use super::*;
-use golem_test_framework::oplog::OplogShape;
+use golem_test_framework::oplog::{Forbid, OplogRules, OplogShape};
 use pretty_assertions::assert_eq;
 use test_r::test;
 
@@ -254,16 +254,10 @@ async fn check_snapshot_resumes_with_new_disposal(
     let finished = history
         .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .unwrap();
-    assert!(
-        !history.iter().any(|entry| entry.oplog_index > finished
-            && matches!(
-                entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            )),
-        "no durable call may follow the last finished invocation"
-    );
+    // No durable call follows the last finished invocation.
+    OplogRules::of(&history)
+        .no_entries_after_index(finished, Forbid::START_END_CANCELLED)
+        .check();
     Ok(())
 }
 

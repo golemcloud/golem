@@ -144,7 +144,7 @@ impl<'a> OplogShape<'a> {
         Ok(())
     }
 
-    fn violations(&self) -> Vec<String> {
+    pub(super) fn violations(&self) -> Vec<String> {
         let mut violations = Vec::new();
         let segments = self.segments();
         if segments.is_empty() {

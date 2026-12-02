@@ -61,7 +61,7 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component as ComponentMetadata;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::environment_state::{
     EnvironmentStateService, ToolDiscoveryError,
@@ -1366,32 +1366,11 @@ pub(super) fn assert_cancelled_open_call_history(
         0,
         "the call in flight at the cancellation keeps no terminal"
     );
-    for entry in oplog {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
-            assert!(
-                entry.oplog_index == open_call
-                    || oplog.call(entry.oplog_index).terminal_count() > 0,
-                "the Start of {} at {} has no terminal",
-                start.function_name,
-                entry.oplog_index
-            );
-        }
-    }
-    assert_each_invocation_finished_once(oplog);
-}
-
-/// Checks that no invocation of `oplog` has more than one `AgentInvocationFinished`.
-pub(super) fn assert_each_invocation_finished_once(oplog: &[PublicOplogEntryWithIndex]) {
-    let mut finished = BTreeMap::new();
-    for entry in oplog {
-        if let PublicOplogEntry::AgentInvocationFinished(params) = &entry.entry {
-            *finished.entry(params.invocation_id).or_insert(0) += 1;
-        }
-    }
-    assert!(
-        finished.values().all(|count| *count == 1),
-        "every invocation finishes once: {finished:?}"
-    );
+    OplogRules::of(oplog)
+        .calls(Calls::all().except(open_call))
+        .each_has(Terminals::at_least(1))
+        .each_invocation_finished(Count::exactly(1))
+        .check();
 }
 
 /// The native streaming tool's metadata, with its root command named `native-streaming`.

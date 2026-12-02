@@ -50,7 +50,7 @@ use golem_test_framework::dsl::{
 };
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::model::IFSEntry;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::golem_config::{
     FilesystemStorageMode, GolemConfig, HttpClientConfig, HttpClientEnabledConfig, SnapshotPolicy,
 };
@@ -3085,16 +3085,33 @@ async fn interrupt_while_parked_in_p3_sleep(
         .wait_for_status(&worker_id, AgentStatus::Running, HINT_TIMEOUT)
         .await?;
     let after_first_resume = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        WaitProgress::of(&after_first_resume, wait_start, before_invocation),
-        WaitProgress {
-            wait_starts: 1,
-            wait_ends: 0,
-            invocations_started: 1,
-            invocations_finished: 0,
-        },
-        "after the first resume the invocation runs and its wait is still incomplete"
-    );
+    // After the first resume the invocation runs and its wait is still incomplete.
+    OplogRules::of(&after_first_resume)
+        .calls(Calls::matching("the wait", move |entry, _| {
+            entry.oplog_index == wait_start
+        }))
+        .count(Count::at_least(1))
+        .calls(Calls::at(&[wait_start]))
+        .each_has(Terminals::none().ends_only())
+        .check();
+    OplogRules::of(&after_first_resume)
+        .count_indexed(
+            "AgentInvocationStarted after the baseline",
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > before_invocation
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+            },
+        )
+        .count_indexed(
+            "AgentInvocationFinished after the baseline",
+            Count::exactly(0),
+            move |entry| {
+                entry.oplog_index > before_invocation
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
     let first_interrupted = after_first_resume
         .iter()
         .rposition(|entry| matches!(&entry.entry, PublicOplogEntry::Interrupted(_)))
@@ -3129,16 +3146,33 @@ async fn interrupt_while_parked_in_p3_sleep(
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        WaitProgress::of(&oplog, wait_start, before_invocation),
-        WaitProgress {
-            wait_starts: 1,
-            wait_ends: 1,
-            invocations_started: 1,
-            invocations_finished: 1,
-        },
-        "restart must complete the original wait and invocation exactly once"
-    );
+    // The restart completes the original wait and invocation exactly once.
+    OplogRules::of(&oplog)
+        .calls(Calls::matching("the wait", move |entry, _| {
+            entry.oplog_index == wait_start
+        }))
+        .count(Count::at_least(1))
+        .calls(Calls::at(&[wait_start]))
+        .each_has(Terminals::exactly(1).ends_only())
+        .check();
+    OplogRules::of(&oplog)
+        .count_indexed(
+            "AgentInvocationStarted after the baseline",
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > before_invocation
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+            },
+        )
+        .count_indexed(
+            "AgentInvocationFinished after the baseline",
+            Count::exactly(1),
+            move |entry| {
+                entry.oplog_index > before_invocation
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+            },
+        )
+        .check();
 
     let start = Instant::now();
     executor
@@ -3279,18 +3313,26 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         "interrupting the worker must close the in-flight TCP connection"
     );
     let before_resume = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    for (function_name, interrupted_start) in interrupted_starts {
-        assert_eq!(
-            before_resume.call(interrupted_start).terminal_count(),
-            0,
-            "the captured {function_name} Start must have no End or Cancelled terminal before resume"
-        );
-    }
-    assert_eq!(
-        method_progress(&before_resume).1,
-        0,
-        "the interrupted retained invocation must remain unfinished before resume"
-    );
+    let interrupted = interrupted_starts.map(|(_, start)| start);
+    let retained = Key::MethodWithName(stored_key, "tcp_collect_p3".to_string());
+    let after_baseline = |oplog: &[PublicOplogEntryWithIndex]| {
+        oplog
+            .iter()
+            .filter(|entry| entry.oplog_index > before_invocation)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // The captured Starts have no End or Cancelled before the resume, and the interrupted
+    // retained invocation stays unfinished.
+    OplogRules::of(&before_resume)
+        .calls(Calls::at(&interrupted))
+        .each_has(Terminals::none())
+        .check();
+    OplogRules::of(&after_baseline(&before_resume))
+        .invocation(retained.clone())
+        .finished_in_segment(Count::exactly(0))
+        .and()
+        .check();
 
     // Phase 3: the original call settles with typed loss, without another peer connection or
     // new Start.
@@ -3316,11 +3358,13 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
                 && matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "resume does not revert the oplog"
     );
-    assert_eq!(
-        method_progress(&after_resume),
-        (1, 1),
-        "resume must finish the retained invocation exactly once before the fresh call"
-    );
+    // The resume finishes the retained invocation exactly once before the fresh call.
+    OplogRules::of(&after_baseline(&after_resume))
+        .invocation(retained.clone())
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(1))
+        .and()
+        .check();
     let recovered = executor
         .invoke_and_await_typed_with_key::<Result<String, String>>(
             &component,
@@ -3331,17 +3375,20 @@ async fn interrupt_while_parked_in_p3_tcp_receive(
         )
         .await?;
     assert_eq!(recovered, Err("ErrorCode::ConnectionBroken".to_string()));
-    let [receive, chunk] = receive_starts(&after_resume);
-    for ((function_name, interrupted_start), starts) in
-        interrupted_starts.into_iter().zip([receive, chunk])
-    {
-        let call = after_resume.call(interrupted_start);
-        assert_eq!(
-            (starts, call.ends.len(), call.cancellations.len()),
-            (vec![interrupted_start], 1, 0),
-            "{function_name} keeps its original Start and has one End under it"
-        );
+    // Each receive keeps its original Start, the only one after the baseline, and has one End
+    // under it.
+    let mut recovered_rules = OplogRules::of(&after_resume);
+    for (function_name, interrupted_start) in interrupted_starts {
+        let later_starts = Calls::named(function_name).and(Calls::after(before_invocation));
+        recovered_rules = recovered_rules
+            .calls(later_starts.clone())
+            .count(Count::exactly(1))
+            .calls(later_starts.except(interrupted_start))
+            .count(Count::exactly(0))
+            .calls(Calls::at(&[interrupted_start]))
+            .each_has(Terminals::exactly(1).ends_only().no_cancelled());
     }
+    recovered_rules.check();
     assert_eq!(
         server.accepted.load(Ordering::SeqCst),
         1,
@@ -4693,33 +4740,28 @@ fn internal_clock_read(oplog: &[PublicOplogEntryWithIndex]) -> Option<InternalCl
     })
 }
 
+/// Every `Start` has an `End` or a `Cancelled`, and no internal clock read has a guest delivery
+/// marker.
 fn assert_internal_clock_calls_settled(entries: &[PublicOplogEntryWithIndex]) {
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1))
+        .check();
     for entry in entries {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
+        if let PublicOplogEntry::Start(start) = &entry.entry
+            && start.function_name.ends_with("monotonic-clock::now")
+            && start.parent_start_index.is_some()
+        {
             assert!(
-                entries.iter().any(|terminal| match &terminal.entry {
-                    PublicOplogEntry::End(end) => end.start_index == entry.oplog_index,
-                    PublicOplogEntry::Cancelled(cancelled) =>
-                        cancelled.start_index == entry.oplog_index,
-                    _ => false,
+                entries.iter().all(|terminal| match &terminal.entry {
+                    PublicOplogEntry::CompletionDelivered(delivered) =>
+                        delivered.start_index != entry.oplog_index,
+                    PublicOplogEntry::CompletionDiscarded(discarded) =>
+                        discarded.start_index != entry.oplog_index,
+                    _ => true,
                 }),
-                "unsettled Start at {}",
-                entry.oplog_index
+                "internal read must not have a guest delivery marker"
             );
-            if start.function_name.ends_with("monotonic-clock::now")
-                && start.parent_start_index.is_some()
-            {
-                assert!(
-                    entries.iter().all(|terminal| match &terminal.entry {
-                        PublicOplogEntry::CompletionDelivered(delivered) =>
-                            delivered.start_index != entry.oplog_index,
-                        PublicOplogEntry::CompletionDiscarded(discarded) =>
-                            discarded.start_index != entry.oplog_index,
-                        _ => true,
-                    }),
-                    "internal read must not have a guest delivery marker"
-                );
-            }
         }
     }
 }

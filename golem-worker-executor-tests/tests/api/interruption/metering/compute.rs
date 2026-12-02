@@ -4,6 +4,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
+use golem_test_framework::oplog::{Calls, OplogRules, Terminals};
 use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -301,13 +302,8 @@ async fn pending_compute(
 }
 
 fn assert_open(entries: &[PublicOplogEntryWithIndex], starts: &[OplogIndex]) {
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::End(end) => assert!(!starts.contains(&end.start_index)),
-            PublicOplogEntry::Cancelled(cancelled) => {
-                assert!(!starts.contains(&cancelled.start_index))
-            }
-            _ => {}
-        }
-    }
+    OplogRules::of(entries)
+        .calls(Calls::at(starts))
+        .each_has(Terminals::none())
+        .check();
 }

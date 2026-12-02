@@ -298,41 +298,47 @@ fn lock_receive_starts(
             && untimed[0] < timed[0],
         "one ordered Connect/untimed/timed Start: {entries:#?}"
     );
+    let (untimed, timed) = (untimed[0], timed[0]);
     for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(start) => {
-                ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-                if entry.oplog_index == timed[0] {
-                    ensure!(matches!(
-                        start.durable_function_type,
-                        PublicDurableFunctionType::WriteRemote(_)
-                    ));
-                    ensure!(
-                        format!("{:?}", start.request).contains("300000"),
-                        "wrong timeout request: {start:?}"
-                    );
-                }
-                ensure!(
-                    entries.call(entry.oplog_index).terminal_count()
-                        == if entry.oplog_index == untimed[0] || entry.oplog_index == timed[0] {
-                            terminals
-                        } else {
-                            1
-                        }
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => {
-                anyhow::bail!("unexpected terminal or revert: {entry:?}")
-            }
-            _ => {}
+        if let PublicOplogEntry::Start(start) = &entry.entry {
+            ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
         }
     }
-    for start in [untimed[0], timed[0]] {
+    for start in starts_at(entries, timed) {
+        ensure!(matches!(
+            start.durable_function_type,
+            PublicDurableFunctionType::WriteRemote(_)
+        ));
+        ensure!(
+            format!("{:?}", start.request).contains("300000"),
+            "wrong timeout request: {start:?}"
+        );
+    }
+    OplogRules::of(entries)
+        .calls(Calls::matching(
+            "the untimed and timed receive Starts",
+            move |entry, _| entry.oplog_index == untimed || entry.oplog_index == timed,
+        ))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::all().except(untimed).except(timed))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
+    for start in [untimed, timed] {
         assert_receive_terminal(entries, start, terminals)?;
     }
-    Ok((untimed[0], timed[0]))
+    Ok((untimed, timed))
 }
 
 /// A durable or ephemeral `receive_lock_contention` whose untimed receive holds the reader

@@ -32,6 +32,7 @@ use golem_common::serialization::{deserialize, serialize};
 use golem_test_framework::dsl::{
     SETTLE_TIMEOUT, original_native_method_input, poll_until, spin_until, within,
 };
+use golem_test_framework::oplog::{Count, Key, OplogRules};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor::services::worker_activator::ExactExistingDelivery;
 use golem_worker_executor::services::{HasPromiseService, HasRpc, HasWorkerActivator, UsesAllDeps};
@@ -710,7 +711,11 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
         let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
         let mut pending_count = 0;
         let mut raced_count = 0;
-        let mut started_count = 0;
+        OplogRules::of(&entries)
+            .invocation(Key::Method(complete_key))
+            .started(Count::exactly(1))
+            .and()
+            .check();
         for entry in entries {
             match entry.entry {
                 PublicOplogEntry::PendingAgentInvocation(parameters) => {
@@ -730,18 +735,11 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
                         );
                     }
                 }
-                PublicOplogEntry::AgentInvocationStarted(parameters) => {
-                    if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == complete_key)
-                    {
-                        started_count += 1;
-                    }
-                }
                 _ => {}
             }
         }
         assert_eq!(pending_count, 1);
         assert_eq!(raced_count, 1);
-        assert_eq!(started_count, 1);
     }
     Ok(())
 }
@@ -1348,33 +1346,20 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
         );
 
         let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
-        let mut current_key = None;
-        let mut pairs = HashMap::<InvocationId, (usize, usize)>::new();
-        for entry in entries {
-            match entry.entry {
-                PublicOplogEntry::AgentInvocationStarted(parameters) => {
-                    current_key = match parameters.invocation {
-                        PublicAgentInvocation::AgentMethodInvocation(method) => {
-                            pairs.entry(method.invocation_id).or_default().0 += 1;
-                            Some(method.invocation_id)
-                        }
-                        _ => None,
-                    };
-                }
-                PublicOplogEntry::AgentInvocationFinished(_) => {
-                    if let Some(key) = current_key.take() {
-                        pairs.entry(key).or_default().1 += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            pairs.get(&cancelled_key).copied().unwrap_or_default(),
-            (0, 0)
-        );
-        if !cancel_wins {
-            assert_eq!(pairs.get(&started_key), Some(&(1, 1)));
+        let rules = OplogRules::of(&entries)
+            .invocation(Key::Method(cancelled_key))
+            .started(Count::exactly(0))
+            .segments_finished(Count::exactly(0))
+            .and();
+        if cancel_wins {
+            rules.check();
+        } else {
+            rules
+                .invocation(Key::Method(started_key))
+                .started(Count::exactly(1))
+                .segments_finished(Count::exactly(1))
+                .and()
+                .check();
         }
     }
     drop(worker);

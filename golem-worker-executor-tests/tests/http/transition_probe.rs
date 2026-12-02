@@ -202,8 +202,10 @@ async fn http_clock_recovery(
                 .any(|region| region.contains(entry.oplog_index))
         })
         .collect();
+    OplogRules::of(&repaired)
+        .ended_calls("http::client::send", 1)
+        .check();
     let sends = partition_starts(&repaired, "http::client::send");
-    assert_eq!(sends.counts(), TerminalCounts::new(0, 1, 0));
     assert_eq!(
         sends.ended,
         partition_starts(&entries, "http::client::send").ended,
