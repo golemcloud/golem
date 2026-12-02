@@ -138,6 +138,7 @@ async fn start_with_agent_sockets(
 }
 
 mod attachment_cost_contract;
+mod busy_period_tools;
 mod caller_chains;
 mod chunk_f_policy_acceptance;
 mod chunk_m_stream_deltas;
