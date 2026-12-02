@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::retention::{OplogRange, OplogRetention};
+use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 
 impl ForwardingOplogState {
     async fn while_forwarding<F: std::future::Future>(&self, future: F) -> Option<F::Output> {
@@ -1037,9 +1037,9 @@ fn next_batch(
     last_batch_start: OplogIndex,
     committed_tail: OplogIndex,
     retention: OplogRetention,
-) -> Option<(OplogRange, bool)> {
+) -> Option<(OplogReadBatch, bool)> {
     if sending_up_to > confirmed_up_to {
-        OplogRange::within(last_batch_start, sending_up_to, u64::MAX).map(|range| (range, true))
+        OplogReadBatch::within(last_batch_start, sending_up_to, u64::MAX).map(|range| (range, true))
     } else {
         retention
             .range(confirmed_up_to.next(), committed_tail)

@@ -345,8 +345,8 @@ async fn a_window_that_does_not_read_keeps_the_stderr_of_the_later_windows() {
     assert_eq!(faults.calls("read_retention") - reads_before, 3);
 }
 
-fn window(start: u64, count: u64) -> Option<OplogRange> {
-    Some(OplogRange {
+fn window(start: u64, count: u64) -> Option<OplogReadBatch> {
+    Some(OplogReadBatch {
         start: idx(start),
         count,
     })

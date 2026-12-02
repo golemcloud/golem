@@ -18,8 +18,8 @@ use test_r::test;
 use crate::services::oplog::retention::test_oplog::{at, idx};
 
 /// The batch from `start` to `last`, both included.
-fn batch(start: u64, last: u64) -> OplogRange {
-    OplogRange {
+fn batch(start: u64, last: u64) -> OplogReadBatch {
+    OplogReadBatch {
         start: idx(start),
         count: last + 1 - start,
     }
