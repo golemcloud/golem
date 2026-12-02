@@ -23,7 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     create_worker_response, interrupt_worker_response,
 };
 use golem_common::model::{
-    InvocationRequestKey, OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
+    InvocationRequestKey, OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment,
 };
 use golem_common::schema::{SchemaGraph, SchemaType, TypedSchemaValue};
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, poll_until, within};
@@ -31,11 +31,11 @@ use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
 };
 use pretty_assertions::assert_eq;
-use std::sync::OnceLock;
 use test_r::{test, timeout};
 
 /// How long a test waits for the answer to an invocation that a deletion may refuse.
@@ -299,7 +299,6 @@ async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
 /// acknowledged, which only a delivery to a live generation does.
 #[derive(Debug)]
 struct WakeAfterArming {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
     target: std::sync::OnceLock<AgentId>,
     armed: AtomicBool,
     wakes: std::sync::Mutex<Vec<ScheduleId>>,
@@ -308,47 +307,10 @@ struct WakeAfterArming {
 }
 
 #[async_trait]
-impl SchedulerStorage for WakeAfterArming {
-    async fn reschedule(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        due: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.reschedule(id, owner, due, now).await
-    }
-
-    async fn insert(
-        &self,
-        id: ScheduleId,
-        due: jiff::Timestamp,
-        shard: ShardId,
-        action: &[u8],
-    ) -> Result<(), SchedulerStorageError> {
-        self.inner.insert(id, due, shard, action).await
-    }
-
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
+impl SchedulerStorageDecorator for WakeAfterArming {
     async fn claim_due(
         &self,
+        inner: &InnerSchedulerStorage,
         now: jiff::Timestamp,
         assignment: &ShardAssignment,
         limit: u32,
@@ -360,7 +322,7 @@ impl SchedulerStorage for WakeAfterArming {
         if !self.wakes.lock().unwrap().is_empty() {
             self.processed.add_permits(1);
         }
-        let claimed = self.inner.claim_due(now, assignment, limit, ttl).await?;
+        let claimed = inner.claim_due(now, assignment, limit, ttl).await?;
         self.wakes
             .lock()
             .unwrap()
@@ -372,26 +334,9 @@ impl SchedulerStorage for WakeAfterArming {
         Ok(claimed)
     }
 
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-
     async fn ack(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: uuid::Uuid,
         now: jiff::Timestamp,
@@ -399,7 +344,7 @@ impl SchedulerStorage for WakeAfterArming {
         if self.wakes.lock().unwrap().contains(id) {
             self.wake_acked.store(true, Ordering::Release);
         }
-        self.inner.ack(id, owner, now).await
+        inner.ack(id, owner, now).await
     }
 }
 
@@ -529,7 +474,13 @@ async fn start_with_unarmed_scheduler(
     context: &TestContext,
     faults: &KeyValueStorageFaults,
 ) -> anyhow::Result<(TestWorkerExecutor, Arc<WakeAfterArming>)> {
-    let scheduler = Arc::new(OnceLock::<Arc<WakeAfterArming>>::new());
+    let scheduler = Arc::new(WakeAfterArming {
+        target: std::sync::OnceLock::new(),
+        armed: AtomicBool::new(false),
+        wakes: std::sync::Mutex::new(Vec::new()),
+        wake_acked: AtomicBool::new(false),
+        processed: tokio::sync::Semaphore::new(0),
+    });
     let executor = start_with_overrides(
         deps,
         context,
@@ -539,31 +490,11 @@ async fn start_with_unarmed_scheduler(
                 config.invocation_results.recent_capacity = 1;
                 config.invocation_results.bloom_bits = 64;
             })),
-            wrap_scheduler_storage: Some(Arc::new({
-                let scheduler = scheduler.clone();
-                move |inner| {
-                    scheduler
-                        .get_or_init(|| {
-                            Arc::new(WakeAfterArming {
-                                inner,
-                                target: std::sync::OnceLock::new(),
-                                armed: AtomicBool::new(false),
-                                wakes: std::sync::Mutex::new(Vec::new()),
-                                wake_acked: AtomicBool::new(false),
-                                processed: tokio::sync::Semaphore::new(0),
-                            })
-                        })
-                        .clone()
-                }
-            })),
+            wrap_scheduler_storage: Some(scheduler.clone().wrap_scheduler_storage()),
             ..fault_injecting_key_value_storage(faults)
         },
     )
     .await?;
-    let scheduler = scheduler
-        .get()
-        .expect("the executor wraps its scheduler storage")
-        .clone();
     Ok((executor, scheduler))
 }
 

@@ -21,6 +21,7 @@ use golem_common::model::component::{ComponentDto, ComponentId, InstalledPlugin}
 use golem_common::schema::{IntoSchema, IntoTypedSchemaValue};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
 use golem_worker_executor_test_utils::standalone_tool::StandaloneToolCall;
 use tokio_util::sync::CancellationToken;
 
@@ -295,18 +296,18 @@ impl StandaloneFixture {
             wrap_scheduler_storage: Some(Arc::new({
                 let release = release_wakes.clone();
                 let storage = storage.clone();
-                let gate = retention_insert.clone();
+                let hold_retention_insert = Arc::new(retention_storage::HoldRetentionInsert {
+                    gate: retention_insert.clone(),
+                })
+                .wrap_scheduler_storage();
                 move |inner| {
                     *storage.lock().unwrap() = Some(inner.clone());
                     Arc::new(crate::scheduled_ephemeral::PausedScheduler {
-                        inner: Arc::new(retention_storage::HoldRetentionInsert {
-                            inner,
-                            gate: gate.clone(),
-                        }),
                         release: release.clone(),
                         invocation_wake: Default::default(),
                         acknowledged: Default::default(),
                     })
+                    .wrap_scheduler_storage()(hold_retention_insert(inner))
                 }
             })),
             wrap_component_service: Some(Arc::new(move |inner| {

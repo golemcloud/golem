@@ -66,12 +66,13 @@ use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, spin_until,
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-};
+use golem_worker_executor::storage::scheduler::SchedulerStorageError;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::id_target;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
@@ -82,7 +83,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -1242,7 +1242,6 @@ struct WakeInsert {
 /// Subsequent puts use the real storage so a retry must repair the missing registration.
 #[derive(Debug)]
 struct LostInvocationWake {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
     lose_next: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -1250,19 +1249,10 @@ struct LostInvocationWake {
 }
 
 #[async_trait]
-impl SchedulerStorage for LostInvocationWake {
-    async fn reschedule(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        due: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.reschedule(id, owner, due, now).await
-    }
-
+impl SchedulerStorageDecorator for LostInvocationWake {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
         due: jiff::Timestamp,
         shard: ShardId,
@@ -1282,62 +1272,7 @@ impl SchedulerStorage for LostInvocationWake {
                 return Ok(());
             }
         }
-        self.inner.insert(id, due, shard, action).await
-    }
-
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-
-    async fn ack(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.ack(id, owner, now).await
+        inner.insert(id, due, shard, action).await
     }
 }
 
@@ -1350,7 +1285,13 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     #[tagged_as("tool_runtime_bypass_provider")] provider: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let storage = Arc::new(Mutex::new(None));
+    let storage = Arc::new(LostInvocationWake {
+        lose_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+        attempts: Mutex::new(Vec::new()),
+    });
+    let inner_storage = Arc::new(Mutex::new(None));
     let fixture = Arc::new(
         permission_fixture_with_overrides(
             last_unique_id,
@@ -1363,17 +1304,11 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             ],
             TestExecutorOverrides {
                 wrap_scheduler_storage: Some(Arc::new({
-                    let storage = storage.clone();
+                    let inner_storage = inner_storage.clone();
+                    let wrap = storage.clone().wrap_scheduler_storage();
                     move |inner| {
-                        let wrapped = Arc::new(LostInvocationWake {
-                            inner,
-                            lose_next: AtomicBool::new(true),
-                            entered: Notify::new(),
-                            release: Notify::new(),
-                            attempts: Mutex::new(Vec::new()),
-                        });
-                        *storage.lock().unwrap() = Some(wrapped.clone());
-                        wrapped
+                        *inner_storage.lock().unwrap() = Some(inner.clone());
+                        wrap(inner)
                     }
                 })),
                 ..Default::default()
@@ -1381,7 +1316,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         )
         .await?,
     );
-    let storage = storage.lock().unwrap().clone().unwrap();
+    let inner_storage = inner_storage.lock().unwrap().clone().unwrap();
     fixture
         .executor
         .interrupt_loaded_worker(
@@ -1499,8 +1434,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     let assignment = ShardAssignment::unexpiring(1, [shard]);
     storage.release.notify_one();
     first.await??;
-    let missing = storage
-        .inner
+    let missing = inner_storage
         .claim_due(due, &assignment, 100, WAKE_CLAIM_LEASE)
         .await?;
     assert!(
@@ -1539,8 +1473,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         2,
         "a pending Schedule retry must repair the wake registration"
     );
-    let wakes = storage
-        .inner
+    let wakes = inner_storage
         .claim_due(due, &assignment, 100, WAKE_CLAIM_LEASE)
         .await?;
     let wakes = wakes

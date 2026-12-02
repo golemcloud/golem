@@ -17,11 +17,13 @@
 //! execution commits `Restart` before any guest code, and after that it is fail-stop.
 
 use crate::Tracing;
-use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
@@ -43,9 +45,7 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-};
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -136,32 +136,22 @@ impl SchedulerStorageDecorator for DuplicateWakes {
 /// Holds every scheduler claim until released, and observes acknowledgement of the invocation wake.
 #[derive(Debug)]
 pub(crate) struct PausedScheduler {
-    pub(crate) inner: Arc<dyn SchedulerStorage + Send + Sync>,
     pub(crate) release: tokio_util::sync::CancellationToken,
     pub(crate) invocation_wake: Mutex<Option<ScheduleId>>,
     pub(crate) acknowledged: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl SchedulerStorage for PausedScheduler {
-    async fn reschedule(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        due: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.reschedule(id, owner, due, now).await
-    }
-
+impl SchedulerStorageDecorator for PausedScheduler {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
         due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
-        self.inner.insert(id, due, shard, action).await?;
+        inner.insert(id, due, shard, action).await?;
         if matches!(
             deserialize::<ScheduledAction>(action).unwrap(),
             ScheduledAction::WakeInvocation { .. }
@@ -171,60 +161,26 @@ impl SchedulerStorage for PausedScheduler {
         Ok(())
     }
 
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
     async fn claim_due(
         &self,
+        inner: &InnerSchedulerStorage,
         now: jiff::Timestamp,
         assignment: &ShardAssignment,
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
         self.release.cancelled().await;
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
+        inner.claim_due(now, assignment, limit, ttl).await
     }
 
     async fn ack(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: uuid::Uuid,
         now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        let acknowledged = self.inner.ack(id, owner, now).await?;
+        let acknowledged = inner.ack(id, owner, now).await?;
         if acknowledged && self.invocation_wake.lock().unwrap().as_ref() == Some(id) {
             self.acknowledged.notify_one();
         }
@@ -1028,18 +984,14 @@ async fn deleted_scheduled_ephemeral_target_is_not_recreated_by_its_wake(
     let _release_on_drop = release.clone().drop_guard();
     let acknowledged = Arc::new(tokio::sync::Notify::new());
     let overrides = TestExecutorOverrides {
-        wrap_scheduler_storage: Some(Arc::new({
-            let release = release.clone();
-            let acknowledged = acknowledged.clone();
-            move |inner| {
-                Arc::new(PausedScheduler {
-                    inner,
-                    release: release.clone(),
-                    invocation_wake: Mutex::new(None),
-                    acknowledged: acknowledged.clone(),
-                })
-            }
-        })),
+        wrap_scheduler_storage: Some(
+            Arc::new(PausedScheduler {
+                release: release.clone(),
+                invocation_wake: Mutex::new(None),
+                acknowledged: acknowledged.clone(),
+            })
+            .wrap_scheduler_storage(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;

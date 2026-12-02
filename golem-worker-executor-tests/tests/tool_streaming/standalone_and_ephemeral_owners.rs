@@ -23,6 +23,7 @@ use golem_common::model::{AgentId, AgentInvocation};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
 use test_r::{test, timeout};
 
 /// How long a call to an external owner may take to end after the owner lost its Store or its
@@ -1244,17 +1245,14 @@ async fn verify_old_timer_cannot_delete_replacement(
         config.standalone_tool_invocation_retention = Duration::ZERO;
     }));
     let release_replacement_deletion = CancellationToken::new();
-    expired_replacement.wrap_scheduler_storage = Some(Arc::new({
-        let release = release_replacement_deletion.clone();
-        move |inner| {
-            Arc::new(PausedScheduler {
-                inner,
-                release: release.clone(),
-                invocation_wake: Default::default(),
-                acknowledged: Default::default(),
-            })
-        }
-    }));
+    expired_replacement.wrap_scheduler_storage = Some(
+        Arc::new(PausedScheduler {
+            release: release_replacement_deletion.clone(),
+            invocation_wake: Default::default(),
+            acknowledged: Default::default(),
+        })
+        .wrap_scheduler_storage(),
+    );
     let executor = start_with_overrides(deps, context, expired_replacement).await?;
     let mut replacement_request = request.clone();
     replacement_request.external_tool.as_mut().unwrap().input = fixture
@@ -1376,17 +1374,17 @@ async fn standalone_tool_retains_startup_failure_and_reschedules_deletion(
     }));
     short_retention.wrap_scheduler_storage = Some(Arc::new({
         let release = hold_deletion.clone();
-        let gate = retention_insert.clone();
+        let hold_retention_insert = Arc::new(retention_storage::HoldRetentionInsert {
+            gate: retention_insert.clone(),
+        })
+        .wrap_scheduler_storage();
         move |inner| {
             Arc::new(PausedScheduler {
-                inner: Arc::new(retention_storage::HoldRetentionInsert {
-                    inner,
-                    gate: gate.clone(),
-                }),
                 release: release.clone(),
                 invocation_wake: Default::default(),
                 acknowledged: Default::default(),
             })
+            .wrap_scheduler_storage()(hold_retention_insert(inner))
         }
     }));
     let executor = start_with_overrides(deps, context, short_retention.clone()).await?;

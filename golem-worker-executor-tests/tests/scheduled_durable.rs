@@ -17,12 +17,14 @@
 //! counts the target's effects to show that the invocation runs exactly once, at its deadline.
 
 use crate::Tracing;
-use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use crate::scheduled_ephemeral::{HoldFirstSchedule, PausedScheduler};
 use async_trait::async_trait;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
@@ -463,17 +465,14 @@ async fn deleted_scheduled_target_is_not_recreated_by_its_wake(
     release.cancel();
     let acknowledged = Arc::new(tokio::sync::Notify::new());
     let overrides = TestExecutorOverrides {
-        wrap_scheduler_storage: Some(Arc::new({
-            let acknowledged = acknowledged.clone();
-            move |inner| {
-                Arc::new(PausedScheduler {
-                    inner,
-                    release: release.clone(),
-                    invocation_wake: Mutex::new(None),
-                    acknowledged: acknowledged.clone(),
-                })
-            }
-        })),
+        wrap_scheduler_storage: Some(
+            Arc::new(PausedScheduler {
+                release,
+                invocation_wake: Mutex::new(None),
+                acknowledged: acknowledged.clone(),
+            })
+            .wrap_scheduler_storage(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;

@@ -31,6 +31,7 @@ pub mod executor_test;
 pub mod invocation_session;
 pub mod restart;
 pub mod rpc_decorator;
+pub mod scheduler_storage_decorator;
 pub mod snapshot_recovery_events;
 pub mod standalone_tool;
 pub mod stored_oplog_view;
@@ -3153,9 +3154,7 @@ type WrapKeyValueServiceFn =
 type WrapKeyValueStorageFn = dyn Fn(Arc<dyn KeyValueStorage + Send + Sync>) -> Arc<dyn KeyValueStorage + Send + Sync>
     + Send
     + Sync;
-type WrapSchedulerStorageFn = dyn Fn(Arc<dyn SchedulerStorage + Send + Sync>) -> Arc<dyn SchedulerStorage + Send + Sync>
-    + Send
-    + Sync;
+type WrapSchedulerStorageFn = scheduler_storage_decorator::WrapSchedulerStorage;
 type WrapBlobStorageFn = dyn Fn(Arc<dyn BlobStorage>) -> Arc<dyn BlobStorage> + Send + Sync;
 type WrapBlobStoreServiceFn =
     dyn Fn(Arc<dyn BlobStoreService>) -> Arc<dyn BlobStoreService> + Send + Sync;

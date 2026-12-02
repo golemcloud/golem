@@ -7,7 +7,6 @@
 //     http://license.golem.cloud/LICENSE
 
 use crate::Tracing;
-use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
 use golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -23,6 +22,9 @@ use golem_test_framework::dsl::within;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
 };
 
 use golem_common::agent_key;

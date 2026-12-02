@@ -36,10 +36,11 @@ use golem_worker_executor::model::LookupResult;
 use golem_worker_executor::services::worker_activator::ExactExistingDelivery;
 use golem_worker_executor::services::{HasPromiseService, HasRpc, HasWorkerActivator, UsesAllDeps};
 use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-};
+use golem_worker_executor::storage::scheduler::{SchedulerStorage, SchedulerStorageError};
 use golem_worker_executor::worker::CancelInvocationOutcome;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 use golem_worker_executor_test_utils::{Teardown, scheduler_sqlite_storage_config};
 use pretty_assertions::assert_eq;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1011,24 +1012,14 @@ async fn owner_load_restores_lost_invocation_wake(
     /// commit and the wake insert.
     #[derive(Debug)]
     struct LoseFirstWake {
-        inner: Arc<dyn SchedulerStorage + Send + Sync>,
         lost: Arc<AtomicBool>,
     }
 
     #[async_trait]
-    impl SchedulerStorage for LoseFirstWake {
-        async fn reschedule(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            due: jiff::Timestamp,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.reschedule(id, owner, due, now).await
-        }
-
+    impl SchedulerStorageDecorator for LoseFirstWake {
         async fn insert(
             &self,
+            inner: &InnerSchedulerStorage,
             id: ScheduleId,
             due: jiff::Timestamp,
             shard: ShardId,
@@ -1041,80 +1032,16 @@ async fn owner_load_restores_lost_invocation_wake(
             {
                 return Ok(());
             }
-            self.inner.insert(id, due, shard, action).await
-        }
-
-        async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-            self.inner.cancel(id).await
-        }
-
-        async fn get_action(
-            &self,
-            id: &ScheduleId,
-        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-            self.inner.get_action(id).await
-        }
-
-        async fn replace_action(
-            &self,
-            id: &ScheduleId,
-            expected: &[u8],
-            action: &[u8],
-            due: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.replace_action(id, expected, action, due).await
-        }
-
-        async fn claim_due(
-            &self,
-            now: jiff::Timestamp,
-            assignment: &ShardAssignment,
-            limit: u32,
-            ttl: Duration,
-        ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-            self.inner.claim_due(now, assignment, limit, ttl).await
-        }
-
-        async fn count_due(
-            &self,
-            now: jiff::Timestamp,
-            assignment: &ShardAssignment,
-        ) -> Result<u64, SchedulerStorageError> {
-            self.inner.count_due(now, assignment).await
-        }
-
-        async fn extend_lease(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            until: jiff::Timestamp,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.extend_lease(id, owner, until, now).await
-        }
-
-        async fn ack(
-            &self,
-            id: &ScheduleId,
-            owner: uuid::Uuid,
-            now: jiff::Timestamp,
-        ) -> Result<bool, SchedulerStorageError> {
-            self.inner.ack(id, owner, now).await
+            inner.insert(id, due, shard, action).await
         }
     }
 
     let context = TestContext::new(last_unique_id);
     let lost = Arc::new(AtomicBool::new(false));
     let overrides = TestExecutorOverrides {
-        wrap_scheduler_storage: Some(Arc::new({
-            let lost = lost.clone();
-            move |inner| {
-                Arc::new(LoseFirstWake {
-                    inner,
-                    lost: lost.clone(),
-                })
-            }
-        })),
+        wrap_scheduler_storage: Some(
+            Arc::new(LoseFirstWake { lost: lost.clone() }).wrap_scheduler_storage(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
