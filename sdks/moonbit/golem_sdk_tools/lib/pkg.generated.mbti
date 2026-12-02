@@ -524,6 +524,7 @@ pub(all) enum ValueTypeKind {
   Record(Array[(String, ParamType)])
   SimpleEnum(Array[ValueCase])
   VariantEnum(Array[(ValueCase, VariantPayload)])
+  UnionEnum(Array[(ValueCase, VariantPayload)], Array[(String, String, String?)])
 } derive(Eq, @debug.Debug)
 
 pub(all) enum VariantPayload {

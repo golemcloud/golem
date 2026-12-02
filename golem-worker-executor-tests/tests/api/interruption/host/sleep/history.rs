@@ -215,10 +215,9 @@ pub(super) fn sleep_record(
     };
     ensure!(!entries.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDiscarded(d) if d.start_index == clock || d.start_index == wait)));
     ensure!(
-        !entries.iter().any(|entry| matches!(
-            entry.entry,
-            PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-        )),
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "sleep repairs its Start without rollback"
     );
     if finished {

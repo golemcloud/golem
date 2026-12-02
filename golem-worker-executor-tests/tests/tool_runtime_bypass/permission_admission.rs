@@ -26,6 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::extraction::extract_component_metadata;
@@ -56,7 +57,7 @@ use golem_common::model::{
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
@@ -231,6 +232,8 @@ async fn permission_fixture_with_overrides(
     let (effect_port, effect_server, effects) = start_effect_server().await?;
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -1428,7 +1431,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
 
     let key = IdempotencyKey::fresh();
     let request_key = golem_common::model::InvocationRequestKey::external(
-        fixture.executor.auth_ctx().idempotency_scope(),
+        fixture.executor.idempotency_scope(),
         Some(&key),
     );
     let stored_key = fixture

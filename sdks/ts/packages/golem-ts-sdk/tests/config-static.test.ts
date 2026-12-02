@@ -323,22 +323,16 @@ describe('static config', () => {
           queue_name: 'string',
         }),
     ],
-  ] as const)('%s retains record union discriminators and branch tags', (_, schema) => {
+  ] as const)('%s infers named Variant cases with canonical record payloads', (_, schema) => {
     const [declaration] = compileConfig({
-      delivery: s.default(schema(), { deliveryKind: 'queue', queueName: 'work' }),
+      delivery: s.default(schema(), { queue: { queueName: 'work' } }),
     });
     const body = declaration.graph.root.body;
-    if (body.tag !== 'union') throw new Error('expected union');
-    expect(new Set(body.branches.map((branch) => branch.tag))).toEqual(new Set(['mail', 'queue']));
-    expect(body.branches.map((branch) => branch.discriminator)).toEqual(
-      body.branches.map((branch) => ({
-        tag: 'field-equals',
-        val: { fieldName: 'deliveryKind', literal: branch.tag },
-      })),
-    );
+    if (body.tag !== 'variant') throw new Error('expected variant');
+    expect(new Set(body.cases.map((entry) => entry.name))).toEqual(new Set(['mail', 'queue']));
     expect(
       declaration.codec.fromValue(
-        new SchemaRef(declaration.graph).packJson({ deliveryKind: 'queue', queueName: 'work' }),
+        new SchemaRef(declaration.graph).packJson({ queue: { queueName: 'work' } }),
       ),
     ).toEqual({ delivery_kind: 'queue', queue_name: 'work' });
   });
@@ -369,7 +363,7 @@ describe('static config', () => {
     );
   });
 
-  it('rejects Variant case names that collide after config projection', () => {
+  it('rejects Enum and Variant case names that collide after config projection', () => {
     const schema = EffectSchema.standardSchemaV1(
       EffectSchema.Union(
         EffectSchema.TaggedStruct('APIKey', {}),
@@ -378,6 +372,9 @@ describe('static config', () => {
     );
     expect(() => compileConfig({ credential: schema })).toThrow(/Duplicate canonical config case/);
     expect(() => compileSchema(schema)).not.toThrow();
+    expect(() =>
+      compileConfig({ credential: s.variant({ APIKey: undefined, api_key: undefined }) }),
+    ).toThrow(/Duplicate canonical config case/);
   });
 
   it('can reuse a recursive schema in config and methods without merging different field names', () => {
@@ -408,7 +405,7 @@ describe('static config', () => {
     expect(compileConfig({ omitted: z.string().optional() })[0].defaultValue).toBeUndefined();
   });
 
-  it('projects native record defaults to canonical names, including nested union fields', () => {
+  it('projects native record defaults to canonical names, including nested Variant fields', () => {
     const [declaration] = compileConfig({
       settings: valibot.optional(
         valibot.object({
@@ -429,7 +426,7 @@ describe('static config', () => {
     });
     expect(new SchemaRef(declaration.graph).unpackJson(declaration.defaultValue!)).toEqual({
       maxChars: 13,
-      delivery: { deliveryKind: 'queue', queueName: 'work' },
+      delivery: { queue: { queueName: 'work' } },
     });
     expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual({
       max_chars: 13,
@@ -554,44 +551,44 @@ describe('static config', () => {
         ]),
       ),
     ];
-    for (const schema of schemas) {
-      for (const value of [
-        { kind: 'a', count: 11 },
-        { kind: 'b', label: 'other' },
+    for (const [index, schema] of schemas.entries()) {
+      for (const [native, variant] of [
+        [{ kind: 'a', count: 11 }, { a: { count: 11 } }],
+        [{ kind: 'b', label: 'other' }, { b: { label: 'other' } }],
       ]) {
+        const value = index < 3 ? variant : native;
         const [entry] = compileConfig({ choice: s.default(schema, value) });
         expect(new SchemaRef(entry.graph).unpackJson(entry.defaultValue!)).toEqual(value);
+        expect(entry.codec.fromValue(entry.defaultValue!)).toEqual(native);
       }
       for (const count of [10, -1]) {
-        expect(() => compileConfig({ choice: s.default(schema, { kind: 'a', count }) })).toThrow();
+        const value = index < 3 ? { a: { count } } : { kind: 'a', count };
+        expect(() => compileConfig({ choice: s.default(schema, value) })).toThrow();
       }
     }
   });
 
   it('rejects nullable leaves below optional managed groups instead of emitting nested options', () => {
-    for (const value of [
-      z.string().nullable(),
-      s.default(z.string().nullable(), null),
-      z.string().nullable().optional(),
-      s.option(z.string().nullable()),
-      s.option(s.option(z.string())),
-    ]) {
+    for (const value of [z.string().nullable(), s.default(z.string().nullable(), null)]) {
       expect(() =>
         compileConfig({
           service: z.object({ value, key: s.secret(z.string()) }).optional(),
         }),
       ).toThrow(/static config.*service.value.*optional group/i);
     }
-    expect(() =>
-      compileConfig({
-        service: valibot.optional(
-          valibot.object({
-            value: valibot.optional(valibot.nullable(valibot.string())),
-            key: s.secret(valibot.string()),
-          }),
-        ),
-      }),
-    ).toThrow(/static config.*service.value.*optional group/i);
+    for (const value of [s.option(z.string().nullable()), s.option(s.option(z.string()))]) {
+      expect(() => compileConfig({ value })).toThrow(/nullable-nesting/);
+    }
+    for (const value of [
+      z.string().nullable().optional(),
+      valibot.optional(valibot.nullable(valibot.string())),
+    ]) {
+      expect(() =>
+        compileConfig({
+          service: z.object({ value, key: s.secret(z.string()) }).optional(),
+        }),
+      ).not.toThrow();
+    }
     expect(() =>
       compileConfig({
         service: z.object({ value: z.string().optional(), key: s.secret(z.string()) }).optional(),
@@ -600,6 +597,37 @@ describe('static config', () => {
     const [entry] = compileConfig({ value: s.default(z.string().nullable(), null) });
     expect(entry.defaultValue).toEqual({ tag: 'option', value: undefined });
     expect(entry.codec.fromValue(entry.defaultValue!)).toBeNull();
+  });
+
+  it('validates native constraints in inferred and explicit Variant default payloads', () => {
+    const payload = z
+      .object({ count: s.u32(), label: z.string().min(3) })
+      .refine((value) => value.count > 10);
+    const inferred = z.discriminatedUnion('kind', [
+      z
+        .object({ kind: z.literal('send'), count: s.u32(), label: z.string().min(3) })
+        .refine((value) => value.count > 10),
+      z.object({ kind: z.literal('none') }).refine(() => false),
+    ]);
+    for (const schema of [inferred, s.variant({ send: payload, none: undefined })]) {
+      const [entry] = compileConfig({
+        choice: s.default(schema, { send: { count: 11, label: 'good' } }),
+      });
+      expect(new SchemaRef(entry.graph).unpackJson(entry.defaultValue!)).toEqual({
+        send: { count: 11, label: 'good' },
+      });
+      for (const value of [
+        { count: 10, label: 'good' },
+        { count: 11, label: 'x' },
+      ]) {
+        expect(() => compileConfig({ choice: s.default(schema, { send: value }) })).toThrow(
+          /Invalid static config default/,
+        );
+      }
+    }
+    expect(() => compileConfig({ choice: s.default(inferred, 'none') })).toThrow(
+      /Invalid static config default/,
+    );
   });
 
   it('rejects transforming scalar checks before validating static defaults', () => {

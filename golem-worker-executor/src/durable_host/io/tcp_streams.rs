@@ -21,13 +21,14 @@
 //! that stand-in again, which fails with `connection-reset` and sends nothing. A replayed failure
 //! counts as the stand-in's first failure, so its next operation reports a closed stream.
 
+use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::io::native_wait::NativeIoWait;
 use crate::durable_host::io::streams::interruptible_tcp_input;
 use crate::durable_host::sockets::tcp::{LostTcpInputStream, LostTcpOutputStream};
-use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::workerctx::WorkerCtx;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::host_functions::{
     SocketsTcpInputStreamBlockingRead, SocketsTcpInputStreamBlockingSkip,
     SocketsTcpInputStreamRead, SocketsTcpInputStreamSkip, SocketsTcpOutputStreamBlockingFlush,
@@ -40,7 +41,6 @@ use golem_common::model::oplog::{
     DurableFunctionType, HostPayloadPair, HostRequestNoInput, HostResponseSocketsTcpStreamCount,
     HostResponseSocketsTcpStreamFlush, HostResponseSocketsTcpStreamRead,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use wasmtime::component::{Resource, ResourceTableError};
 use wasmtime_wasi::StreamError;
 use wasmtime_wasi::p2::bindings::io::streams::{
@@ -470,11 +470,12 @@ pub(super) async fn blocking_flush<Ctx: WorkerCtx>(
     .await
 }
 
-/// A splice with a TCP stream on at least one side, made of the calls of its parts: the write
-/// permit of the destination, the read of at most that many bytes from the source, and the write
-/// of the bytes read. A blocking splice writes with `blocking-write-and-flush`, as Wasmtime's
-/// does, so the bytes are sent when it returns. The TCP parts are durable calls; the other side
-/// runs through the durable host as a direct call on that stream would.
+/// A splice with a TCP stream or a file stream on at least one side, made of the calls of its
+/// parts: the write permit of the destination, the read of at most that many bytes from the
+/// source, and the write of the bytes read. A blocking splice writes with
+/// `blocking-write-and-flush`, as Wasmtime's does, so the bytes are sent when it returns. The TCP
+/// parts are durable calls; the other side runs through the durable host as a direct call on that
+/// stream would.
 pub(super) async fn splice<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     dest: u32,
@@ -487,18 +488,10 @@ pub(super) async fn splice<Ctx: WorkerCtx>(
     let permit = match (tcp_dest, blocking) {
         (true, true) => write_ready(ctx, dest).await?,
         (true, false) => check_write(ctx, dest).await?,
-        (false, true) => {
-            if ctx.state.open_filesystem_output_streams.contains_key(&dest) {
-                let interrupt = ctx.create_interrupt_signal();
-                super::streams::observe_file_stream(
-                    interrupt,
-                    ctx.table().get_mut(&output(dest))?.write_ready(),
-                )
-                .await? as u64
-            } else {
-                ctx.table().get_mut(&output(dest))?.write_ready().await? as u64
-            }
-        }
+        (false, true) => match ctx.state.open_filesystem_output_streams.get(&dest) {
+            Some(file) => file.check_write()?,
+            None => ctx.table().get_mut(&output(dest))?.write_ready().await? as u64,
+        },
         (false, false) => HostOutputStream::check_write(ctx, output(dest)).await?,
     };
     let len = len.min(permit);

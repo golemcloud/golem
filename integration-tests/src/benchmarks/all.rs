@@ -465,6 +465,10 @@ fn benchmark_registry() -> BenchmarkRegistry {
     );
     benchmarks_by_name.insert("sleep", Box::new(run_benchmark::<benchmarks::sleep::Sleep>));
     benchmarks_by_name.insert(
+        "overlap",
+        Box::new(run_benchmark::<benchmarks::overlap::Overlap>),
+    );
+    benchmarks_by_name.insert(
         "durability-overhead",
         Box::new(run_benchmark::<benchmarks::durability_overhead::DurabilityOverhead>),
     );

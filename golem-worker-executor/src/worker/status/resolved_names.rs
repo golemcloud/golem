@@ -255,7 +255,6 @@ mod tests {
             function_name,
             invocation_id: None,
             observational_owner: observational.then(|| OplogIndex::from_u64(1)),
-            driver: None,
             request: request.map(|request| OplogPayload::Inline(Box::new(request))),
             durable_function_type: DurableFunctionType::ReadRemote,
             span_started: None,
@@ -375,13 +374,13 @@ mod tests {
             start(HostFunctionName::GolemEntityInvoke, None, false, None),
             p2_start(Some(6), false, "entity.test"),
             p2_end(7, "10.0.0.3"),
-            // 9..=10: a lookup that the jump at 11 skips.
-            p2_start(None, false, "jumped.test"),
+            // 9..=10: a lookup that the revert at 11 drops.
+            p2_start(None, false, "reverted.test"),
             p2_end(9, "10.0.0.4"),
-            OplogEntry::jump(None, OplogRegion::from_range(9..=10)),
+            OplogEntry::revert(OplogRegion::from_range(9..=10)),
             // 12: a lookup without an `End`.
             p2_start(None, false, "incomplete.test"),
-            // 13..=14: a lookup after the jump.
+            // 13..=14: a lookup after the revert.
             p2_start(None, false, "later.test"),
             p2_end(13, "10.0.0.6"),
         ]);
@@ -400,24 +399,21 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_over_folded_lookups_refolds_the_status() {
+    fn a_revert_over_folded_lookups_refolds_the_status() {
         let before = folded(vec![
-            p2_start(None, false, "jumped.test"),
+            p2_start(None, false, "reverted.test"),
             p2_end(2, "10.0.0.4"),
         ]);
         assert_eq!(
             before.resolved_names.links.hostnames(ip("10.0.0.4")),
-            vec!["jumped.test"]
+            vec!["reverted.test"]
         );
         // The folded links cannot be taken back, so the fold asks for a fold from the start,
-        // which reads the jump before the lookups.
+        // which reads the revert before folding the lookups.
         assert!(
             fold(
                 before,
-                numbered(
-                    4,
-                    vec![OplogEntry::jump(None, OplogRegion::from_range(2..=3))]
-                )
+                numbered(4, vec![OplogEntry::revert(OplogRegion::from_range(2..=3))])
             )
             .is_none()
         );

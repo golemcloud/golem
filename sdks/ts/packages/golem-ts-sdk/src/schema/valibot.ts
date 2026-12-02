@@ -28,15 +28,12 @@ import {
   SchemaValue,
   t,
   v,
-  variantCase,
-  VariantCaseType,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
-import { registerSchemaWalker } from './adapter';
+import { buildDiscriminatedVariantCodec } from './union';
+import { registerSchemaWalker } from './registry';
 import { nativeConfigDefault } from './configDefault';
-import { buildConfigUnionCodec } from './union';
 
 interface NormalizedDef {
   kind: string;
@@ -61,23 +58,18 @@ interface NormalizedDef {
 }
 
 /**
- * Valibot pipes wrap a base schema in a `.pipe` array whose first element is the
- * base schema (e.g. `v.pipe(v.string(), v.minLength(2))`). Unwrap to the base so
- * structural classification uses the underlying schema, not the validation
- * actions appended after it.
+ * Valibot pipes contain schemas and actions. The last schema supplies the
+ * structural output, including pipes that declare a transformation's result.
  */
 function unwrapPipe(schema: any): any {
   let cur = schema;
-  // A piped schema reports its base `.type` already, but its child structure
-  // (entries/item/…) lives on the first pipe entry. For schemas whose own
-  // top-level fields already carry the structure this is a no-op.
+  // The last schema declares the parsed output shape; later validation actions
+  // do not change it. A transformation can supply its output schema in the pipe.
   while (cur && Array.isArray(cur.pipe) && cur.pipe.length > 0 && cur.pipe[0] !== cur) {
-    const base = cur.pipe[0];
-    if (base && typeof base === 'object' && base.type === cur.type) {
-      cur = base;
-    } else {
-      break;
-    }
+    let output;
+    for (const entry of cur.pipe) if (entry.kind === 'schema') output = entry;
+    if (!output) break;
+    cur = output;
   }
   return cur;
 }
@@ -198,11 +190,21 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
   }
 
   if (OPTIONAL.has(kind)) {
-    const innerCodec = recurse(inner);
+    const initialMode = kind === 'undefinedable' ? 'optional' : kind;
+    let mode = initialMode as 'optional' | 'nullable' | 'nullish';
+    let valueSchema = inner;
+    let nested = normalize(valueSchema);
+    while (OPTIONAL.has(nested.kind)) {
+      const nestedMode = nested.kind === 'undefinedable' ? 'optional' : nested.kind;
+      if (nestedMode !== initialMode) mode = 'nullish';
+      valueSchema = nested.inner;
+      nested = normalize(valueSchema);
+    }
+    const innerCodec = recurse(valueSchema);
     const root: SchemaType = t.option(innerCodec.graph.root);
-    const noneValue = kind === 'nullable' ? null : undefined;
+    const noneValue = mode === 'nullable' ? null : undefined;
     const isNone =
-      kind === 'nullish'
+      mode === 'nullish'
         ? (value: unknown) => value === undefined || value === null
         : (value: unknown) =>
             value === noneValue ||
@@ -211,7 +213,7 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
       validateConfigContainer: validateContainer,
-      optionKind: kind as 'optional' | 'nullable' | 'nullish',
+      optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
         isNone(value) ? v.option(undefined) : v.option(innerCodec.toValue(value)),
@@ -229,7 +231,7 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     // An OPTIONAL object group: expose the inner object's per-field codecs (so the
     // config surface can descend it) and flag it optional (so descended leaves are
     // declared as `option<leaf>` with required-child presence). See zod.ts.
-    if (kind !== 'nullable' && innerCodec.fields !== undefined) {
+    if (mode !== 'nullable' && innerCodec.fields !== undefined) {
       return { ...codec, fields: innerCodec.fields, optionalGroup: true };
     }
     return codec;
@@ -292,16 +294,12 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         graph: { defs, root: t.record(fields) },
         validateConfigContainer: validateContainer,
         toValue: (value) =>
-          v.record(
-            fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name])),
-          ),
+          v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
         fromValue: (sv) => {
           const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-          const out: Record<string, unknown> = {};
-          fieldCodecs.forEach((f, i) => {
-            out[f.name] = f.codec.fromValue(recFields[i]);
-          });
-          return out;
+          return Object.fromEntries(
+            fieldCodecs.map((f, i) => [f.name, f.codec.fromValue(recFields[i])]),
+          );
         },
         // Expose per-field codecs so the config surface can flatten nested config.
         fields: fieldCodecs,
@@ -427,53 +425,39 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
           ),
       };
     }
-    case 'variant': {
-      // `v.variant(key, [...])`: a discriminated union keyed on a literal field.
-      const opts = (options ?? []) as unknown[];
-      const disc = discriminator!;
-      const optCodecs = opts.map((o) => recurse(o));
-      const defs = mergeGraphDefs(optCodecs.map((c) => c.graph));
-      const cases: VariantCaseType[] = optCodecs.map((c, i) =>
-        variantCase(`case${i}`, c.graph.root),
-      );
-      // Map each branch's discriminator literal value → case index, for encode.
-      const discToIndex = new Map<unknown, number>();
-      opts.forEach((o, i) => {
-        const litSchema = normalize(o).shape?.[disc];
-        const lit = litSchema ? normalize(litSchema).literalValues?.[0] : undefined;
-        if (lit !== undefined) discToIndex.set(lit, i);
-      });
-      if (context?.config)
-        return {
-          ...buildConfigUnionCodec(optCodecs, disc, [...discToIndex.keys()]),
-          validateConfigContainer: validateContainer,
-        };
-      return {
-        graph: { defs, root: t.variant(cases) },
-        toValue: (value) => {
-          const i = discToIndex.get((value as Record<string, unknown>)[disc]);
-          if (i === undefined) {
-            throw new Error(`No variant branch for ${disc}=${String((value as never)[disc])}`);
-          }
-          return v.variant(i, optCodecs[i].toValue(value));
-        },
-        fromValue: (sv) => {
-          const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
-          return optCodecs[vv.caseIndex].fromValue(vv.payload!);
-        },
-      };
-    }
+    case 'variant':
     case 'union': {
-      // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('v.union(...) has no members');
+      const literals = opts.map((o) => normalize(o).literalValues);
+      if (
+        literals.every(
+          (values) => values && values.length > 0 && values.every((v) => typeof v === 'string'),
+        )
+      ) {
+        const cases = [...new Set(literals.flat() as string[])];
+        return leaf(
+          t.enum(cases),
+          (value) => v.enum(cases.indexOf(value as string)),
+          (sv) => cases[(sv as Extract<SchemaValue, { tag: 'enum' }>).caseIndex],
+        );
+      }
       const memberCodecs = opts.map((o) => recurse(o));
-      return buildUnionVariantCodec(
+      return buildDiscriminatedVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
-        'v.union',
+        opts.map((o) =>
+          Object.fromEntries(
+            Object.entries(normalize(o).shape ?? {}).map(([name, schema]) => {
+              const values =
+                (schema as StandardSchemaV1)?.['~standard']?.vendor === 'valibot'
+                  ? normalize(schema).literalValues
+                  : undefined;
+              return [name, values?.length === 1 ? values[0] : undefined];
+            }),
+          ),
+        ),
+        discriminator,
+        validateContainer,
       );
     }
     default:

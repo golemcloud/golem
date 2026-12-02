@@ -52,12 +52,8 @@ const corpus = JSON.parse(
 // These are authoring gaps, not successful native-value checks. In particular,
 // replacing the named Variant with a Union would change the shared contract.
 const unsupported: Record<string, string> = {
-  variant: 'No public named Variant constructor retains these case names and payloads.',
-  list: 'Its optional elements depend on the named Delivery Variant.',
-  record: 'Its delivery field depends on the named Delivery Variant.',
   flags: 'No public flags authoring form.',
   'fixed-list': 'No public fixed-list authoring form; a tuple has a different schema.',
-  'presence-union': 'Vendor record fields cannot use the vendor-neutral optional u32 marker.',
 };
 
 function discriminator(raw: any): DiscriminatorRule {
@@ -297,7 +293,7 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         bool: type('boolean'),
         f64: type('number'),
         string: type('string'),
-        enum: type("'disabled' | 'enabled'"),
+        enum: s.enum(['disabled', 'enabled']),
         'optional-list': type('string[] | undefined'),
         recursive: type
           .scope({ node: { displayName: 'string', next: 'node | undefined' } })
@@ -319,8 +315,58 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         discriminator: rule,
       })),
     );
+  const delivery = s.variant({
+    disabled: undefined,
+    mail:
+      vendor === 'Zod'
+        ? z.object({ address: z.string() })
+        : vendor === 'Valibot'
+          ? valibot.object({ address: valibot.string() })
+          : type({ address: 'string' }),
+    retry: s.u32(),
+  });
+  const recordValue = s.record({ value: s.s32() });
+  const emptyRecord =
+    vendor === 'Zod' ? z.object({}) : vendor === 'Valibot' ? valibot.object({}) : type({});
   return {
     ...vendorSchemas,
+    variant: delivery,
+    'unit-variant': s.variant({ disabled: undefined, enabled: undefined }),
+    'payload-variant': s.variant({
+      none: undefined,
+      scalar: s.s32(),
+      record: recordValue,
+      emptyRecord,
+      emptyTuple: s.tuple([]),
+      tuple: s.tuple([s.s32()]),
+      pair: s.tuple([s.s32(), vendorSchemas.string]),
+      other: s.s32(),
+    }),
+    list: s.list(s.option(delivery)),
+    record: s.record({
+      displayName: vendorSchemas.string,
+      delivery,
+      fallback: s.option(vendorSchemas['record-union']),
+    }),
+    'nested-union': s.union([
+      {
+        tag: 'mail',
+        schema: s.record({ kind: vendorSchemas.string, delivery }),
+        discriminator: { tag: 'field-equals', val: { fieldName: 'kind', literal: 'mail' } },
+      },
+    ]),
+    'presence-union': s.union([
+      {
+        tag: 'configured',
+        schema: s.record({ timeout: s.option(s.u32()) }),
+        discriminator: { tag: 'field-equals', val: { fieldName: 'timeout' } },
+      },
+      {
+        tag: 'inherited',
+        schema: s.record({}),
+        discriminator: { tag: 'field-absent', val: 'timeout' },
+      },
+    ]),
     s8: s.s8(),
     s16: s.s16(),
     s32: s.s32(),
@@ -349,6 +395,26 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
 }
 
 const nativeValues: Record<string, unknown> = {
+  'variant/unit': { tag: 'disabled' },
+  'variant/record': { tag: 'mail', val: { address: 'ops@example.test' } },
+  'variant/zero': { tag: 'retry', val: 0 },
+  'unit-variant/second': { tag: 'enabled' },
+  'payload-variant/none': { tag: 'none' },
+  'payload-variant/scalar': { tag: 'scalar', val: 3 },
+  'payload-variant/record': { tag: 'record', val: { value: 5 } },
+  'payload-variant/empty-record': { tag: 'emptyRecord', val: {} },
+  'payload-variant/empty-tuple': { tag: 'emptyTuple', val: [] },
+  'payload-variant/tuple': { tag: 'tuple', val: [7] },
+  'payload-variant/pair': { tag: 'pair', val: [-2, 'retained'] },
+  'payload-variant/other': { tag: 'other', val: 3 },
+  'list/optional-slots': [{ tag: 'disabled' }, undefined, { tag: 'retry', val: 7 }],
+  'list/empty': [],
+  'record/nested-sums': {
+    displayName: 'nested',
+    delivery: { tag: 'retry', val: 9 },
+    fallback: { kind: 'queue', queueName: 'backup' },
+  },
+  'nested-union/variant': { kind: 'mail', delivery: { tag: 'retry', val: 13 } },
   'bool/false': false,
   's8/min': -128,
   's16/max': 32767,
@@ -383,6 +449,9 @@ const nativeValues: Record<string, unknown> = {
   'union/regex': 'job-17',
   'union/overlap-mail-only': 'mail:ops',
   'union/overlap-queue-only': 'jobs.queue',
+  'union/presence-null': { timeout: undefined },
+  'union/presence-zero': { timeout: 0 },
+  'union/field-absent': {},
 };
 
 describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (vendor) => {

@@ -22,25 +22,27 @@
 // structure) and must NOT statically `import` the schema library, so no schema
 // library is baked into the SDK / WASM — it lives only in the component bundle.
 
-import { SchemaCodec, freezeSchemaCodec, SchemaWalker, withDirectCodec } from './codec';
+import { SchemaCodec, freezeSchemaCodec, withDirectCodec } from './codec';
+import { schemaWalkers, registeredVendors } from './registry';
 import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
 import { isMarkerSchema, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
 import { collectConfigDefault } from './configDefault';
 import {
+  validateSchemaGraph,
+  type SchemaValidationError,
+} from '../internal/schema-model/validation';
+import {
   isolateCapabilityRoot,
   withCapabilityAdoptionTransaction,
 } from '../internal/schema-model/capabilityTransaction';
 
-const walkers = new Map<string, SchemaWalker>();
+export { registerSchemaWalker, registeredVendors } from './registry';
 
-export function registerSchemaWalker(vendor: string, walker: SchemaWalker): void {
-  walkers.set(vendor, walker);
-}
-
-/** Registered vendors (for diagnostics). */
-export function registeredVendors(): string[] {
-  return Array.from(walkers.keys());
+export class SchemaCompilationError extends TypeError {
+  constructor(readonly errors: readonly SchemaValidationError[]) {
+    super(errors.map((error) => `${error.code}: ${error.message}`).join('; '));
+  }
 }
 
 /**
@@ -54,6 +56,8 @@ export function compileSchema(
   options?: { readonly config?: boolean },
 ): SchemaCodec {
   const codec = compileSchemaWith(schema, new RecursionRegistry(options?.config), options);
+  const errors = validateSchemaGraph(codec.graph);
+  if (errors.length) throw new SchemaCompilationError(errors);
   return freezeSchemaCodec(
     withDirectCodec({ ...codec, toValue: isolateCapabilityRoot(codec.toValue) }),
   );
@@ -90,7 +94,7 @@ function compileSchemaWith(
     );
   }
   const vendor = schema['~standard'].vendor;
-  const walker = walkers.get(vendor);
+  const walker = schemaWalkers.get(vendor);
   if (!walker) {
     const known = registeredVendors();
     throw new Error(

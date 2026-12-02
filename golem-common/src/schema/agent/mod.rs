@@ -505,6 +505,8 @@ pub struct AgentTypeSchema {
     pub methods: Vec<AgentMethodSchema>,
     pub dependencies: Vec<AgentDependencySchema>,
     pub mode: AgentMode,
+    /// Whether the agent starts an invocation only while it is idle.
+    pub serial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_mount: Option<HttpMountDetails>,
     pub snapshotting: Snapshotting,
@@ -731,6 +733,7 @@ fn contains_future(ty: &SchemaType) -> bool {
         | SchemaType::Path { .. }
         | SchemaType::Url { .. }
         | SchemaType::Uuid { .. }
+        | SchemaType::Json { .. }
         | SchemaType::Datetime { .. }
         | SchemaType::Duration { .. }
         | SchemaType::Quantity { .. }
@@ -786,6 +789,7 @@ fn contains_stream(ty: &SchemaType) -> bool {
         | SchemaType::Path { .. }
         | SchemaType::Url { .. }
         | SchemaType::Uuid { .. }
+        | SchemaType::Json { .. }
         | SchemaType::Datetime { .. }
         | SchemaType::Duration { .. }
         | SchemaType::Quantity { .. }

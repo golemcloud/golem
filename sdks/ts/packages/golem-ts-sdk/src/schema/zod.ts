@@ -28,12 +28,10 @@ import {
   SchemaValue,
   t,
   v,
-  variantCase,
-  VariantCaseType,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
+import { buildDiscriminatedVariantCodec } from './union';
 
 const F64_BITS_VIEW = new DataView(new ArrayBuffer(8));
 function f64Bits(x: number): bigint {
@@ -71,8 +69,7 @@ function numberRestrictions(schema: any): NumericRestrictions | undefined {
     unit: undefined,
   };
 }
-import { registerSchemaWalker } from './adapter';
-import { buildConfigUnionCodec } from './union';
+import { registerSchemaWalker } from './registry';
 
 interface NormalizedDef {
   kind: string;
@@ -109,6 +106,7 @@ const V3_TYPE_NAMES: Record<string, string> = {
   ZodReadonly: 'readonly',
   ZodCatch: 'catch',
   ZodEffects: 'effects',
+  ZodPipeline: 'pipe',
   ZodVoid: 'void',
   ZodUndefined: 'undefined',
   ZodNull: 'null',
@@ -145,7 +143,9 @@ function normalize(schema: any): NormalizedDef {
       // In Zod v4 a discriminated union reports `type: 'union'` but carries a
       // `discriminator`; distinguish it from a plain union here.
       kind: def.type === 'union' && def.discriminator ? 'discriminatedUnion' : def.type,
-      inner: def.innerType ?? def.in,
+      inner:
+        def.innerType ??
+        (def.type === 'pipe' && def.out?._zod?.def?.type !== 'transform' ? def.out : def.in),
       element: def.element,
       shape: def.shape,
       items: def.items,
@@ -166,7 +166,7 @@ function normalize(schema: any): NormalizedDef {
     const kind = V3_TYPE_NAMES[def.typeName] ?? def.typeName;
     return {
       kind,
-      inner: def.innerType ?? def.schema,
+      inner: def.innerType ?? def.schema ?? def.out,
       element: def.type,
       shape,
       items: def.items,
@@ -292,16 +292,26 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
   }
 
   if (OPTIONAL.has(kind)) {
-    const innerCodec = recurse(inner);
+    let mode = kind as 'optional' | 'nullable' | 'nullish';
+    let valueSchema = inner;
+    let nested = normalize(valueSchema);
+    // Zod represents nullish values with adjacent optional/nullable wrappers,
+    // not distinct nested option states.
+    while (OPTIONAL.has(nested.kind)) {
+      if (nested.kind !== kind) mode = 'nullish';
+      valueSchema = nested.inner;
+      nested = normalize(valueSchema);
+    }
+    const innerCodec = recurse(valueSchema);
     const root: SchemaType = t.option(innerCodec.graph.root);
-    const noneValue = kind === 'nullable' ? null : undefined;
+    const noneValue = mode === 'nullable' ? null : undefined;
     const isNone = (value: unknown) =>
       value === noneValue ||
       ((value === null || value === undefined) && innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
       validateConfigContainer: validateContainer,
-      optionKind: kind as 'optional' | 'nullable',
+      optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
         isNone(value) ? v.option(undefined) : v.option(innerCodec.toValue(value)),
@@ -315,7 +325,7 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     // object's per-field codecs so the config surface can descend it into
     // per-leaf declarations, and flag it optional so descended leaves are
     // declared as `option<leaf>` (safe unset reads) with required-child presence.
-    if (kind === 'optional' && innerCodec.fields !== undefined) {
+    if (mode !== 'nullable' && innerCodec.fields !== undefined) {
       return { ...optionCodec, fields: innerCodec.fields, optionalGroup: true };
     }
     return optionCodec;
@@ -382,16 +392,12 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         graph: { defs, root: t.record(fields) },
         validateConfigContainer: validateContainer,
         toValue: (value) =>
-          v.record(
-            fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name])),
-          ),
+          v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
         fromValue: (sv) => {
           const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-          const out: Record<string, unknown> = {};
-          fieldCodecs.forEach((f, i) => {
-            out[f.name] = f.codec.fromValue(recFields[i]);
-          });
-          return out;
+          return Object.fromEntries(
+            fieldCodecs.map((f, i) => [f.name, f.codec.fromValue(recFields[i])]),
+          );
         },
         // Expose per-field codecs so the config surface can flatten nested config.
         fields: fieldCodecs,
@@ -516,54 +522,39 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
           ),
       };
     }
-    case 'discriminatedUnion': {
-      const opts = (options ?? []) as unknown[];
-      const disc = discriminator!;
-      const optCodecs = opts.map((o) => recurse(o));
-      const defs = mergeGraphDefs(optCodecs.map((c) => c.graph));
-      const cases: VariantCaseType[] = optCodecs.map((c, i) =>
-        variantCase(`case${i}`, c.graph.root),
-      );
-      // Map each branch's discriminator literal value → case index, for encode.
-      const discToIndex = new Map<unknown, number>();
-      opts.forEach((o, i) => {
-        const litSchema = normalize(o).shape?.[disc];
-        const lit = litSchema ? normalize(litSchema).literalValues?.[0] : undefined;
-        if (lit !== undefined) discToIndex.set(lit, i);
-      });
-      if (context?.config)
-        return {
-          ...buildConfigUnionCodec(optCodecs, disc, [...discToIndex.keys()]),
-          validateConfigContainer: validateContainer,
-        };
-      return {
-        graph: { defs, root: t.variant(cases) },
-        toValue: (value) => {
-          const i = discToIndex.get((value as Record<string, unknown>)[disc]);
-          if (i === undefined) {
-            throw new Error(
-              `No discriminated-union branch for ${disc}=${String((value as never)[disc])}`,
-            );
-          }
-          return v.variant(i, optCodecs[i].toValue(value));
-        },
-        fromValue: (sv) => {
-          const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
-          return optCodecs[vv.caseIndex].fromValue(vv.payload!);
-        },
-      };
-    }
+    case 'discriminatedUnion':
     case 'union': {
-      // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('z.union(...) has no members');
+      const literals = opts.map((o) => normalize(o).literalValues);
+      if (
+        literals.every(
+          (values) => values && values.length > 0 && values.every((v) => typeof v === 'string'),
+        )
+      ) {
+        const cases = [...new Set(literals.flat() as string[])];
+        return leaf(
+          t.enum(cases),
+          (value) => v.enum(cases.indexOf(value as string)),
+          (sv) => cases[(sv as Extract<SchemaValue, { tag: 'enum' }>).caseIndex],
+        );
+      }
       const memberCodecs = opts.map((o) => recurse(o));
-      return buildUnionVariantCodec(
+      return buildDiscriminatedVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
-        'z.union',
+        opts.map((o) =>
+          Object.fromEntries(
+            Object.entries(normalize(o).shape ?? {}).map(([name, schema]) => {
+              const values =
+                (schema as StandardSchemaV1)?.['~standard']?.vendor === 'zod'
+                  ? normalize(schema).literalValues
+                  : undefined;
+              return [name, values?.length === 1 ? values[0] : undefined];
+            }),
+          ),
+        ),
+        discriminator,
+        validateContainer,
       );
     }
     default:

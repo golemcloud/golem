@@ -1055,7 +1055,7 @@ impl StreamSession {
             .is_none_or(|binding| matches!(binding.source, StreamRecordReference::Foreign(_)));
         let reader = if self.producer.owns_handle_identity(&handle) {
             DurableStreamReader::Owned {
-                source_wait_can_suspend: self.producer.source_wait_can_suspend(&handle).await?,
+                source_wait_wake: self.producer.source_wait_wake(&handle).await?,
                 reader: Box::new(
                     self.producer
                         .catch_up(handle.clone(), after)

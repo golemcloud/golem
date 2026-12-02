@@ -228,6 +228,9 @@ function validateConfigDefault(codec: SchemaCodec, value: SchemaValue): void {
     codec.tupleItems.forEach((item, index) => validateConfigDefault(item, value.elements[index]));
   } else if (value.tag === 'list' && codec.listItem) {
     value.elements.forEach((item) => validateConfigDefault(codec.listItem!, item));
+  } else if (value.tag === 'variant' && codec.variantCases) {
+    const payload = codec.variantCases[value.caseIndex];
+    if (payload && value.payload) validateConfigDefault(payload, value.payload);
   } else if (value.tag === 'union' && codec.unionBranches) {
     const branch = codec.unionBranches.find((branch) => branch.tag === value.unionTag)!;
     validateConfigDefault(branch.codec, value.body);

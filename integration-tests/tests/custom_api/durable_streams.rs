@@ -12,8 +12,10 @@ use golem_common::base_model::agent::AgentTypeName;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::agent::OwnedAgentId;
 use golem_common::model::durable_stream::StreamTerminalRecord;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::model::{AgentId, OplogIndex};
+use golem_common::model::oplog::{
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::{AgentId, OplogIndex, PromiseId};
 use golem_common::schema::FromSchema;
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
@@ -2949,9 +2951,8 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = delayed_stream_path("delayed-output/10000", &session, "$result", 0);
     let session_path =
-        format!("/durable-stream-agents/ds3-{session}/delayed-output/10000/invocations/{session}");
+        format!("/durable-stream-agents/ds3-{session}/gated-output/invocations/{session}");
     assert_eq!(
         agent
             .client
@@ -2961,12 +2962,13 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let gated = start_gated_output(agent, &session).await?;
     let head = agent
         .client
-        .head(agent.base_url.join(&path)?)
+        .head(agent.base_url.join(&gated.path)?)
         .send()
         .await?;
+    assert_eq!(head.status(), StatusCode::OK);
     assert!(!head.headers().contains_key("stream-closed"));
     let wrong_method = format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{session}");
     assert_eq!(
@@ -2987,22 +2989,160 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NO_CONTENT
     );
+    assert_cancelled_output(agent, &gated.path).await?;
+
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    // This method runs after the gated invocation settles. Its marker proves the guest
+    // returned its late output, rather than cancellation withdrawing an unstarted call.
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    assert_cancelled_output(agent, &gated.path).await?;
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &gated.path).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn cancellation_closes_queued_output_without_starting_the_guest(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    let gated = start_gated_output(agent, &session).await?;
+    let queued_session = Uuid::new_v4().to_string();
+    let session_path =
+        format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{queued_session}");
+    let path = format!("{session_path}/streams/$result?delay_ms=0");
+    let created = create(agent, &path).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let queued = assert_invocation_receipt(agent, &created).await?;
+    assert_eq!(
+        agent
+            .client
+            .delete(agent.base_url.join(&session_path)?)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_cancelled_output(agent, &path).await?;
+
+    // The earlier invocation is still gated during reconstruction. The cancelled call
+    // must remain readable without either preparation or guest execution.
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &path).await?;
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    let history = agent
+        .user
+        .get_oplog(&gated.worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        !history.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.invocation_id == queued.id())
+        )),
+        "the cancelled queued invocation must never start"
+    );
+    assert_cancelled_output(agent, &path).await?;
+    Ok(())
+}
+
+struct GatedOutput {
+    worker: OwnedAgentId,
+    release: PromiseId,
+    path: String,
+}
+
+async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::Result<GatedOutput> {
+    let id = format!("ds3-{session}");
+    let gate = agent
+        .client
+        .put(
+            agent
+                .base_url
+                .join(&format!("/durable-stream-agents/{id}/create-output-gate"))?,
+        )
+        .send()
+        .await?;
+    assert_eq!(gate.status(), StatusCode::OK);
+    let promise_index = gate.json::<String>().await?.parse::<u64>()?;
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", id),
+    )
+    .await?;
+    let release = agent
+        .user
+        .promise_id(&worker, OplogIndex::from_u64(promise_index))
+        .await?;
+    let path = stream_path("gated-output", session, "$result");
+    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(start)
+                        if matches!(&start.invocation,
+                            PublicAgentInvocation::AgentMethodInvocation(method)
+                                if method.method_name == "gated_output")
+                )
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(GatedOutput {
+        worker,
+        release,
+        path,
+    })
+}
+
+async fn assert_cancelled_output(agent: &HttpTestContext, path: &str) -> anyhow::Result<()> {
+    let mut long_poll = agent.base_url.join(path)?;
+    long_poll.query_pairs_mut().append_pair("live", "long-poll");
     let result = agent
         .client
-        .get(agent.base_url.join(&format!("{path}&live=long-poll"))?)
+        .get(long_poll)
         .timeout(Duration::from_secs(3))
         .send()
         .await?;
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert_eq!(header(&result, "stream-closed"), "true");
     assert_eq!(header(&result, "stream-cancelled"), "true");
-    // The method later produces its output; that must not reopen the cancelled slot.
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    let result = agent.client.get(agent.base_url.join(&path)?).send().await?;
-    assert_eq!(result.status(), StatusCode::OK);
-    assert_eq!(header(&result, "stream-closed"), "true");
-    assert_eq!(header(&result, "stream-cancelled"), "true");
-    assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+    for method in [Method::HEAD, Method::GET] {
+        let result = agent
+            .client
+            .request(method.clone(), agent.base_url.join(path)?)
+            .send()
+            .await?;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(header(&result, "stream-closed"), "true");
+        assert_eq!(header(&result, "stream-cancelled"), "true");
+        if method == Method::GET {
+            assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+        }
+    }
     Ok(())
 }
 

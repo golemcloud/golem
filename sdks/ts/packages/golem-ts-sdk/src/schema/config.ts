@@ -93,6 +93,19 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
       case 'tuple':
         projected = { ...body, elements: body.elements.map(visit) };
         break;
+      case 'enum': {
+        const names = new Set<string>();
+        projected = {
+          ...body,
+          cases: body.cases.map((entry) => {
+            const name = canonicalConfigName(entry);
+            if (names.has(name)) throw new TypeError(`Duplicate canonical config case '${name}'`);
+            names.add(name);
+            return name;
+          }),
+        };
+        break;
+      }
       case 'variant': {
         const names = new Set<string>();
         projected = {

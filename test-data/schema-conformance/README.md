@@ -96,3 +96,42 @@ Managed resources, capability transfer, futures and streams retain separate
 runtime acceptance. Nested options have distinct structural states, but ordinary
 canonical JSON maps both outer absence and present inner absence to null; this
 JSON form does not preserve those states.
+
+## Authoring sums
+
+A sum with only payloadless cases infers Enum. A sum with payloads infers Variant.
+Explicit Variant keeps that kind even when every case is payloadless. Explicit
+Enum rejects payloads. A Union requires named branches and explicit discriminator
+rules; it never selects the first branch that happens to decode.
+
+| SDK | Explicit Enum / Variant | Explicit Union |
+| --- | --- | --- |
+| Rust | `#[schema(kind = "enum")]` / `#[schema(kind = "variant")]` on a derived enum | `#[schema(union)]` with case discriminator attributes |
+| TypeScript | `s.enum(["disabled", "enabled"])` / `s.variant({ disabled: undefined, retry: s.u32() })` | `s.union([{ tag, schema, discriminator }, ...])` |
+| Effect 4 | `WitTypes.Enum(["disabled", "enabled"])` / `WitTypes.Variant({ disabled: undefined, retry: WitTypes.Uint32 })` | `WitTypes.DiscriminatedUnion([{ tag, schema, discriminator }, ...])` |
+| Go | `DefineEnum` / `DefineVariant` | `DefineUnion` with `Branch` / `WrappedBranch` and `By*` rules |
+| Scala | `@schemaKind("enum")` / `@schemaKind("variant")` | `@schemaKind("union")` and `@unionCase(rule, value, literal)` on each case |
+| MoonBit | `#derive.golem_schema(kind="enum")` / `#derive.golem_schema(kind="variant")` | `#derive.golem_schema(kind="union")` and `#derive.union_case(...)` on each case |
+
+The native TypeScript Variant carrier is `{ tag, val }`; Effect uses
+`{ _tag, value }`. Payloadless cases omit the payload property. Vendor tagged
+object sums (Zod discriminated unions, Valibot variants, ArkType literal-tagged
+objects and Effect tagged unions) infer the same Enum/Variant distinction. Their
+literal discriminator supplies the case name, is absent from the canonical
+payload and is restored on native decode. Other fields remain record fields,
+including a field named `value`. Unnamed payload sums are rejected; use explicit
+names or rules instead.
+
+Scala cases are record payloads unless `@unwrappedPayload` selects the sole
+constructor field, irrespective of its name or type. This makes a scalar payload,
+a one-field record and a singleton tuple distinct. MoonBit uses positional
+constructor arguments for scalar/tuple payloads and labelled arguments for record
+payloads. The native fixture files exercise these forms, including empty records,
+empty tuples, nested sums and two cases with the same payload type.
+
+Union rules apply to the complete canonical body. Prefix, suffix, contains and
+regex rules select strings; field equality, presence and absence select records.
+Presence includes a field whose value is null. Exactly one rule must match.
+Canonical JSON/YAML has no extra Union wrapper; structural values retain the
+branch tag. These rules do not introduce generic field/case renaming or config
+loading APIs. Generic name overrides remain deferred to GOL-2223.

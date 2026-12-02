@@ -524,7 +524,7 @@ async fn moonbit_custom_scopes_recover_with_one_completed_and_one_suspended_sibl
     assert!(
         recovered
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery must not roll back sibling history"
     );
     assert_eq!(

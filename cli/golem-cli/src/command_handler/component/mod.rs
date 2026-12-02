@@ -1928,6 +1928,8 @@ impl ComponentCommandHandler {
                     })?;
                 let PluginSpecDto::OplogProcessor(spec) = &grant.plugin.spec;
                 Ok(InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: plugin.installation_name.clone(),
                     environment_plugin_grant_id: grant.id,
                     priority: PluginPriority(index as i32),
                     parameters: plugin.parameters.clone().into_iter().collect(),
@@ -2152,6 +2154,7 @@ impl ComponentCommandHandler {
                     .plugins()
                     .iter()
                     .map(|plugin| app_raw::PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
                         account: plugin.account.clone(),
                         name: plugin.name.clone(),
                         version: plugin.version.clone(),
@@ -2232,7 +2235,7 @@ impl ComponentCommandHandler {
                 })
                 .collect();
 
-            let plugins_by_grant_id = manifest_config
+            let plugins_by_installation_name = manifest_config
                 .plugins
                 .iter()
                 .enumerate()
@@ -2253,8 +2256,9 @@ impl ComponentCommandHandler {
                         )
                     })?;
                     Ok((
-                        grant.id.0,
+                        p.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: p.installation_name.clone(),
                             priority: idx as i32,
                             name: p.name.clone(),
                             version: p.version.clone(),
@@ -2279,7 +2283,7 @@ impl ComponentCommandHandler {
                 env: manifest_config.env.clone(),
                 config,
                 files_by_path,
-                plugins_by_grant_id,
+                plugins_by_installation_name,
                 initial_permissions: {
                     let context = initial_permission_recipient_context(
                         environment,
@@ -2360,7 +2364,7 @@ impl ComponentCommandHandler {
                     )
                 })
                 .collect();
-            let plugins_by_grant_id = manifest_config
+            let plugins_by_installation_name = manifest_config
                 .provision
                 .plugins
                 .iter()
@@ -2380,8 +2384,9 @@ impl ComponentCommandHandler {
                             )
                         })?;
                     Ok((
-                        grant.id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: index as i32,
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
@@ -2399,7 +2404,7 @@ impl ComponentCommandHandler {
                     config: manifest_config.provision.config.clone(),
                     env: manifest_config.provision.env.clone(),
                     files_by_path,
-                    plugins_by_grant_id,
+                    plugins_by_installation_name,
                     environment_binding: manifest_config.environment_binding.clone(),
                     component_bindings: manifest_config
                         .component_bindings
@@ -2437,7 +2442,7 @@ impl ComponentCommandHandler {
                 )
             })
             .collect();
-        let component_plugins_by_grant_id = properties
+        let component_plugins_by_installation_name = properties
             .component_plugins
             .iter()
             .enumerate()
@@ -2452,8 +2457,9 @@ impl ComponentCommandHandler {
                     anyhow!("Plugin {}/{} is not available", plugin.name, plugin.version)
                 })?;
                 Ok((
-                    grant.id.0,
+                    plugin.installation_name.clone(),
                     diff::PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
                         priority: idx as i32,
                         name: plugin.name.clone(),
                         version: plugin.version.clone(),
@@ -2511,7 +2517,7 @@ impl ComponentCommandHandler {
                     )
                 })
                 .collect();
-            let plugins_by_grant_id = provision
+            let plugins_by_installation_name = provision
                 .plugins
                 .iter()
                 .enumerate()
@@ -2530,8 +2536,9 @@ impl ComponentCommandHandler {
                         )
                     })?;
                     Ok((
-                        grant.id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: index as i32,
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
@@ -2548,7 +2555,7 @@ impl ComponentCommandHandler {
                     config: provision.config.clone(),
                     env: provision.env.clone(),
                     files_by_path,
-                    plugins_by_grant_id,
+                    plugins_by_installation_name,
                 }
                 .into(),
             );
@@ -2580,7 +2587,7 @@ impl ComponentCommandHandler {
                 },
                 env: properties.component_env.clone(),
                 files_by_path: component_files_by_path,
-                plugins_by_grant_id: component_plugins_by_grant_id,
+                plugins_by_installation_name: component_plugins_by_installation_name,
             }
             .into(),
             agent_type_provision_configs,
@@ -3520,11 +3527,21 @@ fn resolve_plugin_parameters(
     let renderer = crate::command_handler::template::EnvVarRenderer::new();
 
     let mut resolved_plugins = Vec::with_capacity(plugins.len());
+    let mut installation_names = HashSet::new();
     let mut validation = ValidationBuilder::new();
     validation.with_context(
         vec![(subject_kind, subject_name.to_string())],
         |validation| {
             for plugin in plugins {
+                if plugin.installation_name.trim().is_empty()
+                    || !installation_names.insert(&plugin.installation_name)
+                {
+                    validation.add_error(format!(
+                        "Missing or duplicate plugin installation name {:?}",
+                        plugin.installation_name
+                    ));
+                    continue;
+                }
                 validation.with_context(
                     vec![
                         ("plugin", plugin.name.clone()),
@@ -3575,6 +3592,7 @@ fn resolve_plugin_parameters(
                             }
                         }
                         resolved_plugins.push(app_raw::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             account: plugin.account.clone(),
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
