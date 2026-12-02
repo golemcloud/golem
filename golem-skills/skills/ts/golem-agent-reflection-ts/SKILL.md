@@ -250,7 +250,7 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected JSO
 
 ## Cancellation, Streams, and Cleanup
 
-Withdraw an awaited agent call with `AbortSignal`: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts only stops waiting. Cancel a triggered or scheduled call with its handle while it has not started:
+Withdraw an awaited agent call with `AbortSignal`: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts sends it a cancel request, which its code may honour or ignore. Cancel a triggered or scheduled call with its handle: it withdraws an invocation that has not started, and sends a running one a cancel request:
 
 ```typescript
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
