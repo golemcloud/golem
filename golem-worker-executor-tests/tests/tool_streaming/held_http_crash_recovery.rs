@@ -42,7 +42,7 @@ use test_r::test;
 
 const NAP_MS: u32 = 300;
 const WATCHDOG_MS: u32 = 600_000;
-const CHECKPOINT_RESPONSE: &str = "checkpoint";
+pub(super) const CHECKPOINT_RESPONSE: &str = "checkpoint";
 const CLOCK_RACE_TOOL: &str = "clock-race";
 const HTTP_SEND_FN: &str = "http::client::send";
 const WAIT_FOR_FN: &str = "clocks::monotonic-clock::wait-for";
@@ -74,7 +74,7 @@ fn repetitions() -> usize {
 }
 
 /// Holds every `GET /checkpoint` until released and records each arrival.
-struct HeldCheckpointServer {
+pub(super) struct HeldCheckpointServer {
     port: u16,
     started: Instant,
     arrivals: tokio::sync::watch::Receiver<Vec<Duration>>,
@@ -103,7 +103,7 @@ async fn held_checkpoint(State(state): State<HeldCheckpointState>) -> &'static s
 }
 
 impl HeldCheckpointServer {
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let started = Instant::now();
@@ -130,15 +130,19 @@ impl HeldCheckpointServer {
         })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn arrival_count(&self) -> usize {
+    pub(super) fn arrival_count(&self) -> usize {
         self.arrivals.borrow().len()
     }
 
-    async fn wait_for_arrivals(&mut self, count: usize, timeout: Duration) -> anyhow::Result<()> {
+    pub(super) async fn wait_for_arrivals(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let arrivals = &mut self.arrivals;
         let reached = within(timeout, format!("GET /checkpoint #{count}"), async move {
             arrivals
@@ -153,7 +157,7 @@ impl HeldCheckpointServer {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.send_replace(true);
     }
 
@@ -262,7 +266,7 @@ async fn fixture(
     })
 }
 
-fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
+pub(super) fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
     let AgentInvocationResult::ExternalTool { result: Ok(result) } = output else {
         anyhow::bail!("expected a successful external tool result, got {output:?}");
     };

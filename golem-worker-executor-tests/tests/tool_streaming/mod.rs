@@ -132,6 +132,7 @@ use wasmtime::component::Component;
 
 mod attachment_cost_contract;
 mod builtin_tools_and_generated_clients;
+mod busy_period_tools;
 mod caller_chains;
 mod completed_reconstruction;
 mod dropped_waits;

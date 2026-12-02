@@ -292,7 +292,10 @@ stderr while draining both outputs concurrently with stdin.
 
 `worker/invocation.rs` drives `invoke_external_tool` through a registered `NativeToolTask` under
 the same invocation start, deadline, principal/scope, tail settlement and committed completion as
-methods. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
+methods. On an agent that is not serial, `spawn_export` spawns a Store task of the busy period,
+scoped to the tool invocation's own key, that runs the same task inline
+(`ExternalToolCall::run_in_task`), so its body overlaps the agent's methods and other tool
+invocations, and a host error of the body names the tool invocation in the `Error` entry. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
 idle-store deadlock. Native dispatch uses the same entity boundary without an outer call-tool
 `Start`; its root result is delivered directly, with no guest completion marker. Replay runs the
 dispatcher again using the activation pinned when the invocation was accepted and reconstructs

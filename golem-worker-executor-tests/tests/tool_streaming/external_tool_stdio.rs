@@ -37,14 +37,14 @@ use tokio::sync::mpsc;
 
 /// How the client closes the stdin of an external tool call.
 #[derive(Clone)]
-enum StdinClose {
+pub(super) enum StdinClose {
     Cancel,
     End,
     Terminal(StreamTerminal),
 }
 
 /// What `streaming run` writes to stdout first in the modes that these tests use.
-const RUN_MARKER: &[u8] = b"marker:";
+pub(super) const RUN_MARKER: &[u8] = b"marker:";
 
 /// How long the client waits for the responses of an external tool call session.
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,10 +58,10 @@ struct StreamingToolAgent {
 
 /// The client side of an accepted external tool call session: the sender of its requests, its
 /// responses and its acceptance.
-struct ExternalToolSession {
-    sender: mpsc::Sender<InvocationRequest>,
-    responses: tonic::Streaming<InvocationResponse>,
-    accepted: InvocationAccepted,
+pub(super) struct ExternalToolSession {
+    pub(super) sender: mpsc::Sender<InvocationRequest>,
+    pub(super) responses: tonic::Streaming<InvocationResponse>,
+    pub(super) accepted: InvocationAccepted,
 }
 
 /// An external tool call whose body runs: its marker arrived on stdout, and the client holds
@@ -115,7 +115,7 @@ async fn start_external_streaming_run(
 
 /// Starts the command `run` of the tool `tool` in `mode` from outside the agent, with stdin and
 /// stdout attached.
-async fn start_external_run_of(
+pub(super) async fn start_external_run_of(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     worker_id: &AgentId,
@@ -229,7 +229,10 @@ async fn local_stream_id_of_external_role(
 }
 
 /// The request with which the client closes the stdin of an accepted external tool call.
-fn stdin_close_request(accepted: &InvocationAccepted, close: StdinClose) -> InvocationRequest {
+pub(super) fn stdin_close_request(
+    accepted: &InvocationAccepted,
+    close: StdinClose,
+) -> InvocationRequest {
     let stdin = stream_mapping(accepted, ToolByteStreamRole::Stdin);
     let transport_stream_id = stdin.transport_stream_id;
     let durable_stream_id = stdin.handle.as_ref().unwrap().stream_id;
@@ -257,7 +260,7 @@ fn stdin_close_request(accepted: &InvocationAccepted, close: StdinClose) -> Invo
 /// Reads the responses of an external tool call to their end and returns the rest of its
 /// stdout. Fails unless the tool returned a success and the session finished with a success.
 /// `awaited` names the end of the call in the error of the time limit.
-async fn stdout_of_a_successful_run(
+pub(super) async fn stdout_of_a_successful_run(
     responses: &mut tonic::Streaming<InvocationResponse>,
     awaited: &str,
 ) -> anyhow::Result<Vec<u8>> {

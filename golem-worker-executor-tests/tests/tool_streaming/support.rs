@@ -1452,12 +1452,17 @@ impl RustProviderFixture {
 
     /// The provider's tools, bound to [`CALLER_AGENT_TYPE`].
     pub(super) fn provider_deployment(&self) -> ToolDeploymentState {
+        self.provider_deployment_bound_to(CALLER_AGENT_TYPE)
+    }
+
+    /// The deployment of the provider's tools, bound to the caller agent type `agent_type`.
+    pub(super) fn provider_deployment_bound_to(&self, agent_type: &str) -> ToolDeploymentState {
         rust_provider_deployment(
             self.context.account_id,
             &self.provider,
             self.provider_metadata.tools.clone(),
         )
-        .bound_to(CALLER_AGENT_TYPE)
+        .bound_to(agent_type)
         .build()
     }
 

@@ -81,7 +81,13 @@ mod tool_lookup_tests {
 
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -170,10 +176,22 @@ mod tool_lookup_tests {
         ));
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(direct.summary.invocation_id, id.to_string());
+        harness
+            .worker_client
+            .invocation_caller_reads
+            .lock()
+            .unwrap()
+            .clear();
         harness
             .worker_service
             .cancel_invocation_by_id(harness.environment_id, &id, auth.clone(), Surface::Rest)
@@ -202,6 +220,20 @@ mod tool_lookup_tests {
             .await
             .unwrap();
         assert_eq!(found[0].invocation_id, id.to_string());
+        // A cancel and a lookup use only the summary, so they read no request entry.
+        let caller_reads = harness
+            .worker_client
+            .invocation_caller_reads
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(!caller_reads.is_empty());
+        assert!(
+            caller_reads
+                .iter()
+                .all(|read| *read == InvocationCallerRead::Skip),
+            "{caller_reads:?}"
+        );
         let hosted = harness
             .worker_service
             .lookup_invocations(
@@ -258,6 +290,7 @@ mod tool_lookup_tests {
             .get_invocation(
                 harness.environment_id,
                 &renamed,
+                ClaimVisibility::Hidden,
                 auth.clone(),
                 Surface::Rest,
             )
@@ -283,7 +316,13 @@ mod tool_lookup_tests {
         assert!(matches!(
             harness
                 .worker_service
-                .get_invocation(harness.environment_id, &never, auth, Surface::Rest)
+                .get_invocation(
+                    harness.environment_id,
+                    &never,
+                    ClaimVisibility::Hidden,
+                    auth,
+                    Surface::Rest,
+                )
                 .await,
             Err(WorkerServiceError::InvocationNotFound(_))
         ));
@@ -415,7 +454,13 @@ mod tool_lookup_tests {
             .set_metadata_component_revision(harness.component_revision);
         let direct = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, auth.clone(), Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                auth.clone(),
+                Surface::Rest,
+            )
             .await
             .expect("the invocation exists and is readable");
         assert_eq!(direct.summary.invocation_id, id.to_string());

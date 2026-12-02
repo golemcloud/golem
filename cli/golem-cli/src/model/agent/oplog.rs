@@ -1416,7 +1416,7 @@ fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
 /// The role lines of a caller, its tokens, and the claims of its users when the entry holds them
 /// (only for a reader that asked for them). The claims of an immediate caller that is the same
 /// principal as the original one show once.
-fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
+pub(crate) fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
     let mut lines = vec![format!(
         "{pad}original caller:   {}",
         format_id(&caller.original)
@@ -1756,8 +1756,8 @@ mod tests {
 
     /// The role and token lines of [`caller`].
     const CALLER_LINES: [&str; 5] = [
-        r#"original caller:   user ("http://test-idp.com","bob")"#,
-        r#"immediate caller:  agent ("https://golem.example","agent:relay")"#,
+        "original caller:   user bob (http://test-idp.com)",
+        "immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
         "tokens:",
         r#"- 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
         "- 00000000-0000-0000-0000-0000000070c2 (no maker)",
@@ -2414,8 +2414,8 @@ mod tests {
                 "    update attempt:    12",
                 "    type:              automatic",
                 "    requested by:",
-                r#"      original caller:   user ("http://test-idp.com","bob")"#,
-                r#"      immediate caller:  agent ("https://golem.example","agent:relay")"#,
+                "      original caller:   user bob (http://test-idp.com)",
+                "      immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
                 "      tokens:",
                 r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
                 "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
@@ -2457,9 +2457,9 @@ mod tests {
         assert_eq!(
             rendered,
             [
-                r#"    original caller:   user ("http://test-idp.com","bob")"#,
+                "    original caller:   user bob (http://test-idp.com)",
                 r#"    claims:            {"email":"bob@mail.example","sub":"bob"}"#,
-                r#"    immediate caller:  user ("http://test-idp.com","bob")"#,
+                "    immediate caller:  user bob (http://test-idp.com)",
                 "    claims:            same as original",
                 "    tokens:            none",
             ]

@@ -14,6 +14,8 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
+use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
     AgentClient, AgentError, InvocationClient, InvocationClientLive, InvocationError,
     RegistryServiceClient,
@@ -25,14 +27,23 @@ use golem_client::model::{
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::caller::{
+    Caller, ClaimVisibility, Claims, Pair, Principal, PrincipalRef, PublicCaller, TokenProvenance,
+    ToolPrincipal, UserPrincipal,
+};
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
-use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId};
+use golem_common::model::oplog::OplogInclude;
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
+use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
     TypedSchemaValue,
 };
 use golem_common::{agent_key, data_value};
+use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::components::worker_service::{
     WorkerService, restartable::RestartableWorkerService,
 };
@@ -41,7 +52,6 @@ use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
-use jiff::Timestamp;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -91,8 +101,8 @@ struct ListQuery<'a> {
     operation: Option<&'a str>,
     states: Option<&'a [InvocationState]>,
     kind: Option<InvocationKind>,
-    since: Option<Timestamp>,
-    until: Option<Timestamp>,
+    since: Option<jiff::Timestamp>,
+    until: Option<jiff::Timestamp>,
     page_size: Option<u32>,
     cursor: Option<&'a str>,
 }
@@ -341,12 +351,12 @@ async fn verify_standalone_result_after_service_restart(
     environment_id: Uuid,
     id: &str,
 ) -> anyhow::Result<()> {
-    let before = client.get_invocation(&environment_id, id).await?;
+    let before = client.get_invocation(&environment_id, id, None).await?;
     assert_eq!(before.summary.state, InvocationState::Completed);
     assert!(matches!(before.result, Some(InvocationOutcome::Tool(_))));
     service.restart().await;
     // Completed standalone result → identical public history after service reconstruction.
-    let after = client.get_invocation(&environment_id, id).await?;
+    let after = client.get_invocation(&environment_id, id, None).await?;
     assert_eq!(after.summary.invocation_id, id);
     assert_eq!(serde_json::to_value(after)?, serde_json::to_value(before)?);
     Ok(())
@@ -364,7 +374,7 @@ async fn verify_invocation_history_after_tool_removal(
     // Tool removed after acceptance → get/cancel/full-key lookup work; partial lookup stays invalid.
     assert_eq!(
         client
-            .get_invocation(&environment_id, id)
+            .get_invocation(&environment_id, id, None)
             .await?
             .summary
             .invocation_id,
@@ -407,6 +417,158 @@ async fn verify_invocation_history_after_tool_removal(
     Ok(())
 }
 
+#[test]
+#[timeout("6m")]
+async fn invocation_caller_claims_require_an_oplog_viewer(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let viewer = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .store()
+        .await?;
+    let agent = user
+        .start_agent(
+            &component.id,
+            agent_key!("RpcBlockingCounter", "rest-invocation-caller"),
+        )
+        .await?;
+    let prefix = format!(
+        "{}/{}/{}",
+        user.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    user.registry_service_client()
+        .await
+        .create_permission_share(
+            &user.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: viewer.account_email.clone(),
+                name: PermissionShareName("invocation-view-without-oplog".into()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!(
+                            "environment({prefix}) @ {} : view :",
+                            viewer.account_email.as_str()
+                        ),
+                        format!(
+                            "component({prefix}/*) @ {} : view : *",
+                            viewer.account_email.as_str()
+                        ),
+                        format!(
+                            "agent({prefix}/*/*) @ {} : view : *",
+                            viewer.account_email.as_str()
+                        ),
+                    ],
+                    lower_negative: vec![],
+                    upper_positive: vec![],
+                    upper_negative: vec![],
+                },
+            },
+        )
+        .await?;
+    let recorded = Caller {
+        original: Principal::User(UserPrincipal {
+            pair: Pair::new("https://idp.example", "user-17"),
+            authenticated_at: Timestamp::now_utc().rounded(),
+            claims: Claims::from_json(
+                json!({
+                    "email": "private@example.com",
+                    "groups": ["support"],
+                    "padding": "x".repeat(1_100_000),
+                })
+                .to_string(),
+            )?,
+        }),
+        immediate: Principal::Tool(ToolPrincipal {
+            issuer: "https://golem.example".into(),
+            environment_id: env.id,
+            tool_name: "report".try_into().unwrap(),
+        }),
+        tokens: vec![
+            TokenProvenance {
+                id: Uuid::new_v4(),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            },
+            TokenProvenance {
+                id: Uuid::new_v4(),
+                maker: None,
+            },
+        ],
+    };
+    let service = deps.worker_service();
+    let mut grpc = WorkerServiceClient::connect(format!(
+        "http://{}:{}",
+        service.grpc_host(),
+        service.gprc_port(),
+    ))
+    .await?;
+    // The large claims object puts the accepted request payload in blob storage.
+    let response = grpc
+        .invoke_agent(InvokeAgentRequest {
+            target: Some(integration_tests::agents::id_target(agent.agent_id)),
+            method_name: Some("get_value".into()),
+            method_parameters: Some(
+                data_value!()
+                    .into_parts()
+                    .1
+                    .try_into()
+                    .map_err(|e| anyhow!("{e:?}"))?,
+            ),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            environment_id: Some(env.id.into()),
+            caller: Some(recorded.clone().into()),
+            auth_ctx: Some(AuthCtx::system().into()),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let success = match response.result {
+        Some(invoke_agent_response::Result::Success(success)) => success,
+        other => anyhow::bail!("the internal invocation failed: {other:?}"),
+    };
+    let invocation_id = format!(
+        "{}.{}",
+        agent.agent_id,
+        Uuid::from(success.idempotency_key.unwrap())
+    );
+    let client = service.invocation_http_client(&user.token).await;
+    for (include, visibility) in [
+        (None, ClaimVisibility::Hidden),
+        (Some(&OplogInclude::Claims), ClaimVisibility::Shown),
+    ] {
+        let got = client
+            .get_invocation(&env.id.0, &invocation_id, include)
+            .await?;
+        assert_eq!(got.caller, Some(PublicCaller::new(&recorded, visibility)));
+    }
+    let client = service.invocation_http_client(&viewer.token).await;
+    let hidden = client
+        .get_invocation(&env.id.0, &invocation_id, None)
+        .await?;
+    assert_eq!(
+        hidden.caller,
+        Some(PublicCaller::new(&recorded, ClaimVisibility::Hidden))
+    );
+    // Invocation view permission does not authorize claims.
+    assert_api_error(
+        &client
+            .get_invocation(&env.id.0, &invocation_id, Some(&OplogInclude::Claims))
+            .await,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
+    );
+    Ok(())
+}
+
 /// One agent that holds a completed, a waiting and a pending invocation, and the invocation
 /// client of its user.
 struct SeededInvocations {
@@ -420,6 +582,8 @@ struct SeededInvocations {
     completed: InvocationSummary,
     waiting: InvocationSummary,
     pending: InvocationSummary,
+    /// The caller that the completed invocation records, as JSON; every seeded invocation has it.
+    caller: serde_json::Value,
 }
 
 impl SeededInvocations {
@@ -467,9 +631,16 @@ async fn seed_invocations(deps: &EnvBasedTestDependencies) -> anyhow::Result<See
     assert_eq!(completed.operation.as_deref(), Some("get_value"));
     assert_eq!(completed.environment_id, env_id);
     let got = client
-        .get_invocation(&env_id, &completed.invocation_id)
+        .get_invocation(&env_id, &completed.invocation_id, None)
         .await?;
     assert_eq!(got.summary.invocation_id, completed.invocation_id);
+    let caller = serde_json::to_value(got.caller.as_ref().unwrap())?;
+    assert_eq!(caller["original"]["kind"], "account");
+    assert_eq!(
+        caller["original"]["accountId"],
+        user.account_id.0.to_string()
+    );
+    assert_eq!(caller["immediate"], caller["original"]);
     let Some(InvocationOutcome::Method(method)) = got.result else {
         anyhow::bail!(
             "a completed method invocation has its result: {:?}",
@@ -518,6 +689,12 @@ async fn seed_invocations(deps: &EnvBasedTestDependencies) -> anyhow::Result<See
     let pending = lookup_one(&client, &env_id, &agent_uuid, &pending_key).await?;
     assert_eq!(pending.state, InvocationState::Pending);
     assert_eq!(pending.operation.as_deref(), Some("inc_by"));
+    for summary in [&waiting, &pending] {
+        let got = client
+            .get_invocation(&env_id, &summary.invocation_id, None)
+            .await?;
+        assert_eq!(serde_json::to_value(got.caller.unwrap())?, caller);
+    }
 
     Ok(SeededInvocations {
         user,
@@ -529,6 +706,7 @@ async fn seed_invocations(deps: &EnvBasedTestDependencies) -> anyhow::Result<See
         completed,
         waiting,
         pending,
+        caller,
     })
 }
 
@@ -753,13 +931,13 @@ async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
         .cancel_invocation(env_id, &seeded.pending.invocation_id)
         .await?;
     assert_eq!(cancelled.state, InvocationState::Cancelled);
+    let cancelled = client
+        .get_invocation(env_id, &seeded.pending.invocation_id, None)
+        .await?;
+    assert_eq!(cancelled.summary.state, InvocationState::Cancelled);
     assert_eq!(
-        client
-            .get_invocation(env_id, &seeded.pending.invocation_id)
-            .await?
-            .summary
-            .state,
-        InvocationState::Cancelled
+        serde_json::to_value(cancelled.caller.unwrap())?,
+        seeded.caller
     );
     assert_eq!(
         client
@@ -796,14 +974,18 @@ async fn check_resolution_and_access(
     let waiting_id = &seeded.waiting.invocation_id;
     let (_, other_env) = seeded.user.app_and_env().await?;
     assert_api_error(
-        &client.get_invocation(&other_env.id.0, waiting_id).await,
+        &client
+            .get_invocation(&other_env.id.0, waiting_id, None)
+            .await,
         404,
         error_code::AGENT_NOT_FOUND,
     );
     // An environment that the caller cannot view, including a missing one, gives the answer of an
     // unknown invocation, the target that the request names (5.3 Rule 21).
     assert_api_error(
-        &client.get_invocation(&Uuid::new_v4(), waiting_id).await,
+        &client
+            .get_invocation(&Uuid::new_v4(), waiting_id, None)
+            .await,
         404,
         error_code::INVOCATION_NOT_FOUND,
     );
@@ -812,6 +994,7 @@ async fn check_resolution_and_access(
             .get_invocation(
                 env_id,
                 &format!("{}.{}", seeded.agent_id.agent_id, Uuid::new_v4()),
+                None,
             )
             .await,
         404,
@@ -825,7 +1008,9 @@ async fn check_resolution_and_access(
         error_code::INVOCATION_NOT_FOUND,
     );
     assert_api_error(
-        &client.get_invocation(env_id, "not-an-invocation-id").await,
+        &client
+            .get_invocation(env_id, "not-an-invocation-id", None)
+            .await,
         400,
         error_code::VALIDATION_ERROR,
     );
@@ -839,7 +1024,7 @@ async fn check_resolution_and_access(
         .invocation_http_client(&other.token)
         .await;
     assert_api_error(
-        &other_client.get_invocation(env_id, waiting_id).await,
+        &other_client.get_invocation(env_id, waiting_id, None).await,
         404,
         error_code::INVOCATION_NOT_FOUND,
     );
@@ -935,6 +1120,17 @@ async fn invoke_returns_invocation_headers_that_resolve(
     let got: serde_json::Value = got.json().await?;
     assert_eq!(got["summary"]["invocationId"], invocation_id);
     assert_eq!(got["summary"]["state"], "completed");
+    assert_eq!(got["caller"]["original"]["kind"], "account");
+    assert_eq!(got["caller"]["original"], got["caller"]["immediate"]);
+    let invalid_include = http
+        .get(format!(
+            "{base}/v1/runtime/envs/{}/invocations/{invocation_id}?include=all",
+            env.id.0
+        ))
+        .bearer_auth(user.token.secret())
+        .send()
+        .await?;
+    assert_eq!(invalid_include.status().as_u16(), 400);
 
     let removed = http
         .delete(format!(
@@ -1020,7 +1216,7 @@ async fn a_background_failure_keeps_the_recorded_result(
     let summary = lookup_one(&client, &env_id, &agent_id.agent_id.0, &key).await?;
     assert_eq!(summary.state, InvocationState::BackgroundFailed);
     let got = client
-        .get_invocation(&env_id, &summary.invocation_id)
+        .get_invocation(&env_id, &summary.invocation_id, None)
         .await?;
     assert_eq!(got.summary.state, InvocationState::BackgroundFailed);
     let Some(InvocationOutcome::BackgroundFailure(outcome)) = got.result else {

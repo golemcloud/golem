@@ -18,7 +18,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(name : String) -> MyAgent {
-  { name }
+  { name, }
 }
 
 #derive.endpoint(get="/data")
@@ -47,7 +47,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(name : String) -> MyAgent {
-  { name }
+  { name, }
 }
 
 #derive.endpoint(get="/data")

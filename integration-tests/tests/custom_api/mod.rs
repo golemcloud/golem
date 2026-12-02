@@ -170,7 +170,7 @@ async fn assert_invocation_receipt(
         .worker_service()
         .invocation_http_client(&agent.user.token)
         .await;
-    let receipt = client.get_invocation(&agent.env_id.0, id).await?;
+    let receipt = client.get_invocation(&agent.env_id.0, id, None).await?;
     assert_eq!(receipt.summary.invocation_id, id);
     assert_eq!(receipt.summary.environment_id, agent.env_id.0);
     Ok(parsed)

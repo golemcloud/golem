@@ -30,6 +30,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
+/// The caller agent type that is not serial; its tool call bodies are tasks of its busy period.
+const CONCURRENT_CALLER_AGENT_TYPE: &str = "ConcurrentStreamingCaller";
+
 /// The host function whose request-body transmission stays open in the tool body.
 const BODY_TRANSMISSION_FN: &str = "http::types::request::body-transmission";
 
@@ -124,12 +127,20 @@ async fn cancel_body_with_open_call(
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    agent_type: &str,
     mode: &str,
     open_function: &str,
 ) -> anyhow::Result<CancelledBody> {
-    let open =
-        open_body_with_open_call(last_unique_id, deps, provider, caller, mode, open_function)
-            .await?;
+    let open = open_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        agent_type,
+        mode,
+        open_function,
+    )
+    .await?;
     open.fixture
         .executor
         .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
@@ -157,6 +168,7 @@ async fn open_body_with_open_call(
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    agent_type: &str,
     mode: &str,
     open_function: &str,
 ) -> anyhow::Result<OpenBody> {
@@ -170,10 +182,10 @@ async fn open_body_with_open_call(
         TestExecutorOverrides::default().with_agent_sockets(),
     )
     .await?;
-    fixture.deploy(fixture.provider_deployment());
+    fixture.deploy(fixture.provider_deployment_bound_to(agent_type));
     let executor = &fixture.executor;
     let mut checkpoints = PromiseCheckpointServer::start().await?;
-    let agent_id = agent_key!(CALLER_AGENT_TYPE, mode);
+    let agent_id = agent_key!(agent_type, mode);
     let worker_id = executor
         .start_agent_with(
             &fixture.caller.id,
@@ -288,11 +300,51 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmi
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CALLER_AGENT_TYPE,
+    )
+    .await
+}
+
+/// The same cancellation on a caller that is not serial, where the tool call's body is a task of
+/// the caller's busy period.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmission_on_an_agent_that_is_not_serial(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CONCURRENT_CALLER_AGENT_TYPE,
+    )
+    .await
+}
+
+async fn open_request_body_transmission_is_cancelled(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
     let cancelled = cancel_body_with_open_call(
         last_unique_id,
         deps,
         provider,
         caller,
+        agent_type,
         "open-transmit-wait",
         BODY_TRANSMISSION_FN,
     )
@@ -417,6 +469,7 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
         deps,
         provider,
         caller,
+        CALLER_AGENT_TYPE,
         "open-nested-invoke-wait",
         ENTITY_INVOKE_FN,
     )
@@ -465,6 +518,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         deps,
         provider,
         caller,
+        CALLER_AGENT_TYPE,
         "open-transmit-wait",
         BODY_TRANSMISSION_FN,
     )

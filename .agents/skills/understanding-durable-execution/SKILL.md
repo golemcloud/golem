@@ -2592,6 +2592,8 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
 
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. Both reply variants carry a duration. The executor counts that duration from the successful RPC attempt's send time. An unused amount can still return to a retained bounded lease with the same epoch. A renewal error at or after the holder deadline can mark that lease lost earlier than under the former grantor deadline, so a later commit can skip the refund.
+
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,
 `request_matching_claim_adopts_retained_start_behind_its_own_delivery_marker`,
@@ -2946,6 +2948,8 @@ read from the oplog, since it has no persisted index. The executor RPCs `GetInvo
 `ListInvocations` and `LookupInvocations` (`grpc/invocations.rs`) expose them; the list cursor is
 bound to the agent and its fingerprint.
 
+Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read names the authorized request index; when the request entry changed in between, it returns no caller and the current index, which the worker service authorizes before it reads again. Summary reads for cancel and lookup skip the request entry. These reads do not start the agent or change its oplog.
+
 The agent lookup mode of an invocation session returns the stored output of a completed
 invocation (the method value or the tool result, with the component revision that produced it),
 not only its status. A lookup that names neither a method nor a tool accepts either result kind.
@@ -3116,20 +3120,27 @@ agent. `Settled` is committed on its own when nothing is queued, for ephemeral a
 `Settled`: replay reaches the replay tail with the anchor open and settles it live. Only the
 constructor and agent methods whose declared result contains no stream can record at the return
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
-(including a manual update's), oplog-processor batches and external-tool invocations keep the
-settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
-the settled path, which runs the whole Store until every guest task exited: they run in the busy
-period. After the export's return, `InFlightPhase::Draining` waits until the
-invocation's own work ended (its export task group, which holds the guest tasks that produce its
-streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
-producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
-materializes the result in the invocation's streaming session as a task of the Store, and a result
-with streams produces again before `settle_after_own_work` settles the invocation's own schema
-producers and checks its schema outputs. The producers and output tasks are per invocation
-(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
-sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
-trapped, and the producers that agent-level work registered settle with the next settlement of an
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their work settles before their terminal, and they write no
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams and
+external-tool invocations do not take the settled path, which runs the whole Store until every
+guest task exited: they run in the busy period, under the running bound. An external-tool
+invocation's task runs the tool's body under the invocation's own attribution (not an armed
+export call: host code starts no task group); after the body returned it waits in
+`InFlightPhase::Draining` for its own work, ends its tool parent (`AfterOwnWork::EndToolParent`)
+and records its terminal, read in replay with `TerminalRead::AfterOwnWork`. Snapshot save and
+load and oplog-processor batches still run alone: admission waits for the end of the busy period
+before them (`AgentStart::WaitsForIdle`). After the export's return, `InFlightPhase::Draining`
+waits until the invocation's own work ended (its export task group, which holds the guest tasks
+that produce its streams, and its own store tasks) or the agent is idle; an agent error waits
+there first, so the producers of streams in the error run before it is mapped.
+`InFlightPhase::Materializing` then materializes the result in the invocation's streaming session
+as a task of the Store, and a result with streams produces again before `settle_after_own_work`
+settles the invocation's own schema producers and checks its schema outputs. The producers and
+output tasks are per invocation (`InvocationStreams` in `InvocationExecutionState`), so one
+invocation's settlement never settles a sibling's. A trap stops every invocation in flight, so it
+settles the producers of each of them as trapped, and the producers that agent-level work
+registered settle with the next settlement of an
 invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
 (`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
 `TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
