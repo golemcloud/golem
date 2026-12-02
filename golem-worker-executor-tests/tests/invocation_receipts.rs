@@ -14,7 +14,7 @@
 
 use super::*;
 use golem_common::model::{AgentInvocation, InvocationId};
-use golem_common::schema::SchemaValue;
+use golem_test_framework::dsl::{schema_value, spin_until};
 use golem_worker_executor::services::events::Event;
 use golem_worker_executor::worker::ResultOrSubscription;
 use golem_worker_executor_test_utils::take_agent_oplog_over_at_epoch;
@@ -27,6 +27,9 @@ inherit_test_dep!(
     #[tagged_as("agent_counters")]
     PrecompiledComponent
 );
+
+/// How long the readers of a held Finished commit are driven while the commit is held.
+const OBSERVATION_WINDOW: Duration = Duration::from_millis(200);
 
 fn commit_barrier_overrides() -> TestExecutorOverrides {
     TestExecutorOverrides {
@@ -137,10 +140,12 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
             "expected a reroutable shard-loss error, got {error:?}"
         );
     }
-    within(CALL_TIMEOUT, "the worker to retire", async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
+    spin_until(CALL_TIMEOUT, "the worker to retire", || async {
+        Ok(if executor.worker_is_cached(&owned).await {
+            Err("the worker is cached".to_string())
+        } else {
+            Ok(())
+        })
     })
     .await?;
     assert!(
@@ -148,13 +153,9 @@ async fn same_key_callers_are_not_accepted_before_a_pending_commit_that_is_fence
         "the refused invocation attempted to start"
     );
     let after = executor.stored_oplog(&id).await;
+    let refused = after.invocation(&key);
     assert!(
-        !after.iter().any(|entry| match entry {
-            OplogEntry::PendingAgentInvocation { invocation_id, .. } => *invocation_id == key,
-            OplogEntry::AgentInvocationStarted { invocation_id, .. }
-            | OplogEntry::AgentInvocationFinished { invocation_id, .. } => *invocation_id == key,
-            _ => false,
-        }),
+        refused.pending.is_empty() && refused.started.is_empty() && refused.finished.is_empty(),
         "the refused invocation must neither be accepted nor execute"
     );
     // No method (including a duplicate under a different key) ran after the baseline increment.
@@ -237,11 +238,10 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
     });
     // The gate establishes the uncommitted window. Drive all readers during that window,
     // rather than checking a single poll that may stop at an unrelated actor round trip.
-    let observation_window = Duration::from_millis(200);
     let (original_while_held, follower_while_held, lookup_while_held) = tokio::join!(
-        tokio::time::timeout(observation_window, &mut original),
-        tokio::time::timeout(observation_window, &mut follower),
-        tokio::time::timeout(observation_window, worker.lookup_invocation_result(&key)),
+        tokio::time::timeout(OBSERVATION_WINDOW, &mut original),
+        tokio::time::timeout(OBSERVATION_WINDOW, &mut follower),
+        tokio::time::timeout(OBSERVATION_WINDOW, worker.lookup_invocation_result(&key)),
     );
     assert!(
         original_while_held.is_err(),
@@ -272,7 +272,7 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
     assert_eq!(
         original.result,
         AgentInvocationResult::AgentMethod {
-            output: SchemaValue::U32(2)
+            output: schema_value(&2u32)
         }
     );
     assert_eq!(follower?, original);
@@ -388,11 +388,13 @@ async fn commit_gate_observes_either_entry_from_both_pair_append_apis(
             commit.await?;
             let after = executor.stored_oplog(&id).await;
             assert_eq!(after.len(), before.len() + 2);
+            let first_committed = &after[before.len()];
+            let second_committed = &after[before.len() + 1];
             assert!(
-                matches!(&after[before.len()], OplogEntry::Log { message, .. } if message == "first")
+                matches!(first_committed, OplogEntry::Log { message, .. } if message == "first")
             );
             assert!(
-                matches!(&after[before.len() + 1], OplogEntry::Log { message, .. } if message == "second")
+                matches!(second_committed, OplogEntry::Log { message, .. } if message == "second")
             );
         }
     }

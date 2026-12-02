@@ -13,18 +13,29 @@
 // limitations under the License.
 
 use super::*;
-use golem_api_grpc::proto::golem::worker::invocation_session_result;
+use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationHandleOperation as Operation, invocation_handle_response as response,
-    invocation_handle_success as success,
+    AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
-use golem_common::model::{AgentStatus, OwnedAgentId, OwnedInvocationId, PromiseId};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_common::model::OwnedInvocationId;
+use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::OplogIndex;
 use golem_worker_executor::services::rpc::Rpc;
+use golem_worker_executor_test_utils::StoredOplogView;
 use pretty_assertions::assert_eq;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
-use std::time::Duration;
+use std::sync::Mutex;
 use test_r::{test, timeout};
+
+/// The incarnation ID of the shard manager that assigns and revokes the shard in the shard-loss
+/// test.
+const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
+
+/// How long an await is checked to keep waiting after an operator interrupt.
+const INTERRUPT_WAIT_WINDOW: Duration = Duration::from_millis(500);
+
+/// How long an await of an invocation that a revert keeps pending is checked to keep waiting.
+const REVERT_WAIT_WINDOW: Duration = Duration::from_secs(2);
 
 fn denied_management_with_small_recent_index() -> TestExecutorOverrides {
     TestExecutorOverrides {
@@ -38,6 +49,14 @@ fn denied_management_with_small_recent_index() -> TestExecutorOverrides {
     }
 }
 
+/// A completed and a cancelled invocation of one starter, with the terminals that the starter
+/// awaited before the result index evicted them.
+struct RetainedTerminals {
+    completed: InvocationId,
+    cancelled: InvocationId,
+    terminals: Vec<response::Result>,
+}
+
 #[test]
 #[timeout("4m")]
 async fn retained_starter_authority_survives_result_index_eviction_and_executor_reconstruction(
@@ -46,26 +65,39 @@ async fn retained_starter_authority_survives_result_index_eviction_and_executor_
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let overrides = denied_management_with_small_recent_index();
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("ScheduledInvocationServer", "retained-starter-boundary");
-    let target = executor.start_agent(&component.id, agent.clone()).await?;
-    let owner = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "retained-starter-owner"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent, "get_global_value", data_value!())
-        .await?;
-    let worker = executor.active_agent(&target).await.unwrap().primary();
+    let executor =
+        start_with_overrides(deps, &context, denied_management_with_small_recent_index()).await?;
+    let agents = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "retained-starter-boundary",
+        "retained-starter-owner",
+        None,
+    )
+    .await?;
+    let retained = complete_cancel_and_evict(&executor, &agents).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    check_retained_terminals(&executor, &agents, retained).await
+}
+
+/// Completes one invocation and cancels another, both started by the starter, records their
+/// terminals, then evicts them from the one-entry recent results with fresh mutating calls.
+async fn complete_cancel_and_evict(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledAgents,
+) -> anyhow::Result<RetainedTerminals> {
+    let ScheduledAgents {
+        component,
+        server: agent,
+        target,
+        starter: owner,
+        ..
+    } = agents;
+    let worker = executor.active_agent(target).await.unwrap().primary();
     let fingerprint = executor
-        .active_agent(&owner)
+        .active_agent(owner)
         .await
         .unwrap()
         .primary()
@@ -94,64 +126,100 @@ async fn retained_starter_authority_survives_result_index_eviction_and_executor_
     worker
         .schedule_invocation(
             invocation(cancelled, 61u64),
-            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            Timestamp::now() + SCHEDULED_LATER,
         )
         .await?;
     assert!(matches!(
-        handle_operation(&executor, &target, &owner.agent_id, cancelled, Operation::Cancel).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Cancelled(true))
+        handle_success(
+            &handle_operation(
+                executor,
+                target,
+                &owner.agent_id,
+                cancelled,
+                Operation::Cancel
+            )
+            .await?
+        ),
+        Some(success::Result::Cancelled(true))
     ));
     drop(worker);
     let mut terminals = Vec::new();
     for key in [completed, cancelled] {
         terminals.push(
-            handle_operation(&executor, &target, &owner.agent_id, key, Operation::Await).await?,
+            handle_operation(executor, target, &owner.agent_id, key, Operation::Await).await?,
         );
     }
-    assert!(matches!(&terminals[0], response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::Output(_)))));
-    assert!(matches!(&terminals[1], response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::InvocationFailure(_)))));
+    assert!(matches!(
+        handle_success(&terminals[0]),
+        Some(success::Result::Output(_))
+    ));
+    assert!(matches!(
+        handle_success(&terminals[1]),
+        Some(success::Result::InvocationFailure(_))
+    ));
     // These are fresh, mutating requests on this target, not repeated read-cache hits.
     for amount in [2u64, 5, 11, 17] {
         executor
-            .invoke_and_await_agent(&component, &agent, "inc_global_by", data_value!(amount))
+            .invoke_and_await_agent(component, agent, "inc_global_by", data_value!(amount))
             .await?;
     }
-    drop(executor);
+    Ok(RetainedTerminals {
+        completed,
+        cancelled,
+        terminals,
+    })
+}
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+/// After the reconstruction, the starter reads the same state and terminal of each invocation,
+/// its cancel is a no-op, another caller is denied, and no invocation ran again.
+async fn check_retained_terminals(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledAgents,
+    retained: RetainedTerminals,
+) -> anyhow::Result<()> {
+    let ScheduledAgents {
+        component,
+        server: agent,
+        target,
+        starter: owner,
+        ..
+    } = agents;
+    let RetainedTerminals {
+        completed,
+        cancelled,
+        terminals,
+    } = retained;
     for ((key, terminal), state) in [completed, cancelled].into_iter().zip(terminals).zip([
         InvocationLifecycleState::Completed,
         InvocationLifecycleState::Cancelled,
     ]) {
-        assert!(matches!(
-            handle_operation(&executor, &target, &owner.agent_id, key, Operation::Status).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Status(state as i32))
-        ));
         assert_eq!(
-            handle_operation(&executor, &target, &owner.agent_id, key, Operation::Await).await?,
+            handle_success(
+                &handle_operation(executor, target, &owner.agent_id, key, Operation::Status)
+                    .await?
+            ),
+            Some(&success::Result::Status(state as i32))
+        );
+        assert_eq!(
+            handle_operation(executor, target, &owner.agent_id, key, Operation::Await).await?,
             terminal
         );
         assert!(matches!(
-            handle_operation(&executor, &target, &owner.agent_id, key, Operation::Cancel).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Cancelled(false))
+            handle_success(
+                &handle_operation(executor, target, &owner.agent_id, key, Operation::Cancel)
+                    .await?
+            ),
+            Some(success::Result::Cancelled(false))
         ));
         for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
-            assert!(matches!(
-                handle_operation(&executor, &target, &target.agent_id, key, operation).await?,
-                response::Result::Failure(error)
-                    if matches!(error.error, Some(
-                        golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::PermissionDenied(_)))
+            assert!(is_denied(
+                &handle_operation(executor, target, &target.agent_id, key, operation).await?
             ));
         }
     }
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent, "get_global_value", data_value!())
+            .invoke_and_await_agent(component, agent, "get_global_value", data_value!())
             .await?
             .into_typed::<u64>()?,
         58,
@@ -159,15 +227,7 @@ async fn retained_starter_authority_survives_result_index_eviction_and_executor_
     );
     let entries = executor.stored_oplog(&target.agent_id).await;
     for (key, expected) in [(completed, 1), (cancelled, 0)] {
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(entry,
-                golem_common::model::oplog::OplogEntry::AgentInvocationStarted { invocation_id, .. }
-                    if *invocation_id == key))
-                .count(),
-            expected
-        );
+        assert_eq!(entries.invocation(&key).started.len(), expected);
     }
     Ok(())
 }
@@ -194,7 +254,7 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
         .component_dep(&context.default_environment_id, fixture)
         .store()
         .await?;
-    let other_environment = golem_common::model::environment::EnvironmentId::new();
+    let other_environment = EnvironmentId::new();
     let other_component = executor
         .component_dep(&other_environment, fixture)
         .store()
@@ -237,8 +297,10 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
     drop(worker);
     let original =
         handle_operation(&executor, &target, &target.agent_id, key, Operation::Await).await?;
-    assert!(matches!(&original, response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::Output(_)))));
+    assert!(matches!(
+        handle_success(&original),
+        Some(success::Result::Output(_))
+    ));
     let same_address_elsewhere = OwnedAgentId::new(other_environment, &target.agent_id);
     assert_ne!(other, same_address_elsewhere);
     assert!(
@@ -350,18 +412,22 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             ))
             .await?;
         executor
-            .wait_for_status(&target, AgentStatus::Suspended, Duration::from_secs(20))
+            .wait_for_status(&target, AgentStatus::Suspended, CALL_TIMEOUT)
             .await?;
         let key = InvocationId(uuid::Uuid::new_v4());
         worker
             .clone()
             .invoke(invocation(key, "inc_after_promise", ready))
             .await?;
-        assert!(matches!(
-            handle_operation(&executor, &target, &target.agent_id, key, Operation::Status).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Status(InvocationLifecycleState::Pending as i32))
-        ));
+        assert_eq!(
+            handle_success(
+                &handle_operation(&executor, &target, &target.agent_id, key, Operation::Status)
+                    .await?
+            ),
+            Some(&success::Result::Status(
+                InvocationLifecycleState::Pending as i32
+            ))
+        );
         let release = executor.complete_promise(&target.environment_id, &gate, vec![]);
         let cancel = handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel);
         let (released, cancelled) = if round % 2 == 0 {
@@ -372,18 +438,20 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         };
         released?;
         let cancelled = cancelled?;
-        let withdrawn = match &cancelled {
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Cancelled(true)) => true,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Cancelled(false)) => false,
-            response::Result::Failure(error)
-                if matches!(error.error, Some(
-                    golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(_))) => false,
+        let withdrawn = match handle_success(&cancelled) {
+            Some(success::Result::Cancelled(withdrawn)) => *withdrawn,
+            _ if matches!(
+                handle_error(&cancelled),
+                Some(WorkerExecutorError::CannotCancelRunningInvocation)
+            ) =>
+            {
+                false
+            }
             _ => anyhow::bail!("unexpected cancellation outcome: {cancelled:?}"),
         };
-        let observed = tokio::time::timeout(
-            Duration::from_secs(30),
+        let observed = within(
+            SETTLE_TIMEOUT,
+            "the await of the raced invocation",
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await),
         )
         .await??;
@@ -393,28 +461,27 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             .into_typed::<u64>()?;
         assert_eq!(value, if withdrawn { 13 } else { 20 }, "{cancelled:?}");
         if withdrawn {
-            assert!(matches!(&observed, response::Result::Success(value)
-                if matches!(value.result, Some(success::Result::InvocationFailure(_)))));
+            assert!(matches!(
+                handle_success(&observed),
+                Some(success::Result::InvocationFailure(_))
+            ));
         } else {
-            let response::Result::Success(result) = &observed else {
-                anyhow::bail!("started invocation lost its result: {observed:?}");
-            };
-            let Some(success::Result::Output(output)) = &result.result else {
+            let Some(success::Result::Output(output)) = handle_success(&observed) else {
                 anyhow::bail!("started invocation has no output: {observed:?}");
             };
             assert_eq!(
                 output.result,
                 Some(invocation_session_result::Result::MethodResult(
-                    golem_common::schema::SchemaValue::U64(20)
-                        .try_into()
-                        .unwrap()
+                    schema_value(&20u64).try_into().unwrap()
                 ))
             );
         }
         assert!(matches!(
-            handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Cancelled(false))
+            handle_success(
+                &handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel)
+                    .await?
+            ),
+            Some(success::Result::Cancelled(false))
         ));
         assert_eq!(
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await).await?,
@@ -424,16 +491,20 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             executor
                 .stored_oplog(&target.agent_id)
                 .await
-                .iter()
-                .filter(|entry| matches!(entry,
-                    golem_common::model::oplog::OplogEntry::AgentInvocationStarted { invocation_id, .. }
-                        if *invocation_id == key))
-                .count(),
+                .invocation(&key)
+                .started
+                .len(),
             usize::from(!withdrawn)
         );
         drop(worker);
     }
     Ok(())
+}
+
+/// A failed invocation of the starter and the terminal that the starter awaited.
+struct RecordedFailure {
+    failed: InvocationId,
+    recorded: response::Result,
 }
 
 #[test]
@@ -451,7 +522,7 @@ async fn a_failed_terminal_retains_its_starter_after_eviction_and_reconstruction
         let management = management.clone();
         move || Arc::new(HandleManagementAuth::new(management.clone()))
     }));
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
     let component = executor
         .component_dep(&context.default_environment_id, fixture)
         .store()
@@ -464,19 +535,37 @@ async fn a_failed_terminal_retains_its_starter_after_eviction_and_reconstruction
             agent_key!("ScheduledInvocationClient", "retained-failed-owner"),
         )
         .await?;
+    let failure =
+        fail_and_evict(&executor, &component, &agent, &target, &owner, &management).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    check_retained_failure(&executor, &component, &target, &owner, failure).await
+}
+
+/// Completes real methods, schedules later calls, fails one call of the starter and records
+/// its terminal with management revoked, then withdraws the later calls; their cancellation
+/// terminals evict the failed result from the one-entry recent results.
+async fn fail_and_evict(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    target: &OwnedAgentId,
+    owner: &OwnedAgentId,
+    management: &AtomicBool,
+) -> anyhow::Result<RecordedFailure> {
     // Complete real methods before making this agent permanently fail.
     for _ in 0..3 {
         executor
             .invoke_and_await_agent(
-                &component,
-                &agent,
+                component,
+                agent,
                 "inc_after_stdout",
                 data_value!("retained-failure-counter", "await"),
             )
             .await?;
     }
     let fingerprint = executor
-        .active_agent(&owner)
+        .active_agent(owner)
         .await
         .unwrap()
         .primary()
@@ -500,7 +589,7 @@ async fn a_failed_terminal_retains_its_starter_after_eviction_and_reconstruction
         ),
         scope_card: None,
     };
-    let worker = executor.active_agent(&target).await.unwrap().primary();
+    let worker = executor.active_agent(target).await.unwrap().primary();
     let later = [
         InvocationId(uuid::Uuid::new_v4()),
         InvocationId(uuid::Uuid::new_v4()),
@@ -508,10 +597,7 @@ async fn a_failed_terminal_retains_its_starter_after_eviction_and_reconstruction
     ];
     for key in later {
         worker
-            .schedule_invocation(
-                invocation(key),
-                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
-            )
+            .schedule_invocation(invocation(key), Timestamp::now() + SCHEDULED_LATER)
             .await?;
     }
     let failed = InvocationId(uuid::Uuid::new_v4());
@@ -522,62 +608,65 @@ async fn a_failed_terminal_retains_its_starter_after_eviction_and_reconstruction
             .await
             .is_err()
     );
-    management.store(false, std::sync::atomic::Ordering::SeqCst);
-    let recorded = handle_operation(
-        &executor,
-        &target,
-        &owner.agent_id,
-        failed,
-        Operation::Await,
-    )
-    .await?;
-    assert!(matches!(&recorded, response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::InvocationFailure(_)))));
+    management.store(false, Ordering::SeqCst);
+    let recorded =
+        handle_operation(executor, target, &owner.agent_id, failed, Operation::Await).await?;
+    assert!(matches!(
+        handle_success(&recorded),
+        Some(success::Result::InvocationFailure(_))
+    ));
     // Failed agents refuse new methods. Withdraw already accepted future requests instead;
     // their real cancellation terminals evict the failed result from the one-entry index.
     for key in later {
         assert!(matches!(
-            handle_operation(&executor, &target, &owner.agent_id, key, Operation::Cancel).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Cancelled(true))
+            handle_success(
+                &handle_operation(executor, target, &owner.agent_id, key, Operation::Cancel)
+                    .await?
+            ),
+            Some(success::Result::Cancelled(true))
         ));
     }
     drop(worker);
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    Ok(RecordedFailure { failed, recorded })
+}
+
+/// After the reconstruction, the starter reads the failed state and the recorded terminal, its
+/// cancel is a no-op, another caller is denied, and no failed or withdrawn call had an effect.
+async fn check_retained_failure(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    target: &OwnedAgentId,
+    owner: &OwnedAgentId,
+    failure: RecordedFailure,
+) -> anyhow::Result<()> {
+    let RecordedFailure { failed, recorded } = failure;
+    assert_eq!(
+        handle_success(
+            &handle_operation(executor, target, &owner.agent_id, failed, Operation::Status).await?
+        ),
+        Some(&success::Result::Status(
+            InvocationLifecycleState::Failed as i32
+        ))
+    );
     assert!(matches!(
-        handle_operation(&executor, &target, &owner.agent_id, failed, Operation::Status).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Failed as i32))
-    ));
-    assert!(matches!(
-        handle_operation(&executor, &target, &owner.agent_id, failed, Operation::Cancel).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Cancelled(false))
+        handle_success(
+            &handle_operation(executor, target, &owner.agent_id, failed, Operation::Cancel).await?
+        ),
+        Some(success::Result::Cancelled(false))
     ));
     assert_eq!(
-        handle_operation(
-            &executor,
-            &target,
-            &owner.agent_id,
-            failed,
-            Operation::Await
-        )
-        .await?,
+        handle_operation(executor, target, &owner.agent_id, failed, Operation::Await).await?,
         recorded
     );
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
-        assert!(matches!(
-            handle_operation(&executor, &target, &target.agent_id, failed, operation).await?,
-            response::Result::Failure(error)
-                if matches!(error.error, Some(
-                    golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::PermissionDenied(_)))
+        assert!(is_denied(
+            &handle_operation(executor, target, &target.agent_id, failed, operation).await?
         ));
     }
     assert_eq!(
         executor
             .invoke_and_await_agent(
-                &component,
+                component,
                 &agent_key!("RpcCounter", "retained-failure-counter"),
                 "get_value",
                 data_value!(),
@@ -602,29 +691,44 @@ async fn a_recreated_starter_is_not_the_recorded_starter(
     let context = TestContext::new(last_unique_id);
     let management = Arc::new(AtomicBool::new(false));
     let executor = start_with_overrides(deps, &context, handle_management(&management)).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "recreated-starter-target");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter_key = agent_key!("ScheduledInvocationClient", "recreated-starter");
-    let starter = executor
-        .start_agent(&component.id, starter_key.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
+    let ScheduledAgents {
+        component,
+        target,
+        starter,
+        ..
+    } = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "recreated-starter-target",
+        "recreated-starter",
+        None,
+    )
+    .await?;
     let key = schedule_from(&executor, &target, &starter, 29).await?;
-    assert!(matches!(
-        handle_operation(&executor, &target, &starter.agent_id, key, Operation::Status).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-    ));
+    let scheduled = success::Result::Status(InvocationLifecycleState::Scheduled as i32);
+    assert_eq!(
+        handle_success(
+            &handle_operation(
+                &executor,
+                &target,
+                &starter.agent_id,
+                key,
+                Operation::Status
+            )
+            .await?
+        ),
+        Some(&scheduled)
+    );
 
     let original = executor.get_worker_metadata(&starter).await?.fingerprint;
     executor.delete_worker(&starter).await?;
-    let recreated = executor.start_agent(&component.id, starter_key).await?;
+    let recreated = executor
+        .start_agent(
+            &component.id,
+            agent_key!("ScheduledInvocationClient", "recreated-starter"),
+        )
+        .await?;
     assert_eq!(recreated, starter);
     assert_ne!(
         executor.get_worker_metadata(&starter).await?.fingerprint,
@@ -639,13 +743,18 @@ async fn a_recreated_starter_is_not_the_recorded_starter(
             "the successor of the starter must be denied: {operation:?}: {result:?}"
         );
     }
-    management.store(true, std::sync::atomic::Ordering::SeqCst);
+    management.store(true, Ordering::SeqCst);
     assert!(
-        matches!(
-            handle_operation(&executor, &target, &starter.agent_id, key, Operation::Status).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-        ),
+        handle_success(
+            &handle_operation(
+                &executor,
+                &target,
+                &starter.agent_id,
+                key,
+                Operation::Status
+            )
+            .await?
+        ) == Some(&scheduled),
         "the denied cancel must have left the schedule in place"
     );
     Ok(())
@@ -662,94 +771,112 @@ async fn a_starter_proof_outage_is_an_operational_failure_not_a_denial(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{OplogEntry, OplogPayload};
-
     let context = TestContext::new(last_unique_id);
     let management = Arc::new(AtomicBool::new(false));
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| config.oplog.max_payload_size = 1)),
         ..handle_management(&management)
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "proof-outage-target");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "proof-outage-starter"),
-        )
-        .await?;
-    let other = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "proof-outage-other"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
-    let key = schedule_from(&executor, &target, &starter, 31).await?;
-    let request_payload = executor
-        .stored_oplog(&target.agent_id)
-        .await
-        .into_iter()
-        .find_map(|entry| match entry {
-            OplogEntry::PendingAgentInvocation {
-                invocation_id,
-                payload: OplogPayload::External { payload_id, .. },
-                ..
-            } if invocation_id == key => Some(payload_id),
-            _ => None,
-        })
-        .expect("the scheduled request must be stored outside the oplog");
-    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let agents = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "proof-outage-target",
+        "proof-outage-starter",
+        Some("proof-outage-other"),
+    )
+    .await?;
+    let key = schedule_from(&executor, &agents.target, &agents.starter, 31).await?;
+    let request_payload =
+        external_request_payload_of(&executor.stored_oplog(&agents.target.agent_id).await, key)
+            .expect("the scheduled request must be stored outside the oplog");
 
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    executor.set_oplog_download_outage_for_payload(&target.agent_id, request_payload.clone());
-    for caller in [&starter, &other] {
+    let executor = executor.restart(Teardown::Drop).await?;
+    executor
+        .set_oplog_download_outage_for_payload(&agents.target.agent_id, request_payload.clone());
+    check_authority_during_request_outage(&executor, &agents, key, &management, &request_payload)
+        .await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    check_authority_after_request_outage(&executor, &agents, key).await
+}
+
+/// While the request of `key` does not download, neither the starter nor another caller gets
+/// an answer, a manager reads the status, and the outage was hit.
+async fn check_authority_during_request_outage(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledAgents,
+    key: InvocationId,
+    management: &AtomicBool,
+    request_payload: &PayloadId,
+) -> anyhow::Result<()> {
+    let target = &agents.target;
+    let other = agents.other.as_ref().expect("the other client is started");
+    for caller in [&agents.starter, other] {
         for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
             let result =
-                handle_operation(&executor, &target, &caller.agent_id, key, operation).await?;
+                handle_operation(executor, target, &caller.agent_id, key, operation).await?;
             assert!(
                 is_unestablished_authority(&result),
                 "an unreadable request is neither a denial nor a missing invocation: {operation:?}: {result:?}"
             );
         }
     }
-    management.store(true, std::sync::atomic::Ordering::SeqCst);
+    management.store(true, Ordering::SeqCst);
     assert!(
-        matches!(
-            handle_operation(&executor, &target, &other.agent_id, key, Operation::Status).await?,
-            response::Result::Success(value)
-                if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-        ),
+        handle_success(
+            &handle_operation(executor, target, &other.agent_id, key, Operation::Status).await?
+        ) == Some(&success::Result::Status(
+            InvocationLifecycleState::Scheduled as i32
+        )),
         "a manager reads the status while the starter check cannot"
     );
-    management.store(false, std::sync::atomic::Ordering::SeqCst);
+    management.store(false, Ordering::SeqCst);
     assert!(
         executor
             .oplog_download_outage_hits(&target.agent_id)
-            .contains(&request_payload)
+            .contains(request_payload)
     );
-    drop(executor);
+    Ok(())
+}
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    assert!(matches!(
-        handle_operation(&executor, &target, &starter.agent_id, key, Operation::Status).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-    ));
+/// Once the request of `key` is readable, the starter reads the status, another caller is
+/// denied, and the scheduled method neither ran nor was withdrawn.
+async fn check_authority_after_request_outage(
+    executor: &TestWorkerExecutor,
+    agents: &ScheduledAgents,
+    key: InvocationId,
+) -> anyhow::Result<()> {
+    let target = &agents.target;
+    let other = agents.other.as_ref().expect("the other client is started");
+    assert_eq!(
+        handle_success(
+            &handle_operation(
+                executor,
+                target,
+                &agents.starter.agent_id,
+                key,
+                Operation::Status
+            )
+            .await?
+        ),
+        Some(&success::Result::Status(
+            InvocationLifecycleState::Scheduled as i32
+        ))
+    );
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
-        let result = handle_operation(&executor, &target, &other.agent_id, key, operation).await?;
+        let result = handle_operation(executor, target, &other.agent_id, key, operation).await?;
         assert!(is_denied(&result), "{operation:?}: {result:?}");
     }
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
+            .invoke_and_await_agent(
+                &agents.component,
+                &agents.server,
+                "get_global_value",
+                data_value!()
+            )
             .await?
             .into_typed::<u64>()?,
         0,
@@ -767,12 +894,6 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
-    };
-    const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
-
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
     let mut client = executor.client.clone();
@@ -793,30 +914,26 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
         assignment.result,
         Some(assign_shards_response::Result::Success(_))
     ));
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "shard-loss-target");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "shard-loss-starter"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
+    let ScheduledAgents {
+        target, starter, ..
+    } = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "shard-loss-target",
+        "shard-loss-starter",
+        None,
+    )
+    .await?;
     let key = schedule_from(&executor, &target, &starter, 37).await?;
     let waiting = handle_operation(&executor, &target, &starter.agent_id, key, Operation::Await);
     tokio::pin!(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
-            .await
-            .is_err(),
-        "the await waits for the scheduled invocation"
-    );
+    assert_pending_for(
+        &mut waiting,
+        AWAIT_PENDING_WINDOW,
+        "the await waits for the scheduled invocation",
+    )
+    .await;
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
             shard_ids: vec![ShardId { value: 0 }],
@@ -830,7 +947,12 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
         revoked.result,
         Some(revoke_shards_response::Result::Success(_))
     ));
-    let ended = tokio::time::timeout(Duration::from_secs(30), waiting).await??;
+    let ended = within(
+        SETTLE_TIMEOUT,
+        "the await to end after the shard was revoked",
+        waiting,
+    )
+    .await??;
     assert!(
         is_reroute(&ended),
         "a lost shard is a routing failure, not an answer: {ended:?}"
@@ -881,7 +1003,7 @@ async fn an_await_across_an_operator_interrupt_ends_with_the_resumed_result(
         )
         .await?;
     executor
-        .wait_for_status(&target, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&target, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
     let entries = executor
         .lookup_invocations(
@@ -898,18 +1020,19 @@ async fn an_await_across_an_operator_interrupt_ends_with_the_resumed_result(
     // The await starts while the owner is suspended, before the interrupt.
     let observing = handle_operation(&executor, &target, &target.agent_id, key, Operation::Await);
     tokio::pin!(observing);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut observing)
-            .await
-            .is_err()
-    );
+    assert_pending_for(
+        &mut observing,
+        AWAIT_PENDING_WINDOW,
+        "the await of the suspended invocation",
+    )
+    .await;
 
     executor.interrupt(&target).await?;
     executor
-        .wait_for_status(&target, AgentStatus::Interrupted, Duration::from_secs(20))
+        .wait_for_status(&target, AgentStatus::Interrupted, CALL_TIMEOUT)
         .await?;
     // An interrupted invocation is still accepted: the wait must not end here.
-    if let Ok(early) = tokio::time::timeout(Duration::from_millis(500), &mut observing).await {
+    if let Ok(early) = tokio::time::timeout(INTERRUPT_WAIT_WINDOW, &mut observing).await {
         anyhow::bail!("the await ended on an operator interrupt: {early:?}");
     }
     assert_eq!(
@@ -928,21 +1051,19 @@ async fn an_await_across_an_operator_interrupt_ends_with_the_resumed_result(
             .into_typed::<u64>()?,
         7
     );
-    let observed = tokio::time::timeout(Duration::from_secs(30), observing)
-        .await
-        .map_err(|_| anyhow::anyhow!("the await did not end after the invocation completed"))??;
-    let response::Result::Success(value) = &observed else {
-        anyhow::bail!("observation failed: {observed:?}");
-    };
-    let Some(success::Result::Output(output)) = &value.result else {
-        anyhow::bail!("expected a completed result: {value:?}");
+    let observed = within(
+        SETTLE_TIMEOUT,
+        "the await to end after the invocation completed",
+        observing,
+    )
+    .await??;
+    let Some(success::Result::Output(output)) = handle_success(&observed) else {
+        anyhow::bail!("expected a completed result: {observed:?}");
     };
     assert_eq!(
         output.result,
         Some(invocation_session_result::Result::MethodResult(
-            golem_common::schema::SchemaValue::U64(7)
-                .try_into()
-                .unwrap()
+            schema_value(&7u64).try_into().unwrap()
         ))
     );
     Ok(())
@@ -990,7 +1111,7 @@ async fn an_await_across_an_operator_interrupt_ends_as_not_found_when_the_owner_
         )
         .await?;
     executor
-        .wait_for_status(&target, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&target, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
     let entries = executor
         .lookup_invocations(
@@ -1007,18 +1128,19 @@ async fn an_await_across_an_operator_interrupt_ends_as_not_found_when_the_owner_
     // The await starts while the owner is suspended, before the interrupt.
     let observing = handle_operation(&executor, &target, &target.agent_id, key, Operation::Await);
     tokio::pin!(observing);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut observing)
-            .await
-            .is_err()
-    );
+    assert_pending_for(
+        &mut observing,
+        AWAIT_PENDING_WINDOW,
+        "the await of the suspended invocation",
+    )
+    .await;
 
     executor.interrupt(&target).await?;
     executor
-        .wait_for_status(&target, AgentStatus::Interrupted, Duration::from_secs(20))
+        .wait_for_status(&target, AgentStatus::Interrupted, CALL_TIMEOUT)
         .await?;
     // An interrupted invocation is still accepted: the wait must not end here.
-    if let Ok(early) = tokio::time::timeout(Duration::from_millis(500), &mut observing).await {
+    if let Ok(early) = tokio::time::timeout(INTERRUPT_WAIT_WINDOW, &mut observing).await {
         anyhow::bail!("the await ended on an operator interrupt: {early:?}");
     }
     assert_eq!(
@@ -1028,12 +1150,17 @@ async fn an_await_across_an_operator_interrupt_ends_as_not_found_when_the_owner_
     );
 
     executor.delete_worker(&target).await?;
-    let observed = tokio::time::timeout(Duration::from_secs(30), observing)
-        .await
-        .map_err(|_| anyhow::anyhow!("the await did not end after the owner was deleted"))??;
+    let observed = within(
+        SETTLE_TIMEOUT,
+        "the await to end after the owner was deleted",
+        observing,
+    )
+    .await??;
     assert!(
-        matches!(&observed, response::Result::Success(value)
-            if matches!(value.result, Some(success::Result::NotFound(_)))),
+        matches!(
+            handle_success(&observed),
+            Some(success::Result::NotFound(_))
+        ),
         "the deleted owner's invocation is not found: {observed:?}"
     );
     Ok(())
@@ -1049,8 +1176,6 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::OplogEntry;
-
     let context = TestContext::new(last_unique_id);
     let management = Arc::new(AtomicBool::new(false));
     let overrides = TestExecutorOverrides {
@@ -1063,27 +1188,21 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
         ..handle_management(&management)
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "withdrawn-again-target");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "withdrawn-again-starter"),
-        )
-        .await?;
-    let other = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "withdrawn-again-other"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
+    let ScheduledAgents {
+        target,
+        starter,
+        other,
+        ..
+    } = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "withdrawn-again-target",
+        "withdrawn-again-starter",
+        Some("withdrawn-again-other"),
+    )
+    .await?;
+    let other = other.expect("the other client is started");
     let caller = callers::agent_in(
         starter.agent_id,
         AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -1106,7 +1225,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
         .invoke_and_await(invocation(finished))
         .await?;
     // Later results evict the finished one from the one-entry recent results.
-    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let due = Timestamp::now() + SCHEDULED_LATER;
     for _ in 0..3 {
         let other_key = InvocationId(uuid::Uuid::new_v4());
         worker
@@ -1114,12 +1233,14 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
             .await?;
         assert_eq!(
             worker.cancel_invocation(other_key).await?,
-            golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
+            CancelInvocationOutcome::Withdrawn
         );
     }
     let completed = |result: &response::Result| {
-        matches!(result, response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Completed as i32)))
+        handle_success(result)
+            == Some(&success::Result::Status(
+                InvocationLifecycleState::Completed as i32,
+            ))
     };
     let before = handle_operation(
         &executor,
@@ -1155,8 +1276,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
     )
     .await?;
     assert!(
-        matches!(&awaited, response::Result::Success(value)
-            if matches!(value.result, Some(success::Result::Output(_)))),
+        matches!(handle_success(&awaited), Some(success::Result::Output(_))),
         "the starter awaits the recorded result: {awaited:?}"
     );
     let denied = handle_operation(
@@ -1184,30 +1304,27 @@ async fn an_await_answers_not_found_when_a_revert_removes_its_invocation(
     let context = TestContext::new(last_unique_id);
     let management = Arc::new(AtomicBool::new(true));
     let executor = start_with_overrides(deps, &context, handle_management(&management)).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
     let revert_to = |cut: u64| {
-        golem_common::model::agent::RevertWorkerTarget::RevertToOplogIndex(
-            golem_common::model::agent::RevertToOplogIndex {
-                last_oplog_index: golem_common::model::oplog::OplogIndex::from_u64(cut),
-            },
-        )
+        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+            last_oplog_index: OplogIndex::from_u64(cut),
+        })
     };
 
     // A scheduled invocation that has not started stays pending across the revert.
-    let server = agent_key!("ScheduledInvocationServer", "revert-keeps-target");
-    let scheduled_target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "revert-keeps-starter"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
+    let ScheduledAgents {
+        component,
+        target: scheduled_target,
+        starter,
+        ..
+    } = scheduled_agents(
+        &executor,
+        &context,
+        fixture,
+        "revert-keeps-target",
+        "revert-keeps-starter",
+        None,
+    )
+    .await?;
     let cut = executor.get_oplog_last_index(&scheduled_target).await?;
     let scheduled = schedule_from(&executor, &scheduled_target, &starter, 41).await?;
     let mut waiting = Box::pin(handle_operation(
@@ -1217,21 +1334,32 @@ async fn an_await_answers_not_found_when_a_revert_removes_its_invocation(
         scheduled,
         Operation::Await,
     ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
-            .await
-            .is_err()
-    );
+    assert_pending_for(
+        &mut waiting,
+        AWAIT_PENDING_WINDOW,
+        "the await of the scheduled invocation",
+    )
+    .await;
     executor.revert(&scheduled_target, revert_to(cut)).await?;
-    if let Ok(early) = tokio::time::timeout(Duration::from_secs(2), &mut waiting).await {
+    if let Ok(early) = tokio::time::timeout(REVERT_WAIT_WINDOW, &mut waiting).await {
         anyhow::bail!("the await of an invocation still pending ended: {early:?}");
     }
     drop(waiting);
-    assert!(matches!(
-        handle_operation(&executor, &scheduled_target, &starter.agent_id, scheduled, Operation::Status).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-    ));
+    assert_eq!(
+        handle_success(
+            &handle_operation(
+                &executor,
+                &scheduled_target,
+                &starter.agent_id,
+                scheduled,
+                Operation::Status
+            )
+            .await?
+        ),
+        Some(&success::Result::Status(
+            InvocationLifecycleState::Scheduled as i32
+        ))
+    );
 
     // An invocation that started after the cut is removed with the reverted history.
     let agent = agent_key!("RpcBlockingCounter", "revert-removes-started");
@@ -1252,7 +1380,7 @@ async fn an_await_answers_not_found_when_a_revert_removes_its_invocation(
         )
         .await?;
     executor
-        .wait_for_status(&target, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&target, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
     let entries = executor
         .lookup_invocations(
@@ -1267,26 +1395,22 @@ async fn an_await_answers_not_found_when_a_revert_removes_its_invocation(
     let key = id_of(&entries[0]);
     let waiting = handle_operation(&executor, &target, &target.agent_id, key, Operation::Await);
     tokio::pin!(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
-            .await
-            .is_err(),
-        "the await waits for the suspended invocation"
-    );
+    assert_pending_for(
+        &mut waiting,
+        AWAIT_PENDING_WINDOW,
+        "the await waits for the suspended invocation",
+    )
+    .await;
     executor.revert(&target, revert_to(cut)).await?;
-    let ended = tokio::time::timeout(Duration::from_secs(30), waiting)
-        .await
-        .map_err(|_| anyhow::anyhow!("the await did not end after the revert"))??;
+    let ended = within(SETTLE_TIMEOUT, "the await to end after the revert", waiting).await??;
     assert!(
-        matches!(&ended, response::Result::Success(value)
-            if matches!(value.result, Some(success::Result::NotFound(_)))),
+        matches!(handle_success(&ended), Some(success::Result::NotFound(_))),
         "the reverted invocation is not found: {ended:?}"
     );
     let status =
         handle_operation(&executor, &target, &target.agent_id, key, Operation::Status).await?;
     assert!(
-        matches!(&status, response::Result::Success(value)
-            if matches!(value.result, Some(success::Result::NotFound(_)))),
+        matches!(handle_success(&status), Some(success::Result::NotFound(_))),
         "the status agrees: {status:?}"
     );
     Ok(())
@@ -1354,7 +1478,7 @@ async fn an_await_of_a_background_failed_invocation_returns_its_result_with_the_
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
     executor
-        .wait_for_status(&target, AgentStatus::Failed, Duration::from_secs(30))
+        .wait_for_status(&target, AgentStatus::Failed, SETTLE_TIMEOUT)
         .await?;
 
     // The agent gave up after the invocation recorded its result: the await answers that result
@@ -1377,21 +1501,17 @@ async fn an_await_of_a_background_failed_invocation_returns_its_result_with_the_
     ));
     assert_eq!(
         handle_operation(&executor, &target, &target.agent_id, key, Operation::Status).await?,
-        response::Result::Success(
-            golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess {
-                result: Some(success::Result::Status(
-                    InvocationLifecycleState::BackgroundFailed as i32
-                )),
-            }
-        )
+        response::Result::Success(InvocationHandleSuccess {
+            result: Some(success::Result::Status(
+                InvocationLifecycleState::BackgroundFailed as i32
+            )),
+        })
     );
     assert_eq!(
         handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel).await?,
-        response::Result::Success(
-            golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess {
-                result: Some(success::Result::Cancelled(false)),
-            }
-        )
+        response::Result::Success(InvocationHandleSuccess {
+            result: Some(success::Result::Cancelled(false)),
+        })
     );
     Ok(())
 }
