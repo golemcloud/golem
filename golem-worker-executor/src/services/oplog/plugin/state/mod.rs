@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::retention::{OplogRange, OplogRetention};
+use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 
 impl ForwardingOplogState {
     async fn while_forwarding<F: std::future::Future>(&self, future: F) -> Option<F::Output> {
@@ -364,7 +364,10 @@ impl ForwardingOplogState {
             s.send_in_progress = true;
         }
 
-        let entries = match self.read_batch(batch_start, batch.count as usize).await {
+        let entries = match self
+            .read_processor_batch(batch_start, batch.count as usize)
+            .await
+        {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::error!(
@@ -656,6 +659,24 @@ impl ForwardingOplogState {
                 }
             }
         }
+    }
+
+    /// Keeps recovery records intact while withholding stand-ins from processor guests.
+    async fn read_processor_batch(
+        &self,
+        start: OplogIndex,
+        count: usize,
+    ) -> Result<Vec<OplogEntry>, String> {
+        let mut entries = self
+            .read_batch(start, count)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entry in &mut entries {
+            if let OplogEntry::SecretStandInCreated { mapping, .. } = entry {
+                mapping.redact_stand_in();
+            }
+        }
+        Ok(entries)
     }
 
     /// Read `count` entries starting at `start` from the buffer if available,
@@ -1037,9 +1058,9 @@ fn next_batch(
     last_batch_start: OplogIndex,
     committed_tail: OplogIndex,
     retention: OplogRetention,
-) -> Option<(OplogRange, bool)> {
+) -> Option<(OplogReadBatch, bool)> {
     if sending_up_to > confirmed_up_to {
-        OplogRange::within(last_batch_start, sending_up_to, u64::MAX).map(|range| (range, true))
+        OplogReadBatch::within(last_batch_start, sending_up_to, u64::MAX).map(|range| (range, true))
     } else {
         retention
             .range(confirmed_up_to.next(), committed_tail)

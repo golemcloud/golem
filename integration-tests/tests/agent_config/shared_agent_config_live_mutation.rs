@@ -287,7 +287,7 @@ async fn repeated_secret_reveal_invocation_replays_pinned_original_value(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn held_secret_reveal_after_delete_replays_value_and_version_not_found(
+async fn held_secret_reveal_after_delete_replays_value_and_unavailable(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
@@ -389,8 +389,7 @@ async fn held_secret_reveal_after_delete_replays_value_and_version_not_found(
         replayed,
         json!({
             "before": "before-delete",
-            "error": "version-not-found",
-            "version": secret.revision.get().to_be_bytes(),
+            "error": "unavailable",
         })
     );
     let entries = user.get_oplog(&worker, OplogIndex::INITIAL).await?;

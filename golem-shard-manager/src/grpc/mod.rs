@@ -20,6 +20,7 @@ use crate::sharding::shard_management::ShardManagement;
 use crate::sharding::{ExecutorAddr, ExecutorId, RegisterAck, ShardEpoch, ShardLeaseGrant};
 use golem_api_grpc::proto::golem;
 use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_server::ShardManagerService;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::protobuf::{
     executor_count_to_proto, ip_addr_from_proto, lease_ttl_to_proto,
 };
@@ -38,13 +39,19 @@ use uuid::Uuid;
 pub struct ShardManagerServiceImpl {
     shard_management: Arc<ShardManagement>,
     quota_service: Arc<QuotaService>,
+    golem_issuer: GolemIssuer,
 }
 
 impl ShardManagerServiceImpl {
-    pub fn new(shard_management: Arc<ShardManagement>, quota_service: Arc<QuotaService>) -> Self {
+    pub fn new(
+        shard_management: Arc<ShardManagement>,
+        quota_service: Arc<QuotaService>,
+        golem_issuer: GolemIssuer,
+    ) -> Self {
         Self {
             shard_management,
             quota_service,
+            golem_issuer,
         }
     }
 
@@ -120,7 +127,12 @@ impl ShardManagerService for ShardManagerServiceImpl {
             .instrument(record.span.clone())
             .await
             .and_then(|ack| {
-                registration_to_proto(ack, Timestamp::now(), crate::sharding::incarnation_id())
+                registration_to_proto(
+                    ack,
+                    Timestamp::now(),
+                    crate::sharding::incarnation_id(),
+                    &self.golem_issuer,
+                )
             });
 
         let result = match response {
@@ -513,6 +525,7 @@ fn registration_to_proto(
     ack: RegisterAck,
     now: Timestamp,
     incarnation_id: String,
+    golem_issuer: &GolemIssuer,
 ) -> Result<golem::shardmanager::v1::RegisterSuccess, ShardManagerError> {
     Ok(golem::shardmanager::v1::RegisterSuccess {
         number_of_shards: ack.number_of_shards as u32,
@@ -525,6 +538,7 @@ fn registration_to_proto(
         lease_ttl: Some(lease_ttl_to_proto(ack.grant.expires_at, now)),
         revision: ack.grant.revision.0,
         incarnation_id,
+        golem_issuer: golem_issuer.to_string(),
     })
 }
 

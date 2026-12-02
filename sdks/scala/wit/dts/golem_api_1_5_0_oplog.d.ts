@@ -1417,6 +1417,14 @@ declare module 'golem:api/oplog@1.5.0' {
     lastBatchStart: OplogIndex;
     delivery?: Uint8Array;
   };
+  export type RawSecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    mapping: Uint8Array;
+  };
+  export type SecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    secret: string;
+  };
   export type OplogEntry =
   /** The initial agent oplog entry */
   {
@@ -1703,6 +1711,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: RawFilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: RawSecretStandInCreatedParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1990,6 +2002,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: FilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: SecretStandInCreatedParameters
   };
   export type OplogReadError =
   {

@@ -6,12 +6,55 @@ use golem_rust::oplog_processor::exports::golem::api::oplog_processor::Guest as 
 use golem_rust::oplog_processor::golem::agent::common::Principal;
 use golem_rust::oplog_processor::golem::agent::invocation_context;
 use golem_rust::schema::wit::wire::AgentId;
+use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
+use golem_rust::{FromSchema, agent_client, decode_schema_value, encode_schema_graph};
 use uuid::Uuid;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+#[agent_client]
+pub trait SecretHandleAgent {
+    fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
+}
+
+async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, String> {
+    let mut handles = Vec::new();
+    for provider in config
+        .iter()
+        .filter(|(key, _)| key == "secret-provider")
+        .flat_map(|(_, providers)| providers.split(','))
+    {
+        let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
+        let client =
+            SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
+        handles = client
+            .secret_handles(handles)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .value;
+    }
+    let expected = encode_schema_graph(
+        &golem_rust::schema::try_into_schema_graph::<String>()
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    handles
+        .into_iter()
+        .map(|handle| {
+            let value = handle
+                .with_handle(|handle| {
+                    golem_rust::bindings::golem::secrets::reveal::reveal(handle, &expected)
+                })
+                .ok_or_else(|| "secret handle was transferred".to_string())?
+                .map_err(|error| format!("{error:?}"))?;
+            let value = decode_schema_value(value).map_err(|error| error.to_string())?;
+            String::from_value(&value).map_err(|error| error.to_string())
+        })
+        .collect()
+}
 
 /// Per-batch delivery record posted to the callback URL.
 #[derive(serde::Serialize)]
@@ -33,6 +76,7 @@ struct BatchCallback {
     durable_entries: Vec<DurableEntryRecord>,
     /// The caller that the processor runs this batch as
     caller: CallerRecord,
+    secret_probe: Option<Result<Vec<String>, String>>,
 }
 
 #[derive(serde::Serialize)]
@@ -175,6 +219,11 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             .iter()
             .find(|(k, _)| k == "callback-url")
             .map(|(_, v)| v.clone());
+        let secret_probe = if config.iter().any(|(key, _)| key == "secret-provider") {
+            Some(probe_secrets(&config).await)
+        } else {
+            None
+        };
 
         let account_id = Uuid::from_u64_pair(
             account_info.account_id.uuid.high_bits,
@@ -312,6 +361,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                     original: caller.original.into(),
                     immediate: caller.immediate.into(),
                 },
+                secret_probe,
             };
             let json = serde_json::to_string(&batch).map_err(|err| err.to_string())?;
             send_http_post(&url, json.into_bytes()).await?;

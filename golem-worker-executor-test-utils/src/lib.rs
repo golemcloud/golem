@@ -52,6 +52,7 @@ use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
     AgentError, HostResponse, HostResponseEntityInvocation,
@@ -2713,6 +2714,20 @@ impl TestWorkerExecutor {
             .signal_next_direct_replay_wait(*agent_id, name_suffix.to_string())
     }
 
+    /// Signals while the Store queues the next HTTP contents-write acknowledgement.
+    pub fn signal_next_http_contents_write_ready(
+        &self,
+        agent_id: &AgentId,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .http_contents_write_ready_signals
+            .lock()
+            .unwrap()
+            .insert(*agent_id, send);
+        receive
+    }
+
     /// Whether the owner has published live admission after reconstruction settlement.
     pub async fn owner_replay_is_live(
         &self,
@@ -3173,7 +3188,11 @@ impl TestExecutorOverrides {
 
 fn make_base_test_config(deps: &WorkerExecutorTestDependencies) -> GolemConfig {
     GolemConfig {
-        golem_issuer: Some("https://issuer.golem-test.example".parse().unwrap()),
+        golem_issuer: Arc::new(OnceLock::from(
+            "https://issuer.golem-test.example"
+                .parse::<GolemIssuer>()
+                .unwrap(),
+        )),
         blob_storage: BlobStorageConfig::LocalFileSystem(LocalFileSystemBlobStorageConfig {
             root: deps.data_dir.path().join("blobs"),
         }),
@@ -4938,6 +4957,7 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }
@@ -5311,6 +5331,7 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }
@@ -7413,6 +7434,8 @@ pub struct AdditionalTestDeps {
     replay_admission_gates: Arc<std::sync::Mutex<HashMap<AgentId, Vec<Arc<ReplayAdmissionGate>>>>>,
     direct_replay_wait_signals:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<DirectReplayWaitSignal>>>>,
+    http_contents_write_ready_signals:
+        Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     agent_invocation_success_gates:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<AgentInvocationSuccessGate>>>>,
     worker_deletion_hook: Arc<Mutex<Option<Arc<dyn WorkerDeletionHook>>>>,
@@ -7489,6 +7512,7 @@ impl AdditionalTestDeps {
             invocation_started_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replay_admission_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             direct_replay_wait_signals: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            http_contents_write_ready_signals: Arc::default(),
             agent_invocation_success_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             worker_deletion_hook: Arc::new(Mutex::new(None)),
             active_agents: Arc::new(std::sync::OnceLock::new()),
@@ -7719,6 +7743,7 @@ impl AdditionalTestDeps {
             agent_id,
             gates: self.replay_admission_gates.clone(),
             signals: self.direct_replay_wait_signals.clone(),
+            http_contents_write_ready_signals: self.http_contents_write_ready_signals.clone(),
             card_audits: self.runtime_card_audit_gates.clone(),
         })
             as Arc<
@@ -8561,6 +8586,8 @@ struct TestReplayAdmissionHook {
     agent_id: AgentId,
     gates: Arc<std::sync::Mutex<HashMap<AgentId, Vec<Arc<ReplayAdmissionGate>>>>>,
     signals: Arc<std::sync::Mutex<HashMap<AgentId, Arc<DirectReplayWaitSignal>>>>,
+    http_contents_write_ready_signals:
+        Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
 }
 
@@ -8633,6 +8660,18 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
 
     fn before_positional_replay_read(&self, expected: &str) {
         self.fire_direct_replay_wait(expected, OplogIndex::NONE);
+    }
+
+    fn http_request_write_ready(&self, function: &'static str) {
+        if function == "http::types::request::contents-write"
+            && let Some(send) = self
+                .http_contents_write_ready_signals
+                .lock()
+                .unwrap()
+                .remove(&self.agent_id)
+        {
+            let _ = send.send(());
+        }
     }
 }
 
@@ -8730,6 +8769,7 @@ mod replay_admission_gate_tests {
             agent_id,
             gates,
             signals,
+            http_contents_write_ready_signals: Default::default(),
             card_audits: Default::default(),
         };
 

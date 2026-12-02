@@ -22850,6 +22850,7 @@ components:
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
+          SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -22912,6 +22913,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -23525,6 +23527,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#RolledBackRemoteTransactionParams'
+    PublicOplogEntry_r#SecretStandInCreatedParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: SecretStandInCreated
+            type: string
+            enum:
+            - SecretStandInCreated
+        required:
+        - type
+      - $ref: '#/components/schemas/r#SecretStandInCreatedParams'
     PublicOplogEntry_r#SetRetryPolicyParams:
       allOf:
       - type: object
@@ -26245,6 +26259,44 @@ components:
         required:
         - kind
         - value
+    SecretOwner:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - environment
+        required:
+        - kind
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - agent
+          agentId:
+            type: string
+            format: uuid
+          fingerprint:
+            type: string
+            format: uuid
+        required:
+        - kind
+        - agentId
+        - fingerprint
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - tool
+          toolName:
+            type: string
+        required:
+        - kind
+        - toolName
     SecretSpec:
       type: object
       properties:
@@ -26259,14 +26311,15 @@ components:
         secretId:
           type: string
           format: uuid
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        owner:
+          $ref: '#/components/schemas/SecretOwner'
         configKey:
           nullable: true
           type: array
           items:
             type: string
-        version:
-          type: integer
-          format: uint64
         resolvedAt:
           type: string
           format: date-time
@@ -26275,7 +26328,8 @@ components:
           type: string
       required:
       - secretId
-      - version
+      - environmentId
+      - owner
       - resolvedAt
     SerializableCustomToolError:
       type: object
@@ -27865,6 +27919,18 @@ components:
       required:
       - timestamp
       - beginIndex
+    r#SecretStandInCreatedParams:
+      title: r#SecretStandInCreatedParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        secret:
+          type: string
+      required:
+      - timestamp
+      - secret
     r#SetRetryPolicyParams:
       title: r#SetRetryPolicyParams
       type: object

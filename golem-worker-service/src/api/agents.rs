@@ -861,8 +861,9 @@ mod tests {
     fn agent_requests_reject_forged_host_managed_parameters() {
         let forged = serde_json::to_value(SchemaValue::Secret(SecretValuePayload {
             secret_id: Uuid::nil(),
+            environment_id: Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 1,
             resolved_at: Timestamp::new(0, 0).unwrap(),
             category: None,
         }))

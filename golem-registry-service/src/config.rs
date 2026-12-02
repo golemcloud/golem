@@ -244,10 +244,10 @@ pub struct RegistryServiceConfig {
     pub environment: String,
     /// The installation's Golem issuer: the issuer of the identities of its agents, tools and
     /// accounts. An https URL on its own host, or a `urn:golem:issuer:<uuid>` value that Golem
-    /// generated. The registry keeps it in its database and every worker service and executor of
-    /// the installation asks the registry for it. Without it, the first start generates one and
-    /// stores it. A value that differs from the stored one stops the start, because changing it
-    /// would change every identity. It is not the issuer of invocation session tokens
+    /// generated. The registry keeps it in its database. The worker service and shard manager
+    /// ask the registry for it; executor registration supplies it. Without it, the first start
+    /// generates one and stores it. A value that differs from the stored one stops startup.
+    /// Changing the issuer would change every identity. It is not the issuer of invocation session tokens
     /// (`invocation_session_tokens.issuer`).
     #[serde(
         default,
