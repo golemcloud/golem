@@ -465,7 +465,11 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         }
         None => BTreeMap::new(),
     };
-    let expected_request_window = builder.expected_request_window().cloned();
+    // A divergence below the retained start keeps an unknown expected request, also inside the
+    // window: the oplog no longer keeps its `Start`.
+    let expected_request_window = builder
+        .expected_request_window()
+        .map(|window| (*window.start()).max(retention.start())..=*window.end());
 
     if owner_kind == OwnerKind::StandaloneTool
         && pinned_plugins.is_none()

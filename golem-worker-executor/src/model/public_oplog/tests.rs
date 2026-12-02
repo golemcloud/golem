@@ -6918,6 +6918,32 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
             .is_empty()
     );
 
+    // A search whose cursor is below the retained start scans from the retained start, but its
+    // window still covers the divergence. The divergence is below the retained start, so the
+    // search does not read its `Start`, although this oplog still holds it.
+    let expired = search_public_oplog(
+        Arc::new(PanicComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::at_boundary(after_start, ComponentRevision::INITIAL),
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        divergence_start,
+        after_start,
+        None,
+        3,
+        &Query::parse("failed-update").unwrap(),
+        ScanBudget::default(),
+        ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    assert!(!has_expected_request(&failed_update_of(&expired.entries)));
+
     let remote = get_public_oplog_chunk(
         Arc::new(PanicComponentService),
         oplog_service.clone(),
