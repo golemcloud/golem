@@ -43,7 +43,7 @@ use golem_common::model::oplog::{
     PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSpanAttributes,
     PublicSpanFinished, PublicSpanStarted, PublicToolInvocationOperation,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, ReplayDivergence, ReplayStart,
-    ReplayStep, SaveSnapshotParameters, SaveSnapshotResultParameters,
+    ReplayStep, SaveSnapshotParameters, SaveSnapshotResultParameters, WebhookDeliveryParameters,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, OplogIndex, Timestamp};
@@ -867,6 +867,21 @@ impl Walker<'_, '_> {
                     .add("requester", self.caller(requester))
                     .build(),
             ),
+            PublicAgentInvocation::WebhookDelivery(WebhookDeliveryParameters {
+                invocation_id,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            }) => Some(
+                Fields::new()
+                    .add("invocationId", self.tok(invocation_id))
+                    .add("webhookNumber", number(*webhook_number))
+                    .add("acceptedAt", self.tok(accepted_at))
+                    .add("request", self.tok(request))
+                    .add("caller", self.caller(caller))
+                    .build(),
+            ),
         };
         kept_case(
             CaseKind::Variant,
@@ -1485,8 +1500,10 @@ impl Walker<'_, '_> {
             PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                 timestamp: _,
                 invocation_id,
+                removal_reason,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
+                .opt("removalReason", removal_reason.as_ref().map(name))
                 .build(),
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
                 timestamp: _,
@@ -1775,6 +1792,58 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 secret,
             }) => Fields::new().add("secret", self.tok(secret)).build(),
+            PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+                timestamp: _,
+                number: webhook_number,
+                kind,
+                options,
+                creation_card_id,
+            }) => Fields::new()
+                .add("number", number(*webhook_number))
+                .add("kind", name(kind))
+                .add("methods", self.tok_list(&options.methods))
+                .add("maxBodyBytes", self.uint(options.max_body_bytes))
+                .add("bufferedCount", self.uint(options.buffered_count))
+                .opt(
+                    "creationCardId",
+                    creation_card_id.as_ref().map(|id| self.tok(id)),
+                )
+                .build(),
+            PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+                timestamp: _,
+                number: promise_number,
+                schema,
+                creating_invocation_id,
+                creation_card_id,
+            }) => Fields::new()
+                .add("number", number(*promise_number))
+                .add("schema", self.tok(schema))
+                .add("creatingInvocationId", self.tok(creating_invocation_id))
+                .opt(
+                    "creationCardId",
+                    creation_card_id.as_ref().map(|id| self.tok(id)),
+                )
+                .build(),
+            PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+                timestamp: _,
+                number: webhook_number,
+            }) => Fields::new().add("number", number(*webhook_number)).build(),
+            PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+                timestamp: _,
+                number: promise_number,
+                value,
+            }) => Fields::new()
+                .add("number", number(*promise_number))
+                .add("value", self.customer(value))
+                .build(),
+            PublicOplogEntry::WebhookGate(WebhookGateParams {
+                timestamp: _,
+                number: webhook_number,
+                open,
+            }) => Fields::new()
+                .add("number", number(*webhook_number))
+                .add("open", flag(*open))
+                .build(),
         };
         (body, provenance_unknown)
     }

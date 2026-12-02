@@ -3568,6 +3568,14 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            removal_reason: None,
+        }),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(8)),
+            removal_reason: Some(
+                golem_common::base_model::webhook::PendingInvocationRemovalReason::Failed,
+            ),
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: timestamp(),
@@ -3636,6 +3644,45 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
             secret: "‹secret service.token›".to_string(),
         }),
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp: timestamp(),
+            number: 3,
+            kind: golem_common::base_model::webhook::WebhookKind::OneShot,
+            options: golem_common::base_model::webhook::WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 65_536,
+                buffered_count: 1,
+            },
+            creation_card_id: Some(golem_common::model::card::CardId(Uuid::from_u128(31))),
+        }),
+        PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+            timestamp: timestamp(),
+            number: 4,
+            schema: golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::string(),
+            ),
+            creating_invocation_id: InvocationId(Uuid::from_u128(32)),
+            creation_card_id: None,
+        }),
+        PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+            timestamp: timestamp(),
+            number: 3,
+        }),
+        PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+            timestamp: timestamp(),
+            number: 4,
+            value: golem_common::schema::TypedSchemaValue::new(
+                golem_common::schema::SchemaGraph::anonymous(
+                    golem_common::schema::SchemaType::string(),
+                ),
+                golem_common::schema::SchemaValue::String("done".to_string()),
+            ),
+        }),
+        PublicOplogEntry::WebhookGate(WebhookGateParams {
+            timestamp: timestamp(),
+            number: 3,
+            open: false,
+        }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
@@ -3688,6 +3735,26 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 target_revision: ComponentRevision::new(5).unwrap(),
                 requester: account_caller(),
             }),
+        }),
+        PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp: timestamp(),
+            not_before: None,
+            invocation: PublicAgentInvocation::WebhookDelivery(
+                golem_common::model::oplog::WebhookDeliveryParameters {
+                    invocation_id: InvocationId(Uuid::from_u128(33)),
+                    webhook_number: 3,
+                    accepted_at: timestamp(),
+                    request: golem_common::base_model::webhook::WebhookRequest {
+                        method: "POST".to_string(),
+                        headers: vec![golem_common::base_model::webhook::WebhookHeader {
+                            name: "x-signature".to_string(),
+                            value: vec![0, 255],
+                        }],
+                        body: b"{}".to_vec(),
+                    },
+                    caller: account_caller(),
+                },
+            ),
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),

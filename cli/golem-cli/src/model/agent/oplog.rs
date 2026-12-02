@@ -787,6 +787,9 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}invocation id:     {}",
                     format_id(&params.invocation_id),
                 ));
+                if let Some(reason) = params.removal_reason {
+                    logln(format!("{pad}removal reason:    {}", format_id(&reason)));
+                }
             }
             PublicOplogEntry::BeginRemoteTransaction(params) => {
                 logln(format_message_highlight("BEGIN REMOTE TRANSACTION"));
@@ -1138,6 +1141,89 @@ impl TextOutput for PublicOplogEntry {
                 ));
                 logln(format!("{pad}secret:            {}", params.secret));
             }
+            PublicOplogEntry::WebhookCreated(params) => {
+                logln(format_message_highlight("WEBHOOK CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}number:            {}",
+                    format_id(&params.number)
+                ));
+                logln(format!(
+                    "{pad}kind:              {}",
+                    format_id(&params.kind)
+                ));
+                logln(format!(
+                    "{pad}methods:           {}",
+                    params.options.methods.join(", ")
+                ));
+                logln(format!(
+                    "{pad}max body bytes:    {}",
+                    params.options.max_body_bytes
+                ));
+                logln(format!(
+                    "{pad}buffered count:    {}",
+                    params.options.buffered_count
+                ));
+            }
+            PublicOplogEntry::PromiseCreated(params) => {
+                logln(format_message_highlight("PROMISE CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}number:            {}",
+                    format_id(&params.number)
+                ));
+                logln(format!(
+                    "{pad}created by:        {}",
+                    format_id(&params.creating_invocation_id)
+                ));
+            }
+            PublicOplogEntry::WebhookClosed(params) => {
+                logln(format_message_highlight("WEBHOOK CLOSED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}number:            {}",
+                    format_id(&params.number)
+                ));
+            }
+            PublicOplogEntry::PromiseCompleted(params) => {
+                logln(format_message_highlight("PROMISE COMPLETED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}number:            {}",
+                    format_id(&params.number)
+                ));
+                logln(format!(
+                    "{pad}value:             {}",
+                    typed_schema_value_to_string(&params.value)
+                ));
+            }
+            PublicOplogEntry::WebhookGate(params) => {
+                logln(format_message_highlight(if params.open {
+                    "WEBHOOK GATE OPENED"
+                } else {
+                    "WEBHOOK GATE CLOSED"
+                }));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}number:            {}",
+                    format_id(&params.number)
+                ));
+            }
             PublicOplogEntry::CardDerived(params) => {
                 logln(format_message_highlight("CARD DERIVED"));
                 logln(format!(
@@ -1357,6 +1443,26 @@ fn render_agent_invocation(
             ));
             lines.extend(render_requester_lines(pad, &params.requester));
         }
+        PublicAgentInvocation::WebhookDelivery(params) => {
+            lines.push(format!(
+                "{pad}invocation id:     {}",
+                format_id(&params.invocation_id)
+            ));
+            lines.push(format!(
+                "{pad}webhook:           {}",
+                format_id(&params.webhook_number)
+            ));
+            lines.push(format!(
+                "{pad}accepted at:       {}",
+                format_id(&params.accepted_at)
+            ));
+            lines.push(format!(
+                "{pad}request:           {} ({} bytes)",
+                params.request.method,
+                params.request.size_bytes()
+            ));
+            lines.extend(render_caller_lines(pad, &params.caller));
+        }
     }
 
     lines
@@ -1514,6 +1620,13 @@ fn render_agent_invocation_header(
                 format_id("manual update")
             )
         }
+        (AgentInvocationRenderKind::Started, PublicAgentInvocation::WebhookDelivery(_)) => {
+            format!(
+                "{} {}",
+                format_message_highlight("INVOKE"),
+                format_id("webhook delivery")
+            )
+        }
         (AgentInvocationRenderKind::Pending, PublicAgentInvocation::AgentInitialization(_)) => {
             format_message_highlight("ENQUEUED AGENT INITIALIZATION")
         }
@@ -1545,6 +1658,9 @@ fn render_agent_invocation_header(
         }
         (AgentInvocationRenderKind::Pending, PublicAgentInvocation::ManualUpdate(_)) => {
             format_message_highlight("ENQUEUED MANUAL UPDATE")
+        }
+        (AgentInvocationRenderKind::Pending, PublicAgentInvocation::WebhookDelivery(_)) => {
+            format_message_highlight("ENQUEUED WEBHOOK DELIVERY")
         }
     }
 }

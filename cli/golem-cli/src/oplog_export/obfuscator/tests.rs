@@ -4116,6 +4116,20 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             target_revision: revision(5),
             requester: marker_account_caller(),
         }),
+        PublicAgentInvocation::WebhookDelivery(WebhookDeliveryParameters {
+            invocation_id: InvocationId(secret_uuid(30)),
+            webhook_number: 3,
+            accepted_at: ts(),
+            request: golem_common::base_model::webhook::WebhookRequest {
+                method: "MARKER".into(),
+                headers: vec![golem_common::base_model::webhook::WebhookHeader {
+                    name: "MARKER".into(),
+                    value: b"MARKER".to_vec(),
+                }],
+                body: b"MARKER".to_vec(),
+            },
+            caller: marker_account_caller(),
+        }),
     ];
     let results = vec![
         PublicAgentInvocationResult::AgentInitialization(AgentInvocationOutputParameters {
@@ -4347,6 +4361,49 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
             invocation_id: invocation_id(),
+            removal_reason: Some(
+                golem_common::base_model::webhook::PendingInvocationRemovalReason::Age,
+            ),
+        }),
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp: ts(),
+            number: 3,
+            kind: golem_common::base_model::webhook::WebhookKind::Multishot,
+            options: golem_common::base_model::webhook::WebhookOptions {
+                methods: vec!["MARKER".into()],
+                max_body_bytes: 1024,
+                buffered_count: 8,
+            },
+            creation_card_id: Some(card(15)),
+        }),
+        PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+            timestamp: ts(),
+            number: 4,
+            schema: golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::record(vec![
+                    golem_common::schema::schema_type::NamedFieldType {
+                        name: "MARKER".into(),
+                        body: golem_common::schema::SchemaType::string(),
+                        metadata: Default::default(),
+                    },
+                ]),
+            ),
+            creating_invocation_id: InvocationId(secret_uuid(31)),
+            creation_card_id: Some(card(16)),
+        }),
+        PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+            timestamp: ts(),
+            number: 3,
+        }),
+        PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+            timestamp: ts(),
+            number: 4,
+            value: marker_value(),
+        }),
+        PublicOplogEntry::WebhookGate(WebhookGateParams {
+            timestamp: ts(),
+            number: 3,
+            open: false,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: ts(),
@@ -4651,7 +4708,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 57, "{kinds:?}");
+    assert_eq!(kinds.len(), 62, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -4792,6 +4849,19 @@ fn every_entry_kind_keeps_metadata() {
         field(&finished.entry, "componentRevision"),
         &super::value::number(4)
     );
+    let cancel = render("CancelPendingInvocation");
+    assert_eq!(
+        field(&cancel.entry, "removalReason"),
+        &super::value::text("age")
+    );
+    let webhook = render("WebhookCreated");
+    assert_eq!(field(&webhook.entry, "number"), &super::value::number(3));
+    assert_eq!(
+        field(&webhook.entry, "kind"),
+        &super::value::text("multishot")
+    );
+    let gate = render("WebhookGate");
+    assert_eq!(field(&gate.entry, "open"), &super::value::flag(false));
     let attributed = rendered(KeepFlags::default(), entries.last().unwrap(), None);
     let attribution = as_case(attributed.entry.attribution.as_ref().unwrap());
     assert_eq!(attribution.case.as_deref(), Some("Entity"));

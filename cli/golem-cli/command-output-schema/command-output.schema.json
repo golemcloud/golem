@@ -7778,6 +7778,11 @@
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
         { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
+        { "$ref": "#/definitions/PublicOplogEntryWebhookCreated" },
+        { "$ref": "#/definitions/PublicOplogEntryPromiseCreated" },
+        { "$ref": "#/definitions/PublicOplogEntryWebhookClosed" },
+        { "$ref": "#/definitions/PublicOplogEntryPromiseCompleted" },
+        { "$ref": "#/definitions/PublicOplogEntryWebhookGate" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryRemoveRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryCardEventQueued" },
@@ -8128,7 +8133,7 @@
     "PublicOplogEntryCancelPendingInvocation": {
       "type": "object",
       "required": ["type", "timestamp", "invocationId"],
-      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "removalReason": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/PendingInvocationRemovalReason" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -8214,6 +8219,62 @@
       "type": "object",
       "required": ["type", "timestamp", "secret"],
       "properties": { "type": { "const": "SecretStandInCreated" }, "timestamp": { "type": "string" }, "secret": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryWebhookCreated": {
+      "type": "object",
+      "required": ["type", "timestamp", "number", "kind", "options"],
+      "properties": { "type": { "const": "WebhookCreated" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "kind": { "$ref": "#/definitions/WebhookKind" }, "options": { "$ref": "#/definitions/WebhookOptions" }, "creationCardId": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/CardId" }] } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPromiseCreated": {
+      "type": "object",
+      "required": ["type", "timestamp", "number", "schema", "creatingInvocationId"],
+      "properties": { "type": { "const": "PromiseCreated" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "schema": { "$ref": "#/definitions/SchemaGraph" }, "creatingInvocationId": { "type": "string" }, "creationCardId": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/CardId" }] } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryWebhookClosed": {
+      "type": "object",
+      "required": ["type", "timestamp", "number"],
+      "properties": { "type": { "const": "WebhookClosed" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPromiseCompleted": {
+      "type": "object",
+      "required": ["type", "timestamp", "number", "value"],
+      "properties": { "type": { "const": "PromiseCompleted" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "value": { "$ref": "#/definitions/TypedSchemaValue" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryWebhookGate": {
+      "type": "object",
+      "required": ["type", "timestamp", "number", "open"],
+      "properties": { "type": { "const": "WebhookGate" }, "timestamp": { "type": "string" }, "number": { "type": "integer", "minimum": 0 }, "open": { "type": "boolean" } },
+      "additionalProperties": false
+    },
+    "WebhookKind": { "enum": ["one-shot", "multishot"] },
+    "PendingInvocationRemovalReason": { "enum": ["age", "failed"] },
+    "WebhookOptions": {
+      "type": "object",
+      "required": ["methods", "maxBodyBytes", "bufferedCount"],
+      "properties": { "methods": { "type": "array", "items": { "type": "string" } }, "maxBodyBytes": { "type": "integer", "minimum": 0 }, "bufferedCount": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "WebhookRequest": {
+      "type": "object",
+      "required": ["method", "headers", "body"],
+      "properties": {
+        "method": { "type": "string" },
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "value"],
+            "properties": { "name": { "type": "string" }, "value": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } } },
+            "additionalProperties": false
+          }
+        },
+        "body": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } }
+      },
       "additionalProperties": false
     },
     "PublicOplogEntrySetRetryPolicy": {
@@ -8367,7 +8428,8 @@
         { "type": "object", "required": ["type", "caller"], "properties": { "type": { "const": "SaveSnapshot" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "snapshot", "caller"], "properties": { "type": { "const": "LoadSnapshot" }, "snapshot": { "$ref": "#/definitions/PublicSnapshotData" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "invocationId", "caller"], "properties": { "type": { "const": "ProcessOplogEntries" }, "invocationId": { "type": "string" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "targetRevision", "requester"], "properties": { "type": { "const": "ManualUpdate" }, "targetRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "targetRevision", "requester"], "properties": { "type": { "const": "ManualUpdate" }, "targetRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "invocationId", "webhookNumber", "acceptedAt", "request", "caller"], "properties": { "type": { "const": "WebhookDelivery" }, "invocationId": { "type": "string" }, "webhookNumber": { "type": "integer", "minimum": 0 }, "acceptedAt": { "type": "string" }, "request": { "$ref": "#/definitions/WebhookRequest" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false }
       ]
     },
     "PublicAgentInvocationAgentInitialization": {
