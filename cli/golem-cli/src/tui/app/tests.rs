@@ -6698,8 +6698,9 @@ async fn test_launch_with_manifest() -> TestLaunchFixture {
     let manifest_path = app_dir.path().join("golem.yaml");
     fs::write(
         &manifest_path,
-        r#"
-manifestVersion: 2.0.0
+        format!(
+            r#"
+manifestVersion: {}
 app: picker-app
 
 environments:
@@ -6707,7 +6708,7 @@ environments:
     server: local
   cloud:
     server: cloud
-  implicit: {}
+  implicit: {{}}
   custom:
     server:
       url: http://localhost:9881
@@ -6716,6 +6717,8 @@ environments:
       auth:
         staticToken: token
 "#,
+            crate::versions::sdk::MANIFEST
+        ),
     )
     .expect("write manifest");
     Config::add_profile(
