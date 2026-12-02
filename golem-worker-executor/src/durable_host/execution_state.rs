@@ -566,9 +566,9 @@ pub struct InvocationExecutionState {
     /// invocation loop ends it. The beginning of another invocation does not close the entry of
     /// an invocation in flight.
     in_flight: bool,
-    /// The task that delivers the invocation's cancel request to the Store. Closing the entry
-    /// drops it.
-    pub(super) cancel_delivery: Option<Arc<super::cancel_delivery::CancelDeliveryHandle>>,
+    /// The delivery of the invocation's cancel request to its guest code. Closing the entry
+    /// closes it.
+    pub(super) cancel_delivery: Option<Arc<super::cancel_delivery::CancelDelivery>>,
 }
 
 impl InvocationExecutionState {
@@ -748,7 +748,9 @@ impl Invocations {
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
-            entry.cancel_delivery = None;
+            if let Some(delivery) = entry.cancel_delivery.take() {
+                delivery.close();
+            }
         }
         self.entries.insert(key, entry);
     }
@@ -770,7 +772,9 @@ impl Invocations {
                 self.closed_numbering
                     .insert(key, (anchor, entry.import_ordinals.clone()));
             }
-            entry.cancel_delivery = None;
+            if let Some(delivery) = entry.cancel_delivery.take() {
+                delivery.close();
+            }
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
