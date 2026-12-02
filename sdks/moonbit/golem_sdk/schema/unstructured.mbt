@@ -34,8 +34,9 @@ pub(open) trait AllowedMimeTypes {
 
 ///|
 /// Language restriction that allows every language code.
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-pub(all) struct AnyLanguage {} derive(Debug, Eq)
+pub(all) struct AnyLanguage {}
 
 ///|
 pub extend AnyLanguage with Debug::{to_repr}
@@ -53,8 +54,9 @@ pub impl AllowedLanguages for AnyLanguage with fn languages() {
 
 ///|
 /// MIME type restriction that allows every MIME type.
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-pub(all) struct AnyMimeType {} derive(Debug, Eq)
+pub(all) struct AnyMimeType {}
 
 ///|
 pub extend AnyMimeType with Debug::{to_repr}

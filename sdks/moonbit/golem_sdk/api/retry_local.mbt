@@ -1,9 +1,10 @@
 ///|
 /// Errors raised while interpreting a raw semantic retry policy locally.
+#derive(Debug, Eq)
 pub suberror LocalRetryError {
   InvalidPolicy(String)
   PredicateEvaluation(String)
-} derive(Debug, Eq)
+}
 
 ///|
 let max_compiled_nodes : Int32 = 4096

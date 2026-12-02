@@ -1,9 +1,10 @@
 ///|
 /// Canonical HTTP field. Values are bytes, and repeated fields remain separate.
+#derive(Eq)
 pub(all) struct HttpHeader {
   name : String
   value : Array[Byte]
-} derive(Eq)
+}
 
 ///|
 /// The original public request target and a demand-driven, transfer-decoded body.

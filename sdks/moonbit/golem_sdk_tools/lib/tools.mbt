@@ -1,17 +1,20 @@
 ///|
+#derive(Debug)
 pub suberror ToolParseError {
   ToolParseError(String)
-} derive(Debug)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolHiddenType {
   InvocationContext
   InputStream
   OutputStream
   ErrorStream
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolParamType {
   Public(ParamType)
   LabelledPublic(ParamType)
@@ -20,15 +23,17 @@ pub(all) enum ToolParamType {
   LabelledHidden(ToolHiddenType)
   OptionalHidden(ToolHiddenType)
   LabelledOptionalHidden(ToolHiddenType)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolExample {
   body : String
   title : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolArgInfo {
   source_param : String
   name : String?
@@ -61,9 +66,10 @@ pub(all) struct ToolArgInfo {
   doc : String?
   description : String?
   value_name : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolConstraintInfo {
   kind : String
   refs : Array[String]
@@ -74,18 +80,20 @@ pub(all) struct ToolConstraintInfo {
   lhs_value_is : Array[String]
   rhs_value_is : Array[String]
   value_is : Array[String]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolResultInfo {
   formatters : Array[String]
   formatter_docs : Array[(String, String)]
   defaults : Array[String]
   doc : String?
   description : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolErrorCaseInfo {
   name : String
   payload : VariantPayload
@@ -95,9 +103,10 @@ pub(all) struct ToolErrorCaseInfo {
   exit_code : String?
   description : String
   examples : Array[ToolExample]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolCommandInfo {
   source_name : String
   name : String
@@ -120,9 +129,10 @@ pub(all) struct ToolCommandInfo {
   description : String
   is_root : Bool
   http : ToolHttpInfo?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolInfo {
   source_name : String
   name : String
@@ -134,7 +144,7 @@ pub(all) struct ToolInfo {
   examples : Array[ToolExample]
   commands : Array[ToolCommandInfo]
   mut root_command : Int32?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn ToolInfo::wire_name(self : Self) -> String {
@@ -920,7 +930,7 @@ fn hidden_or_public(ty : @syntax.Type) -> ToolParamType raise ToolParseError {
     Simple(
       "@tool.InvocationContext"
       | "@agents.InvocationContext"
-      | "@caller.InvocationContext"
+      | "@caller.InvocationContext",
     ) => Hidden(InvocationContext)
     Simple("@tool.ProviderOutput") => Hidden(OutputStream)
     Parameterized("@asyncCore.Stream" | "Stream", [_]) => Hidden(InputStream)
@@ -1641,7 +1651,7 @@ pub fn parse_tools(
                 | "command"
                 | "result"
                 | "example",
-              )
+              ),
             ) =>
               if owner.flat_map(owner => by_source.get(owner)) is None ||
                 !(fun_decl.vis is Pub(..)) {

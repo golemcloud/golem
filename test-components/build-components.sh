@@ -78,7 +78,7 @@ print_groups_json() {
   for ((i=1; i<=GO_CHUNKS; i++)); do
     printf ',{"name":"go-%d","needs-node":false,"needs-go":true}' "$i"
   done
-  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":false}]\n'
+  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":true,"needs-scala":true,"needs-go":true}]\n'
 }
 
 clean_only=false
@@ -367,6 +367,21 @@ build_node_apps() {
       echo "Cleaning $subdir..."
       rm -rf node_modules
       clean_current_app
+    fi
+
+    if [ "$subdir" = "benchmarks" ]; then
+      for sdk in scala moonbit go; do
+        manifest="benchmark-agent-$sdk/golem.yaml"
+        if should_clean; then
+          "$GOLEM_CLI" -A "$manifest" clean --yes
+        fi
+        if [ "$check_only" = true ]; then
+          "$GOLEM_CLI" -A "$manifest" build --step check --yes
+        elif [ "$clean_only" = false ]; then
+          "$GOLEM_CLI" -A "$manifest" --preset release build --yes --skip-check
+          "$GOLEM_CLI" -A "$manifest" --preset release exec copy
+        fi
+      done
     fi
 
     if [ "$check_only" = true ]; then

@@ -94,24 +94,29 @@ async fn staged_rows(
 }
 
 /// An agent of a new account in its own environment.
-async fn owned_agent(
-    deps: &EnvBasedTestDependencies,
-    name: &str,
-) -> anyhow::Result<(
-    TestUserContext<EnvBasedTestDependencies>,
-    ComponentDto,
-    OwnedAgentId,
-)> {
-    let owner = deps.user().await?;
-    let (_, env) = owner.app_and_env().await?;
-    let component = owner
-        .component(&env.id, "golem_it_agent_rpc_rust_release")
-        .store()
-        .await?;
-    let agent_id = owner
-        .start_agent(&component.id, agent_key!("RpcBlockingCounter", name))
-        .await?;
-    Ok((owner, component, agent_id))
+struct OwnedAgent {
+    owner: TestUserContext<EnvBasedTestDependencies>,
+    component: ComponentDto,
+    agent_id: OwnedAgentId,
+}
+
+impl OwnedAgent {
+    async fn new(deps: &EnvBasedTestDependencies, name: &str) -> anyhow::Result<Self> {
+        let owner = deps.user().await?;
+        let (_, env) = owner.app_and_env().await?;
+        let component = owner
+            .component(&env.id, "golem_it_agent_rpc_rust_release")
+            .store()
+            .await?;
+        let agent_id = owner
+            .start_agent(&component.id, agent_key!("RpcBlockingCounter", name))
+            .await?;
+        Ok(Self {
+            owner,
+            component,
+            agent_id,
+        })
+    }
 }
 
 #[test]
@@ -119,14 +124,16 @@ async fn owned_agent(
 async fn an_allowed_oplog_read_waits_in_the_staging_table_with_its_token_and_grantors(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let (owner, _, agent_id) = owned_agent(deps, "audit-allowed").await?;
+    let OwnedAgent {
+        owner, agent_id, ..
+    } = OwnedAgent::new(deps, "audit-allowed").await?;
     let tokens = deps
         .registry_service()
         .client(&owner.token)
         .await
         .list_account_tokens(&owner.account_id.0)
         .await?;
-    assert_eq!(tokens.values.len(), 1);
+    assert_eq!(tokens.values.len(), 1, "a new account has one token");
 
     owner.get_oplog_last_index(&agent_id).await?;
 
@@ -136,9 +143,14 @@ async fn an_allowed_oplog_read_waits_in_the_staging_table_with_its_token_and_gra
         CatalogOperation::ReadAgentOplog,
     )
     .await?;
+
+    // One record waits for the read.
     assert_eq!(rows.len(), 1);
     // The record names only the agent's environment; the registry stores its account.
     assert_eq!(rows[0].target_account_id, Some(owner.account_id.0));
+
+    // The record allows the read through REST, names the account's token, the agent and its
+    // environment, and the grants that allowed it.
     let record = &rows[0].record;
     assert_eq!(record.outcome, AuditOutcome::Allowed);
     assert_eq!(record.surface, "rest");
@@ -188,6 +200,8 @@ async fn a_read_with_the_bootstrap_token_names_that_token(
         CatalogOperation::ReadAgentOplog,
     )
     .await?;
+
+    // One record allows the read and names a token of the admin account.
     assert_eq!(rows.len(), 1);
     let record = &rows[0].record;
     assert_eq!(record.outcome, AuditOutcome::Allowed);
@@ -206,21 +220,29 @@ async fn a_read_with_the_bootstrap_token_names_that_token(
 async fn a_refused_oplog_read_waits_in_the_staging_table_with_the_real_target(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let (owner, _, agent_id) = owned_agent(deps, "audit-refused").await?;
+    let OwnedAgent {
+        owner, agent_id, ..
+    } = OwnedAgent::new(deps, "audit-refused").await?;
     let stranger = deps.user().await?;
 
     let refused = stranger.get_oplog_last_index(&agent_id).await;
-    assert!(refused.is_err(), "{refused:?}");
-
     let rows = staged_rows(
         deps,
         agent_id.environment_id,
         CatalogOperation::ReadAgentOplog,
     )
     .await?;
+
+    // The stranger's read fails.
+    assert!(refused.is_err(), "{refused:?}");
+
+    // One record waits for the refusal.
     assert_eq!(rows.len(), 1);
     // The record names only the agent's environment; the registry stores its account.
     assert_eq!(rows[0].target_account_id, Some(owner.account_id.0));
+
+    // The record refuses the read through REST and names the real agent and its environment,
+    // with no grants.
     let record = &rows[0].record;
     assert!(record.outcome != AuditOutcome::Allowed, "{record:?}");
     assert_eq!(record.surface, "rest");
@@ -241,7 +263,11 @@ async fn a_refused_oplog_read_waits_in_the_staging_table_with_the_real_target(
 async fn a_refused_invoke_adds_no_oplog_entry_and_its_refusal_waits_in_the_staging_table(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let (owner, component, agent_id) = owned_agent(deps, "audit-invoke").await?;
+    let OwnedAgent {
+        owner,
+        component,
+        agent_id,
+    } = OwnedAgent::new(deps, "audit-invoke").await?;
     let before = owner.get_oplog_last_index(&agent_id).await?;
     let stranger = deps.user().await?;
 
@@ -253,12 +279,15 @@ async fn a_refused_invoke_adds_no_oplog_entry_and_its_refusal_waits_in_the_stagi
             data_value!(5u64),
         )
         .await;
+    let after = owner.get_oplog_last_index(&agent_id).await?;
+    let rows = staged_rows(deps, agent_id.environment_id, CatalogOperation::ListAgents).await?;
 
+    // The stranger's invoke fails and adds no entry to the agent's oplog.
     assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(owner.get_oplog_last_index(&agent_id).await?, before);
+    assert_eq!(after, before);
+
     // The agent-type lookup refused the stranger before the invocation was decided, so its
     // record is the lookup's check.
-    let rows = staged_rows(deps, agent_id.environment_id, CatalogOperation::ListAgents).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].record.outcome,
