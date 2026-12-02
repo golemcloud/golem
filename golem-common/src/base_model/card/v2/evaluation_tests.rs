@@ -582,6 +582,13 @@ fn source_network_conditions_admit_only_the_range_and_give_no_execution_authorit
     assert!(!decide(&card, request(None)));
     assert!(!decide(&card, Mode::Execution));
     assert!(decide(&plain, Mode::Execution));
+    let mut mapped = card.clone();
+    mapped.conditions = vec![Condition::SourceNetworks(vec![network(
+        "::ffff:10.1.0.0/112",
+    )])];
+    assert!(decide(&mapped, request(Some("10.1.0.1"))));
+    assert!(decide(&mapped, request(Some("::ffff:10.1.0.1"))));
+    assert!(!decide(&mapped, request(Some("10.2.0.1"))));
 
     let mut token = token_for(&plain, 1);
     token.source_networks = vec![network("192.0.2.0/24")];

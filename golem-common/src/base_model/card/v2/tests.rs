@@ -556,6 +556,18 @@ fn card_records_keep_metadata_outside_grant_text() {
             .to_string(),
         "192.0.2.0/24"
     );
+    for (text, printed) in [
+        ("::ffff:10.0.0.5/104", "10.0.0.0/8"),
+        ("::ffff:192.0.2.1/128", "192.0.2.1/32"),
+        ("::fffe:0:0/96", "::fffe:0:0/96"),
+        ("::/0", "::/0"),
+    ] {
+        assert_eq!(
+            text.parse::<SourceNetwork>().unwrap().to_string(),
+            printed,
+            "{text}"
+        );
+    }
     assert!("192.0.2.1/33".parse::<SourceNetwork>().is_err());
     assert!(serde_json::from_str::<Condition>(r#"{"unknown": []}"#).is_err());
 }
