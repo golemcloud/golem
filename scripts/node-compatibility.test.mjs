@@ -158,6 +158,19 @@ test('fixture render retains flaky/import denominators and is not release-admiss
   t.after(() => fs.rmSync(published, { recursive: true, force: true }));
   assert.throws(() => main(['export', f.manifest, published]), /contract fixtures cannot be published/);
   assert(!fs.existsSync(published));
+  const contentAlias = path.join(f.directory, 'content-alias');
+  fs.symlinkSync(path.dirname(published), contentAlias, 'dir');
+  const aliasedOutput = path.join(contentAlias, path.basename(published));
+  for (const operation of ['export', 'generate', 'check']) {
+    assert.throws(() => main([operation, f.manifest, aliasedOutput]), /contract fixtures cannot be published/);
+    assert(!fs.existsSync(published));
+  }
+  const external = path.join(f.directory, 'content-other');
+  fs.mkdirSync(external);
+  const externalAlias = path.join(f.directory, 'external-alias');
+  fs.symlinkSync(external, externalAlias, 'dir');
+  main(['export', f.manifest, path.join(externalAlias, 'new/nested')]);
+  assert.equal(fs.readFileSync(path.join(external, 'new/nested/report.mdx'), 'utf8'), renderCampaign(loadCampaign(f.manifest)));
 });
 
 test('API anchors cannot take another generated section heading', t => {
@@ -173,6 +186,17 @@ test('API anchors cannot take another generated section heading', t => {
     f.campaign.apis.at(-1).id = id; save();
     assert.throws(() => loadCampaign(f.manifest), /reserved chart anchor/);
   }
+  const artifact = f.campaign.artifacts[0];
+  const oldId = artifact.id;
+  artifact.id = 'ts&x';
+  f.qualify(artifact);
+  for (const api of f.campaign.apis) for (const reference of api.cases) {
+    if (reference.artifact === oldId) reference.artifact = artifact.id;
+  }
+  f.campaign.apis.at(-1).id = 'tsx'; save();
+  assert.throws(() => loadCampaign(f.manifest), /reserved chart anchor/);
+  f.campaign.apis.at(-1).id = 'tsx-extra'; save();
+  assert.doesNotThrow(() => loadCampaign(f.manifest));
 });
 
 test('missing pair, qualification, classifications and mismatched raw digests fail closed', t => {

@@ -25,6 +25,20 @@ const digest = value => assert.match(value, /^[a-f0-9]{64}$/, 'invalid SHA-256')
 const unique = values => assert.equal(new Set(values).size, values.length, 'duplicate identity');
 const escape = value => text(value).replace(/[&<>|{}\r\n]/g, c => `&#${c.charCodeAt(0)};`);
 
+function physicalPath(file) {
+  let ancestor = path.resolve(file);
+  const missing = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(ancestor), ...missing.reverse());
+    } catch (error) {
+      if (error.code !== 'ENOENT' || path.dirname(ancestor) === ancestor) throw error;
+      missing.push(path.basename(ancestor));
+      ancestor = path.dirname(ancestor);
+    }
+  }
+}
+
 function fileWithin(directory, relative) {
   text(relative);
   assert(!path.isAbsolute(relative) && !relative.split(/[\\/]/).includes('..'), 'evidence path escapes bundle');
@@ -258,8 +272,16 @@ export function loadCampaign(manifestPath) {
     for (const reference of api.cases) assert(rows.some(r => r.artifact === reference.artifact && r.profile === reference.profile && r.cases.some(c => c.id === reference.id)), 'unknown API evidence');
   }
   const Slugger = requireDocs('github-slugger').default;
+  const { unified } = requireDocs('unified');
+  const remarkParse = requireDocs('remark-parse').default;
+  const remarkMdx = requireDocs('remark-mdx').default;
+  const { toString } = requireDocs('mdast-util-to-string');
+  const { visit } = requireDocs('unist-util-visit');
   const slugger = new Slugger();
-  for (const [, heading] of renderCampaign({ ...campaign, rows, apis: [] }).matchAll(/^#{1,3} (.+)$/gm)) slugger.slug(heading);
+  const tree = unified().use(remarkParse).use(remarkMdx).parse(renderCampaign({ ...campaign, rows, apis: [] }));
+  visit(tree, 'heading', node => {
+    if (node.depth !== 1) slugger.slug(toString(node));
+  });
   for (const api of campaign.apis) assert.equal(slugger.slug(api.id), api.id, 'reserved chart anchor');
   const worker = campaign.apis.find(api => api.id === 'worker-threads');
   assert.equal(worker?.status, 'Partial', 'Workers must remain Partial');
@@ -374,9 +396,9 @@ export function main(args) {
   const campaign = loadCampaign(manifest);
   if (operation === 'export') assert(target, 'export directory required');
   const output = target ?? path.join(root, `docs/src/content/${campaign.docsVersion}/develop/nodejs-compatibility.mdx`);
-  const destination = path.resolve(output);
-  const content = path.join(root, 'docs/src/content');
-  if (path.resolve(manifest) === path.join(root, 'docs/compatibility/campaign.json') || destination === content || destination.startsWith(`${content}${path.sep}`)) {
+  const destination = physicalPath(output);
+  const content = physicalPath(path.join(root, 'docs/src/content'));
+  if (physicalPath(manifest) === physicalPath(path.join(root, 'docs/compatibility/campaign.json')) || destination === content || destination.startsWith(`${content}${path.sep}`)) {
     assert.notEqual(campaign.status, 'contract-fixture', 'contract fixtures cannot be published');
   }
   if (operation === 'export') {

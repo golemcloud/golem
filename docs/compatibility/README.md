@@ -119,7 +119,9 @@ anchor. These checks cannot establish that synthetic output came from a runtime;
 the qualification handoff must provide the real captured output.
 The HTML parser checks actual element IDs, not text in attributes, comments or
 scripts, and rejects duplicate target IDs. API headings supply their own anchors;
-the fixed chart section IDs are reserved.
+API IDs must not take the slug of another generated section heading, including
+consumer/loading/profile groups, artifact identities and fixed sections. Validation
+uses the docs checker's parsed heading text and slugger, excluding the page title.
 
 `cargo make check-node-compatibility-release` consumes explicit
 `NODE_COMPATIBILITY_CAMPAIGN` and `NODE_COMPATIBILITY_RELEASE` paths. Missing
