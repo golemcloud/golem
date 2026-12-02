@@ -2409,18 +2409,33 @@ impl Streaming for StreamingImpl {
             .await;
         }
         if let Some(name) = mode.strip_prefix("late-call-agent-bump:") {
-            // A task of the body calls another agent once the body has returned its result.
-            let returned = Rc::new(Cell::new(false));
-            let after_return = returned.clone();
+            // A task of the body calls another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns.
+            let signal = Rc::new(std::cell::RefCell::new((false, None::<std::task::Waker>)));
+            let wait = signal.clone();
             let name = name.to_string();
             spawn_local(async move {
-                while !after_return.get() {
-                    golem_rust::wasip3::wit_bindgen::yield_async().await;
-                }
+                std::future::poll_fn(|cx| {
+                    let mut state = wait.borrow_mut();
+                    if state.0 {
+                        std::task::Poll::Ready(())
+                    } else {
+                        state.1 = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
                 CallerReportClient::upsert(name).report_and_bump().await;
             });
             let summary = write_text(stdout, "started".to_string()).await;
-            returned.set(true);
+            let waker = {
+                let mut state = signal.borrow_mut();
+                state.0 = true;
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
             return summary;
         }
         if mode == "nested-caller" {
