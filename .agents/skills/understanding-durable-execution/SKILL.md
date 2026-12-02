@@ -1895,9 +1895,10 @@ The executor reads the deleted state through its component metadata lookups. A r
 environment is usable again without an event.
 
 - **Cold agent.** A call to an agent that is not loaded fails before the start. Target
-  resolution (`worker/target.rs`) gets `ComponentNotFound` from its lookup. Construction of an
-  existing agent (`worker/acquisition.rs`) gets no agent from `WorkerService::get`, and fails
-  with `AgentNotFound`. These refusals write nothing to the agent's oplog.
+  resolution (`worker/target.rs`) looks up the component only for a call by key or by
+  constructor, and that lookup gets `ComponentNotFound`. A call by agent ID fails with
+  `AgentNotFound`, as the construction of an existing agent (`worker/acquisition.rs`) does:
+  `WorkerService::get` gives no agent. These refusals write nothing to the agent's oplog.
 - **Unload.** The `EnvironmentDeleted` and `ApplicationDeleted` events invalidate the component
   metadata of the environment. Then they retire its resolved agents
   (`ActiveAgents::unload_environment`, `Worker::retire_for_deleted_environment`). The retirement
@@ -1910,8 +1911,8 @@ environment is usable again without an event.
   `unload_environment`. After construction publishes the generation, it looks up the agent's
   revision under the worker lifecycle lock. On `ComponentNotFound` it records the retirement, then
   retires the generation before its completion reaches a caller. So no start of it runs, and it
-  writes no `Error` entry. The retirement can record `Interrupted`, as the unload does. The caller
-  gets the retirement error.
+  writes no `Error` entry. The retirement can record `Interrupted`, as the unload does. A caller
+  that starts the generation gets the retirement error.
 - **Recovery.** After a restart, the recovery scan skips an agent whose revision lookup gives
   `ComponentNotFound` (`enum_workers_at_key`). Its member stays in the recovery index, with its
   oplog and filesystem snapshots. After a restore, an `Interrupted` agent runs again at its next
