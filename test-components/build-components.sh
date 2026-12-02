@@ -317,6 +317,11 @@ build_go_apps() {
   fi
   TEST_COMP_DIR="$(pwd)"
   export GOLEM_GO_PATH="${TEST_COMP_DIR}/../sdks/go/golem"
+  if [ "$clean_only" = false ] && [ "$check_only" = false ]; then
+    # Git does not track the SDK's generated WIT bindings, and builds below skip the CLI check
+    # that refuses stale bindings. The generation uses the SDK's synchronized wit/ copy.
+    (cd "$REPO_ROOT" && cargo make --disable-check-for-updates --skip-tasks '^wit$' generate-sdk-go-bindings)
+  fi
   for subdir in "${apps[@]}"; do
     pushd "$subdir" || exit
 

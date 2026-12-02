@@ -34,12 +34,16 @@ It pins the Go backend and core from `golemcloud/wit-bindgen` at one immutable r
 The driver enables package-private memory conversion helpers without upgrading
 `componentize-go`, the Go compiler or the Go bindings runtime.
 
-Run `cargo make generate-sdk-go-bindings` to regenerate the SDK bindings, apply the
-existing fixups, format the output and compile it for WebAssembly. The driver replaces
-only the generated output directory; hand-written `internal/exports` stays separate.
+Git does not track the generated bindings. Run `cargo make generate-sdk-go-bindings` to
+generate the SDK bindings, apply the existing fixups, format the output and compile it for
+WebAssembly. The driver replaces only the generated output directory; hand-written
+`internal/exports` stays separate. The task's last step (`go-bindgen stamp`) writes
+`.wit-inputs` into the output: the SHA-256 of each input `.wit` file and generator source,
+which golem-cli uses to refuse stale bindings.
 Run its checks separately with `--manifest-path dev-tools/go-bindgen/Cargo.toml`:
 `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
-The Go CI job runs these checks because `dev-tools-tests` does not cover this workspace.
+`cargo make validate-sdk-go` runs these checks because `dev-tools-tests` does not cover
+this workspace.
 
 ## Tools
 

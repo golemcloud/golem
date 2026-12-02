@@ -81,6 +81,8 @@ id struct is `<Agent>ID`.
 ## Prerequisites
 
 - Stock Go matching `golem/go.mod` for `go build` and `go test`.
+- Cargo and cargo-make to generate the guest SDK's WIT bindings. Git does not track them,
+  so nothing in `sdks/go/golem` builds before `cargo make generate-sdk-go-bindings`.
 - The patched `golemcloud/go` fork to build a *component*. The CLI installs and pins
   it; see [Toolchain traps](#toolchain-traps).
 
@@ -98,7 +100,7 @@ cd sdks/go/golem  && go build ./... && go test ./... \
 
 The guest SDK is vetted for wasm at `.` only: the generated `internal/wit` bindings trip
 vet's `unsafe.Pointer` and unkeyed-field checks, so they are compiled, not vetted. CI runs
-this set, the binding drift check and the linters in the `validate-sdk-go` task
+this set, the binding determinism check and the linters in the `validate-sdk-go` task
 (`Makefile.sdk-validation.toml`).
 
 Generated binding code lands in `internal/wit/` and is wiped on every run. The
@@ -108,13 +110,23 @@ The hand-written export slots in `internal/exports/` survive because the driver 
 wit-bindgen `crates/go` bugs (tag-constant collisions, and a missing `empty.s` for the
 exports package).
 
-Regenerate the committed WIT bindings after a WIT change, and commit the result — CI
-rejects drift:
+Git does not track `internal/wit`. Generate it after a checkout, and again after every
+change or pull that changes WIT or the generator in `dev-tools`:
 
 ```shell
 cargo make generate-sdk-go-bindings
-git diff --exit-code sdks/go/golem/internal/wit
 ```
+
+The last step of the task writes `internal/wit/.wit-inputs`: the SHA-256 of each `.wit`
+file under `wit/` and of each generator source in `dev-tools`, in the `sha256sum` format
+(`shasum -a 256 -c internal/wit/.wit-inputs` checks it from `sdks/go/golem`). When
+`GOLEM_GO_PATH` (or `GOLEM_PATH`) points the CLI at this checkout, the CLI build check
+refuses missing or stale bindings, because stale bindings can still compile and give a
+component a wrong memory layout. The CLI integration test tasks depend on the generation,
+and `test-components/build-components.sh` regenerates the bindings before it builds the
+Go group (not in `check` mode, which runs the CLI check). `validate-sdk-go` generates them
+a second time into the target directory and requires the same output, because a release
+commits a separate generation.
 
 Changes that reach a running component are verified by building the test component and
 running the executor suite:
@@ -308,11 +320,20 @@ and core, and a generated external client requires the bridge and core, all at
    ignores a dependency's `replace`, so a published module that requires `v0.0.0` cannot be
    resolved.
 2. Set `versions::sdk::GO` in `cli/golem-cli/src/versions.rs` to `X`.
-3. Tag the same commit `sdks/go/core/vX`, `sdks/go/golem/vX` and `sdks/go/bridge/vX`, and
-   push the three tags together.
-4. Check that the proxy resolves each module, for example
+3. Run `scripts/release-go-sdk.sh X <approved-commit>`. Git does not track the guest SDK's
+   generated WIT bindings, but the proxy builds a module from the files of its tagged
+   commit. The script generates the bindings in a temporary worktree, commits them on top
+   of the approved commit, builds the committed tree from `git archive`, and tags the
+   release commit `sdks/go/core/vX`, `sdks/go/golem/vX` and `sdks/go/bridge/vX` locally.
+   No branch contains the release commit; the tags keep it.
+4. The script pushes nothing, and a pushed version is permanent. Check its output, then
+   push the three tags together with the command it prints.
+5. Check that the proxy resolves each module, for example
    `GOPROXY=https://proxy.golang.org go list -m github.com/golemcloud/golem/sdks/go/golem@vX`,
    and that pkg.go.dev shows the license.
+
+Only tagged releases install. A pseudo-version of a `main` commit (`go get …@main`) has no
+bindings and does not build.
 
 Two pins in `versions.rs` are released elsewhere and only change when their own release
 changes: `go_toolchain::TAG` (the `golemcloud/go` fork) and `go_dep::GO_PKG_FORK` (the

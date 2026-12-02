@@ -47,6 +47,8 @@ beforeEach(async () => {
       "cli/golem-cli/src/lib.rs",
       "sdks/anything/runtime",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/other/source",
       "test-components/shared.yaml"
@@ -136,6 +138,8 @@ test("source invalidation is per application and language independent; skills re
       "sdks/anything/runtime",
       "cli/golem-cli/src/lib.rs",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/shared.yaml",
       "golem-skills/skills/common/example/SKILL.md"
@@ -148,6 +152,7 @@ test("source invalidation is per application and language independent; skills re
   }
   await write("test-components/other/source", "changed sibling")
   await write("golem-worker-executor/src/lib.rs", "unrelated")
+  await write("dev-tools/dir-mirror/src/main.rs", "unrelated")
   await track()
   expect(await key()).toBe(baseline)
   expect(await key("example", "quick")).not.toBe(baseline)
