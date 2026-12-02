@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use golem_rust::agentic::{AgentStream, Config, spawn_local};
+use golem_rust::agentic::{
+    AgentStream, Cancelled, Config, InvocationContext, IsCancelled, spawn_local,
+};
 use golem_rust::bindings::golem::agent::host::{Datetime, RpcError, WasmRpc};
 use golem_rust::bindings::golem::api::context::{AttributeValue, current_context, start_span};
 use golem_rust::bindings::wasi::config::store as wasi_config;
@@ -2094,6 +2096,46 @@ pub trait RpcBlockingCounter {
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
     /// Grows the linear memory by one page
     fn grow_memory(&self);
+    /// Adds `amount` to the value, then waits for the promise or for the cancel request of this
+    /// invocation. On the request it ends as cancelled; on the promise it adds `amount` again
+    /// and returns the value
+    async fn add_unless_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled>;
+    /// Adds `amount` and ends as cancelled at once, whether or not a request was recorded
+    fn add_and_claim_cancelled(&mut self, amount: u64) -> Result<u64, Cancelled>;
+    /// Waits for the cancel request of this invocation, then adds `amount` and returns the value
+    /// instead of ending as cancelled
+    async fn add_after_cancel_request(&mut self, ctx: InvocationContext, amount: u64) -> u64;
+    /// Adds 1 every `interval_ms` until `ctx.signal().check()` reports the request, and then ends
+    /// with the error that the request converts to
+    async fn count_until_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        interval_ms: u64,
+    ) -> Result<u64, CountError>;
+}
+
+/// An error of its own that a cancel request converts to through `?`
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum CountError {
+    Stopped { counted: u64 },
+    Cancelled,
+}
+
+impl From<Cancelled> for CountError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl IsCancelled for CountError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 struct RpcBlockingCounterImpl {
@@ -2205,6 +2247,56 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
     fn grow_memory(&self) {
         assert_ne!(core::arch::wasm32::memory_grow::<0>(1), usize::MAX);
     }
+
+    async fn add_unless_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled> {
+        self.value += amount;
+        let signal = ctx.signal();
+        let mut cancelled = std::pin::pin!(signal.cancelled());
+        let mut promise = std::pin::pin!(golem_rust::await_promise(&promise_id));
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(cancelled) = cancelled.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(cancelled));
+            }
+            promise.as_mut().poll(cx).map(|_| Ok(()))
+        })
+        .await?;
+        self.value += amount;
+        Ok(self.value)
+    }
+
+    fn add_and_claim_cancelled(&mut self, amount: u64) -> Result<u64, Cancelled> {
+        self.value += amount;
+        Err(Cancelled)
+    }
+
+    async fn add_after_cancel_request(&mut self, ctx: InvocationContext, amount: u64) -> u64 {
+        let Cancelled = ctx.signal().cancelled().await;
+        self.value += amount;
+        self.value
+    }
+
+    async fn count_until_cancelled(
+        &mut self,
+        ctx: InvocationContext,
+        interval_ms: u64,
+    ) -> Result<u64, CountError> {
+        let signal = ctx.signal();
+        loop {
+            signal.check()?;
+            self.value += 1;
+            golem_rust::wasip3::clocks::monotonic_clock::wait_for(interval_ms * 1_000_000).await;
+            if self.value > 1_000_000 {
+                return Err(CountError::Stopped {
+                    counted: self.value,
+                });
+            }
+        }
+    }
 }
 
 // -- RPC auth parity test agent --
@@ -2289,6 +2381,18 @@ pub trait CancelTester {
 
     /// Polls an awaited `inc_after_promise` call until it is pending, then drops it.
     async fn drop_awaited_call_after_poll(&self, counter_name: String, promise_id: PromiseId);
+
+    fn create_promise(&self) -> PromiseId;
+
+    /// Starts an awaited `add_unless_cancelled(promise_id, amount)` call on the blocking counter
+    /// and keeps it pending until `drop_after` is completed, then drops it.
+    async fn drop_cooperative_call_when_released(
+        &self,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+        drop_after: PromiseId,
+    );
 
     /// Triggers `inc_after_promise(promise_id)` on the blocking counter, polls an await of its
     /// handle once and drops the await. Keeps the ID of the invocation for `await_detached`.
@@ -2749,6 +2853,29 @@ impl CancelTester for CancelTesterImpl {
         std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
             std::task::Poll::Pending => std::task::Poll::Ready(()),
             std::task::Poll::Ready(_) => panic!("promise-blocked RPC completed unexpectedly"),
+        })
+        .await;
+    }
+
+    fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise()
+    }
+
+    async fn drop_cooperative_call_when_released(
+        &self,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+        drop_after: PromiseId,
+    ) {
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name);
+        let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
+        let mut release = Box::pin(golem_rust::await_promise(&drop_after));
+        std::future::poll_fn(|cx| {
+            if call.as_mut().poll(cx).is_ready() {
+                panic!("the promise-blocked call completed unexpectedly");
+            }
+            release.as_mut().poll(cx).map(|_| ())
         })
         .await;
     }

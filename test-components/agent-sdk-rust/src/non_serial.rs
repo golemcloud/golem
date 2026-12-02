@@ -1,4 +1,4 @@
-use golem_rust::agentic::{AgentStream, Principal, spawn_local};
+use golem_rust::agentic::{AgentStream, Cancelled, InvocationContext, Principal, spawn_local};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
@@ -136,6 +136,15 @@ pub trait SharedTally {
     /// release with all four streams open. Then it writes and reads `n` more bytes through the
     /// same streams, closes them, and returns the two file sizes and the bytes read from each.
     async fn write_across_release(&self, release: PromiseId, name: String, n: u64) -> Vec<u64>;
+
+    /// Waits for `release` or for the cancel request of this invocation. On the request it adds
+    /// nothing and ends as cancelled; on the release it adds `amount` and returns the new total.
+    async fn add_unless_cancelled(
+        &self,
+        ctx: InvocationContext,
+        release: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled>;
 }
 
 fn filesystem_root() -> golem_rust::wasip3::filesystem::types::Descriptor {
@@ -618,6 +627,25 @@ impl SharedTally for SharedTallyImpl {
             p2_read,
             p3_read,
         ]
+    }
+
+    async fn add_unless_cancelled(
+        &self,
+        ctx: InvocationContext,
+        release: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled> {
+        let signal = ctx.signal();
+        let mut cancelled = std::pin::pin!(signal.cancelled());
+        let mut released = std::pin::pin!(await_promise(&release));
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(cancelled) = cancelled.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(cancelled));
+            }
+            released.as_mut().poll(cx).map(|_| Ok(()))
+        })
+        .await?;
+        Ok(Self::add(&self.total, &self.additions, amount))
     }
 }
 
