@@ -1018,7 +1018,7 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal.
+/// that principal, and none when the exception's recipient does not admit that principal.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1032,12 +1032,16 @@ fn except_kept(
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        recipient_admits(except, &holder, directory)
-            && narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
-                child_except
-                    .iter()
-                    .any(|kept| kept.contains(&narrowed, directory))
-            })
+        if !recipient_admits(except, &holder, directory) {
+            // The exception removes nothing from a grant that only this principal uses. A
+            // recipient that still holds a placeholder may admit the principal once resolved.
+            return !super::grant::contains_placeholder(&except.recipient().to_string());
+        }
+        narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
+            child_except
+                .iter()
+                .any(|kept| kept.contains(&narrowed, directory))
+        })
     })
 }
 

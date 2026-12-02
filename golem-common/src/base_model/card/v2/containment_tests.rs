@@ -674,6 +674,37 @@ fn exceptions_apply_before_containment() {
     ));
     assert!(source.contains(&child(vec![w.grant(&secret)]), &w).is_ok());
 
+    let k = w.id(1);
+    let check = |except_recipient: &str| {
+        let source = w.card(
+            1,
+            &["filesystem(?env) @ * : read : /data/**"],
+            &[&format!(
+                "filesystem(?env) @ {except_recipient} : read : /data/secret/**"
+            )],
+        );
+        source.contains(
+            &Card {
+                ancestors: vec![source.id.clone()],
+                ..w.card(
+                    2,
+                    &[&format!("filesystem(?env) @ {k} : read : /data/**")],
+                    &[],
+                )
+            },
+            &w,
+        )
+    };
+    assert!(check(&a).is_ok());
+    assert!(matches!(
+        check("?env"),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+    assert!(matches!(
+        check(&k),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+
     let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
     let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));
     let source = w.card(1, &viewing.each_ref().map(String::as_str), &[]);
@@ -923,6 +954,19 @@ fn restrictions_flow_down() {
         source.contains(
             &Card {
                 bounds: vec![],
+                ..derived.clone()
+            },
+            &w
+        ),
+        Err(ContainmentError::BoundNotKept)
+    ));
+    assert!(matches!(
+        source.contains(
+            &Card {
+                bounds: vec![Bound::Agent {
+                    agent_id: w.agents[0].id,
+                    fingerprint: AgentFingerprint(Uuid::from_u128(999)),
+                }],
                 ..derived.clone()
             },
             &w
