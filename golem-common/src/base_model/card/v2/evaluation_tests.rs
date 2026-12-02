@@ -658,20 +658,59 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
     );
     let unchanged = source.clone();
     let first = source
-        .narrow_for(&w.agent_pair(0), CardId::Stored(Uuid::from_u128(10)), &w)
+        .narrow_for(
+            &w.agent_pair(0),
+            CardId::Stored(Uuid::from_u128(10)),
+            at(NOW),
+            &w,
+        )
         .unwrap();
     let second = source
-        .narrow_for(&w.agent_pair(2), CardId::Stored(Uuid::from_u128(11)), &w)
+        .narrow_for(
+            &w.agent_pair(2),
+            CardId::Stored(Uuid::from_u128(11)),
+            at(NOW),
+            &w,
+        )
         .unwrap();
     assert_eq!(source, unchanged);
     assert_ne!(first.grants, second.grants);
     assert_eq!(first.ancestors, vec![source.id.clone()]);
     assert_eq!(
         source
-            .narrow_for(&w.agent_pair(1), CardId::Stored(Uuid::from_u128(12)), &w)
+            .narrow_for(
+                &w.agent_pair(1),
+                CardId::Stored(Uuid::from_u128(12)),
+                at(NOW),
+                &w
+            )
             .unwrap_err(),
         ContainmentError::NotAdmitted
     );
+    let mut revoked = source.clone();
+    revoked.revoked_at = Some(at(NOW - 1));
+    let with_end = |end: u64| {
+        let mut card = source.clone();
+        card.bounds.push(Bound::Time(at(end)));
+        card
+    };
+    for (card, live) in [
+        (revoked, false),
+        (with_end(NOW), false),
+        (with_end(NOW + 1), true),
+    ] {
+        let child = card.narrow_for(
+            &w.agent_pair(0),
+            CardId::Stored(Uuid::from_u128(13)),
+            at(NOW),
+            &w,
+        );
+        if live {
+            assert!(child.is_ok());
+        } else {
+            assert_eq!(child.unwrap_err(), ContainmentError::SourceEnded);
+        }
+    }
 
     let (me, other) = (w.agent_pair(0), w.agent_pair(2));
     let own = [w.files(0, "read", "/data/x")];
@@ -701,7 +740,12 @@ fn a_recipient_narrows_to_the_exact_receiver_and_derivation_keeps_placeholders()
         &[],
     );
     let child = source
-        .narrow_for(&w.agent_pair(0), CardId::Stored(Uuid::from_u128(10)), &w)
+        .narrow_for(
+            &w.agent_pair(0),
+            CardId::Stored(Uuid::from_u128(10)),
+            at(NOW),
+            &w,
+        )
         .unwrap();
     let id = w.id(0);
     assert_eq!(

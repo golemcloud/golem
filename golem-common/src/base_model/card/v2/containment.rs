@@ -130,14 +130,7 @@ impl Card {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> Result<Card, ContainmentError> {
-        if self.revoked_at.is_some()
-            || self
-                .bounds
-                .iter()
-                .any(|bound| matches!(bound, Bound::Time(end) if *end <= now))
-        {
-            return Err(ContainmentError::SourceEnded);
-        }
+        self.check_not_ended(now)?;
         let mut bounds = self.bounds.clone();
         let relative = request
             .expires_in
@@ -181,12 +174,15 @@ impl Card {
     /// recipient admits the principal, with each owner placeholder replaced by the principal's
     /// value and the principal's exact form as recipient. An exception that admits the principal
     /// is narrowed the same way; every other exception stays as it is. This card does not change.
+    /// A revoked card, or one whose time bound has ended, gives no child.
     pub fn narrow_for(
         &self,
         pair: &Pair,
         id: CardId,
+        now: Timestamp,
         directory: &dyn Directory,
     ) -> Result<Card, ContainmentError> {
+        self.check_not_ended(now)?;
         let holder = Holder::of_pair(pair, directory).ok_or(ContainmentError::NotAdmitted)?;
         let grants = self
             .grants
@@ -222,6 +218,18 @@ impl Card {
         };
         self.contains(&card, directory)?;
         Ok(card)
+    }
+
+    fn check_not_ended(&self, now: Timestamp) -> Result<(), ContainmentError> {
+        if self.revoked_at.is_some()
+            || self
+                .bounds
+                .iter()
+                .any(|bound| matches!(bound, Bound::Time(end) if *end <= now))
+        {
+            return Err(ContainmentError::SourceEnded);
+        }
+        Ok(())
     }
 
     /// Whether `child` narrows this card: each child grant is split into one grant per verb that
