@@ -3108,20 +3108,27 @@ agent. `Settled` is committed on its own when nothing is queued, for ephemeral a
 `Settled`: replay reaches the replay tail with the anchor open and settles it live. Only the
 constructor and agent methods whose declared result contains no stream can record at the return
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
-(including a manual update's), oplog-processor batches and external-tool invocations keep the
-settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
-the settled path, which runs the whole Store until every guest task exited: they run in the busy
-period. After the export's return, `InFlightPhase::Draining` waits until the
-invocation's own work ended (its export task group, which holds the guest tasks that produce its
-streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
-producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
-materializes the result in the invocation's streaming session as a task of the Store, and a result
-with streams produces again before `settle_after_own_work` settles the invocation's own schema
-producers and checks its schema outputs. The producers and output tasks are per invocation
-(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
-sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
-trapped, and the producers that agent-level work registered settle with the next settlement of an
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their work settles before their terminal, and they write no
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams and
+external-tool invocations do not take the settled path, which runs the whole Store until every
+guest task exited: they run in the busy period, under the running bound. An external-tool
+invocation's task runs the tool's body under the invocation's own attribution (not an armed
+export call: host code starts no task group); after the body returned it waits in
+`InFlightPhase::Draining` for its own work, ends its tool parent (`AfterOwnWork::EndToolParent`)
+and records its terminal, read in replay with `TerminalRead::AfterOwnWork`. Snapshot save and
+load and oplog-processor batches still run alone: admission waits for the end of the busy period
+before them (`AgentStart::WaitsForIdle`). After the export's return, `InFlightPhase::Draining`
+waits until the invocation's own work ended (its export task group, which holds the guest tasks
+that produce its streams, and its own store tasks) or the agent is idle; an agent error waits
+there first, so the producers of streams in the error run before it is mapped.
+`InFlightPhase::Materializing` then materializes the result in the invocation's streaming session
+as a task of the Store, and a result with streams produces again before `settle_after_own_work`
+settles the invocation's own schema producers and checks its schema outputs. The producers and
+output tasks are per invocation (`InvocationStreams` in `InvocationExecutionState`), so one
+invocation's settlement never settles a sibling's. A trap stops every invocation in flight, so it
+settles the producers of each of them as trapped, and the producers that agent-level work
+registered settle with the next settlement of an
 invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
 (`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
 `TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
