@@ -2164,7 +2164,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
     let Some(create_stream_session_response::Result::Success(_)) = created.result else {
         anyhow::bail!("{created:?}");
     };
-    let read = |executor: &TestWorkerExecutor| {
+    let read = |executor: &TestWorkerExecutor, admission: StreamSlotReadAdmission| {
         let mut client = executor.client.clone();
         let request = ReadStreamSlotRequest {
             route_scope: "[\"environment\",\"1\",\"route\"]".into(),
@@ -2176,7 +2176,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
             expected_method: "echo".into(),
             max_items: 0,
             max_bytes: 1_000_000,
-            admission: StreamSlotReadAdmission::Head as i32,
+            admission: admission as i32,
             ..Default::default()
         };
         async move {
@@ -2193,7 +2193,9 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
             anyhow::Ok(read)
         }
     };
-    let head = read(&executor).await?;
+    // The `echo` invocation prepares the session after it is created, and only a `WaitReady` read
+    // waits for that preparation.
+    let head = read(&executor, StreamSlotReadAdmission::WaitReady).await?;
     assert!(head.writable, "the pending session accepts external writes");
     assert!(
         archived_oplog_chunks(deps, &context, &source, 1)
@@ -2279,7 +2281,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
     // Load the agent again, as a restart or a shard reassignment does.
     drop(executor);
     let executor = start_with_oplog_config(deps, &context, Some(oplog_config())).await?;
-    let head = read(&executor).await?;
+    let head = read(&executor, StreamSlotReadAdmission::Head).await?;
     assert!(
         head.writable,
         "the reloaded session still accepts external writes"

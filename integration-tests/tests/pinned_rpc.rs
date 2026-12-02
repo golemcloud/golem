@@ -269,11 +269,13 @@ async fn kept_rpc_handle_never_reaches_a_deleted_or_recreated_remote_child(
                 "kept_agent_rpc_schedule_result",
                 data_value!("increment_scalar"),
             )
-            .await
-            .expect_err("a stale schedule must fail the caller's invocation");
-        let error = format!("{error:#}");
+            .await?
+            .into_typed::<Result<(), String>>()?
+            .expect_err("a stale schedule must fail");
+        // The schedule validates its target as trigger does, so a stale handle is a permanent
+        // refusal that reaches the guest instead of trapping its invocation.
         assert!(
-            error.contains("Not found: Worker"),
+            error.starts_with("RpcError::NotFound("),
             "stale schedule, recreate={recreate}: {error}"
         );
         assert_remote(deps, &caller_id, &child_id).await?;

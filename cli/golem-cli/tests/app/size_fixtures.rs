@@ -823,19 +823,6 @@ async fn collect_fixture(
         }
     }
     let runtime = measurement.breakdown.bucket(Bucket::Runtime);
-    // Source size changes memory minima and their encoded lengths. Keep those bytes in the
-    // reported runtime bucket, but exclude them when comparing fixtures with the same guest.
-    let runtime = if inputs.guest.is_some() {
-        runtime
-            - measurement
-                .sections
-                .iter()
-                .filter(|section| section.section == "memory")
-                .map(|section| section.bytes)
-                .sum::<u64>()
-    } else {
-        runtime
-    };
     Ok((inputs.guest.unwrap_or_default().to_vec(), runtime))
 }
 
