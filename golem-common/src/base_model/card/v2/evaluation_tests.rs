@@ -848,7 +848,10 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
     );
     let mut child = w.card(2, &[&format!("{owner} @ {id1} : invoke : *")], &[]);
     child.ancestors = vec![source.id.clone()];
-    assert_eq!(source.contains(&child, &w), Ok(()));
+    assert!(matches!(
+        source.contains(&child, &w),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
     let parts = [w.invoke(0)];
     let (agent_0, agent_1) = (w.agent_pair(0), w.agent_pair(1));
     assert!(allows(&w, Some(&agent_1), &[wallet(&source)], &[], &parts));
@@ -890,6 +893,25 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
     }
     assert!(!allows(&w, None, &[wallet(&except_for("*"))], &[], &parts));
     assert!(allows(&w, None, &[wallet(&except_for(&id0))], &[], &parts));
+
+    let person: Pair = PERSON.parse().unwrap();
+    let workers = except_for("?env/Worker(*)");
+    let golem_only = workers
+        .derive(
+            Derivation {
+                grants: vec![w.grant(&format!("{owner} @ * : invoke : *"))],
+                except: vec![w.grant(&format!("{owner} @ (\"{GOLEM}\",*) : invoke : *"))],
+                ..Derivation::default()
+            },
+            CardId::Stored(Uuid::from_u128(4)),
+            at(NOW),
+            &w,
+        )
+        .unwrap();
+    for card in [&workers, &golem_only] {
+        assert!(allows(&w, Some(&person), &[wallet(card)], &[], &parts));
+        assert!(!allows(&w, Some(&agent_0), &[wallet(card)], &[], &parts));
+    }
 }
 
 #[test]

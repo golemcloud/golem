@@ -938,9 +938,9 @@ fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) ->
 
 /// Whether an exception's recipient may admit `holder`, or an anonymous caller when `holder` is
 /// `None`. `*` admits every caller, and a recipient that names principals admits no anonymous
-/// caller, as for grants. A recipient that still holds a placeholder may admit any principal,
-/// and so may an agent named by ID whose lifetime the exception does not record, when that ID
-/// is the principal's agent.
+/// caller, as for grants. A selector that still holds a placeholder may admit any Golem
+/// principal but no principal of another issuer, as no selector admits one. An agent named by
+/// ID whose lifetime the exception does not record may admit the principal's agent.
 fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn Directory) -> bool {
     let Recipient::Set(patterns) = except.recipient() else {
         return true;
@@ -948,10 +948,12 @@ fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn 
     let Some(holder) = holder else {
         return false;
     };
-    if super::grant::contains_placeholder(&except.recipient().to_string()) {
-        return true;
-    }
     patterns.iter().any(|pattern| {
+        if let PrincipalPattern::Selector(selector) = pattern
+            && super::grant::contains_placeholder(&selector.to_string())
+        {
+            return !matches!(holder, Holder::External(_));
+        }
         pattern_admits(pattern, &except.agent_fingerprints, holder, directory)
             || matches!(
                 (pattern, holder),
