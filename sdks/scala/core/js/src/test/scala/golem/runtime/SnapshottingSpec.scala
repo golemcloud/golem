@@ -584,19 +584,28 @@ object SnapshottingSpec extends ZIOSpecDefault {
       test("save/load roundtrip restores a PrincipalRef held in state") {
         ZIO.fromFuture { implicit ec =>
           val instance = new CreatorSnapshotAgentImpl()
+          instance.state = CreatorState(
+            PrincipalRef("https://saved.example/", "Subject-3"),
+            List(
+              PrincipalRef("https://other.example/", "Subject-4"),
+              PrincipalRef("https://third.example/", "Subject-5")
+            )
+          )
           for {
             payload  <- creatorDefn.snapshotHandlers.get.save(instance).map(_.asInstanceOf[SnapshotPayload])
             restored <- creatorDefn.snapshotHandlers.get.load(payload, restoreContext)
             creator  <- restored.creator()
           } yield assertTrue(
             new String(payload.bytes, "UTF-8") ==
-              """{"creator":{"issuer":"https://login.example/","subject":"Subject-1"},""" +
-              """"approvers":[{"issuer":"https://other.example/","subject":"Subject-2"}]}""",
-            creator == PrincipalRef("https://login.example/", "Subject-1"),
-            creator != PrincipalRef("https://login.example", "Subject-1"),
-            creator != PrincipalRef("https://login.example/", "subject-1"),
+              """{"creator":{"issuer":"https://saved.example/","subject":"Subject-3"},""" +
+              """"approvers":[{"issuer":"https://other.example/","subject":"Subject-4"},""" +
+              """{"issuer":"https://third.example/","subject":"Subject-5"}]}""",
+            creator == PrincipalRef("https://saved.example/", "Subject-3"),
+            creator != PrincipalRef("https://saved.example", "Subject-3"),
+            creator != PrincipalRef("https://saved.example/", "subject-3"),
             restored.asInstanceOf[CreatorSnapshotAgentImpl].state.approvers == List(
-              PrincipalRef("https://other.example/", "Subject-2")
+              PrincipalRef("https://other.example/", "Subject-4"),
+              PrincipalRef("https://third.example/", "Subject-5")
             )
           )
         }
