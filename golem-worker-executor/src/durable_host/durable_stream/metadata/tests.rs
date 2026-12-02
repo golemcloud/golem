@@ -17,6 +17,7 @@ use crate::durable_host::durable_stream::registration::registered_stream;
 use crate::durable_host::durable_stream::tests::{TestIdentity, identity, registration};
 use crate::model::ExecutionStatus;
 use crate::services::golem_config::GolemConfig;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{
     CompressedOplogArchiveService, MultiLayerOplog, MultiLayerOplogService, OplogService,
@@ -101,6 +102,7 @@ impl Fixture {
         };
         let account = AccountId::new();
         let metadata = AgentMetadata {
+            standalone_tool: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
             agent_id: identity.agent_id,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
@@ -125,6 +127,7 @@ impl Fixture {
             ),
         };
         let create = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             agent_id: identity.agent_id,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
             agent_type_name: None,
@@ -259,6 +262,70 @@ impl Fixture {
         self.indexed.reset();
         self.blobs.reset();
     }
+}
+
+/// A stored attachment row is the row of its key only when the attachment, the stream, the
+/// consumer environment and the consumer all match. A row stored under another key is a cache
+/// miss, not the row of the key that reads it.
+#[test]
+#[timeout("30s")]
+async fn an_attachment_row_decodes_only_for_its_own_key() {
+    let fixture = Fixture::new().await;
+    let producer = fixture.producer().await;
+    let handle = producer
+        .register(None, fixture.registration(0))
+        .await
+        .unwrap()
+        .value;
+    let key = crate::durable_host::durable_stream::tests::attachment_key(
+        &fixture.identity,
+        handle.stream_id,
+    );
+    producer.prepare_attachment(key.clone(), 100).await.unwrap();
+    let own = ProducerMetadataKey::Attachment(
+        key.attachment_id,
+        key.stream_id,
+        key.consumer_environment_id,
+        key.consumer,
+    );
+    let row = producer.index.lock().await.metadata_row(&own).unwrap();
+    let bytes = golem_common::serialization::serialize(&row).unwrap();
+    let other_consumer = golem_common::model::AgentId::from_parts(7, 0x0c);
+    let other_attachment = AttachmentId::primary(
+        key.consumer_environment_id,
+        &other_consumer,
+        &key.session_key.idempotency_key,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        ProducerMetadataRow::decode_for_key(&own, &bytes),
+        Ok(ProducerMetadataRow::Attachment(value)) if value.key == key
+    ));
+    [
+        ProducerMetadataKey::Attachment(
+            other_attachment,
+            key.stream_id,
+            key.consumer_environment_id,
+            key.consumer,
+        ),
+        ProducerMetadataKey::Attachment(
+            key.attachment_id,
+            key.stream_id,
+            key.consumer_environment_id,
+            other_consumer,
+        ),
+    ]
+    .iter()
+    .for_each(|other| {
+        assert!(
+            matches!(
+                ProducerMetadataRow::decode_for_key(other, &bytes),
+                Err(ProjectionError::CacheMiss)
+            ),
+            "{other:?}"
+        );
+    });
 }
 
 #[test]
@@ -606,6 +673,43 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
 
 #[test]
 #[timeout("60s")]
+async fn mapping_free_return_is_idempotent_after_cold_load() {
+    let fixture = Fixture::new().await;
+    let bytes = golem_common::schema::streaming::encode_recursive_stream_value(
+        &SchemaValue::Option { inner: None },
+        |_, _| Err("the result has no streams".into()),
+    )
+    .unwrap();
+    let bytes = prost::Message::encode_to_vec(&bytes);
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_invocation_return(
+                None,
+                fixture.identity.invocation.clone(),
+                bytes.clone(),
+                Vec::new(),
+                None,
+                None,
+                ComponentRevision::INITIAL,
+            )
+            .await
+    };
+    let producer = fixture.producer().await;
+    let first = register(producer.clone()).await.unwrap();
+    assert_eq!(
+        register(producer.clone()).await.unwrap().oplog_index,
+        first.oplog_index
+    );
+    fixture.persist().await;
+    drop(producer);
+    let cold = fixture.producer().await;
+    let replay = register(cold).await.unwrap();
+    assert_eq!(replay.oplog_index, first.oplog_index);
+    assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
+}
+
+#[test]
+#[timeout("60s")]
 async fn external_producer_offsets_survive_indexed_cold_load() {
     let fixture = Fixture::new().await;
     let producer = fixture.producer().await;
@@ -905,7 +1009,10 @@ async fn attached_transport_sequences_survive_indexed_cold_load_with_http_interl
     assert_eq!(high_water.highest_contiguous_sequence, 2);
     assert!(!high_water.terminal);
 
-    *cold.index.lock().await = ProducerStreamIndex::default();
+    *cold.index.lock().await = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     fixture.indexed.reset();
     let rehydrated = cold
         .write_attached_items_with_nested(
@@ -2372,6 +2479,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                 .service
                 .read_durable_stream_consumer_page(
                     &owner,
+                    AgentMode::Durable,
                     fixture.identity.fingerprint,
                     &target,
                     reader,
@@ -2453,6 +2561,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                     .service
                     .read_durable_stream_consumer_page(
                         &owner,
+                        AgentMode::Durable,
                         fixture.identity.fingerprint,
                         &target,
                         reader,
@@ -2664,6 +2773,7 @@ async fn host_observation_includes_native_append_before_its_mutation() {
     };
     record.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let prepared = consumer
         .prepare_consumer_observation(None, native)
@@ -2723,6 +2833,7 @@ async fn outcome_observation_preserves_terminal_progress_across_reconstruction()
         format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: StreamConsumerObservation::Guest {
             parent_start_index: None,
+            invocation: None,
         },
         reobserves: None,
         session_key: StreamRegistrationInvocation::Local(session.idempotency_key),
@@ -2821,6 +2932,7 @@ async fn source_unavailable_outcome_preserves_overlay_progress_across_reconstruc
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: None,
+                invocation: None,
             },
             reobserves: None,
             session_key: StreamRegistrationInvocation::Local(session.idempotency_key),
@@ -3209,7 +3321,10 @@ async fn metadata_task_admission_workloads() {
                             );
                         }
                         "cold-hydration" => {
-                            *producer.index.lock().await = ProducerStreamIndex::default();
+                            *producer.index.lock().await = ProducerStreamIndex::retained_by(
+                                crate::durable_host::durable_stream::tests::identity().agent_id,
+                                OplogRetention::FULL,
+                            );
                             let query = producer.clone().hydrate_query(
                                 vec![ProducerMetadataKey::Stream(handle.stream_id)],
                                 Some(handle.stream_id),
@@ -3471,4 +3586,73 @@ async fn cold_metadata_recovers_terminal_origin_before_cancellation() {
             assert_eq!(fixture.oplog.current_oplog_index().await, horizon);
         }
     }
+}
+
+/// The projection of producer metadata folds the oplog from the retained start. An item batch at
+/// or after the start that references a registration below it gives the expired error with the
+/// start, not corrupt history. With the full oplog, the same batch is corrupt history.
+#[test]
+async fn a_projected_record_that_references_a_registration_below_the_start_is_expired() {
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, expired, idx};
+
+    let identity = identity();
+    let owner = OwnedAgentId::new(identity.environment_id, &identity.agent_id);
+    let oplog = RetainedOplog::new().await;
+    let storage = InMemoryKeyValueStorage::new();
+    let namespace =
+        crate::storage::keyvalue::KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
+            owned_agent_id: owner.clone(),
+            fingerprint: identity.fingerprint,
+        };
+    let lineage = StreamForkLineage::default();
+    let entries = BTreeMap::from([(
+        idx(5),
+        OplogEntry::StreamItems {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: OplogPayload::Inline(Box::new(StreamItemsRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                stream_id: golem_common::base_model::durable_stream::LocalStreamId(idx(3)),
+                first_sequence: 0,
+                offsets: vec![StreamOffset::new(idx(5), 0)],
+                nested_stream_ids: vec![],
+                newly_registered_stream_ids: vec![],
+                payload: StreamItemsPayload::PackedU8(vec![1]),
+            })),
+            summary: None,
+        },
+    )]);
+    let project = |retention| {
+        project_producer_metadata(
+            &storage,
+            namespace.clone(),
+            oplog.service.as_ref(),
+            &owner,
+            AgentMode::Durable,
+            identity.fingerprint,
+            retention,
+            &entries,
+            &lineage,
+        )
+    };
+
+    let retained = project(at(4)).await;
+    assert!(matches!(
+        retained,
+        Err(ProjectionError::Other(error)) if *error == SessionError::Failed(
+            StreamStoreError::Unreadable(crate::services::oplog::UnreadableOplog::new(
+                &identity.agent_id,
+                expired(4),
+            )).to_string()
+        )
+    ));
+    let full = project(OplogRetention::FULL).await;
+    assert!(matches!(
+        full,
+        Err(ProjectionError::Other(error)) if *error == SessionError::Failed(
+            StreamStoreError::CorruptHistory(
+                "producer record references an unknown local stream registration".into()
+            ).to_string()
+        )
+    ));
 }

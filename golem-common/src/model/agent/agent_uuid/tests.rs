@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::base_model::ShardId;
 use crate::base_model::agent_id::H_BITS;
+use crate::base_model::caller::{AgentPrincipal, Caller, Claims, Pair, Principal, UserPrincipal};
+use crate::base_model::{InvocationRequestKey, ShardId};
 use crate::model::agent::AgentTypeName;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
 use crate::schema::metadata::MetadataEnvelope;
@@ -27,6 +28,36 @@ use uuid::{Uuid, Variant, Version, uuid};
 
 const ENV: EnvironmentId = EnvironmentId(uuid!("6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"));
 const OTHER_ENV: EnvironmentId = EnvironmentId(uuid!("0e0d0c0b-0a09-4807-8605-040302010000"));
+
+#[test]
+fn standalone_tool_address_golden_and_domain_separation() {
+    let unique = InvocationId(uuid!("0d6d6617-2d2c-52cc-b6c7-144ab49c5e39"));
+    let address = AgentId::standalone_tool_invocation(ENV, type_id(7), unique);
+    assert_eq!(address.0, uuid!("00000007-6c95-8a53-a5e8-7638203fda27"));
+    assert_eq!(
+        address,
+        AgentId::standalone_tool_invocation(ENV, type_id(7), unique)
+    );
+    assert_eq!(address.type_id(), Some(type_id(7)));
+    assert!(address.is_issued());
+    for other in [
+        AgentId::standalone_tool_invocation(OTHER_ENV, type_id(7), unique),
+        AgentId::standalone_tool_invocation(ENV, type_id(8), unique),
+        AgentId::standalone_tool_invocation(ENV, type_id(7), InvocationId(Uuid::from_u128(1))),
+    ] {
+        assert_ne!(address, other);
+    }
+    // Identical input bytes under an agent domain must not select this address.
+    let agent = AgentId::typed(
+        type_id(7),
+        HashInput::new(KEYED_DOMAIN)
+            .environment(ENV)
+            .type_id(type_id(7))
+            .fixed(unique.0.as_bytes()),
+    );
+    assert_ne!(address, agent);
+    assert_ne!(address, AgentId::keyed(ENV, type_id(7), &key("alice", 42)));
+}
 
 fn type_id(id: u32) -> TypeId {
     TypeId::try_from(id).unwrap()
@@ -60,6 +91,21 @@ fn idempotency_key(value: &str) -> IdempotencyKey {
     IdempotencyKey::new(value.to_string())
 }
 
+fn scope(issuer: &str, subject: &str) -> IdempotencyScope {
+    IdempotencyScope::Pair {
+        issuer: issuer.to_string(),
+        subject: subject.to_string(),
+    }
+}
+
+fn user(subject: &str) -> Caller {
+    Caller::entry(Principal::User(UserPrincipal {
+        pair: Pair::new("https://idp.example/", subject),
+        claims: Claims::from_json(format!(r#"{{"sub":"{subject}"}}"#)).unwrap(),
+        authenticated_at: "2026-01-02T03:04:05.678Z".parse().unwrap(),
+    }))
+}
+
 const CALLER_FINGERPRINT: AgentFingerprint =
     AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000005"));
 const COMPONENT: ComponentId = ComponentId(uuid!("11111111-2222-4333-8444-555555555555"));
@@ -72,7 +118,12 @@ fn all_derivations() -> Vec<(&'static str, AgentId)> {
         ("keyed", root),
         (
             "idempotent_create",
-            AgentId::idempotent_create(ENV, type_id(7), "user:acct-1", &idempotency_key("key-1")),
+            AgentId::idempotent_create(
+                ENV,
+                type_id(7),
+                &scope("https://issuer.example", "alice"),
+                &idempotency_key("key-1"),
+            ),
         ),
         (
             "ephemeral_invocation",
@@ -115,7 +166,7 @@ fn golden_vectors() {
             ("keyed", "00000007-0cfd-8d08-825f-b29b4e7457ad".to_string()),
             (
                 "idempotent_create",
-                "00000007-fb86-88c4-bd22-e49a08a43417".to_string()
+                "00000007-62c6-8e72-9a0a-eb28ad99a78a".to_string()
             ),
             (
                 "ephemeral_invocation",
@@ -160,8 +211,12 @@ fn derivations_are_deterministic() {
 fn variable_length_inputs_are_length_prefixed() {
     let key = |value: &str| idempotency_key(value);
     assert_ne!(
-        AgentId::idempotent_create(ENV, type_id(7), "ab", &key("c")),
-        AgentId::idempotent_create(ENV, type_id(7), "a", &key("bc")),
+        AgentId::idempotent_create(ENV, type_id(7), &scope("i", "ab"), &key("c")),
+        AgentId::idempotent_create(ENV, type_id(7), &scope("i", "a"), &key("bc")),
+    );
+    assert_ne!(
+        AgentId::idempotent_create(ENV, type_id(7), &scope("ab", "c"), &key("k")),
+        AgentId::idempotent_create(ENV, type_id(7), &scope("a", "bc"), &key("k")),
     );
     assert_ne!(
         AgentId::durable_stream_session(ENV, type_id(7), "ab", "c"),
@@ -182,8 +237,13 @@ fn environment_and_type_are_part_of_every_typed_derivation() {
         "the type ID must be hashed, not only used as the tag"
     );
     assert_ne!(
-        AgentId::idempotent_create(ENV, type_id(7), "s", &idempotency_key("k")),
-        AgentId::idempotent_create(OTHER_ENV, type_id(7), "s", &idempotency_key("k"))
+        AgentId::idempotent_create(ENV, type_id(7), &scope("i", "s"), &idempotency_key("k")),
+        AgentId::idempotent_create(
+            OTHER_ENV,
+            type_id(7),
+            &scope("i", "s"),
+            &idempotency_key("k")
+        )
     );
     assert_ne!(
         AgentId::durable_stream_session(ENV, type_id(7), "r", "s"),
@@ -199,6 +259,57 @@ fn environment_and_type_are_part_of_every_typed_derivation() {
     );
 }
 
+/// Each derivation that depends on the caller gives two original callers two IDs for the
+/// same idempotency key, and gives one original caller one ID at every entry point.
+#[test]
+fn the_ids_of_keyed_requests_depend_on_the_original_caller() {
+    let ids = |caller: &Caller| {
+        let scope = IdempotencyScope::of(caller).expect("a user has a scope");
+        let request =
+            InvocationRequestKey::external(Some(scope.clone()), Some(&idempotency_key("key-1")));
+        [
+            AgentId::idempotent_create(ENV, type_id(7), &scope, &idempotency_key("key-1")),
+            AgentId::ephemeral_invocation(ENV, type_id(7), &request.owner_key("run")),
+            AgentId::external_tool_owner(ENV, COMPONENT, &request.owner_key("run")),
+        ]
+    };
+    let alice = ids(&user("alice"));
+    let bob = ids(&user("bob"));
+    for (of_alice, of_bob) in alice.iter().zip(&bob) {
+        assert_ne!(of_alice, of_bob);
+    }
+    assert_eq!(alice, ids(&user("alice")));
+    let through_an_agent = user("alice").propagate(Principal::Agent(AgentPrincipal::of_agent(
+        "https://golem.example".to_string(),
+        AgentId::from_parts(7, 0xc0),
+        CALLER_FINGERPRINT,
+        AgentTypeName("Relay".to_string()),
+        ENV,
+    )));
+    assert_eq!(alice, ids(&through_an_agent));
+}
+
+/// A caller without a scope has no keyed request: its key is ignored, so each request gets an
+/// owner key of its own, and with it an ephemeral instance and a tool owner of its own.
+#[test]
+fn a_caller_without_a_scope_gets_a_new_id_for_each_request() {
+    let owner_key = || {
+        InvocationRequestKey::external(
+            IdempotencyScope::of(&Caller::anonymous()),
+            Some(&idempotency_key("key-1")),
+        )
+        .owner_key("run")
+    };
+    assert_ne!(
+        AgentId::ephemeral_invocation(ENV, type_id(7), &owner_key()),
+        AgentId::ephemeral_invocation(ENV, type_id(7), &owner_key())
+    );
+    assert_ne!(
+        AgentId::external_tool_owner(ENV, COMPONENT, &owner_key()),
+        AgentId::external_tool_owner(ENV, COMPONENT, &owner_key())
+    );
+}
+
 #[test]
 fn keyed_ids_depend_on_the_key() {
     let ids: BTreeSet<AgentId> = [key("alice", 42), key("alice", 43), key("bob", 42)]
@@ -206,6 +317,77 @@ fn keyed_ids_depend_on_the_key() {
         .map(|k| AgentId::keyed(ENV, type_id(7), k))
         .collect();
     assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn json_keyed_ids_use_canonical_json_values() {
+    let json_key = |json: &str| {
+        AgentKey::new(
+            AgentTypeName("JsonAgent".into()),
+            TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+                    name: "payload".into(),
+                    body: SchemaType::json(),
+                    metadata: MetadataEnvelope::default(),
+                }])),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(json.into())],
+                },
+            ),
+        )
+        .unwrap()
+    };
+    for spellings in [
+        vec![r#"{"a":1,"b":2}"#, r#"{ "b": 2.0, "a": 1e0 }"#],
+        vec![
+            r#"{"a":[{"b":null,"c":"x,y)"},true]}"#,
+            r#"{ "\u0061": [{"c":"\u0078,y)","b":null}, true] }"#,
+        ],
+        vec!["0", "-0.0", "0e999999999999999999999999999999"],
+        vec!["1.5", "15e-1", "0.1500e+1"],
+        vec!["100", "1e2", "100.00"],
+        vec!["9007199254740993", "9007199254740993.0"],
+        vec!["18446744073709551615", "18446744073709551615.00"],
+        vec!["-9223372036854775808", "-9223372036854775808.0"],
+        vec!["1e-999999999999999999999", "10e-1000000000000000000000"],
+    ] {
+        let canonical = json_key(spellings[0]);
+        for spelling in spellings {
+            let key = json_key(spelling);
+            assert_eq!(key, canonical, "{spelling}");
+            assert_eq!(
+                AgentId::keyed(ENV, type_id(7), &key),
+                AgentId::keyed(ENV, type_id(7), &canonical),
+                "{spelling}"
+            );
+            // Formatting must not rewrite the raw constructor carrier.
+            assert_eq!(
+                key.parameters().value(),
+                &SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(spelling.into())]
+                }
+            );
+        }
+    }
+
+    let ids: BTreeSet<_> = [
+        "9007199254740992",
+        "9007199254740993",
+        "18446744073709551614",
+        "18446744073709551615",
+        "1.0000000000000001",
+        "1",
+        "0",
+        "1e-999999999999999999999",
+        "[1,2]",
+        "[2,1]",
+        r#""1""#,
+        "null",
+    ]
+    .map(|json| AgentId::keyed(ENV, type_id(7), &json_key(json)))
+    .into_iter()
+    .collect();
+    assert_eq!(ids.len(), 12);
 }
 
 #[test]

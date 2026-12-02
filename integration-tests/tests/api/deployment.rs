@@ -12,20 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::agent_secret::read_secret_value;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceDeployEnvironmentError,
     RegistryServiceGetToolReleaseError, RegistryServiceRollbackEnvironmentError,
 };
 use golem_client::model::AgentSecretCreation;
 use golem_client::model::DeploymentCreation;
+use golem_common::model::Timestamp;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentTypeInitialPermissions, AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName,
-    ComponentUpdate, ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigCreation,
+    ComponentUpdate, InstalledPlugin, PluginInstallationId, PluginPriority,
+    ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
 };
 use golem_common::model::deployment::{
     DeploymentAgentSecretDefault, DeploymentPlan, DeploymentRollback, DeploymentVersion,
@@ -54,6 +56,10 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
+use golem_common::model::plugin_registration::PluginSpecDto;
 use golem_common::model::tool::{
     RemoteToolDeployment, SecretKeyScope, ToolBindingInput, ToolFilesystemAccess, ToolName,
     ToolProvisionConfig,
@@ -73,12 +79,21 @@ use golem_common::schema::tool::{
 use golem_common::schema::validation::is_equivalent_cross_graph;
 use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::clients::registry::{
+    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
+};
+use golem_service_base::grpc::client::GrpcClientConfig;
+use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
+use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::agents::lookup_keyed_agent;
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::fs::File;
 
@@ -434,24 +449,61 @@ fn assert_secret_type_is_string(secret_type: &SchemaGraph) {
     ));
 }
 
+struct CompiledArtifact {
+    key: PathBuf,
+    last_modified_at: Timestamp,
+}
+
+async fn wait_for_compiled_artifact(
+    blob_storage: &FileSystemBlobStorage,
+    wasm_hash: Hash,
+) -> anyhow::Result<CompiledArtifact> {
+    const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
+    let blobs = blob_storage.with("packaged_wasm", "wait_for_compiled_artifact");
+    let namespace = BlobStorageNamespace::CompilationCache;
+    let directory = PathBuf::from(wasm_hash.to_string());
+    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+        loop {
+            let objects = blobs.list_dir(namespace.clone(), &directory).await?;
+            if !objects.is_empty() {
+                assert_eq!(objects.len(), 1, "one compiled artifact per Wasm hash");
+                let key = objects.into_iter().next().unwrap();
+                let metadata = blobs
+                    .get_metadata(namespace.clone(), &key)
+                    .await?
+                    .expect("the compiled artifact must exist");
+                if metadata.size > 0 {
+                    return Ok::<_, anyhow::Error>(CompiledArtifact {
+                        key,
+                        last_modified_at: metadata.last_modified_at,
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
 #[test]
-#[timeout("60s")]
+#[timeout("90s")]
 async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    use golem_test_framework::config::EnvBasedTestDependenciesConfig;
-    use sha2::{Digest, Sha256};
-    use std::time::Duration;
-
     let user = deps.user().await?.with_auto_deploy(false);
     let client = deps.registry_service().client(&user.token).await;
     let (_, first) = user.app_and_env().await?;
     let (_, second) = user.app_and_env().await?;
     let (_, marker_env) = user.app_and_env().await?;
+    // The spawned compiler uses this store, not deps.blob_storage(), which holds DSL fixtures.
+    let blob_storage = FileSystemBlobStorage::attach_existing(
+        &std::env::temp_dir().join("ittest-local-object-store/golem"),
+    )?;
 
     // An empty component with a unique custom section avoids hitting an artifact from another run.
     let mut wasm = b"\0asm\x0d\0\x01\0\0\x12\x01x".to_vec();
     wasm.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let wasm_hash = Hash::new(blake3::hash(&wasm));
     let digest = format!("sha256:{:x}", Sha256::digest(&wasm));
     let request = serde_json::from_value(json!({
         "componentName": "probe:packaged",
@@ -462,10 +514,12 @@ async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
         },
     }))?;
 
+    let mut original_artifact = None;
     for environment in [&first, &second] {
-        client
+        let component = client
             .create_component(&environment.id.0, &request, wasm.clone(), None::<Vec<u8>>)
             .await?;
+        assert_eq!(component.wasm_hash, wasm_hash);
         let plan = client
             .get_environment_deployment_plan(&environment.id.0)
             .await?;
@@ -475,58 +529,57 @@ async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
                 &deployment_creation(&plan, "0.0.1", plan.deployment_hash, vec![], vec![]),
             )
             .await?;
+        if environment.id == first.id {
+            let artifact = wait_for_compiled_artifact(&blob_storage, wasm_hash).await?;
+            // Blob metadata has millisecond precision. A later rewrite must have a new timestamp.
+            while Timestamp::now_utc().to_millis() <= artifact.last_modified_at.to_millis() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            original_artifact = Some(artifact);
+        }
     }
 
-    // A different artifact submitted after the duplicate tells us the compiler has processed it.
+    // Compile and upload queues are FIFO. This distinct artifact is a barrier after the duplicate.
     let mut changed_wasm = wasm;
     changed_wasm[11] = b'y';
+    let changed_hash = Hash::new(blake3::hash(&changed_wasm));
+    assert_ne!(changed_hash, wasm_hash);
     let marker = serde_json::from_value(json!({ "componentName": "probe:marker" }))?;
-    client
+    let marker_component = client
         .create_component(&marker_env.id.0, &marker, changed_wasm, None::<Vec<u8>>)
         .await?;
+    assert_eq!(marker_component.wasm_hash, changed_hash);
 
-    let port = EnvBasedTestDependenciesConfig::new().compilation_http_port;
-    let http = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/metrics");
-    let uploads = |metrics: &str, environment_id| {
-        let label = format!("environment_id=\"{environment_id}\"");
-        metrics
-            .lines()
-            .filter(|line| {
-                line.starts_with("golem_compilation_cache_objects_written_total{")
-                    && line.contains(&label)
-            })
-            .map(|line| {
-                line.split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-            })
-            .sum::<u64>()
-    };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let metrics = http
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            if uploads(&metrics, marker_env.id) == 1 {
-                assert_eq!(uploads(&metrics, first.id), 1);
-                assert_eq!(
-                    uploads(&metrics, second.id),
-                    0,
-                    "the second environment should reuse the compiled artifact"
-                );
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await??;
+    let marker_artifact = wait_for_compiled_artifact(&blob_storage, changed_hash).await?;
+    let original_artifact = original_artifact.unwrap();
+    assert_ne!(marker_artifact.key, original_artifact.key);
+    assert_eq!(
+        marker_artifact.key.file_name(),
+        original_artifact.key.file_name(),
+        "distinct Wasm uses the same engine fingerprint but a different cache key"
+    );
+    let blobs = blob_storage.with("packaged_wasm", "check_reuse");
+    assert_eq!(
+        blobs
+            .list_dir(
+                BlobStorageNamespace::CompilationCache,
+                Path::new(&wasm_hash.to_string()),
+            )
+            .await?,
+        vec![original_artifact.key.clone()],
+        "both environments must share one compiled artifact"
+    );
+    let metadata = blobs
+        .get_metadata(
+            BlobStorageNamespace::CompilationCache,
+            &original_artifact.key,
+        )
+        .await?
+        .expect("the shared compiled artifact must still exist");
+    assert_eq!(
+        metadata.last_modified_at, original_artifact.last_modified_at,
+        "the second environment must reuse the artifact without rewriting it"
+    );
 
     Ok(())
 }
@@ -1217,12 +1270,10 @@ async fn deploy_creates_missing_secret_from_default(
 
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1243,6 +1294,7 @@ async fn deploy_ignores_default_if_secret_already_exists(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(external(SchemaValue::String("bar".to_string()))),
@@ -1296,12 +1348,10 @@ async fn deploy_ignores_default_if_secret_already_exists(
     assert_secret_type_is_string(&secret.secret_type);
 
     // Existing value must be preserved
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("bar".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("bar".to_string()))
     );
 
     Ok(())
@@ -1322,6 +1372,7 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: None,
@@ -1374,12 +1425,10 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
 
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1400,6 +1449,7 @@ async fn deploy_fails_if_existing_secret_type_mismatches_default(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::bool()),
                 secret_value: Some(external(SchemaValue::Bool(false))),
@@ -1930,6 +1980,153 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         "restoring a release must make its preserved grants active again"
     );
 
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let redeployer = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let client = owner.registry_service_client().await;
+    let redeployer_client = redeployer.registry_service_client().await;
+    let environment = format!(
+        "{}/{}/{}",
+        owner.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    let grantee = redeployer.account_email.as_str();
+    client
+        .create_permission_share(
+            &owner.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: redeployer.account_email.clone(),
+                name: PermissionShareName("remote-processor-redeploy".into()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!("environment({environment}) @ {grantee} : view :"),
+                        format!("environment({environment}) @ {grantee} : view-deployment-plan :"),
+                        format!("environment({environment}) @ {grantee} : deploy :"),
+                        format!("environment.tool-grant({environment}) @ {grantee} : view : *"),
+                    ],
+                    lower_negative: vec![],
+                    upper_positive: vec![],
+                    upper_negative: vec![],
+                },
+            },
+        )
+        .await?;
+    let tool = client
+        .create_environment_tool_grant(
+            &env.id.0,
+            &EnvironmentToolGrantCreation {
+                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                    account: AccountEmail::new("builtin-tool-owner@golem.cloud"),
+                    name: "read-file".try_into().unwrap(),
+                    version: "0.4.2".into(),
+                }),
+                automatic: false,
+            },
+        )
+        .await?;
+    let grant = client
+        .list_environment_environment_plugin_grants(&env.id.0)
+        .await?
+        .values
+        .into_iter()
+        .find(|grant| grant.plugin.name == "golem-otlp-exporter")
+        .expect("built-in OTLP processor grant");
+    let PluginSpecDto::OplogProcessor(processor) = grant.plugin.spec;
+    let (mut request, mut remote_hash) = filesystem_remote_tool(&tool);
+    request.agent_bindings.clear();
+    remote_hash.bindings.clear();
+    remote_hash.agent_middleware_bindings.clear();
+    let mut initial = None;
+    let registry = deps.registry_service();
+    let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
+        host: registry.grpc_host(),
+        port: registry.grpc_port(),
+        client_config: GrpcClientConfig::default(),
+        invalidation_event_subscriber: Default::default(),
+    });
+
+    for (deployer_client, deployer, version) in [
+        (&client, owner.account_id, "first"),
+        (&redeployer_client, redeployer.account_id, "second"),
+        (&redeployer_client, redeployer.account_id, "after-rollback"),
+    ] {
+        let request_id = PluginInstallationId::new();
+        let parameters = BTreeMap::from([("service-name".into(), version.into())]);
+        request.provision.plugins = vec![InstalledPlugin {
+            installation_id: request_id,
+            installation_name: "audit".into(),
+            environment_plugin_grant_id: grant.id,
+            priority: PluginPriority(0),
+            parameters: parameters.clone(),
+            plugin_registration_id: grant.plugin.id,
+            plugin_name: grant.plugin.name.clone(),
+            plugin_version: grant.plugin.version.clone(),
+            oplog_processor_component_id: Some(processor.component_id),
+            oplog_processor_component_revision: Some(processor.component_revision),
+            installed_by: deployer,
+        }];
+        remote_hash.provision = (&request.provision).into();
+        let plan = deployer_client
+            .get_environment_deployment_plan(&env.id.0)
+            .await?;
+        let mut expected = plan.to_diffable();
+        add_remote_tool_hash_input(&mut expected, &request, remote_hash.clone());
+        let deployment = deployer_client
+            .deploy_environment(
+                &env.id.0,
+                &deployment_creation(
+                    &plan,
+                    version,
+                    expected.hash()?,
+                    Vec::new(),
+                    vec![request.clone()],
+                ),
+            )
+            .await?;
+        let state = grpc
+            .get_tool_deployment_state_at_revision(env.id, deployment.revision)
+            .await?
+            .expect("deployed tool state");
+        let [installed] = state.registered_tools[&request.name]
+            .registration
+            .provision
+            .plugins
+            .as_slice()
+        else {
+            panic!("expected exactly one processor installation");
+        };
+        assert_ne!(installed.installation_id, request_id);
+        assert_eq!(installed.installed_by, owner.account_id);
+        assert_eq!(installed.parameters, parameters);
+        if let Some((initial_id, initial_revision)) = initial {
+            assert_eq!(installed.installation_id, initial_id);
+            if version == "second" {
+                let rollback = client
+                    .rollback_environment(
+                        &env.id.0,
+                        &DeploymentRollback {
+                            current_revision: deployment.current_revision,
+                            deployment_revision: initial_revision,
+                        },
+                    )
+                    .await?;
+                assert_eq!(rollback.revision, initial_revision);
+                assert_ne!(rollback.current_revision, deployment.current_revision);
+            }
+        } else {
+            initial = Some((installed.installation_id, deployment.revision));
+        }
+    }
     Ok(())
 }
 

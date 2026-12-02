@@ -47,6 +47,7 @@ jsonwebtoken = { workspace = true }
 log = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
+rand = { workspace = true }
 redis = { workspace = true }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true }
@@ -80,3 +81,6 @@ libc = { workspace = true }
 
 [features]
 default = []
+
+[dev-dependencies]
+figment = { workspace = true, features = ["test"] }

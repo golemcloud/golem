@@ -1,9 +1,9 @@
 use super::*;
 use anyhow::Context as _;
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -308,7 +308,7 @@ async fn stop_order(
     assert!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     if let Some(deleting) = deleting {
         before_remove.take().unwrap().1.send(()).unwrap();

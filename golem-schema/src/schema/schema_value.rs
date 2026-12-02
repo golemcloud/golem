@@ -144,6 +144,8 @@ pub enum SchemaValue {
         url: String,
     },
     Uuid(uuid::Uuid),
+    /// JSON text, validated against `SchemaType::Json` at acceptance.
+    Json(String),
     Datetime {
         value: Timestamp,
     },
@@ -308,12 +310,32 @@ pub struct UnionValuePayload {
 #[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
 pub struct SecretValuePayload {
     pub secret_id: uuid::Uuid,
+    pub environment_id: EnvironmentId,
+    pub owner: SecretOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_key: Option<Vec<String>>,
-    pub version: u64,
     pub resolved_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+}
+
+/// The owner of a secret, independent of the holder of its handle.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SecretOwner {
+    Environment,
+    Agent {
+        #[serde(rename = "agentId")]
+        agent_id: uuid::Uuid,
+        fingerprint: uuid::Uuid,
+    },
+    Tool {
+        #[serde(rename = "toolName")]
+        tool_name: String,
+    },
 }
 
 /// Capability value: the trusted internal/persistent representation of a

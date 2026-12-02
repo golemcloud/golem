@@ -48,6 +48,13 @@ impl DurableStreamStore {
                 .await
         })
         .await
+        .inspect(|outcome| self.wake_if_accepted(outcome))
+    }
+
+    fn wake_if_accepted(&self, outcome: &ExternalAppendOutcome) {
+        if matches!(outcome, ExternalAppendOutcome::Accepted(_)) {
+            self.wake_for_input();
+        }
     }
 
     /// Rejects empty value batches, oversized items and malformed packed byte batches.
@@ -132,6 +139,7 @@ impl DurableStreamStore {
                     .await
             })
             .await
+            .inspect(|outcome| self.wake_if_accepted(outcome))
     }
 
     async fn append_external_input_owned(

@@ -15,6 +15,8 @@ import golem.schema.validation.RefResolution
 object HttpAgentValidation {
   def validate(agent: AgentMetadata): Either[String, Unit] = {
     if (agent.methods.map(_.name).distinct.size != agent.methods.size) return Left("duplicate-method")
+    val a2aError = agent.a2a.flatMap(validateA2a(agent, _))
+    if (a2aError.nonEmpty) return Left(a2aError.get)
     if (
       agent.httpMount.exists(m =>
         !FileMappingParser.validateCompiled(m.staticBindings) ||
@@ -38,6 +40,23 @@ object HttpAgentValidation {
         case _                                                   => Right(())
       }
   }
+
+  /**
+   * Checks what the SDK sees of an A2A handler: the method exists and takes one
+   * `Multimodal` parameter. The host checks the rest of the handler's shape
+   * when the component is deployed.
+   */
+  private def validateA2a(agent: AgentMetadata, a2a: A2aDetails): Option[String] =
+    agent.methods.find(_.name == a2a.handler) match {
+      case None =>
+        Some(s"agent '${agent.name}' declares A2A handler '${a2a.handler}', but it has no method with that name")
+      case Some(method)
+          if method.input.parameters.map(_.graph.root.metadata.role) != List(Some(Role.StandardMultimodal)) =>
+        Some(
+          s"agent '${agent.name}' A2A handler '${a2a.handler}' must take exactly one golem.schema.Multimodal parameter"
+        )
+      case Some(_) => None
+    }
 
   def ephemeralSnapshotting(agentName: String): String =
     s"agent '$agentName' is ephemeral and declares snapshotting, but ephemeral agents take no snapshots. " +

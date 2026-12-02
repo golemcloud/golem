@@ -72,11 +72,13 @@ Available template variables:
 
 - `componentName` (alias `component_name`): the current component name.
 - `appRootDir`: the absolute application root directory.
+- `componentBuildRootDir`: in a component build template, the absolute package directory for a `path:` package, otherwise the application root.
 - `golemTempDir`: the absolute Golem temporary directory for this application.
 - `componentDir`: the absolute effective component directory, including its `dir` override.
 - `componentDirRel`: the component directory relative to the application root, with `/` separators; empty for the root or a component outside it.
 - `cargoTarget`: the Cargo target directory, resolved lazily using the application root in Cargo workspace mode, or the component directory otherwise.
-- `moonbitBuildPackagePath`: the artifact path below `_build/wasm/<profile>/build/`. For a root package it is `<application-name>.wasm` (the part of the component name before `:`); for a subpackage it is `<componentDirRel>/<last-directory-segment>.wasm`.
+- `moonbitBuildPackagePath`: the artifact path within the built MoonBit module. For a root package it is the application name followed by `.wasm`, using the producer's application name for a `path:` package. For a subpackage it is the directory relative to the build root followed by `<last-directory-segment>.wasm`.
+- `moonbitProducerName`: the producer's application name in a MoonBit `path:` component build template. It is unset for ordinary application components.
 
 Available naming related string transforming functions:
 
@@ -597,7 +599,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "localServer.routerAddr",
   }}>
-    ***Optional bind address*** for the built-in local preset's main API. `golem server run` binds to this address, and other `golem` commands targeting the preset connect to it. When it is `0.0.0.0`, commands connect through `127.0.0.1`. Must be an IPv4 address literal; host names are not supported. Defaults to `127.0.0.1` for binding and `localhost` for connections. The server refuses to bind an address that is not loopback while the configuration uses a well-known default secret, such as the local admin token; see [`golem-local-dev-server`](/next/how-to-guides/common/golem-local-dev-server) for the configuration file that replaces them. This field applies only to the main API. All listeners, including HTTP API and MCP, default to loopback. To expose HTTP API or MCP remotely, set `worker_service.bind_address` in the server configuration and replace all well-known secrets. Deployment `subdomain` values always expand to `<subdomain>.localhost:<port>`, which resolves only on the machine running the server. To reach local deployments from another machine, use `domain` with a host name that resolves there.
+    ***Optional bind address*** for the built-in local preset's main API. `golem server run` binds to this address, and other `golem` commands targeting the preset connect to it. When it is `0.0.0.0`, commands connect through `127.0.0.1`. Must be an IPv4 address literal; host names are not supported. Defaults to `127.0.0.1` for binding and `localhost` for connections. The server refuses to bind an address that is not loopback while the configuration uses a well-known default secret, such as the local admin token; see [`golem-local-dev-server`](/next/how-to-guides/common/golem-local-dev-server) for the configuration file that replaces them. This field applies only to the main API. All listeners, including HTTP API and MCP, default to loopback. To expose HTTP API or MCP remotely, set `advanced.worker_service.bind_address` in the server configuration and replace all well-known secrets. Deployment `subdomain` values always expand to `<subdomain>.localhost:<port>`, which resolves only on the machine running the server. To reach local deployments from another machine, use `domain` with a host name that resolves there.
   </Field>
 
   <Field meta={{
@@ -633,7 +635,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "localServer.systemMemoryOverride",
   }}>
-    ***Optional positive byte-size string*** that overrides detected system memory for local agent admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
+    ***Optional positive byte-size string*** that overrides detected system memory for local agent admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM_ADVANCED__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `advanced.worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
   </Field>
 
   <Field meta={{
@@ -1406,7 +1408,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.build[*].preinitializeJs",
   }}>
-    ***WASM input path*** for JavaScript preinitialization. Requires `into` (the output WASM path). Both paths resolve against the effective component directory.
+    ***Prebuilt QuickJS WASM template path*** for JavaScript preinitialization. Requires `module` (the bundled JavaScript path) and `into` (the output WASM path). The initializer receives the source separately so the template's compiled native code can be reused. All paths resolve against the effective component directory.
   </Field>
 
   <Field

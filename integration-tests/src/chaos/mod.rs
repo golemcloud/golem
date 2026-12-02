@@ -186,11 +186,8 @@ pub enum ScenarioCode {
     /// One executor's wall clock moved half a minute behind the rest of the
     /// cluster.
     ///
-    /// A uniformly wrong clock is invisible to every comparison a pod makes
-    /// between two of its own readings, so the fault can only be seen where one
-    /// machine's clock is judged against another's. On this platform that is the
-    /// quota lease: the shard-manager mints `expires_at` and the executor decides
-    /// against it when to renew and whether the lease is already dead.
+    /// Quota lease expiry and renewal eligibility use the executor's monotonic
+    /// clock. The wall clock can still affect waiter credit and scheduled work.
     S19,
 }
 
@@ -748,8 +745,8 @@ pub struct RelayConfig {
 #[serde(rename_all = "camelCase")]
 pub struct SkewConfig {
     /// What the workflow asks Chaos Mesh to do to the pod's clock, in
-    /// milliseconds. Negative for a clock set behind, which is the only
-    /// direction that produces a disagreement — see [`skew`].
+    /// milliseconds. A negative value moves the target clock backward from
+    /// its prior reading.
     ///
     /// Mirrored here rather than read from the manifest because the driver never
     /// touches Kubernetes. It is what the report is judged against, so a value
@@ -1824,7 +1821,7 @@ impl ScenarioConfig {
                 // evidence has to come from outside the workload, and for S15A
                 // it does — the scheduler polls its own schema on the delayed
                 // cluster whether or not anything is scheduled, so
-                // `db_success_seconds{svc="scheduler_storage"}` moves under the
+                // `golem_db_success_seconds{svc="scheduler_storage"}` moves under the
                 // fault regardless. The runbook says to check it.
                 if slowed.is_empty() && steady.is_empty() {
                     anyhow::bail!(
@@ -1949,11 +1946,8 @@ impl ScenarioConfig {
                 self.code
             )
         })?;
-        // A skew of zero is a run with no fault in it. The direction matters
-        // just as much: a clock that runs *fast* makes an executor renew its
-        // lease early, which costs an extra RPC and produces no disagreement at
-        // all. Only a clock set behind can make a pod act on a lease the
-        // granting authority has already retired.
+        // A skew of zero is a run with no fault in it.
+        // S19 requires a backward wall clock step.
         if config.injected_offset_ms >= 0 {
             anyhow::bail!(
                 "chaos scenario {}: skew.injectedOffsetMs is {}, and a clock set forward (or not \
@@ -1992,9 +1986,8 @@ impl ScenarioConfig {
                 self.code
             );
         }
-        // The quota lease is the only cross-clock contract on this platform, so
-        // a skew run that drives no quota agents has nothing the fault can
-        // reach and no cell to judge.
+        // S19 uses quota agents to place the fault, take clock readings, and
+        // report quota latency.
         if !self.drives_stream(Stream::Quota) {
             anyhow::bail!(
                 "chaos scenario {}: a `skew` block with no quota agents in the workload, and the \
@@ -2638,7 +2631,7 @@ mod tests {
                 resolution.poisoned_name.starts_with("shard-manager."),
                 "{code} poisons {}, but the only name the executor resolves towards the shard \
                  manager is shard-manager.<namespace>.svc.cluster.local — see \
-                 GOLEM__SHARD_MANAGER__HOST on the worker-executor deployment",
+                 GOLEM_ADVANCED__WORKER_EXECUTOR__SHARD_MANAGER__HOST on the worker-executor deployment",
                 resolution.poisoned_name
             );
         }

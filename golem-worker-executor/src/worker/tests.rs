@@ -21,6 +21,7 @@ use super::*;
 use golem_common::model::oplog::AgentError;
 use golem_common::model::{AssistedSelection, IdempotencyKey, UsableAutomaticSnapshot};
 use golem_common::schema::SchemaValue;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 fn accounting_tracker(saved: u64, current: u64) -> LinearMemoryTracker {
@@ -422,7 +423,7 @@ fn only_a_fenced_terminal_write_is_a_lost_shard() {
             level: 0,
             details: "injected archive failure".to_string(),
         })),
-        Ok(WorkerExecutorError::OplogFailed { details, .. })
+        Ok(WorkerExecutorError::OplogFailed { failure: OplogFailure::Failed { details }, .. })
             if details.contains("injected archive failure")
     ));
     let fence = OplogFence {
@@ -668,42 +669,32 @@ fn scheduled_archive_remains_valid_after_the_oplog_advances() {
 
 #[test]
 fn cancelled_resident_requests_are_pruned_without_dropping_snapshots() {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let read = QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    };
-    assert!(!read.is_abandoned());
-    drop(receiver);
-    let mut queue = VecDeque::from([read, QueuedWorkerInvocation::SaveSnapshot]);
-    queue.retain(|invocation| !invocation.is_abandoned());
+    let mut queue = resident_queue::ResidentQueue::default();
+    let wait = queue.wait_for_residency();
+    let (sender, wallet) = oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+    queue.push_back(QueuedWorkerInvocation::SaveSnapshot);
+    assert_eq!(queue.len(), 3);
+    drop(wait);
+    drop(wallet);
+    queue.prune_abandoned();
     assert_eq!(queue.len(), 1);
-    assert!(matches!(queue[0], QueuedWorkerInvocation::SaveSnapshot));
+    assert!(matches!(
+        queue.pop_work(),
+        Some(QueuedWorkerInvocation::SaveSnapshot)
+    ));
 }
 
 #[test]
-async fn resident_filesystem_requests_receive_lifecycle_failures() {
+async fn residency_waits_receive_lifecycle_failures_and_survive_readiness_resolution() {
+    let mut queue = resident_queue::ResidentQueue::default();
+    let kept = queue.wait_for_residency();
+    queue.resolve_readiness_awaiters(None);
+    assert_eq!(queue.len(), 1);
     let error = WorkerExecutorError::runtime("initialization failed");
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    QueuedWorkerInvocation::ReadFile {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        selection: FileByteSelection::Full,
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(
-        receiver.await.unwrap(),
-        Err(FileReadError::Lifecycle)
-    ));
-
-    let (sender, receiver) = oneshot::channel();
-    QueuedWorkerInvocation::GetFileSystemNode {
-        path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-        sender,
-    }
-    .fail(&error);
-    assert!(matches!(receiver.await.unwrap(), Err(actual) if actual == error));
+    queue.resolve_readiness_awaiters(Some(&error));
+    assert!(queue.is_empty());
+    assert!(matches!(kept.await.unwrap(), Err(actual) if actual == error));
 }
 
 #[test]
@@ -1711,20 +1702,20 @@ fn start_attempt_exact_duplicate_matches_and_mismatch_does_not() {
 }
 
 fn status_with_current_key(status: AgentStatus, key: &InvocationId) -> AgentStatusRecord {
-    AgentStatusRecord {
+    let mut record = AgentStatusRecord {
         status,
-        running: Some(golem_common::model::RunningInvocation {
-            key: *key,
-            request: golem_common::model::InvocationRequestRef {
-                index: OplogIndex::INITIAL,
-                accepted_at: Timestamp::from(0),
-                operation: None,
-            },
-            last_change: OplogIndex::INITIAL,
-            last_change_at: Timestamp::from(0),
-        }),
         ..AgentStatusRecord::default()
-    }
+    };
+    record.running.start(
+        *key,
+        golem_common::model::InvocationRequestRef {
+            index: OplogIndex::INITIAL,
+            accepted_at: Timestamp::from(0),
+            operation: None,
+        },
+        Timestamp::from(0),
+    );
+    record
 }
 
 #[test]
@@ -2401,6 +2392,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
         component_id,
         constructor: None,
         keyed: true,
+        standalone_tool: None,
     };
     let unkeyed = NewOwner::untyped(component_id);
     let recorded = |intent: CreateIntent| {

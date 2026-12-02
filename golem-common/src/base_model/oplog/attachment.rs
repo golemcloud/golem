@@ -294,6 +294,7 @@ impl ToolAttachmentHistory {
         }
         if let StreamConsumerObservation::Guest {
             parent_start_index: Some(parent),
+            ..
         } = read.observation
             && (!parent.is_defined() || parent >= index)
         {
@@ -396,6 +397,7 @@ impl ToolAttachmentHistory {
             }
             if let StreamConsumerObservation::Guest {
                 parent_start_index: Some(parent),
+                ..
             } = old.observation
                 && (!parent.is_defined() || parent >= original)
             {

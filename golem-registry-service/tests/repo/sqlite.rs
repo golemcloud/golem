@@ -21,6 +21,7 @@ use golem_registry_service::repo::account_tree::{DbAccountTreeRepo, preview_sche
 use golem_registry_service::repo::account_usage::DbAccountUsageRepo;
 use golem_registry_service::repo::agent_secret::DbAgentSecretRepo;
 use golem_registry_service::repo::application::DbApplicationRepo;
+use golem_registry_service::repo::audit_staging::DbAuditStagingRepo;
 use golem_registry_service::repo::component::DbComponentRepo;
 use golem_registry_service::repo::deployment::DbDeploymentRepo;
 use golem_registry_service::repo::environment::DbEnvironmentRepo;
@@ -131,6 +132,7 @@ async fn deps(db: &SqliteDb) -> Deps {
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(db.pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(db.pool.clone())),
         installation_repo: Box::new(DbInstallationRepo::logged(db.pool.clone())),
+        audit_staging_repo: Box::new(DbAuditStagingRepo::logged(db.pool.clone())),
         application_repo: Box::new(DbApplicationRepo::logged(db.pool.clone())),
         environment_repo: std::sync::Arc::new(DbEnvironmentRepo::logged(db.pool.clone())),
         blob_storage: std::sync::Arc::new(
@@ -162,6 +164,21 @@ async fn deps(db: &SqliteDb) -> Deps {
 // Test cases --------------------------------------------------------------------------------------
 
 #[test]
+async fn permission_share_mutations_invalidate_target_authentication(deps: &Deps, db: &SqliteDb) {
+    crate::repo::permission_share::mutations_invalidate_target_authentication(deps, db).await;
+}
+
+#[test]
+async fn permission_share_invalidation_failure_rolls_back_mutations(deps: &Deps, db: &SqliteDb) {
+    crate::repo::permission_share::invalidation_failure_rolls_back_mutations(deps, db).await;
+}
+
+#[test]
+async fn permission_share_creation_signals_only_after_success(deps: &Deps, db: &SqliteDb) {
+    crate::repo::permission_share::creation_signals_only_after_success(deps, db).await;
+}
+
+#[test]
 async fn test_runtime_card_creation_is_idempotent_and_rejects_conflicts(deps: &Deps) {
     crate::repo::common::test_runtime_card_creation_is_idempotent_and_rejects_conflicts(deps).await;
 }
@@ -174,6 +191,84 @@ async fn test_runtime_card_creation_rejects_system_cards(deps: &Deps) {
 #[test]
 async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
     crate::repo::common::test_installation_golem_issuer_is_stored_once(deps).await;
+}
+
+#[test]
+async fn test_audit_staging_stores_a_record_once(deps: &Deps) {
+    crate::repo::common::test_audit_staging_stores_a_record_once(deps).await;
+}
+
+#[test]
+async fn test_audit_staging_insert_commits_with_its_transaction(deps: &Deps) {
+    crate::repo::common::test_audit_staging_insert_commits_with_its_transaction(deps).await;
+}
+
+#[test]
+async fn test_audit_staging_keeps_the_record_of_a_decision(deps: &Deps) {
+    crate::repo::common::test_audit_staging_keeps_the_record_of_a_decision(deps).await;
+}
+
+#[test]
+async fn test_audit_staging_fills_the_target_account_from_the_environment(deps: &Deps) {
+    crate::repo::common::test_audit_staging_fills_the_target_account_from_the_environment(deps)
+        .await;
+}
+
+#[test]
+async fn test_audit_staging_keeps_the_target_account_of_the_record(deps: &Deps) {
+    crate::repo::common::test_audit_staging_keeps_the_target_account_of_the_record(deps).await;
+}
+
+#[test]
+async fn test_audit_staging_stores_a_record_of_an_unknown_environment_without_an_account(
+    deps: &Deps,
+) {
+    crate::repo::common::test_audit_staging_stores_a_record_of_an_unknown_environment_without_an_account(deps).await;
+}
+
+#[test]
+async fn test_an_api_token_revoke_writes_one_audit_record(deps: &Deps) {
+    crate::repo::common::test_an_api_token_revoke_writes_one_audit_record(deps).await;
+}
+
+#[test]
+async fn test_an_api_token_revoke_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    crate::repo::common::test_an_api_token_revoke_whose_record_cannot_be_written_is_unavailable(
+        deps,
+    )
+    .await;
+}
+
+#[test]
+async fn test_a_token_listing_writes_one_listing_record(deps: &Deps) {
+    crate::repo::common::test_a_token_listing_writes_one_listing_record(deps).await;
+}
+
+#[test]
+async fn test_a_narrowed_token_listing_hides_rows_without_a_record(deps: &Deps) {
+    crate::repo::common::test_a_narrowed_token_listing_hides_rows_without_a_record(deps).await;
+}
+
+#[test]
+async fn test_a_secret_listing_records_only_the_returned_rows(deps: &Deps) {
+    crate::repo::common::test_a_secret_listing_records_only_the_returned_rows(deps).await;
+}
+
+#[test]
+async fn test_a_listing_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    crate::repo::common::test_a_listing_whose_record_cannot_be_written_is_unavailable(deps).await;
+}
+
+#[test]
+async fn test_an_account_create_writes_one_audit_record(deps: &Deps) {
+    crate::repo::common::test_an_account_create_writes_one_audit_record(deps).await;
+}
+
+#[test]
+async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keeps_the_card(
+    deps: &Deps,
+) {
+    crate::repo::common::test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keeps_the_card(deps).await;
 }
 
 #[test]
@@ -261,6 +356,11 @@ async fn test_deleted_environment_default_card_revoke_returns_not_found(deps: &D
 }
 
 #[test]
+async fn test_environment_default_card_ref_names_its_owner_account(deps: &Deps) {
+    crate::repo::common::test_environment_default_card_ref_names_its_owner_account(deps).await;
+}
+
+#[test]
 async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &Deps) {
     crate::repo::common::test_deleted_environment_default_card_is_not_reported_existing(deps).await;
 }
@@ -292,6 +392,36 @@ async fn test_environment_default_card_tracks_application_rename(deps: &Deps) {
 #[test]
 async fn test_agent_secret_get_revision_include_deleted(deps: &Deps) {
     crate::repo::common::test_agent_secret_get_revision_include_deleted(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_identity(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_identity(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_constraints(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_constraints(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_principal_destinations(deps: &Deps) {
+    crate::repo::common::test_agent_secret_principal_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_revision_destinations(deps: &Deps) {
+    crate::repo::common::test_agent_secret_revision_destinations(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_owner_lookups(deps: &Deps) {
+    crate::repo::common::test_agent_secret_owner_lookups(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_environment_restore(deps: &Deps) {
+    crate::repo::common::test_agent_secret_environment_restore(deps).await;
 }
 
 #[test]

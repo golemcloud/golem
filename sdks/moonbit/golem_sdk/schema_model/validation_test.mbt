@@ -26,6 +26,129 @@ fn branch(
 // ============================================================
 
 ///|
+test "shape roles are misplaced on fields, cases and union branches" {
+  for role in [@types.StandardMultimodal, @types.TaskUpdate] {
+    let metadata = { ..empty_metadata(), role: Some(role), }
+    for
+      root in [
+        schema_type(
+          Record([{ name: "payload", body: schema_type(Json), metadata, }]),
+        ),
+        schema_type(
+          Variant([
+            { name: "payload", payload: Some(schema_type(Json)), metadata, },
+          ]),
+        ),
+        schema_type(
+          Union([
+            {
+              tag: "payload",
+              body: vstr(),
+              discriminator: @types.Prefix("p"),
+              metadata,
+            },
+          ]),
+        ),
+      ] {
+      let errors = validate_graph({ defs: [], root, })
+      assert_true(errors.iter().any(e => e is MisplacedRole(_)))
+    }
+  }
+  for name in ["standard-multimodal", "task-update"] {
+    let root : SchemaType = {
+      body: Json,
+      metadata: { ..empty_metadata(), role: Some(@types.Other(name)), },
+    }
+    assert_eq(validate_graph({ defs: [], root, }).length(), 0)
+  }
+}
+
+///|
+fn shape_errors(graph : SchemaGraph) -> Array[String] {
+  validate_graph(graph).map(e => {
+    match e {
+      RoleShapeMismatch(role~, reason~) => "\{role}: \{reason}"
+      other => repr(other)
+    }
+  })
+}
+
+///|
+test "shape roles accept their shape, also behind a reference, and report the first difference" {
+  let multimodal = standard_multimodal_type()
+  let task_update = task_update_type()
+  assert_eq(shape_errors({ defs: [], root: multimodal, }), [])
+  assert_eq(shape_errors({ defs: [], root: task_update, }), [])
+  assert_eq(
+    shape_errors({
+      defs: [def("parts", multimodal)],
+      root: {
+        body: Ref("parts"),
+        metadata: { ..empty_metadata(), role: Some(@types.StandardMultimodal), },
+      },
+    }),
+    [],
+  )
+  assert_eq(
+    shape_errors({
+      defs: [],
+      root: {
+        body: Json,
+        metadata: { ..empty_metadata(), role: Some(@types.TaskUpdate), },
+      },
+    }),
+    ["task-update: the root must be a variant, found json"],
+  )
+  guard standard_part_type().body is Variant(cases) else { fail("part") }
+  let renamed = cases.map(c => {
+    if c.name == "data" {
+      { ..c, name: "json", }
+    } else {
+      c
+    }
+  })
+  assert_eq(
+    shape_errors({
+      defs: [],
+      root: { ..multimodal, body: List(schema_type(Variant(renamed))), },
+    }),
+    [
+      "standard-multimodal: the root must have the cases [text, binary, data], found [text, binary, json]",
+    ],
+  )
+  guard task_update.body is Variant([progress, artifact]) else { fail("task") }
+  guard artifact.payload is Some({ body: Record(fields), .. }) else {
+    fail("artifact")
+  }
+  let missing_last = {
+    ..task_update,
+    body: Variant([
+      progress,
+      {
+        ..artifact,
+        payload: Some(schema_type(Record(fields.filter(f => f.name != "last")))),
+      },
+    ]),
+  }
+  assert_eq(shape_errors({ defs: [], root: missing_last, }), [
+    "task-update: `artifact` must have the fields [id, parts, append, last], found [id, parts, append]",
+  ])
+  let unmarked = {
+    ..task_update,
+    body: Variant([
+      {
+        ..progress,
+        payload: Some({ ..multimodal, metadata: empty_metadata(), }),
+      },
+      artifact,
+    ]),
+  }
+  assert_eq(shape_errors({ defs: [], root: unmarked, }), [
+    "task-update: `progress` must have role standard-multimodal, found none",
+  ])
+}
+
+///|
 test "well-formed record graph passes" {
   let rec = schema_type(
     Record([field("name", vstr()), field("age", schema_type(S32(None)))]),

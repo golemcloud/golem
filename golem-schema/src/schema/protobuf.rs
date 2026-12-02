@@ -32,7 +32,7 @@ use crate::schema::schema_type::{
 };
 use crate::schema::schema_value::{
     BinaryValuePayload, DurationValuePayload, PermissionCardValuePayload, ResultValuePayload,
-    SchemaValue, TextValuePayload, UnionValuePayload, VariantValuePayload,
+    SchemaValue, SecretOwner, TextValuePayload, UnionValuePayload, VariantValuePayload,
 };
 #[cfg(not(all(feature = "guest", not(feature = "host"))))]
 use crate::schema::schema_value::{QuotaTokenValuePayload, SecretValuePayload};
@@ -62,6 +62,47 @@ fn string_list_to_proto(value: Option<Vec<String>>) -> Option<proto::StringList>
 
 fn string_list_from_proto(value: Option<proto::StringList>) -> Option<Vec<String>> {
     value.map(|sl| sl.items)
+}
+
+impl From<SecretOwner> for proto::SecretOwner {
+    fn from(value: SecretOwner) -> Self {
+        use proto::secret_owner::{Agent, Owner};
+        Self {
+            owner: Some(match value {
+                SecretOwner::Environment => Owner::Environment(ProtoEmpty {}),
+                SecretOwner::Agent {
+                    agent_id,
+                    fingerprint,
+                } => Owner::Agent(Agent {
+                    agent_id: Some(agent_id.into()),
+                    fingerprint: Some(fingerprint.into()),
+                }),
+                SecretOwner::Tool { tool_name } => Owner::ToolName(tool_name),
+            }),
+        }
+    }
+}
+
+impl TryFrom<proto::SecretOwner> for SecretOwner {
+    type Error = String;
+
+    fn try_from(value: proto::SecretOwner) -> Result<Self, Self::Error> {
+        use proto::secret_owner::Owner;
+        Ok(match value.owner.ok_or("Missing secret owner")? {
+            Owner::Environment(_) => Self::Environment,
+            Owner::Agent(agent) => Self::Agent {
+                agent_id: agent
+                    .agent_id
+                    .ok_or("Missing secret owner agent ID")?
+                    .into(),
+                fingerprint: agent
+                    .fingerprint
+                    .ok_or("Missing secret owner fingerprint")?
+                    .into(),
+            },
+            Owner::ToolName(tool_name) => Self::Tool { tool_name },
+        })
+    }
 }
 
 fn box_to_proto(value: Box<SchemaType>) -> Box<proto::SchemaType> {
@@ -185,6 +226,8 @@ impl From<Role> for proto::Role {
             Role::Multimodal => proto::role::Value::Multimodal(ProtoEmpty {}),
             Role::UnstructuredText => proto::role::Value::UnstructuredText(ProtoEmpty {}),
             Role::UnstructuredBinary => proto::role::Value::UnstructuredBinary(ProtoEmpty {}),
+            Role::StandardMultimodal => proto::role::Value::StandardMultimodal(ProtoEmpty {}),
+            Role::TaskUpdate => proto::role::Value::TaskUpdate(ProtoEmpty {}),
             Role::Other(s) => proto::role::Value::Other(s),
         };
         Self { value: Some(inner) }
@@ -199,6 +242,8 @@ impl TryFrom<proto::Role> for Role {
             Some(proto::role::Value::Multimodal(_)) => Ok(Role::Multimodal),
             Some(proto::role::Value::UnstructuredText(_)) => Ok(Role::UnstructuredText),
             Some(proto::role::Value::UnstructuredBinary(_)) => Ok(Role::UnstructuredBinary),
+            Some(proto::role::Value::StandardMultimodal(_)) => Ok(Role::StandardMultimodal),
+            Some(proto::role::Value::TaskUpdate(_)) => Ok(Role::TaskUpdate),
             Some(proto::role::Value::Other(s)) => Ok(Role::Other(s)),
             None => Err("Missing field: Role.value".to_string()),
         }
@@ -261,6 +306,7 @@ impl From<SchemaType> for proto::SchemaType {
             SchemaType::Path { spec, .. } => Body::PathType(spec.into()),
             SchemaType::Url { restrictions, .. } => Body::UrlType(restrictions.into()),
             SchemaType::Uuid { .. } => Body::UuidType(ProtoEmpty {}),
+            SchemaType::Json { .. } => Body::JsonType(ProtoEmpty {}),
             SchemaType::Datetime { .. } => Body::DatetimeType(ProtoEmpty {}),
             SchemaType::Duration { .. } => Body::DurationType(ProtoEmpty {}),
             SchemaType::Quantity { spec, .. } => Body::QuantityType(spec.into()),
@@ -412,6 +458,7 @@ impl TryFrom<proto::SchemaType> for SchemaType {
                 metadata,
             },
             Body::UuidType(_) => SchemaType::Uuid { metadata },
+            Body::JsonType(_) => SchemaType::Json { metadata },
             Body::DatetimeType(_) => SchemaType::Datetime { metadata },
             Body::DurationType(_) => SchemaType::Duration { metadata },
             Body::QuantityType(q) => SchemaType::Quantity {
@@ -1028,6 +1075,7 @@ fn schema_value_to_proto(
         SchemaValue::Path { path } => ValueBody::PathValue(path),
         SchemaValue::Url { url } => ValueBody::UrlValue(url),
         SchemaValue::Uuid(value) => ValueBody::UuidValue(value.into()),
+        SchemaValue::Json(value) => ValueBody::JsonValue(value),
         SchemaValue::Datetime { value } => ValueBody::DatetimeValue(datetime_to_proto(value)),
         SchemaValue::Duration(d) => ValueBody::DurationValue(proto::DurationValue {
             nanoseconds: d.nanoseconds,
@@ -1040,8 +1088,9 @@ fn schema_value_to_proto(
         #[cfg(not(all(feature = "guest", not(feature = "host"))))]
         SchemaValue::Secret(s) => ValueBody::SecretValue(proto::SecretValue {
             secret_id: Some(s.secret_id.into()),
+            environment_id: Some(s.environment_id.uuid.into()),
+            owner: Some(s.owner.into()),
             config_key: s.config_key.map(|items| proto::StringList { items }),
-            version: s.version,
             resolved_at: Some(datetime_to_proto(s.resolved_at)),
             category: s.category,
         }),
@@ -1189,6 +1238,7 @@ impl TryFrom<proto::SchemaValue> for SchemaValue {
             ValueBody::PathValue(p) => SchemaValue::Path { path: p },
             ValueBody::UrlValue(u) => SchemaValue::Url { url: u },
             ValueBody::UuidValue(value) => SchemaValue::Uuid(value.into()),
+            ValueBody::JsonValue(value) => SchemaValue::Json(value),
             ValueBody::DatetimeValue(d) => SchemaValue::Datetime {
                 value: datetime_from_proto(d)?,
             },
@@ -1209,8 +1259,16 @@ impl TryFrom<proto::SchemaValue> for SchemaValue {
                     .secret_id
                     .ok_or_else(|| "Missing field: SecretValue.secret_id".to_string())?
                     .into(),
+                environment_id: EnvironmentId::new(
+                    s.environment_id
+                        .ok_or("Missing field: SecretValue.environment_id")?
+                        .into(),
+                ),
+                owner: s
+                    .owner
+                    .ok_or("Missing field: SecretValue.owner")?
+                    .try_into()?,
                 config_key: s.config_key.map(|sl| sl.items),
-                version: s.version,
                 resolved_at: datetime_from_proto(
                     s.resolved_at
                         .ok_or_else(|| "Missing field: SecretValue.resolved_at".to_string())?,
@@ -1298,6 +1356,58 @@ impl TryFrom<proto::TypedSchemaValue> for TypedSchemaValue {
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn json_contract_and_named_roles_round_trip() {
+        let graph = SchemaGraph::anonymous(SchemaType::json());
+        assert_eq!(
+            SchemaGraph::try_from(proto::SchemaGraph::from(graph.clone())).unwrap(),
+            graph
+        );
+        let value = SchemaValue::Json(r#"{ "b": [1,null,{"x":"y"}], "a": 1.5 }"#.into());
+        assert_eq!(
+            SchemaValue::try_from(proto::SchemaValue::try_from(value.clone()).unwrap()).unwrap(),
+            value
+        );
+        for inner in [None, Some(Box::new(SchemaValue::Json("null".into())))] {
+            let optional = SchemaValue::Option { inner };
+            assert_eq!(
+                SchemaValue::try_from(proto::SchemaValue::try_from(optional.clone()).unwrap())
+                    .unwrap(),
+                optional
+            );
+            #[cfg(feature = "full")]
+            {
+                let mut bytes = Vec::new();
+                desert_rust::serialize(&optional, &mut bytes).unwrap();
+                assert_eq!(
+                    desert_rust::deserialize::<SchemaValue>(&bytes).unwrap(),
+                    optional
+                );
+            }
+        }
+        for role in [
+            Role::StandardMultimodal,
+            Role::TaskUpdate,
+            Role::Other("StandardMultimodal".into()),
+            Role::Other("standard-multimodal".into()),
+            Role::Other("task-update".into()),
+        ] {
+            assert_eq!(
+                Role::try_from(proto::Role::from(role.clone())).unwrap(),
+                role
+            );
+        }
+        #[cfg(feature = "full")]
+        {
+            let mut bytes = Vec::new();
+            desert_rust::serialize(&value, &mut bytes).unwrap();
+            assert_eq!(
+                desert_rust::deserialize::<SchemaValue>(&bytes).unwrap(),
+                value
+            );
+        }
+    }
 
     #[test]
     fn datetime_protobuf_preserves_pre_epoch_nanoseconds() {

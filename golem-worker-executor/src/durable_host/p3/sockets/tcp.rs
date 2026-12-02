@@ -1465,6 +1465,14 @@ impl TcpReceiveSource {
         let (permits, permit_rx) = mpsc::channel::<()>(1);
         let (result_tx, result) = oneshot::channel();
         accessor.with(|mut store| -> wasmtime::Result<()> {
+            // These pipes forward only after the receive task grants a permit, which a guest read
+            // demands, so they do not keep the agent busy: a read in flight does, through the
+            // task's own activity. Otherwise a receive stream kept open with a silent peer would
+            // hold a serial agent busy for ever.
+            let _relays = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .runtime_suspension
+                .as_ref()
+                .map(|runtime| runtime.relays());
             socket_stream.pipe(
                 &mut store,
                 TcpReceiveForwardConsumer::new(PollSender::new(chunk_tx), permit_rx),

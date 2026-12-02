@@ -29,9 +29,34 @@ interface common {
     methods:         list<agent-method>,
     dependencies:    list<agent-dependency>,
     mode:            agent-mode,
+    /// Whether the agent starts an invocation only while it is idle. A serial agent runs one
+    /// invocation at a time; a non-serial agent admits invocations while others wait.
+    serial:          bool,
     http-mount:      option<http-mount-details>,
     snapshotting:    snapshotting,
     config:       list<agent-config-declaration>,
+    /// The agent type's A2A handler. Present only when the type declares one.
+    a2a:          option<a2a-details>,
+  }
+
+  /// The A2A handler declaration of an agent type.
+  record a2a-details {
+    /// Name of the method that handles A2A messages.
+    handler:  string,
+    /// Media types the handler accepts. Empty when not declared.
+    accepts:  list<string>,
+    /// Media types the handler produces. Empty when not declared.
+    produces: list<string>,
+    skills:   list<a2a-skill>,
+  }
+
+  /// One skill listed on the agent type's A2A Agent Card.
+  record a2a-skill {
+    id:          string,
+    name:        string,
+    description: option<string>,
+    tags:        list<string>,
+    examples:    list<string>,
   }
 
   enum agent-type-kind {

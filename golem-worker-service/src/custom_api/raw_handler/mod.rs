@@ -32,6 +32,7 @@ use golem_schema::schema::protobuf::schema_value_to_proto_with_streams;
 use golem_schema::schema::validation::validate_value;
 use golem_service_base::custom_api::MountAgentMethod;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use http::StatusCode;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,11 +106,12 @@ impl RawHandler {
         if let Some(accepted) = accepted {
             request.accepted_invocation = Some(AcceptedInvocation {
                 id: golem_common::model::OwnedInvocationId::new(
-                    accepted
-                        .agent_id
-                        .ok_or(RequestHandlerError::RawBadGateway)?
-                        .try_into()
-                        .map_err(|_| RequestHandlerError::RawBadGateway)?,
+                    golem_common::model::AgentId::try_from(
+                        accepted
+                            .agent_id
+                            .ok_or(RequestHandlerError::RawBadGateway)?,
+                    )
+                    .map_err(|_| RequestHandlerError::RawBadGateway)?,
                     accepted
                         .idempotency_key
                         .ok_or(RequestHandlerError::RawBadGateway)?
@@ -197,6 +199,7 @@ impl RawHandler {
                 &request_key,
                 &handler.method_name,
                 &AuthCtx::System,
+                Surface::HttpRoute,
             )
             .await
             .map_err(|error| {

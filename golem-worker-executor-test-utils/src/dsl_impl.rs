@@ -77,6 +77,27 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use uuid::Uuid;
 
+#[derive(Debug)]
+pub struct InvocationSessionRejection {
+    pub reason: golem_api_grpc::proto::golem::worker::InvocationRejectionReason,
+    pub message: String,
+    pub worker_error: Option<WorkerExecutorError>,
+}
+
+impl std::fmt::Display for InvocationSessionRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Agent invocation rejected ({}): {} ({:?})",
+            self.reason.as_str_name(),
+            self.message,
+            self.worker_error
+        )
+    }
+}
+
+impl std::error::Error for InvocationSessionRejection {}
+
 fn proto_agent_key(key: &ParsedAgentKey) -> anyhow::Result<ProtoAgentKey> {
     AgentKey::new(key.agent_type.clone(), key.parameters.clone())
         .map_err(|err| anyhow!("Invalid agent key {key}: {err}"))?
@@ -256,6 +277,7 @@ impl TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 idempotency_key: Some(idempotency_key.clone().into()),
                 operation: operation.map(str::to_string),
+                scope: self.idempotency_scope().map(Into::into),
             })
             .await?
             .into_inner();
@@ -361,21 +383,16 @@ impl TestWorkerExecutor {
                     | invocation_response::Response::Ready(_),
                 ) => {}
                 Some(invocation_response::Response::Rejected(rejected)) => {
-                    // Kept alongside the message: a rejection is refused before acceptance, and
-                    // the reason says as what.
-                    let reason =
-                        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::try_from(
-                            rejected.reason,
-                        )
-                        .map(|reason| reason.as_str_name())
-                        .unwrap_or("UNKNOWN");
-                    terminal = Some(Err(match &rejected.worker_error {
-                        Some(worker_error) => anyhow!(
-                            "Agent invocation rejected ({reason}): {} ({worker_error:?})",
-                            rejected.error
-                        ),
-                        None => anyhow!("Agent invocation rejected ({reason}): {}", rejected.error),
-                    }));
+                    terminal = Some(Err(InvocationSessionRejection {
+                        reason: rejected.reason.try_into()?,
+                        message: rejected.error,
+                        worker_error: rejected
+                            .worker_error
+                            .map(WorkerExecutorError::try_from)
+                            .transpose()
+                            .map_err(anyhow::Error::msg)?,
+                    }
+                    .into()));
                 }
                 Some(invocation_response::Response::Result(invocation_result)) => {
                     result = Some(invocation_result);
@@ -386,7 +403,15 @@ impl TestWorkerExecutor {
                             .take()
                             .ok_or_else(|| anyhow!("invocation completed without a result")),
                         Some(Outcome::Failure(failure)) => {
-                            Err(anyhow!("Agent invocation failed: {failure:?}"))
+                            let message = format!("Agent invocation failed: {failure:?}");
+                            Err(match failure.worker_error {
+                                Some(error) => anyhow::Error::new(
+                                    WorkerExecutorError::try_from(error)
+                                        .map_err(anyhow::Error::msg)?,
+                                )
+                                .context(message),
+                                None => anyhow!(message),
+                            })
                         }
                         None => Err(anyhow!("invocation completion has no outcome")),
                     });
@@ -425,8 +450,7 @@ impl TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         self.invoke_and_await_target(
             component,
             ProtoAgentTarget {
@@ -460,6 +484,7 @@ impl TestWorkerExecutor {
 
         let result = self
             .invoke_agent_session(InvocationStart {
+                requires_own_record: false,
                 target: Some(target),
                 constructor,
                 component_id: Some(component.id.into()),
@@ -882,10 +907,8 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<()> {
-        let request_key = InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
-            Some(idempotency_key),
-        );
+        let request_key =
+            InvocationRequestKey::external(self.idempotency_scope(), Some(idempotency_key));
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
 
@@ -894,6 +917,7 @@ impl TestDsl for TestWorkerExecutor {
             value.try_into().map_err(anyhow::Error::msg)?;
 
         self.invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(target),
             constructor,
             component_id: Some(component.id.into()),
@@ -935,8 +959,7 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
         self.invoke_and_await_target(
@@ -1002,7 +1025,11 @@ impl TestDsl for TestWorkerExecutor {
         match response.result {
             Some(revert_worker_response::Result::Success(_)) => Ok(()),
             Some(revert_worker_response::Result::Failure(error)) => {
-                Err(anyhow!("Failed to revert worker: {error:?}"))
+                let message = format!("Failed to revert worker: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
             }
             _ => Err(anyhow!("Failed to revert worker: unknown error")),
         }
@@ -1036,7 +1063,7 @@ impl TestDsl for TestWorkerExecutor {
             .get_oplog(workerexecutor::v1::GetOplogRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                from_oplog_index: OplogIndex::INITIAL.into(),
+                from_oplog_index: None,
                 cursor: None,
                 count: 1,
                 auth_ctx: Some(self.auth_ctx().into()),
@@ -1294,7 +1321,11 @@ impl TestDsl for TestWorkerExecutor {
         match response.result {
             Some(update_worker_response::Result::Success(index)) => Ok(OplogIndex::from_u64(index)),
             Some(update_worker_response::Result::Failure(error)) => {
-                Err(anyhow!("Failed to update worker: {error:?}"))
+                let message = format!("Failed to update worker: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
             }
             _ => Err(anyhow!("Failed to update worker: unknown error")),
         }
@@ -1319,6 +1350,7 @@ impl TestDsl for TestWorkerExecutor {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
+                include_retained_start: false,
             })
             .await?
             .into_inner();
@@ -1337,7 +1369,10 @@ impl TestDsl for TestWorkerExecutor {
                     golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError {
                         error: Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::AgentNotFound(_)),
                     } => Ok(None),
-                    _ => Err(anyhow!("Failed getting worker metadata: {error:?}")),
+                    _ => Err(match WorkerExecutorError::try_from(error.clone()) {
+                        Ok(error) => anyhow!("Failed getting worker metadata: {error}"),
+                        Err(_) => anyhow!("Failed getting worker metadata: {error:?}"),
+                    }),
                 }
             }
         }
@@ -1363,6 +1398,7 @@ impl TestDsl for TestWorkerExecutor {
                 cursor: Some(cursor.into()),
                 count,
                 precise,
+                page_scan: None,
                 auth_ctx: Some(self.auth_ctx().into()),
             })
             .await?
@@ -1371,7 +1407,9 @@ impl TestDsl for TestWorkerExecutor {
         match response.result {
             None => Err(anyhow!("No response from get_workers_metadata")),
             Some(get_workers_metadata_response::Result::Success(
-                GetWorkersMetadataSuccessResponse { workers, cursor },
+                GetWorkersMetadataSuccessResponse {
+                    workers, cursor, ..
+                },
             )) => Ok((
                 cursor.map(|c| c.into()),
                 workers
@@ -1401,7 +1439,6 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
-                scheduled: None,
                 expected_fingerprint: None,
             })
             .await?
@@ -1704,7 +1741,11 @@ impl TestWorkerExecutor {
                 Ok(target_agent_id)
             }
             Some(workerexecutor::v1::fork_worker_response::Result::Failure(error)) => {
-                Err(anyhow!("Error forking worker: {error:?}"))
+                let message = format!("Error forking worker: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
             }
             None => Err(anyhow!(
                 "No response from golem-worker-executor fork-worker call"
@@ -1821,7 +1862,7 @@ impl TestWorkerExecutor {
                 .get_oplog(workerexecutor::v1::GetOplogRequest {
                     agent_id: Some(agent_id.agent_id.into()),
                     environment_id: Some(agent_id.environment_id.into()),
-                    from_oplog_index: from.into(),
+                    from_oplog_index: Some(from.into()),
                     cursor,
                     count: 100,
                     auth_ctx: Some(self.auth_ctx().into()),

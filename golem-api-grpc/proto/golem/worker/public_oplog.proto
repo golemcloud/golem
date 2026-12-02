@@ -21,8 +21,8 @@ import "golem/schema/schema.proto";
 // removed and replaced by `Start`, `End`, `Cancelled`. Their tag numbers are reserved to
 // prevent accidental reuse should we ever need rolling-version compatibility in the future.
 message OplogEntry {
-  reserved 2, 7, 12, 13, 14, 15, 41;
-  reserved "HostCall", "NoOp", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
+  reserved 2, 7, 8, 12, 13, 14, 15, 41;
+  reserved "HostCall", "NoOp", "Jump", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
 
   oneof entry {
     CreateParameters Create = 1;
@@ -30,9 +30,9 @@ message OplogEntry {
     AgentInvocationFinishedParameters AgentInvocationFinished = 4;
     AgentInvocationFailedParameters AgentInvocationFailed = 71;
     AgentInvocationSettledParameters AgentInvocationSettled = 73;
+    AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    JumpParameters Jump = 8;
     TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
@@ -84,7 +84,22 @@ message OplogEntry {
     ToolAttachmentControlParameters ToolAttachmentControl = 69;
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
+    FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
+    SecretStandInCreatedParameters SecretStandInCreated = 76;
   }
+}
+
+message SecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  string secret = 2;
+}
+
+message AgentInvocationReturnedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  golem.schema.TypedSchemaValue result = 3;
+  optional string method_name = 4;
+  uint64 component_revision = 5;
 }
 
 // Identifies which host-owned stream a HostStreamFrame oplog entry belongs to.
@@ -109,7 +124,8 @@ message PluginInstallationDescription {
   string plugin_version = 3;
   map<string, string> parameters = 4;
   bool registered = 5;
-  golem.component.EnvironmentPluginGrantId environment_plugin_grant_id = 6;
+  golem.component.PluginInstallationId installation_id = 6;
+  string installation_name = 7;
 }
 
 message PublicTypedAgentConfigEntry {
@@ -134,6 +150,14 @@ message CreateParameters {
   OwnerKind owner_kind = 16;
   optional string agent_type_name = 17;
   bool never_live = 18;
+  optional PublicStandaloneToolInvocation standalone_tool = 19;
+}
+
+message PublicStandaloneToolInvocation {
+  string tool_name = 1;
+  repeated string command_path = 2;
+  golem.common.UUID invocation_id = 3;
+  golem.component.PublicCaller caller = 4;
 }
 
 // Identifies a durable call by the oplog index of the record that numbers it and its place among
@@ -192,7 +216,6 @@ message ReplayHostCall {
   optional uint64 observational_owner = 5;
   bool carries_request = 6;
   optional golem.schema.TypedSchemaValue request = 7;
-  optional uint64 driver = 8;
 }
 
 // An identity field of a recorded `Start`.
@@ -203,7 +226,6 @@ enum StartIdentityField {
   START_IDENTITY_FIELD_OBSERVATIONAL_OWNER = 3;
   START_IDENTITY_FIELD_REQUEST_PRESENCE = 4;
   START_IDENTITY_FIELD_PARENT = 5;
-  START_IDENTITY_FIELD_DRIVER = 6;
 }
 
 // Why an update failed.
@@ -227,7 +249,6 @@ message StartParameters {
   optional uint64 observational_owner = 8;
   optional SpanStarted span_started = 9;
   optional string denial = 10;
-  optional uint64 driver = 11;
 }
 
 message EndParameters {
@@ -301,6 +322,12 @@ message CompletionDiscardedParameters {
 message CompletionDeliveredParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start_index = 2;
+}
+
+message FilesystemOrderingPointParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 anchor = 2;
+  uint64 point = 3;
 }
 
 message AgentInvocationStartedParameters {
@@ -539,20 +566,16 @@ message OplogRegion {
   uint64 end = 2;
 }
 
-message JumpParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  uint64 start = 2;
-  uint64 end = 3;
-}
-
 message SetRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.worker.retry.NamedRetryPolicy named_policy = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message RemoveRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   string policy_name = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message CardRevokedParameters {

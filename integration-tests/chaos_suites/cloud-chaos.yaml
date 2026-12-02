@@ -217,8 +217,8 @@ scenarios:
     # out and puts the shards back in its routing table, and nothing reconciles
     # the two. One run left 460 of 1024 shards unserved for 43 minutes.
     #
-    # golem-dev now runs GOLEM__WORKER_EXECUTORS__REVOKE_SHARDS_TIMEOUT=60s
-    # (was 5s), matching the assign leg. That is a mitigation, not a fix — the
+    # These golem-dev runs used a 60s revoke-shards timeout,
+    # increased from 5s to match the assign leg. The
     # drain is unbounded, so a large enough working set still outruns any
     # timeout. Keeping this schedule here is deliberate: it is what tells us
     # whether the mitigation holds, and it is expected to fail again if the
@@ -930,13 +930,8 @@ scenarios:
 
   # S19 — one executor's wall clock moved half a minute behind.
   #
-  # A clock that is uniformly wrong is undetectable from inside the pod it runs
-  # on: every comparison the pod makes between two of its own readings is
-  # correct, because the error cancels. Only a comparison between its clock and
-  # another machine's can go wrong, and on this platform there is exactly one of
-  # those — the quota lease. The shard-manager mints `expiresAt` on its clock and
-  # the executor decides against its own clock when to renew and whether the
-  # lease is already dead.
+  # The executor uses its monotonic clock to check quota lease expiry and
+  # renewal eligibility. The wall clock can still affect waiter credit.
   #
   # The scheduler is deliberately *not* the target, though the ticket names it.
   # An executor claims due actions `WHERE shardId = ANY(...) AND availableAtMs <=
@@ -953,9 +948,7 @@ scenarios:
   # harm produces, and neither has anything missing from it. Two guards close
   # that: `skew.toleranceMs` fails a run whose measured offset does not match the
   # one asked for, and the driver refuses to inject at all if every quota agent
-  # landed on one executor — the shard-manager only reclaims a stale lease when
-  # some *other* pod touches the same resource, so a one-sided population makes
-  # the fault inert by construction.
+  # landed on one executor, because the report needs a control group.
   - code: S19
     name: executor-clock-skew
     # Parked, and it must stay parked until TimeChaos is understood here. The
@@ -975,9 +968,7 @@ scenarios:
       kind: clock-skew
       target: worker-executor
       # One executor, and the workflow narrows the selector to the pod the
-      # driver named. `all` would move every clock by the same amount, which is
-      # a cluster that agrees with itself and disagrees only with the driver —
-      # no lease disagreement anywhere, and a run that measures nothing.
+      # driver named. Moving every clock would leave no untreated control group.
       mode: one
       # Must equal phases.faultSecs, for S16's reason: Chaos Mesh recovers a
       # TimeChaos on its own `duration` while the workflow holds the phase for
@@ -990,23 +981,18 @@ scenarios:
       # lease renewals to have gone round undisturbed, so the baseline is a
       # steady state rather than a warm-up.
       baselineSecs: 300
-      # Sized to the renewal cycle rather than to a caller's timeout. On
-      # golem-dev the lease runs 60s and the executor renews when it believes
-      # fewer than 20s remain, so a pod 30s behind renews about 10s after its
-      # lease has actually expired, once every ~70s. 420s gives half a dozen of
-      # those exposure windows, which is enough for a p50 to mean something.
+      # The report uses probe readings requested during the fault. The wall
+      # clock step does not change the executor's lease renewal eligibility.
       faultSecs: 420
       # Two things have to finish in here: the quota stream returning to its own
-      # baseline once the clock is corrected, which costs at most one renewal
-      # cycle, and the scheduled backlog draining under a corrected clock, which
+      # baseline once the clock is corrected, and the scheduled backlog draining
+      # under a corrected clock, which
       # is where the skew's cost to scheduled work actually shows.
       recoverySecs: 300
 
     workload:
-      # The population the fault can reach. Split by shard ownership across the
-      # two executors, so ~60 sit on the skewed pod and ~60 are the control —
-      # and the control half is not decoration: without a second pod renewing
-      # against the same resource, nothing ever reclaims the stale lease.
+      # Use shard ownership to split quota agents into the faulted group and
+      # the control group.
       quotaAgents: 120
       # Along for the exactly-once oracle. A duplicate execution is the headline
       # guarantee the ticket asks about, and the durable stream is the only one
@@ -1022,9 +1008,7 @@ scenarios:
       promiseAgents: 0
       rpcAgents: 0
       # Split evenly between the two active streams, so ~50 quota reservations a
-      # second. Far below the `chaos-quota` rate limit, deliberately: a refusal
-      # here has to mean a lease the executor could not renew, not a bucket the
-      # workload drained itself.
+      # second. Far below the `chaos-quota` rate limit, deliberately.
       ratePerSec: 100
 
     scheduled:
@@ -1052,15 +1036,8 @@ scenarios:
       leaseBudgetSecs: 60
 
     skew:
-      # Half a minute, backwards. Not a round number: on golem-dev the executor
-      # renews with 20s of headroom, so any skew smaller than that keeps every
-      # renewal inside the valid window and the fault is inert. 30s overshoots
-      # it by 10, so the skewed pod renews 10s after its lease has expired by
-      # the granting clock, every cycle, for the whole window.
-      #
-      # Forwards does nothing at all: a clock that runs fast makes the executor
-      # renew early, which costs an extra RPC and produces no disagreement.
-      # Refused at load time.
+      # Move the target's wall clock back by half a minute relative to its prior
+      # reading. Positive steps are refused at load time.
       injectedOffsetMs: -30000
       # What the measured offset may be out by before the run is called one that
       # injected nothing. Generous against the number it guards — the probe
@@ -2267,7 +2244,7 @@ scenarios:
   #     routes here.
   #   * scheduled — the emitter's `schedule_poll_at` registers into the
   #     scheduler's own schema, which lives on this same cluster under
-  #     `GOLEM__SCHEDULER_STORAGE__CONFIG__HOST`.
+  #     `GOLEM_ADVANCED__WORKER_EXECUTOR__SCHEDULER_STORAGE__CONFIG__HOST`.
   #   * ephemeral — reaches none of it. `on_status_changed` returns immediately
   #     for an ephemeral agent, and its status goes to the Redis cache, so this
   #     is the one stream the delay should not touch. Under S17 it was the only
@@ -2527,7 +2504,7 @@ scenarios:
         #
         # The evidence has to come from outside the workload, and it does. The
         # scheduler polls its own schema on this cluster whether or not anything
-        # is scheduled, so `db_success_seconds{svc="scheduler_storage"}` moves
+        # is scheduled, so `golem_db_success_seconds{svc="scheduler_storage"}` moves
         # under the fault regardless of what the workload does. Check it before
         # believing a clean result here.
         slowed: []
@@ -2712,8 +2689,8 @@ scenarios:
   #
   # ── The arithmetic, and the gate S15 does not have ─────────────────────────
   #
-  # golem-dev sets `GOLEM__INDEXED_STORAGE__CONFIG__MAX_CONCURRENT_OPS` to 64 in
-  # front of a 96-connection pool, and `PostgresIndexedStorage::configured`
+  # The golem-dev measurements used a 64-operation indexed-storage limit in
+  # front of a 96-connection pool. `PostgresIndexedStorage::configured`
   # turns that setting into a `Semaphore`. The gate is therefore tighter than
   # the pool, and it is the gate that binds: under a 500ms one-way delay it
   # clears about 128 indexed operations per second per pod where the pool alone
@@ -2918,8 +2895,8 @@ scenarios:
       # 0.6 of the window, which leaves 48s of overlap, and the number that
       # matters is the one it is under.
       #
-      # `GOLEM__WORKER_EXECUTORS__ASSIGN_SHARDS_TIMEOUT` is **60s** on golem-dev
-      # and golem-prod. It was raised from the 5s default in August 2026 after a
+      # The assignment timeout was **60s** for these golem-dev and golem-prod
+      # runs. It was raised from the 5s default in August 2026 after a
       # chaos run found the same failure on the revoke leg: 5s cannot cover a
       # handover whose handler recovers every agent it was just given, so the
       # shard-manager dropped the shards from the routing table and put them

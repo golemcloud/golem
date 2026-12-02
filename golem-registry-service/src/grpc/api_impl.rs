@@ -22,6 +22,7 @@ use crate::services::component_resolver::ComponentResolverService;
 use crate::services::deployment::{
     DeployedMcpService, DeployedRoutesService, DeploymentError, DeploymentService,
 };
+use crate::services::environment::EnvironmentService;
 use crate::services::environment_state::EnvironmentStateService;
 use crate::services::mcp_import::McpImportResolver;
 use crate::services::mcp_oauth::McpOAuthService;
@@ -81,6 +82,10 @@ use golem_api_grpc::proto::golem::registry::v1::{
     revoke_card_response, update_worker_connection_limit_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
+    GetEnvironmentOwnerRequest, GetEnvironmentOwnerResponse, GetEnvironmentOwnerSuccessResponse,
+    get_environment_owner_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
     GetMcpRuntimeCredentialRequest, GetMcpRuntimeCredentialResponse, McpRuntimeBasicCredential,
     McpRuntimeCredential, ReportMcpResourceUnauthorizedRequest,
     ReportMcpResourceUnauthorizedResponse, ResolveMcpImportRequest, ResolveMcpImportResponse,
@@ -88,17 +93,23 @@ use golem_api_grpc::proto::golem::registry::v1::{
     report_mcp_resource_unauthorized_response, resolve_mcp_import_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
+    RecordAuditRequest, RecordAuditResponse, record_audit_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
     ResolveAgentTypeNameRequest, ResolveAgentTypeNameResponse, ResolveAgentTypeNameSuccessResponse,
-    resolve_agent_type_name_response,
+    ResolveToolTypeIdRequest, ResolveToolTypeIdResponse, ResolveToolTypeIdSuccessResponse,
+    resolve_agent_type_name_response, resolve_tool_type_id_response,
 };
 use golem_common::base_model::api;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentTypeName, RegisteredAgentType};
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
@@ -112,7 +123,7 @@ use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::recorded_grpc_api_request;
 use golem_schema::proto::golem::common::Empty as EmptySuccessResponse;
 use golem_service_base::model::auth::AuthCtx;
-use golem_service_base::model::environment::EnvironmentState;
+use golem_service_base::model::auth::audit::{AuditRecord, AuditSink};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -136,6 +147,7 @@ pub struct RegistryServiceGrpcApi {
     deployment_service: Arc<DeploymentService>,
     deployed_routes_service: Arc<DeployedRoutesService>,
     deployed_mcp_service: Arc<DeployedMcpService>,
+    environment_service: Arc<EnvironmentService>,
     environment_state_service: Arc<EnvironmentStateService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     registry_change_repo: Arc<dyn RegistryChangeRepo>,
@@ -143,6 +155,7 @@ pub struct RegistryServiceGrpcApi {
     mcp_oauth_service: Arc<McpOAuthService>,
     mcp_import_resolver: Arc<McpImportResolver>,
     golem_issuer: GolemIssuer,
+    audit_sink: Arc<dyn AuditSink>,
 }
 
 impl RegistryServiceGrpcApi {
@@ -155,6 +168,7 @@ impl RegistryServiceGrpcApi {
         deployment_service: Arc<DeploymentService>,
         deployed_routes_service: Arc<DeployedRoutesService>,
         deployed_mcp_service: Arc<DeployedMcpService>,
+        environment_service: Arc<EnvironmentService>,
         environment_state_service: Arc<EnvironmentStateService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         registry_change_repo: Arc<dyn RegistryChangeRepo>,
@@ -162,6 +176,7 @@ impl RegistryServiceGrpcApi {
         mcp_oauth_service: Arc<McpOAuthService>,
         mcp_import_resolver: Arc<McpImportResolver>,
         golem_issuer: GolemIssuer,
+        audit_sink: Arc<dyn AuditSink>,
     ) -> Self {
         Self {
             auth_service,
@@ -172,6 +187,7 @@ impl RegistryServiceGrpcApi {
             deployment_service,
             deployed_routes_service,
             deployed_mcp_service,
+            environment_service,
             environment_state_service,
             registry_change_notifier,
             registry_change_repo,
@@ -179,6 +195,7 @@ impl RegistryServiceGrpcApi {
             mcp_oauth_service,
             mcp_import_resolver,
             golem_issuer,
+            audit_sink,
         }
     }
 
@@ -224,6 +241,19 @@ impl RegistryServiceGrpcApi {
             }),
             oauth_grant_generation: result.oauth_grant.map(|grant| grant.generation.into()),
         })
+    }
+
+    async fn record_audit_internal(
+        &self,
+        request: RecordAuditRequest,
+    ) -> Result<EmptySuccessResponse, GrpcApiError> {
+        let record: AuditRecord = serde_json::from_str(&request.record)
+            .map_err(|error| format!("Invalid audit record: {error}"))?;
+        self.audit_sink
+            .record(record)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(EmptySuccessResponse {})
     }
 
     async fn report_mcp_resource_unauthorized_internal(
@@ -780,15 +810,70 @@ impl RegistryServiceGrpcApi {
         })
     }
 
+    async fn get_environment_owner_internal(
+        &self,
+        request: GetEnvironmentOwnerRequest,
+    ) -> Result<GetEnvironmentOwnerSuccessResponse, GrpcApiError> {
+        let environment_id = request
+            .environment_id
+            .ok_or("missing environment_id field")?
+            .try_into()?;
+        let EnvironmentOwnerPattern::Environment {
+            account,
+            application,
+            environment,
+        } = self
+            .environment_service
+            .get_owner_unchecked(environment_id)
+            .await?
+        else {
+            return Err("expected concrete environment owner".into());
+        };
+        Ok(GetEnvironmentOwnerSuccessResponse {
+            account: account.to_string(),
+            application: application.to_string(),
+            environment: environment.to_string(),
+        })
+    }
+
     async fn get_agent_secret_revision_internal(
         &self,
         request: GetAgentSecretRevisionRequest,
     ) -> Result<GetAgentSecretRevisionSuccessResponse, GrpcApiError> {
+        use golem_api_grpc::proto::golem::registry::AgentSecretReadMode as ProtoReadMode;
+        use golem_api_grpc::proto::golem::registry::v1::get_agent_secret_revision_request::Revision;
+        let invalid_request = |error: String| {
+            GrpcApiError::BadRequest(ErrorsBody {
+                code: api::error_code::VALIDATION_ERROR.to_string(),
+                errors: vec![error],
+                cause: None,
+            })
+        };
         let environment_id: EnvironmentId = request
             .environment_id
             .ok_or("missing environment_id field")?
             .try_into()?;
-        let revision = AgentSecretRevision::new(request.revision).map_err(|err| err.to_string())?;
+        let owner = AgentSecretOwner::try_from(
+            request
+                .owner
+                .ok_or_else(|| invalid_request("missing owner field".to_string()))?,
+        )
+        .map_err(invalid_request)?;
+        let selector = match request
+            .revision
+            .ok_or_else(|| invalid_request("missing revision field".to_string()))?
+        {
+            Revision::Fixed(revision) => AgentSecretRevisionSelector::Fixed(
+                AgentSecretRevision::new(revision)
+                    .map_err(|err| invalid_request(err.to_string()))?,
+            ),
+            Revision::Current(()) => AgentSecretRevisionSelector::Current,
+        };
+        let mode = match ProtoReadMode::try_from(request.mode) {
+            Ok(ProtoReadMode::Live) => AgentSecretReadMode::Live,
+            Ok(ProtoReadMode::Historical) => AgentSecretReadMode::Historical,
+            _ => return Err(invalid_request("invalid secret read mode".to_string())),
+        };
         let agent_secret_id = AgentSecretId(
             request
                 .agent_secret_id
@@ -799,22 +884,11 @@ impl RegistryServiceGrpcApi {
 
         let agent_secret = self
             .environment_state_service
-            .get_agent_secret_revision(environment_id, agent_secret_id, path, revision)
+            .get_agent_secret_revision(environment_id, owner, agent_secret_id, path, selector, mode)
             .await?;
 
         Ok(GetAgentSecretRevisionSuccessResponse {
-            environment_state: Some(
-                EnvironmentState {
-                    agent_deployment_details: HashMap::new(),
-                    agent_secrets: agent_secret
-                        .into_iter()
-                        .map(|secret| (secret.path.clone(), secret))
-                        .collect(),
-                    retry_policies: Vec::new(),
-                    tool_deployment: None,
-                }
-                .try_into()?,
-            ),
+            agent_secret: agent_secret.map(TryInto::try_into).transpose()?,
         })
     }
 
@@ -893,6 +967,24 @@ impl RegistryServiceGrpcApi {
                 .into_iter()
                 .map(|agent_type| RegisteredAgentType::from(agent_type).into())
                 .collect(),
+        })
+    }
+
+    async fn resolve_tool_type_id_internal(
+        &self,
+        request: ResolveToolTypeIdRequest,
+    ) -> Result<ResolveToolTypeIdSuccessResponse, GrpcApiError> {
+        let environment_id = request
+            .environment_id
+            .ok_or("missing environment_id field")?
+            .try_into()?;
+        let tool_name = golem_common::model::tool::ToolName::try_from(request.tool_name)?;
+        let type_id = self
+            .deployment_service
+            .resolve_tool_type_id(environment_id, &tool_name)
+            .await?;
+        Ok(ResolveToolTypeIdSuccessResponse {
+            type_id: type_id.map(|id| id.get()),
         })
     }
 
@@ -1571,6 +1663,25 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         }))
     }
 
+    async fn record_audit(
+        &self,
+        request: Request<RecordAuditRequest>,
+    ) -> Result<Response<RecordAuditResponse>, Status> {
+        let record = recorded_grpc_api_request!("record_audit",);
+        let result = match self
+            .record_audit_internal(request.into_inner())
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r))
+        {
+            Ok(value) => record_audit_response::Result::Success(value),
+            Err(error) => record_audit_response::Result::Error(error.into()),
+        };
+        Ok(Response::new(RecordAuditResponse {
+            result: Some(result),
+        }))
+    }
+
     async fn resolve_agent_type_name(
         &self,
         request: Request<ResolveAgentTypeNameRequest>,
@@ -1617,6 +1728,30 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         };
 
         Ok(Response::new(ResolveTypeIdResponse {
+            result: Some(response),
+        }))
+    }
+
+    async fn resolve_tool_type_id(
+        &self,
+        request: Request<ResolveToolTypeIdRequest>,
+    ) -> Result<Response<ResolveToolTypeIdResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "resolve_tool_type_id",
+            environment_id = EnvironmentId::render_proto(request.environment_id),
+            tool_name = request.tool_name,
+        );
+        let response = match self
+            .resolve_tool_type_id_internal(request)
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r))
+        {
+            Ok(result) => resolve_tool_type_id_response::Result::Success(result),
+            Err(error) => resolve_tool_type_id_response::Result::Error(error.into()),
+        };
+        Ok(Response::new(ResolveToolTypeIdResponse {
             result: Some(response),
         }))
     }
@@ -1722,6 +1857,29 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         }))
     }
 
+    async fn get_environment_owner(
+        &self,
+        request: Request<GetEnvironmentOwnerRequest>,
+    ) -> Result<Response<GetEnvironmentOwnerResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "get_environment_owner",
+            environment_id = EnvironmentId::render_proto(request.environment_id),
+        );
+        let response = match self
+            .get_environment_owner_internal(request)
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r))
+        {
+            Ok(result) => get_environment_owner_response::Result::Success(result),
+            Err(error) => get_environment_owner_response::Result::Error(error.into()),
+        };
+        Ok(Response::new(GetEnvironmentOwnerResponse {
+            result: Some(response),
+        }))
+    }
+
     async fn get_agent_secret_revision(
         &self,
         request: Request<GetAgentSecretRevisionRequest>,
@@ -1731,7 +1889,8 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
             "get_agent_secret_revision",
             environment_id = EnvironmentId::render_proto(request.environment_id),
             path = request.path.join("."),
-            revision = request.revision,
+            revision = format!("{:?}", request.revision),
+            mode = request.mode,
         );
 
         let response = match self

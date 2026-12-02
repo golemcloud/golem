@@ -66,7 +66,6 @@ use crate::services::golem_config::{
 use crate::services::resource_limits::AtomicResourceEntry;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, RetainedEntityStore, start_entity_invocation,
-    start_native_entity_invocation, start_pre_acquired_entity_invocation,
     start_registered_entity_invocation, start_registered_native_entity_invocation,
 };
 use crate::worker::entity_slot::ActiveEntityInvocationMetadata;
@@ -74,7 +73,7 @@ use crate::worker::entity_slot::EntitySlot;
 use crate::worker::instance::{
     EntityInvocationBody, InstanceHost, OwnerExecution, OwnerRuntimeResources,
 };
-use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationTicket};
+use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration};
 use crate::worker::status_flusher::AgentStatusFlushQueue;
 use crate::worker::{CreateIntent, NewOwner, RetirementReason, Worker, WorkerCreationMode};
 use crate::worker::{
@@ -82,6 +81,7 @@ use crate::worker::{
 };
 use crate::workerctx::WorkerCtx;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::InvocationFreshnessDisposition;
@@ -94,7 +94,6 @@ use golem_common::model::entity::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OwnedAgentId, Timestamp};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use wasmtime::Store;
@@ -496,6 +495,46 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 },
             )
             .in_current_span()
+            .await?;
+        Ok(active_agent.primary())
+    }
+
+    pub async fn get_or_add_standalone_tool<T>(
+        &self,
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+        invocation: golem_common::model::oplog::StandaloneToolInvocation,
+        invocation_context: &InvocationContextStack,
+    ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Clone + Send + Sync + 'static,
+    {
+        let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
+        let caller = invocation.caller.clone();
+        let key = IdempotencyKey::new(invocation.invocation_id.to_string());
+        let owner = NewOwner {
+            standalone_tool: Some(Box::new(invocation)),
+            ..NewOwner::untyped(component_id)
+        };
+        active_agent
+            .primary
+            .ensure_created(
+                None,
+                Vec::new(),
+                Some(component_revision),
+                None,
+                invocation_context.clone(),
+                caller,
+                InvocationFreshnessDisposition::MayExist,
+                WorkerCreationMode::StandaloneTool,
+                CreateIntent::Create {
+                    owner,
+                    exclusive: false,
+                    idempotency_key: Some(key),
+                },
+            )
             .await?;
         Ok(active_agent.primary())
     }

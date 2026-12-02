@@ -48,6 +48,11 @@ newtype_uuid!(
     golem_api_grpc::proto::golem::component::ComponentId
 );
 
+newtype_uuid!(
+    PluginInstallationId,
+    golem_api_grpc::proto::golem::component::PluginInstallationId
+);
+
 declare_revision!(ComponentRevision);
 
 declare_transparent_newtypes! {
@@ -123,6 +128,9 @@ declare_structs! {
         pub source: String,
         pub package_digest: String,
         pub layer_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub tool_guest_names: BTreeMap<ToolName, ToolName>,
     }
 }
 
@@ -345,6 +353,7 @@ declare_structs! {
     }
 
     pub struct PluginInstallation {
+        pub installation_name: String,
         pub environment_plugin_grant_id: EnvironmentPluginGrantId,
         /// Plugins will be applied in order of increasing priority
         pub priority: PluginPriority,
@@ -352,21 +361,21 @@ declare_structs! {
     }
 
     pub struct PluginInstallationUpdate {
-        /// EnvironmentPluginGrantId to identify the plugin to update
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
         pub new_priority: Option<PluginPriority>,
         pub new_parameters: Option<BTreeMap<String, String>>,
     }
 
     pub struct PluginUninstallation {
-        /// EnvironmentPluginGrantId to identify the plugin to update
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
     }
 
     #[derive(Eq)]
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct InstalledPlugin {
+        pub installation_id: PluginInstallationId,
+        pub installation_name: String,
         pub environment_plugin_grant_id: EnvironmentPluginGrantId,
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,

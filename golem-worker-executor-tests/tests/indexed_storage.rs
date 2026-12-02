@@ -15,17 +15,14 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use golem_common::config::{DbPostgresConfig, RedisConfig};
+use golem_common::config::DbPostgresConfig;
 use golem_common::model::ShardEpoch;
 use golem_common::model::agent::AgentMode;
-use golem_common::redis::RedisPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::components::redis::Redis;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
-use golem_worker_executor::storage::indexed::redis::RedisIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
@@ -90,64 +87,6 @@ async fn in_memory_storage(
     _deps: &WorkerExecutorTestDependencies,
 ) -> Arc<dyn GetIndexedStorage + Send + Sync> {
     Arc::new(InMemoryIndexedStorageWrapper)
-}
-
-struct RedisIndexedStorageWrapper {
-    redis: Arc<dyn Redis + Send + Sync>,
-}
-
-impl Debug for RedisIndexedStorageWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RedisIndexedStorageWrapper")
-    }
-}
-
-#[async_trait]
-impl GetIndexedStorage for RedisIndexedStorageWrapper {
-    async fn opener(&self) -> OpenIndexedStorage {
-        let prefix = Uuid::new_v4().to_string();
-        let redis = self.redis.clone();
-        Box::new(move || {
-            let wrapper = RedisIndexedStorageWrapper {
-                redis: redis.clone(),
-            };
-            let prefix = prefix.clone();
-            Box::pin(async move {
-                Arc::new(RedisIndexedStorage::new(wrapper.pool(&prefix).await))
-                    as Arc<dyn IndexedStorage + Send + Sync>
-            })
-        })
-    }
-}
-
-impl RedisIndexedStorageWrapper {
-    async fn pool(&self, key_prefix: &str) -> RedisPool {
-        RedisPool::configured(&RedisConfig {
-            host: self.redis.public_host(),
-            port: self.redis.public_port(),
-            database: 0,
-            tracing: false,
-            pool_size: 1,
-            retries: Default::default(),
-            key_prefix: key_prefix.to_string(),
-            username: None,
-            password: None,
-            tls: false,
-        })
-        .await
-        .unwrap()
-    }
-}
-
-#[test_dep(scope = Shared, tagged_as = "redis")]
-async fn redis_storage(
-    deps: &WorkerExecutorTestDependencies,
-) -> Arc<dyn GetIndexedStorage + Send + Sync> {
-    let redis = deps.redis.clone();
-    let redis_monitor = deps.redis_monitor.clone();
-    redis.assert_valid();
-    redis_monitor.assert_valid();
-    Arc::new(RedisIndexedStorageWrapper { redis })
 }
 
 struct SqliteIndexedStorageWrapper {
@@ -370,9 +309,9 @@ fn ns2() -> IndexedStorageNamespaces {
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 
-define_matrix_dimension!(is: Arc<dyn GetIndexedStorage + Send + Sync> -> "in_memory", "redis", "sqlite", "multi_sqlite", "postgres");
+define_matrix_dimension!(is: Arc<dyn GetIndexedStorage + Send + Sync> -> "in_memory", "sqlite", "multi_sqlite", "postgres");
 define_matrix_dimension!(sql_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "sqlite", "postgres");
-define_matrix_dimension!(persistent_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "redis", "sqlite", "multi_sqlite", "postgres");
+define_matrix_dimension!(persistent_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "sqlite", "multi_sqlite", "postgres");
 
 fn test_agent_metadata() -> golem_common::model::AgentMetadata {
     use golem_common::model::account::{AccountEmail, AccountId};
@@ -400,6 +339,7 @@ fn test_agent_metadata() -> golem_common::model::AgentMetadata {
         constructor_parameters: None,
         fingerprint: AgentFingerprint::new(),
         agent_mode: AgentMode::Durable,
+        standalone_tool: None,
         create_request: CreateRequest::new(
             CreateRequestKind::GetOrCreate,
             None,
@@ -1293,6 +1233,140 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
             .unwrap(),
         0
     );
+}
+
+/// A PostgreSQL oplog entry whose stored bytes carry an unknown version byte, or no bytes at all,
+/// fails the strict primary read for good with the decode error of the entry, and the read leaves
+/// the stored row as it is. A backend that refuses the select for good fails the indexed read as
+/// `Other` and the primary read for good.
+#[test]
+#[test_r::timeout("90s")]
+async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
+-> anyhow::Result<()> {
+    use futures::{StreamExt, TryStreamExt};
+    use golem_common::model::oplog::OplogEntry;
+    use golem_common::model::{OplogIndex, RetryConfig};
+    use golem_common::serialization::{DecodeError, serialize};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+    use golem_worker_executor::services::oplog::{OplogService, PrimaryOplogService};
+    use std::time::Duration;
+
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
+    };
+    let config = wrapper.fresh_database().await;
+    let storage = Arc::new(
+        PostgresIndexedStorage::configured(&config)
+            .await
+            .map_err(anyhow::Error::msg)?,
+    );
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(config.postgres.connect_options())
+        .await?;
+    let id = golem_common::model::OwnedAgentId::from_storage_key(KEY1).unwrap();
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: id.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let entry = OplogEntry::suspend().rounded();
+    storage
+        .append(
+            "test",
+            "seed",
+            "entry",
+            namespace.clone(),
+            KEY1,
+            1,
+            serialize(&entry).map_err(anyhow::Error::msg)?,
+            None,
+        )
+        .await?;
+    let primary = PrimaryOplogService::new(
+        storage.clone(),
+        Arc::new(InMemoryBlobStorage::new()),
+        100,
+        100,
+        1024,
+        32,
+        RetryConfig {
+            max_attempts: 2,
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        primary
+            .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .await?
+            .get(&OplogIndex::INITIAL),
+        Some(&entry)
+    );
+
+    futures::stream::iter([
+        (vec![255], DecodeError::UnknownVersion(255)),
+        (vec![], DecodeError::MissingVersion),
+    ])
+    .map(Ok::<_, anyhow::Error>)
+    .try_for_each(|(corrupt, decode_error)| {
+        let pool = &pool;
+        let primary = &primary;
+        let id = &id;
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move {
+            sqlx::query("UPDATE index_storage SET value = $1")
+                .bind(&corrupt)
+                .execute(pool)
+                .await?;
+            let error: WorkerExecutorError = primary
+                .read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .await
+                .unwrap_err()
+                .into();
+            assert!(
+                matches!(error, WorkerExecutorError::OplogFailed { .. }),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("failed to decode oplog entry 1: {decode_error}")),
+                "{message}"
+            );
+            assert_eq!(
+                storage
+                    .read("test", "unchanged", "entry", namespace, KEY1, 1, 1)
+                    .await?,
+                vec![(1, corrupt)]
+            );
+            Ok(())
+        }
+    })
+    .await?;
+
+    sqlx::query("DROP TABLE index_storage")
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        storage
+            .read("test", "refused", "entry", namespace, KEY1, 1, 1)
+            .await,
+        Err(IndexedStorageError::Other(_))
+    ));
+    let error: WorkerExecutorError = primary
+        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .await
+        .unwrap_err()
+        .into();
+    assert!(
+        matches!(error, WorkerExecutorError::OplogFailed { .. }),
+        "{error:?}"
+    );
+    pool.close().await;
+    Ok(())
 }
 
 #[test]

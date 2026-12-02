@@ -25,12 +25,13 @@ use super::value::{
 use crate::oplog_export::model::{HostPayloadDirection, ReportField, ReportNode, TupleNode};
 use golem_common::model::AgentFingerprint;
 use golem_common::model::oplog::host_functions::{self, HostFunctionName};
+use golem_common::model::oplog::payload::types::PublicRpcResponse;
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
     HostRequestRandomBytes, HostResponseGolemAgentAgentType, HostResponseGolemAgentAgentTypes,
     HostResponseGolemApiPromiseId, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
-    HostResponseGolemRpcInvokeAndAwait, HostResponseGolemRpcPrepareInvocation,
+    HostResponseGolemRpcPrepareInvocation,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypeId, TypedSchemaValue,
@@ -70,7 +71,13 @@ where
         .then(|| try_into_schema_graph::<P::Req>().ok())
         .flatten();
     let response = matches!(bare, Bare::Neither | Bare::Request)
-        .then(|| try_into_schema_graph::<P::Resp>().ok())
+        .then(|| {
+            if P::Resp::type_id() == PublicRpcResponse::type_id() {
+                try_into_schema_graph::<PublicRpcResponse>().ok()
+            } else {
+                try_into_schema_graph::<P::Resp>().ok()
+            }
+        })
         .flatten();
     Some(PairGraphs { request, response })
 }
@@ -191,23 +198,23 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::RandomGetRandomU64 => {
             pair::<host_functions::RandomGetRandomU64>(Bare::Neither)
         }
-        HostFunctionName::GolemRpcFutureInvokeResultGet => {
-            pair::<host_functions::GolemRpcFutureInvokeResultGet>(Bare::Neither)
-        }
         HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult => {
             pair::<host_functions::GolemRpcWasmRpcInvokeAndAwaitResult>(Bare::Neither)
         }
-        HostFunctionName::GolemRpcWasmRpcInvoke => {
-            pair::<host_functions::GolemRpcWasmRpcInvoke>(Bare::Neither)
+        HostFunctionName::GolemRpcWasmRpcTrigger => {
+            pair::<host_functions::GolemRpcWasmRpcTrigger>(Bare::Neither)
         }
-        HostFunctionName::GolemRpcWasmRpcScheduleInvocation => {
-            pair::<host_functions::GolemRpcWasmRpcScheduleInvocation>(Bare::Neither)
+        HostFunctionName::GolemRpcWasmRpcSchedule => {
+            pair::<host_functions::GolemRpcWasmRpcSchedule>(Bare::Neither)
         }
-        HostFunctionName::GolemRpcCancellationTokenCancel => {
-            pair::<host_functions::GolemRpcCancellationTokenCancel>(Bare::Neither)
+        HostFunctionName::GolemRpcInvocationStatus => {
+            pair::<host_functions::GolemRpcInvocationStatus>(Bare::Neither)
         }
-        HostFunctionName::GolemRpcFutureInvokeResultCancel => {
-            pair::<host_functions::GolemRpcFutureInvokeResultCancel>(Bare::Neither)
+        HostFunctionName::GolemRpcInvocationAwait => {
+            pair::<host_functions::GolemRpcInvocationAwait>(Bare::Neither)
+        }
+        HostFunctionName::GolemRpcInvocationCancel => {
+            pair::<host_functions::GolemRpcInvocationCancel>(Bare::Neither)
         }
         HostFunctionName::IoPollReady => pair::<host_functions::IoPollReady>(Bare::Neither),
         HostFunctionName::IoPollPoll => pair::<host_functions::IoPollPoll>(Bare::Neither),
@@ -283,6 +290,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemNetworkDnsResolve => {
             pair::<host_functions::GolemNetworkDnsResolve>(Bare::Neither)
+        }
+        HostFunctionName::GolemFileLockAcquire => {
+            pair::<host_functions::GolemFileLockAcquire>(Bare::Neither)
         }
         HostFunctionName::GolemAgentGetAllAgentTypes => {
             pair::<host_functions::GolemAgentGetAllAgentTypes>(Bare::Neither)
@@ -383,9 +393,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemRpcWasmRpcCreate => {
             pair::<host_functions::GolemRpcWasmRpcCreate>(Bare::Neither)
-        }
-        HostFunctionName::GolemRpcWasmRpcAsyncInvokeRejection => {
-            pair::<host_functions::GolemRpcWasmRpcAsyncInvokeRejection>(Bare::Neither)
         }
         HostFunctionName::GolemContextStartSpan => {
             pair::<host_functions::GolemContextStartSpan>(Bare::Neither)
@@ -492,23 +499,23 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::P3HttpClientRequestBodyTransmission => {
             pair::<host_functions::P3HttpClientRequestBodyTransmission>(Bare::Neither)
         }
+        HostFunctionName::P3HttpRequestContentsWrite => {
+            pair::<host_functions::P3HttpRequestContentsWrite>(Bare::Neither)
+        }
+        HostFunctionName::P3HttpRequestTrailersWrite => {
+            pair::<host_functions::P3HttpRequestTrailersWrite>(Bare::Neither)
+        }
         HostFunctionName::GolemSecretsReveal => {
             pair::<host_functions::GolemSecretsReveal>(Bare::Neither)
+        }
+        HostFunctionName::GolemSecretsDisguise => {
+            pair::<host_functions::GolemSecretsDisguise>(Bare::Neither)
         }
         HostFunctionName::GolemApiDeriveCard => {
             pair::<host_functions::GolemApiDeriveCard>(Bare::Neither)
         }
         HostFunctionName::GolemApiInstallCard => {
             pair::<host_functions::GolemApiInstallCard>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemInputStreamRead => {
-            pair::<host_functions::FilesystemInputStreamRead>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemInputStreamSkip => {
-            pair::<host_functions::FilesystemInputStreamSkip>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemOutputStreamCheckWrite => {
-            pair::<host_functions::FilesystemOutputStreamCheckWrite>(Bare::Neither)
         }
         HostFunctionName::GolemPermissionsDerivePersist => {
             pair::<host_functions::GolemPermissionsDerivePersist>(Bare::Neither)
@@ -775,7 +782,7 @@ static RULE_IDS: LazyLock<RuleIds> = LazyLock::new(|| RuleIds {
     config_value: <HostRequestGolemAgentGetConfigValue as IntoSchema>::type_id(),
     fork_agent: <HostRequestGolemApiForkAgent as IntoSchema>::type_id(),
     random_bytes: <HostRequestRandomBytes as IntoSchema>::type_id(),
-    invoke_and_await: <HostResponseGolemRpcInvokeAndAwait as IntoSchema>::type_id(),
+    invoke_and_await: <PublicRpcResponse as IntoSchema>::type_id(),
     agent_types: <HostResponseGolemAgentAgentTypes as IntoSchema>::type_id(),
     agent_type: <HostResponseGolemAgentAgentType as IntoSchema>::type_id(),
     created_promise: <HostResponseGolemApiPromiseId as IntoSchema>::type_id(),

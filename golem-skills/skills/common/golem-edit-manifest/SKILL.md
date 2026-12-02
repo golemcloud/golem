@@ -90,7 +90,8 @@ components:
     tools:                         # Owner authorization; inherited by the component's agents
       search: {}
     plugins:                       # Plugin installations
-      - name: otlp-exporter
+      - installationName: otlp-exporter
+        name: otlp-exporter
         version: "0.1.0"
     files:                         # Initial filesystem entries
       - sourcePath: ./data/config.json
@@ -162,7 +163,8 @@ agents:
     env:
       CACHE_TTL: "300"
     plugins:
-      - name: otlp-exporter
+      - installationName: otlp-exporter
+        name: otlp-exporter
         version: "0.1.0"
     files:
       - sourcePath: ./agent-data/model.bin
@@ -328,7 +330,8 @@ build:
     module: dist/bundle.js
     into: golem-temp/output.wasm
 
-  - preinitializeJs: golem-temp/output.wasm            # Pre-initialize JS runtime
+  - preinitializeJs: golem-temp/quickjs.wasm           # Pre-initialize with JS source
+    module: dist/bundle.js
     into: golem-temp/preinit.wasm
 ```
 
@@ -597,7 +600,8 @@ Plugins are installed at any cascade level (template, component, agent, preset).
 
 ```yaml
 plugins:
-  - name: otlp-exporter
+  - installationName: otlp-exporter
+    name: otlp-exporter
     version: "0.1.0"
     account: golem                 # Optional account
     parameters:                    # Optional key-value config
@@ -779,7 +783,8 @@ agents:
 components:
   my-app:service:
     plugins:
-      - name: my-plugin
+      - installationName: my-plugin
+        name: my-plugin
         version: "1.0.0"
         parameters:
           key: value

@@ -14,8 +14,8 @@
 
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::card::{CardHolder, CardId, PublicCardHolder, StoredCard};
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::component::{ComponentRevision, PluginPriority};
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::invocation_context::{SpanId, TraceId};
 use crate::base_model::oplog::PublicOplogEntry;
 use crate::base_model::oplog::public_oplog_entry::{Deserialize, Serialize};
@@ -29,6 +29,40 @@ use golem_schema_derive::{FromSchema, IntoSchema};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
+
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicStandaloneToolInvocation {
+    pub tool_name: crate::base_model::tool::ToolName,
+    pub command_path: Vec<String>,
+    pub invocation_id: InvocationId,
+    pub caller: PublicCaller,
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinarySerializer for PublicStandaloneToolInvocation {
+    fn serialize<Output: desert_rust::BinaryOutput>(
+        &self,
+        context: &mut desert_rust::SerializationContext<Output>,
+    ) -> desert_rust::Result<()> {
+        let json = serde_json::to_string(self)
+            .map_err(|error| desert_rust::Error::SerializationFailure(error.to_string()))?;
+        desert_rust::BinarySerializer::serialize(&json, context)
+    }
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinaryDeserializer for PublicStandaloneToolInvocation {
+    fn deserialize(
+        context: &mut desert_rust::DeserializationContext<'_>,
+    ) -> desert_rust::Result<Self> {
+        let json: String = desert_rust::BinaryDeserializer::deserialize(context)?;
+        serde_json::from_str(&json)
+            .map_err(|error| desert_rust::Error::DeserializationFailure(error.to_string()))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -270,8 +304,9 @@ mod host_managed_redaction_tests {
             SchemaGraph::anonymous(SchemaType::secret(Default::default())),
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: Some(vec!["credential".to_string()]),
-                version: 7,
                 resolved_at: JiffTimestamp::UNIX_EPOCH,
                 category: None,
             }),
@@ -589,7 +624,8 @@ impl PublicOplogEntryAttribution {
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallationDescription {
-    pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+    pub installation_id: PluginInstallationId,
+    pub installation_name: String,
     pub plugin_priority: PluginPriority,
     pub plugin_name: String,
     pub plugin_version: String,

@@ -5,8 +5,9 @@ Detailed mechanics behind the "Streaming invocations" section of `SKILL.md`. Pat
 
 
 A streaming RPC is an ordinary durable RPC whose method signature carries input or output streams
-(`remote_method_uses_streams` in `durable_host/rpc/mod.rs`). Live streams require
-invoke-and-await; a fire-and-forget streaming call is rejected with `RpcError::ProtocolError`.
+(`remote_method_uses_streams` in `durable_host/rpc/values.rs`). Live streams require
+invoke-and-await: `trigger` and `schedule` reject a streaming method with
+`RpcError::ProtocolError` before they open a durable call.
 
 ### Identity
 
@@ -54,12 +55,12 @@ runs after preparation commits; recovery uses that topology evidence without rep
 request or input bindings. Resume serialization follows producer admission, session lock, then
 worker instance lock; the instance guard remains held through the resume commit.
 
-Cancelling an asynchronous streaming RPC also terminalizes its open caller-owned
-`AgentHostedInput` streams, including cancellation before target acceptance. The producer checks
+Dropping an unfinished awaited streaming RPC also terminalizes its open caller-owned
+`AgentHostedInput` streams, including a drop before target acceptance. The producer checks
 both handle ownership and the RPC session key; forwarded foreign inputs are not cancelled.
 An existing terminal is preserved. This lets input producer tasks settle even when the remote
-invocation was never accepted, so best-effort remote cancellation cannot leave local tail work
-waiting on an orphaned input (`durable_host/rpc/future.rs`).
+invocation was never accepted, so best-effort remote withdrawal cannot leave local tail work
+waiting on an orphaned input (`durable_host/rpc/invoke_and_await.rs`, `PendingWithdrawal`).
 
 An exact-prefix fork retains the remote invocation key and the original logical streaming origin.
 The original caller and fork therefore join one target invocation, keeping the first accepted
@@ -174,7 +175,8 @@ HTTP stream responses expose no fork headers; Golem's session manifest exposes p
 Tests: `exported_fork_initial_content_and_receipt_survive_lost_resume_response`, the custom-API
 fork tests, and the CLI `reference_client_export_protocol_compatibility` scenarios.
 
-The target is pinned by `streaming_target_fingerprint`: `AgentFingerprint`
+The target is pinned by the fingerprint the client recorded (`recorded_target_fingerprint`), or
+by the recorded preparation of an ephemeral target: `AgentFingerprint`
 (`golem-common/src/base_model/worker.rs`) is minted once at agent creation and stable across
 restarts, so a deleted-and-recreated agent with the same `AgentId` is a different producer.
 For an ephemeral target, the first live preparation after the caller's `Start` commit uses
@@ -268,10 +270,16 @@ observation's parent, and `has_visible_scope_descendant` consults the cursor's d
 for less would cut a recorded chunk in another place. In the replay of a completed body a read past
 the recorded journal stays pending (`with_pending_reads_past_a_completed_record`), because a read
 with no record delivered nothing before the body's `End`; the body gives it up again as it did in
-the first run. A cancel by the client reads as one `cancelled` item and then the end; a clean end
-gives no item. A reader that is dropped cancels nothing, also when a failed attempt drops it, so a
-later attempt of the call finds the stdin as the client left it; the end of the session cancels
-what nobody read. The cost: a dropped reader gives no backpressure, because its bus subscription is
+the first run. In the replay of an incomplete body a read past the recorded journal takes live
+input only after the natural replay tail and after the body claimed every call it recorded
+(`InputObservationDelivery::incomplete_body`, `ReplayState::await_body_records_claimed`). The
+cursor moves past a recorded `Start` that nothing claimed yet, such as the `now` that
+`monotonic-clock::wait-for` reads after it resolves its own incomplete `Start`, so the tail alone
+can come before such a call; a body that races its stdin against that wait would then take the
+stdin branch that the first run did not take. A cancel by the client reads as one `cancelled`
+item and then the end; a clean end gives no item. A reader that is dropped cancels nothing, also
+when a failed attempt drops it, so a later attempt of the call finds the stdin as the client left
+it; the end of the session cancels what nobody read. The cost: a dropped reader gives no backpressure, because its bus subscription is
 gone, so every byte that the client still sends is journaled in the oplog until the call ends. A
 reader that is kept and not read holds the client back as usual. A native body reads an in-memory
 attachment that a host task fills, and its reads are host records.
@@ -312,7 +320,7 @@ are still being produced and consumed. Three crash windows follow:
    operations can hold producer/session locks across pending polls, so awaiting cleanup outside
    the event loop can deadlock and prevent the next queued invocation from starting.
 
-Live and replay materialize streaming results inside `invoke_observed`, before clearing the principal, read-only mode and deadline or ending the primary owner-lane registration. Returning a stream handle is not parent completion: its producer can still admit and await tools. After production and positional tail work settle, prepare parent end, release the primary permit, then settle children; holding that permit through child settlement blocks capable children. Materialization failures use the existing invocation cleanup and failure selection. Keep schema-level `uses_streams` detection for input-only methods and absent optional outputs; snapshot calls pass no stream session.
+Live and replay materialize declared streaming results inside `invoke_observed`, before clearing the principal, read-only mode and deadline or ending the primary's call-graph registration. Returning a stream handle is not parent completion: its producer can still admit and await tools. After production and positional tail work settle, prepare parent end, then settle children. Materialization failures use the existing invocation cleanup and failure selection. Session admission uses schema-level stream detection for inputs and outputs, including absent optional outputs. Result recording classifies only the declared output: input-only methods record a scalar terminal at the export's return and drain background readers before settlement. Snapshot calls pass no stream session.
 
 Provider reconstruction drains terminal outputs against their committed records without waiting
 for a consumer attachment; the consumer may already have finished and detached permanently.
@@ -442,7 +450,7 @@ Tool schema-result mappings and output drainage have different lifetimes. `Mater
 
 During guest execution and settlement, a Store task supervises native schema output failures. It propagates the original typed error, including `OplogFenced`, without waiting for guest completion. Stop that observer before joining the task group: its join set supports one waiter. Recheck its retained failure before cancellation arbitration, so cancellation cannot discard an already completed output failure.
 
-Primary streaming results use the same early native ownership. Mapping preparation, guest producer settlement and outcome selection run with the Store scheduler active, before parent finalization, in live execution and replay. The invocation principal and read-only restrictions remain installed while guest producers run. Materialized output drainage remains after parent finalization, so it does not retain the primary filesystem lane while child calls need that lane. Native failure supervision stays active during finalization and stops before the output drain takes over the join set. A guest-declared error also waits for producer settlement before selecting the normal-return fallback; it is not a guest trap. Successful non-streaming calls settle their schema producers before releasing child calls. A deterministic guest trap or stack overflow selects the registered producers' trapped fallback before parent finalization and before `PrimaryStore` destroys the physical Store. The original context remains available for native output drainage and ordinary invocation failure bookkeeping. A pending lifecycle interrupt bypasses semantic selection; an interrupt during drainage revokes the work through ordinary teardown. Native output failures retain their typed errors. Invocation-owned drainage checks that each native output, including nested outputs, has a durable terminal before reporting completion. An aborted output without a terminal requests reconstruction; adapter shutdown alone cannot authorize successful session finalization. This check does not make Store-dependent projections independent of the Store.
+Primary streaming results use the same early native ownership. Mapping preparation, guest producer settlement and outcome selection run with the Store scheduler active, before parent finalization, in live execution and replay. The invocation principal and read-only restrictions remain installed while guest producers run. Materialized output drainage remains after parent finalization. Native failure supervision stays active during finalization and stops before the output drain takes over the join set. A guest-declared error also waits for producer settlement before selecting the normal-return fallback; it is not a guest trap. Successful non-streaming calls settle their schema producers before releasing child calls. A deterministic guest trap or stack overflow selects the registered producers' trapped fallback before parent finalization and before `PrimaryStore` destroys the physical Store. The original context remains available for native output drainage and ordinary invocation failure bookkeeping. A pending lifecycle interrupt bypasses semantic selection; an interrupt during drainage revokes the work through ordinary teardown. Native output failures retain their typed errors. Invocation-owned drainage checks that each native output, including nested outputs, has a durable terminal before reporting completion. An aborted output without a terminal requests reconstruction; adapter shutdown alone cannot authorize successful session finalization. This check does not make Store-dependent projections independent of the Store.
 
 After guest tasks and local tail work settle, the tool body selects outcomes for its registered schema producers and releases their active registrations. It joins materialized outputs, not unread local streams. Streaming result contracts and undeclared middleware error payloads start the cleanup deadline only after guest tasks exit. An allowlisted tool trap selects outcomes before physical Store destruction; the retained original context drains materialized output afterward. Store destruction closes projection dispatchers, but their adapter abort does not establish that a selected terminal became durable. Neither the success output-drain wait nor the retained-context drain currently has a cleanup timeout. Local cancellation revokes schema output work without selecting a semantic fallback.
 
@@ -466,6 +474,14 @@ writer becomes `Abandoned`; an agent writer still becomes `Finished` because its
 does not distinguish close from drop. Session finalization closes unread inputs and open outputs
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
+
+The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
+
+`on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.
+
+Drain-end completion and failure touch session state only for invocations that use streams. Failure checks for an absent or already-finished session before looking up the invocation result. The session index keeps exact lifecycle membership across chunks, independently of its bounded recent-status cache; stream-free results neither read session rows nor create control metadata.
+
+The OTLP `session-result` event counts each callee `AgentInvocationReturned` and each caller `RemoteResult` journal summary. A scalar invocation terminal and a later `AgentInvocationFinished(Returned)` emit no such event.
 
 The resident live bus carries `Item` or `Terminal { authored_by, terminal }`. It forwards the
 same typed terminal through projections and output drains. Consumer terminal observations retain
@@ -566,8 +582,8 @@ rejects queued writes while active local work drains.
 ### External cancellation and deleted URLs
 
 HTTP export controls reuse `ControlDurableStreamAttachment`, with a system-only export request
-carrying the route-authorized method and optional canonical slot. They do not use worker
-interruption or the pending-invocation cancellation API.
+carrying the route-authorized method and optional canonical slot. They do not interrupt the worker.
+Before preparation, session DELETE also withdraws the invocation if it is still pending.
 
 Session DELETE commits `CancelRequested` and cancellation intents for open stream mappings.
 It retains readable history and leaves existing terminal outcomes unchanged. Pending output
@@ -575,6 +591,12 @@ streams immediately read as cancelled; later result materialization commits thei
 in the same batch as registration and the result, without starting new drains. Replay still
 reconstructs historical drains and journaled observations. Cancellation is cooperative: code
 independent of the streams can continue changing state, doing I/O, and returning a result.
+
+Unprepared slot reads return an empty closed, cancelled slot when session cancellation or expiry
+is recorded, or invocation lookup reports `InvocationCancelled`. The session status and invocation
+result are separate reads: cancellation can precede withdrawal or commit between those reads.
+Other invocation errors still fail the read. Empty long-poll reads return 204, including before
+preparation and after reconstruction; ordinary GET returns an empty page and HEAD reports closure.
 
 Slot DELETE resolves the canonical schema slot under the session lock shared with result
 materialization, then atomically commits its cancellation intent and `Tombstoned` record. The
@@ -598,16 +620,12 @@ retries from the committed intent.
 
 `durable_host/external_durable_stream/mod.rs` implements `durable-stream-reader` and
 `durable-stream-writer` resources in `golem:agent/durable-streams@2.0.0`. Their serialized,
-non-cancellable `ReadLocal` constructors journal immutable options and a pinned secret snapshot,
-without HTTP or plaintext. Replay validates the guest descriptor and restores the recorded
-descriptor/secret into the resource table. Resource identity is a role-separated content hash,
-including the secret ID, pinned revision, config key and category but excluding diagnostic
-`resolved_at`. It does not depend on a table slot or constructor oplog index: snapshot initializers
-recreate resources with durability suppressed. Drop only deletes the table entry.
+non-cancellable `ReadLocal` constructors authorize before selecting Current+Live authentication. The internal revision read may include plaintext, which selection discards. Constructors record immutable options and a stable secret identity with the selected revision or typed refusal, never plaintext. A refusal remains authenticated-but-refused, not anonymous. Infrastructure errors propagate without a fabricated selection. Completed constructor replay validates the guest descriptor and restores the recorded auth without another lookup. Resource identity is a role-separated hash of options, secret identity and selection outcome, including config key and category but excluding diagnostic `resolved_at`. Drop only deletes the table entry.
+
+Recovery snapshot loads recreate resources with deferred auth, without owner or revision lookups. `is_recovery_snapshot_load` includes both non-live recovery and the explicit recovery-load marker when the cursor is already live. Read/append during that load return typed `InvalidRequest` with no effect. Replaying a completed operation returns its result with zero secret fetch. Incomplete repair validates stable identity, options and operation inputs against the recorded request, then uses its recorded auth revision. Replayed suffix auth does not initialize the deferred resource: its first new live operation authorizes and selects Current before Start. Concurrent first calls retain one winning successful selection; a refusal does not initialize that selection. Manual-update snapshot loads are different: their constructors still authorize/select Current, and their operations run live. This preserves the existing authorization bypass, which applies only while durability is suppressed and the cursor is not live.
 
 The finite async `reader.read` (`ReadRemote`) and `writer.append` (`WriteRemote`) methods use
-cancellable `DurableCallSession`s with exact request-payload identity. Their compact requests
-contain the resource ID and operation-specific fields, not the immutable descriptor or auth.
+cancellable `DurableCallSession`s with exact request-payload identity. Their requests contain the resource ID, immutable options, selected auth and operation-specific fields. The operation-local descriptor makes repair independent of a native handle or constructor skipped by snapshot recovery.
 Resources hold no cursor or producer progress. There is no new session journal, background
 ingestion task, or top-level oplog entry. External reads are positional host inputs; forwarding
 their values into native agent streams uses the ordinary stream machinery above.
@@ -640,10 +658,9 @@ An acknowledgment ahead of the submitted sequence is a producer-diverged error f
 non-pipelined writers, not permission to renumber data.
 
 Both methods resolve replay before current authorization, secret lookup or network I/O.
-Constructors retain the borrowed secret's pinned identity/metadata independently of the secret
-handle's lifetime. The live path requires
+Constructors retain the borrowed secret's stable identity and their selected revision independently of the secret handle's lifetime. The live send path still requires
 network permission, secret Reveal permission and any entity `secret_keys_revealable` restriction;
-it fetches one pinned string secret and sends it as Bearer without exposing it to the SDK. HTTP
+it fetches the selected string revision in Historical mode and sends it as Bearer without exposing it to the SDK. This does not adopt the new resolver's Hold/destination policy. HTTP
 is restricted to literal loopback IPs and case-insensitive `localhost` names or dot-delimited
 subdomains, with at most one terminal DNS dot. A reusable local HTTP client bypasses proxies and
 resolves localhost names to IPv4/IPv6 loopback candidates without rewriting the URL authority.
