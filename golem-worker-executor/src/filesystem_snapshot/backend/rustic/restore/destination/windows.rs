@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::{ClearEntry, Hooks, MOST_CLEAR_DEPTH, clear_entry};
-use cap_fs_ext::{DirExt, MetadataExt};
+#[cfg(not(windows))]
+use cap_fs_ext::DirExt;
+use cap_fs_ext::MetadataExt;
 use cap_std::fs::Dir;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
@@ -77,11 +79,7 @@ fn step(
             if stack.is_empty() {
                 return ControlFlow::Break(Ok(()));
             }
-            match done
-                .directory
-                .remove_open_dir()
-                .and_then(|()| hooks.after_entry())
-            {
+            match remove_directory(done.directory).and_then(|()| hooks.after_entry()) {
                 Ok(()) => ControlFlow::Continue(stack),
                 Err(error) => ControlFlow::Break(Err(error)),
             }
@@ -97,12 +95,11 @@ fn entered(
     hooks: Hooks<'_>,
 ) -> std::io::Result<Option<Level>> {
     let metadata = level.directory.symlink_metadata(name)?;
-    reject_unknown_reparse_point(&metadata)?;
     if metadata.is_dir() && !metadata.is_symlink() {
         hooks.before_open(&level.path, name);
-        let below = level.directory.open_dir_nofollow(name)?;
+        let below = open_directory(&level.directory, Path::new(name))?;
+        reject_unknown_reparse_point(&below)?;
         let metadata = below.dir_metadata()?;
-        reject_unknown_reparse_point(&metadata)?;
         match clear_entry(true, metadata.dev() == device) {
             ClearEntry::OtherDevice => {
                 return Err(std::io::Error::other(format!(
@@ -170,11 +167,36 @@ pub(super) fn require_local_root(root: &Dir, into: &Path) -> std::io::Result<()>
 }
 
 #[cfg(windows)]
-fn reject_unknown_reparse_point(metadata: &cap_std::fs::Metadata) -> std::io::Result<()> {
-    use cap_std::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+fn reject_unknown_reparse_point(
+    file: &impl std::os::windows::io::AsRawHandle,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+        GetFileInformationByHandleEx,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
 
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !metadata.is_symlink() {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle stays open and info has the size and layout required by this class.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && !matches!(
+            info.ReparseTag,
+            IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+        )
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "the restore destination contains an unsupported reparse point",
@@ -184,20 +206,57 @@ fn reject_unknown_reparse_point(metadata: &cap_std::fs::Metadata) -> std::io::Re
 }
 
 #[cfg(not(windows))]
-fn reject_unknown_reparse_point(_metadata: &cap_std::fs::Metadata) -> std::io::Result<()> {
+fn reject_unknown_reparse_point<T>(_file: &T) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_directory(parent: &Dir, name: &Path) -> std::io::Result<Dir> {
+    use cap_fs_ext::OpenOptionsFollowExt;
+    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .follow(cap_fs_ext::FollowSymlinks::No);
+    let file = parent.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.is_symlink() {
+        return Err(std::io::Error::other(
+            "a restore destination directory became a file or link",
+        ));
+    }
+    Ok(Dir::from_std_file(file.into_std()))
+}
+
+#[cfg(not(windows))]
+fn open_directory(parent: &Dir, name: &Path) -> std::io::Result<Dir> {
+    parent.open_dir_nofollow(name)
+}
+
+#[cfg(windows)]
+fn remove_directory(directory: Dir) -> std::io::Result<()> {
+    delete_opened(&directory)
+}
+
+#[cfg(not(windows))]
+fn remove_directory(directory: Dir) -> std::io::Result<()> {
+    directory.remove_open_dir()
 }
 
 #[cfg(windows)]
 fn remove_leaf(parent: &Dir, name: &Path) -> std::io::Result<()> {
     use cap_fs_ext::OpenOptionsFollowExt;
     use cap_std::fs::{OpenOptions, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     // Delete the opened name without changing attributes shared by its other hard links.
@@ -210,12 +269,23 @@ fn remove_leaf(parent: &Dir, name: &Path) -> std::io::Result<()> {
         .follow(cap_fs_ext::FollowSymlinks::No);
     let file = parent.open_with(name, &options)?;
     let metadata = file.metadata()?;
-    reject_unknown_reparse_point(&metadata)?;
+    reject_unknown_reparse_point(&file)?;
     if metadata.is_dir() && !metadata.is_symlink() {
         return Err(std::io::Error::other(
             "a restore destination entry became a directory",
         ));
     }
+    delete_opened(&file)
+}
+
+#[cfg(windows)]
+fn delete_opened(file: &impl std::os::windows::io::AsRawHandle) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx,
+        SetFileInformationByHandle,
+    };
+
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS

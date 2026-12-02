@@ -359,6 +359,14 @@ pub(in crate::filesystem_snapshot) fn fixture() -> Vec<(&'static str, Spec)> {
             },
         ),
         ("empty-dir", Spec::Directory { mode: 0o755 }),
+        ("locked", Spec::Directory { mode: 0o555 }),
+        (
+            "locked/inside.txt",
+            Spec::File {
+                content: Box::from(&b"inside"[..]),
+                mode: 0o444,
+            },
+        ),
         (
             "read-only.txt",
             Spec::File {

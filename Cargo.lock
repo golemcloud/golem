@@ -9132,7 +9132,7 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 [[package]]
 name = "rustic_core"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/rustic_core?rev=2269cbb0b2b89dc55cd4dca0172ead894b7b43fd#2269cbb0b2b89dc55cd4dca0172ead894b7b43fd"
+source = "git+https://github.com/golemcloud/rustic_core?rev=c6be342c65e58e020609ab1b740db4ae695a6013#c6be342c65e58e020609ab1b740db4ae695a6013"
 dependencies = [
  "aes256ctr_poly1305aes",
  "backon",
