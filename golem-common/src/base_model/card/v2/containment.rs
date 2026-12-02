@@ -27,7 +27,9 @@ use crate::base_model::application::ApplicationName;
 use crate::base_model::authority::{Class, EntityIdText};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::ResourcePattern as Subsumes;
-use crate::base_model::card::{FilesystemPathSegmentPattern, FilesystemResourcePattern};
+use crate::base_model::card::{
+    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern,
+};
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
@@ -590,6 +592,11 @@ fn verb_contains(parent: &Grant, child: &Grant) -> bool {
 
 fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
     use ResourcePattern as R;
+    if wildcard_network_host(parent) && named_network_host(child) {
+        // A wildcard host reaches public socket addresses only, and a named host also reaches
+        // private ones, so no wildcard host contains a named host.
+        return false;
+    }
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
         (R::Filesystem(a), R::Filesystem(b)) => Subsumes::subsumes(a, b),
@@ -605,6 +612,25 @@ fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool 
         (R::Text(a), R::Text(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether a network resource names its host with a wildcard. `*` is the wildcard resource of
+/// every class, so it counts here too.
+fn wildcard_network_host(resource: &ResourcePattern) -> bool {
+    match resource {
+        ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => true,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) => {
+            host.contains('*')
+        }
+        _ => false,
+    }
+}
+
+fn named_network_host(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) if !host.contains('*')
+    )
 }
 
 fn owner_contains(parent: &Grant, child: &Grant, directory: &dyn Directory) -> bool {
@@ -979,20 +1005,31 @@ fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
     }
 }
 
+/// Whether two path patterns match a common path. Each pair of positions is checked once, so
+/// the cost grows with the product of the path lengths, whatever the number of globstars.
 fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentPattern]) -> bool {
     use FilesystemPathSegmentPattern as S;
-    match (a.first(), b.first()) {
-        (None, None) => true,
-        (Some(S::GlobStar), _) => {
-            paths_overlap(&a[1..], b) || (!b.is_empty() && paths_overlap(a, &b[1..]))
+    fn from(
+        a: &[FilesystemPathSegmentPattern],
+        b: &[FilesystemPathSegmentPattern],
+        (i, j): (usize, usize),
+        checked: &mut HashSet<(usize, usize)>,
+    ) -> bool {
+        // A pair checked before gave no overlap: an overlap ends the whole search at once.
+        if !checked.insert((i, j)) {
+            return false;
         }
-        (_, Some(S::GlobStar)) => {
-            paths_overlap(a, &b[1..]) || (!a.is_empty() && paths_overlap(&a[1..], b))
+        let mut next = |position| from(a, b, position, checked);
+        match (a.get(i), b.get(j)) {
+            (None, None) => true,
+            (Some(S::GlobStar), _) => next((i + 1, j)) || (j < b.len() && next((i, j + 1))),
+            (_, Some(S::GlobStar)) => next((i, j + 1)) || (i < a.len() && next((i + 1, j))),
+            (None, _) | (_, None) => false,
+            (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
+            _ => next((i + 1, j + 1)),
         }
-        (None, _) | (_, None) => false,
-        (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
-        _ => paths_overlap(&a[1..], &b[1..]),
     }
+    from(a, b, (0, 0), &mut HashSet::new())
 }
 
 fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {

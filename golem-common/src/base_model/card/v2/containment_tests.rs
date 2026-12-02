@@ -293,6 +293,14 @@ fn grants_narrow_and_never_widen() {
         "filesystem(/acme/customer-1/-/shop/prod/Support(*)) @ * : read : /data/**",
         "filesystem(/acme/customer-1/-/shop/prod) @ * : read : /data/**"
     ));
+    let connect = |host: &str| format!("network(/acme) @ * : connect : {host}");
+    assert!(w.contains(&connect("*"), &connect("*.example.com:443")));
+    assert!(w.contains(&connect("10.0.0.1"), &connect("10.0.0.1:443")));
+    for wildcard in ["*", "*:443", "*.0.0.1:443"] {
+        assert!(!w.contains(&connect(wildcard), &connect("10.0.0.1:443")));
+    }
+    assert!(!w.contains(&connect("*"), &connect("db.example.com")));
+    assert!(!w.contains("network(/acme) @ * : * : *", &connect("10.0.0.1:443")));
 }
 
 #[test]
@@ -732,6 +740,29 @@ fn exceptions_apply_before_containment() {
             Err(ContainmentError::ExceptNotKept { .. })
         ));
     }
+
+    let source = w.card(
+        1,
+        &["filesystem(?agent) @ * : read : *"],
+        &[&format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(40)
+        )],
+    );
+    let child = Card {
+        ancestors: vec![source.id.clone()],
+        ..w.card(
+            2,
+            &[&format!(
+                "filesystem(?agent) @ * : read : /{}y",
+                "a/".repeat(40)
+            )],
+            &[],
+        )
+    };
+    let started = std::time::Instant::now();
+    assert!(source.contains(&child, &w).is_ok());
+    assert!(started.elapsed() < Duration::from_secs(5));
 
     let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
     let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));
