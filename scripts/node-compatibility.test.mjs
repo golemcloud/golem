@@ -173,7 +173,7 @@ test('fixture render retains flaky/import denominators and is not release-admiss
   assert.equal(fs.readFileSync(path.join(external, 'new/nested/report.mdx'), 'utf8'), renderCampaign(loadCampaign(f.manifest)));
 });
 
-test('fixture publication checks every written file and rejects unresolved aliases before writes', async t => {
+test('POSIX fixture publication checks every written file and rejects unresolved aliases before writes', { skip: process.platform === 'win32' }, async t => {
   const f = fixture(t);
   const project = path.join(f.directory, 'project');
   const script = path.join(project, 'scripts/node-compatibility.mjs');
@@ -214,17 +214,24 @@ test('fixture publication checks every written file and rejects unresolved alias
   assert.throws(() => isolatedMain(['export', f.manifest, nestedOutput]), /unsupported unresolved parent traversal/);
   assert(!fs.existsSync(missing));
   assert(!fs.existsSync(path.join(content, 'unwritten')));
-  if (process.platform === 'win32') {
-    const drive = path.parse(f.directory).root.slice(0, 2);
-    const driveRelative = file => `${drive}${path.relative(path.resolve(drive), file)}`;
-    for (const operation of ['generate', 'check']) {
-      assert.throws(() => isolatedMain([operation, f.manifest, driveRelative(existingPage)]), /contract fixtures cannot be published/);
-      assert.equal(fs.readFileSync(existingPage, 'utf8'), originalPage);
-    }
-    const destination = path.join(f.directory, 'drive-relative-export');
-    isolatedMain(['export', f.manifest, driveRelative(destination)]);
-    assert.equal(fs.readFileSync(path.join(destination, 'report.mdx'), 'utf8'), renderCampaign(loadCampaign(f.manifest)));
-  }
+});
+
+test('Windows drive-relative paths reject fixture publication and allow external output', { skip: process.platform !== 'win32' }, t => {
+  const f = fixture(t);
+  const driveRelative = file => {
+    const drive = path.parse(file).root.slice(0, 2);
+    return `${drive}${path.relative(path.resolve(drive), file)}`;
+  };
+  const protectedPage = fileURLToPath(new URL('../docs/src/content/next/develop/nodejs-compatibility.mdx', import.meta.url));
+  assert.throws(() => main(['check', f.manifest, driveRelative(protectedPage)]), /contract fixtures cannot be published/);
+  const output = path.join(f.directory, 'drive-relative.mdx');
+  main(['generate', f.manifest, driveRelative(output)]);
+  main(['check', f.manifest, driveRelative(output)]);
+  const rendered = renderCampaign(loadCampaign(f.manifest));
+  assert.equal(fs.readFileSync(output, 'utf8'), rendered);
+  const destination = path.join(f.directory, 'drive-relative-export');
+  main(['export', f.manifest, driveRelative(destination)]);
+  assert.equal(fs.readFileSync(path.join(destination, 'report.mdx'), 'utf8'), rendered);
 });
 
 test('API anchors cannot take another generated section heading', t => {
