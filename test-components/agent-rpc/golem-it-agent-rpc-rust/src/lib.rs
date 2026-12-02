@@ -2076,16 +2076,21 @@ pub trait RpcBlockingCounter {
     fn create_promise(&self) -> PromiseId;
     /// Blocks on a previously created promise
     fn await_promise(&self, promise_id: PromiseId);
-    /// Awaits a previously created promise without blocking in an import, so the guest can
-    /// receive other inputs meanwhile
-    async fn await_promise_async(&self, promise_id: PromiseId);
-    /// Sleeps inside a synchronous host import
-    fn sleep_sync(&self, millis: u64);
     /// Waits until the cancel request of this invocation reaches it
     async fn await_cancel_request(&self) -> String;
+    /// Awaits the promise while it waits for a cancel request of this invocation, and returns
+    /// whether the request reached it first
+    async fn await_promise_noting_cancel(&self, promise_id: PromiseId) -> bool;
+    /// Starts to wait for a cancel request, sleeps in a synchronous import, and then waits for
+    /// the request. Returns whether the request reached it before the sleep
+    async fn sleep_sync_then_await_cancel(&self, millis: u64) -> bool;
     /// Polls for a cancel request of this invocation every `interval_ms` without waiting for
     /// its delivery, adds the number of polls that saw no request to the value and returns it
     async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32;
+    /// Waits for a cancel request with a fresh future in each round of a loop that ticks every
+    /// `interval_ms`, dropping the future when the tick wins. Adds the number of ticks to the
+    /// value and returns it
+    async fn tick_until_cancel(&mut self, interval_ms: u64) -> u32;
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
     /// Grows the linear memory by one page
     fn grow_memory(&self);
@@ -2121,19 +2126,64 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
         golem_rust::blocking_await_promise(&promise_id);
     }
 
-    async fn await_promise_async(&self, promise_id: PromiseId) {
-        golem_rust::await_promise(&promise_id).await;
-    }
-
-    fn sleep_sync(&self, millis: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(millis));
-    }
-
     async fn await_cancel_request(&self) -> String {
         golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
         // A future taken after the request reached the invocation resolves at once.
         golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await;
         "cancel request received".to_string()
+    }
+
+    async fn await_promise_noting_cancel(&self, promise_id: PromiseId) -> bool {
+        let mut cancel = std::pin::pin!(async {
+            golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+        });
+        let mut promise = std::pin::pin!(golem_rust::await_promise(&promise_id));
+        let mut cancelled = false;
+        std::future::poll_fn(|cx| {
+            if !cancelled && cancel.as_mut().poll(cx).is_ready() {
+                cancelled = true;
+            }
+            promise.as_mut().poll(cx).map(|_| ())
+        })
+        .await;
+        cancelled
+    }
+
+    async fn sleep_sync_then_await_cancel(&self, millis: u64) -> bool {
+        let mut cancel = std::pin::pin!(async {
+            golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+        });
+        let early =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(cancel.as_mut().poll(cx).is_ready()))
+                .await;
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+        cancel.await;
+        early
+    }
+
+    async fn tick_until_cancel(&mut self, interval_ms: u64) -> u32 {
+        let mut ticks = 0;
+        loop {
+            let mut cancel = std::pin::pin!(async {
+                golem_rust::bindings::golem::agent::invocation_context::cancel_requested().await
+            });
+            let mut tick = std::pin::pin!(golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+                interval_ms * 1_000_000
+            ));
+            let cancelled = std::future::poll_fn(|cx| {
+                if cancel.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(true);
+                }
+                tick.as_mut().poll(cx).map(|_| false)
+            })
+            .await;
+            if cancelled {
+                break;
+            }
+            ticks += 1;
+        }
+        self.value += u64::from(ticks);
+        ticks
     }
 
     async fn poll_cancel_request(&mut self, interval_ms: u64) -> u32 {
