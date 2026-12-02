@@ -366,7 +366,7 @@ impl DurableStreamsHandler {
     }
 }
 
-pub(super) fn error_response(
+pub fn error_response(
     error: RequestHandlerError,
 ) -> Result<RouteExecutionResult, RequestHandlerError> {
     use crate::service::worker::CallWorkerExecutorError;

@@ -102,10 +102,7 @@ impl MemoryAccounting {
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    pub(in crate::worker) async fn is_resident_idle_for_seal(
-        &self,
-        instance: &WorkerLifecycle,
-    ) -> bool {
+    pub async fn is_resident_idle_for_seal(&self, instance: &WorkerLifecycle) -> bool {
         if self.startup_attempt.pending().is_some() {
             return false;
         }
@@ -115,7 +112,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    pub(in crate::worker) async fn schedule_seal_after_resident_idle(&self) {
+    pub async fn schedule_seal_after_resident_idle(&self) {
         if !self.state_actor.seal_waits_for_idle() {
             return;
         }

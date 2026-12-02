@@ -71,7 +71,7 @@ where
 /// first. Written before the key's first entry - an absent record fences too, which is what
 /// closes the window between creating a key and recording who owns it. The primary oplog and
 /// each compressed archive level record their own key.
-pub(crate) async fn record_owning_epoch(
+pub async fn record_owning_epoch(
     indexed_storage: &(dyn IndexedStorage + Send + Sync),
     retry_config: &golem_common::model::RetryConfig,
     namespace: IndexedStorageNamespace,
@@ -109,7 +109,7 @@ pub(crate) fn epoch_record_service(namespace: &IndexedStorageNamespace) -> &'sta
 
 /// What the outcome of an epoch record of `namespace` gives: no fence when it was stored, the
 /// fence when a newer owner's record refused it, and any other storage failure as it is.
-pub(crate) fn epoch_record_verdict(
+pub fn epoch_record_verdict(
     namespace: &IndexedStorageNamespace,
     agent_id: &AgentId,
     outcome: Result<(), IndexedStorageError>,

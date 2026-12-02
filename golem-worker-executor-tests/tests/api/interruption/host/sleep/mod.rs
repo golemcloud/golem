@@ -37,7 +37,7 @@ impl Abi {
     }
 }
 
-pub(super) async fn pending_sleep(
+async fn pending_sleep(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,

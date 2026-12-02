@@ -364,7 +364,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         .await
     }
 
-    pub(crate) async fn get_or_add_with_freshness<T>(
+    pub async fn get_or_add_with_freshness<T>(
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -401,7 +401,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         Ok(active_agent.primary())
     }
 
-    pub(crate) async fn get_or_add_oplog_processor<T>(
+    pub async fn get_or_add_oplog_processor<T>(
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -570,7 +570,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             .await
     }
 
-    pub(crate) async fn prepare_sealed_deletion<T>(
+    pub async fn prepare_sealed_deletion<T>(
         &self,
         deps: &T,
         id: &OwnedAgentId,
@@ -681,7 +681,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         }
     }
 
-    pub(crate) async fn get_existing_with_fingerprint<T>(
+    pub async fn get_existing_with_fingerprint<T>(
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -699,7 +699,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         .await
     }
 
-    pub(crate) async fn get_existing_for_archive<T>(
+    pub async fn get_existing_for_archive<T>(
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -711,7 +711,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             .await
     }
 
-    pub(crate) async fn get_existing_for_purpose<T>(
+    pub async fn get_existing_for_purpose<T>(
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,

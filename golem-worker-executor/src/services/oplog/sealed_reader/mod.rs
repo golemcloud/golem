@@ -21,11 +21,11 @@ use golem_service_base::storage::blob::BlobStorage;
 use std::collections::BTreeMap;
 
 mod handle;
-pub(crate) use handle::SealedOplog;
+pub use handle::SealedOplog;
 
 /// Reads the physically present suffix ending at the requested end. A range beyond the end of
 /// history has no such suffix. The exact reader still validates every entry inside the suffix.
-pub(crate) async fn read_sealed_source(
+pub async fn read_sealed_source(
     storage: &dyn BlobStorage,
     owned_agent_id: &OwnedAgentId,
     record: &SealRecord,
@@ -74,7 +74,7 @@ pub(crate) async fn read_sealed_source(
 
 /// Reads a frozen manifest without opening an indexed stream or recording an epoch. The exact
 /// range merger is the same one used for resident multi-layer oplogs.
-pub(crate) async fn read_sealed(
+pub async fn read_sealed(
     storage: &dyn BlobStorage,
     owned_agent_id: &OwnedAgentId,
     record: &SealRecord,

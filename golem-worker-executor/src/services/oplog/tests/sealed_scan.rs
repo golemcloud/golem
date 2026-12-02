@@ -46,7 +46,7 @@ impl SchedulerService for Scheduler {
     }
 }
 
-pub(super) fn attach(
+pub fn attach(
     oplog: &dyn OplogService,
     indexed: Arc<dyn IndexedStorage + Send + Sync>,
     blobs: Arc<dyn BlobStorage + Send + Sync>,
@@ -68,11 +68,7 @@ pub(super) fn attach(
     scheduler
 }
 
-pub(super) async fn seed(
-    blobs: &dyn BlobStorage,
-    id: &OwnedAgentId,
-    mode: AgentMode,
-) -> SealRecordKey {
+pub async fn seed(blobs: &dyn BlobStorage, id: &OwnedAgentId, mode: AgentMode) -> SealRecordKey {
     let mut metadata = make_agent_metadata(id.agent_id, AccountId::new(), id.environment_id());
     metadata.agent_mode = mode;
     metadata.last_known_status.agent_mode = mode;
@@ -134,7 +130,7 @@ async fn service(
     (oplog, scheduler)
 }
 
-pub(super) fn assert_listing_only(blobs: &ReadCountingBlobStorage, mode: Option<AgentMode>) {
+pub fn assert_listing_only(blobs: &ReadCountingBlobStorage, mode: Option<AgentMode>) {
     let lists = blobs.seal_lists.lock().unwrap();
     assert_eq!(
         blobs.reads(),

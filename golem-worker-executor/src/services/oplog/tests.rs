@@ -92,7 +92,7 @@ impl crate::services::scheduler::SchedulerService for TestSealScheduler {
     async fn cancel(&self, _id: golem_common::model::ScheduleId) {}
 }
 
-pub(crate) fn seal_service_for_tests(
+pub fn seal_service_for_tests(
     indexed: Arc<dyn IndexedStorage + Send + Sync>,
     blobs: Arc<dyn BlobStorage + Send + Sync>,
 ) -> (
@@ -1011,10 +1011,10 @@ struct PausedIndexedRead {
 /// the storage level that fresh oplog construction performs no reads before
 /// its first append.
 #[derive(Debug, Default)]
-pub(crate) struct ReadCountingIndexedStorage {
+pub struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
-    pub(crate) lifecycle_calls: StdMutex<Vec<&'static str>>,
+    pub lifecycle_calls: StdMutex<Vec<&'static str>>,
     epoch_claims: StdMutex<Vec<&'static str>>,
     paused_read: StdMutex<Option<PausedIndexedRead>>,
     paused_delete_agent: PausedBlobOperation<bool>,
@@ -1049,7 +1049,7 @@ impl ReadCountingIndexedStorage {
         Self::default()
     }
 
-    pub(crate) fn pause_next_delete_agent(
+    pub fn pause_next_delete_agent(
         &self,
         after_commit: bool,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -1059,7 +1059,7 @@ impl ReadCountingIndexedStorage {
         (waiting, release)
     }
 
-    pub(crate) fn pause_next_read(
+    pub fn pause_next_read(
         &self,
         namespace: IndexedStorageNamespace,
         after: bool,
@@ -2103,7 +2103,7 @@ type PausedBlobOperation<T> = StdMutex<
 
 /// `BlobStorage` decorator counting read-type operations and optionally failing a raw write.
 #[derive(Debug)]
-pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
+pub struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     inner: B,
     reads: AtomicUsize,
     other_calls: AtomicUsize,
@@ -2161,7 +2161,7 @@ impl<B> ReadCountingBlobStorage<B> {
         }
     }
 
-    pub(crate) fn pause_next_put(
+    pub fn pause_next_put(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -2173,7 +2173,7 @@ impl<B> ReadCountingBlobStorage<B> {
         (started_rx, release_tx)
     }
 
-    pub(crate) fn pause_next_conditional_put(
+    pub fn pause_next_conditional_put(
         &self,
         after_commit: bool,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -2183,12 +2183,12 @@ impl<B> ReadCountingBlobStorage<B> {
         (waiting, release)
     }
 
-    pub(crate) fn fail_conditional_put_after_commit(&self) {
+    pub fn fail_conditional_put_after_commit(&self) {
         self.fail_conditional_put_after_commit
             .store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn pause_seal_list_after(
+    pub fn pause_seal_list_after(
         &self,
         preceding_lists: usize,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -2198,20 +2198,20 @@ impl<B> ReadCountingBlobStorage<B> {
         (started_rx, release_tx)
     }
 
-    pub(crate) fn fail_next_delete(&self) {
+    pub fn fail_next_delete(&self) {
         self.fail_delete_after.store(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn fail_delete_after_commit(&self, successful_deletes: usize) {
+    pub fn fail_delete_after_commit(&self, successful_deletes: usize) {
         self.fail_delete_after_commit
             .store(successful_deletes + 1, Ordering::Relaxed);
     }
 
-    pub(crate) fn fail_next_delete_dir(&self) {
+    pub fn fail_next_delete_dir(&self) {
         self.fail_delete_dir_once.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn pause_next_read(
+    pub fn pause_next_read(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -2223,7 +2223,7 @@ impl<B> ReadCountingBlobStorage<B> {
         (started_rx, release_tx)
     }
 
-    pub(crate) fn pause_next_read_in(
+    pub fn pause_next_read_in(
         &self,
         namespace: BlobStorageNamespace,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -2232,7 +2232,7 @@ impl<B> ReadCountingBlobStorage<B> {
         (waiting, resume)
     }
 
-    pub(crate) fn fail_next_read(&self) {
+    pub fn fail_next_read(&self) {
         self.fail_read_once.store(true, Ordering::Relaxed);
     }
 
@@ -2240,15 +2240,15 @@ impl<B> ReadCountingBlobStorage<B> {
         self.reads.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn seal_lists(&self) -> Vec<(AgentMode, &'static str, &'static str)> {
+    pub fn seal_lists(&self) -> Vec<(AgentMode, &'static str, &'static str)> {
         self.seal_lists.lock().unwrap().clone()
     }
 
-    pub(crate) fn put_attempts(&self) -> usize {
+    pub fn put_attempts(&self) -> usize {
         self.puts.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         self.reads.store(0, Ordering::Relaxed);
         self.seal_lists.lock().unwrap().clear();
     }
@@ -3230,8 +3230,10 @@ async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
     assert_eq!(blobs.reads(), 0);
     assert!(blobs.seal_lists().is_empty());
     let mut lifecycle = service.lock_lifecycle(&target.agent_id).await;
-    let mut context = OpenContext::default();
-    context.attempt = Some(Arc::new(attempt));
+    let mut context = OpenContext {
+        attempt: Some(Arc::new(attempt)),
+        ..Default::default()
+    };
     let writer = service
         .open(
             &mut lifecycle,
@@ -5605,8 +5607,14 @@ async fn assert_primary_decode_diagnostic(bytes: Vec<u8>, diagnostic: &str) {
         .await
         .unwrap();
     let errors = [
-        assert_unreadable(oplog_service.read_exact(&owned_agent_id, AgentMode::Durable, index, 1, None))
-            .await,
+        assert_unreadable(oplog_service.read_exact(
+            &owned_agent_id,
+            AgentMode::Durable,
+            index,
+            1,
+            None,
+        ))
+        .await,
         assert_unreadable(oplog.read_exact(index, 1)).await,
         assert_unreadable(oplog.read_source(index, 1)).await,
         assert_unreadable(Oplog::read(oplog.as_ref(), index)).await,
@@ -18541,8 +18549,10 @@ async fn reusable_acquisition_pins_outer_cache_handle_without_a_claim() {
             .unwrap(),
         OplogIndex::INITIAL
     );
-    let mut context = OpenContext::default();
-    context.attempt = Some(attempt.clone());
+    let mut context = OpenContext {
+        attempt: Some(attempt.clone()),
+        ..Default::default()
+    };
     let reused = f.open(&mut lifecycle, &mut context).await.unwrap();
     assert!(
         Arc::ptr_eq(&reused, &f.writer),
@@ -18594,8 +18604,10 @@ async fn reusable_acquisition_retirement_invalidates_and_claimed_retry_reads_sea
     );
     read.unwrap();
     assert!(!attempt.validate_reusable(&lifecycle).await);
-    let mut context = OpenContext::default();
-    context.attempt = Some(attempt);
+    let mut context = OpenContext {
+        attempt: Some(attempt),
+        ..Default::default()
+    };
     let error = f
         .open(&mut lifecycle, &mut context)
         .await
@@ -18719,8 +18731,10 @@ async fn reusable_acquisition_stale_local_handle_cannot_modify_a_newer_seal() {
         Err(OplogError::Fenced(_))
     ));
     assert!(!attempt.validate_reusable(&lifecycle).await);
-    let mut context = OpenContext::default();
-    context.attempt = Some(attempt);
+    let mut context = OpenContext {
+        attempt: Some(attempt),
+        ..Default::default()
+    };
     assert!(OplogReadAttempt::is_invalidated_error(
         &f.open(&mut lifecycle, &mut context).await.unwrap_err()
     ));

@@ -15,6 +15,7 @@
 use super::*;
 use crate::services::golem_config::{OplogConfig, OplogSealMode};
 use crate::services::oplog::epoch::retry_storage_op_fenceable;
+use crate::services::oplog::sealed_reader::read_sealed;
 use crate::services::oplog::{
     CreateStagedError, DeletionOutcome, OplogError, OplogFence, OplogLifecycleGuard,
     OplogOpenPurpose,
@@ -46,13 +47,13 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-pub(crate) enum AgentSealState {
+pub enum AgentSealState {
     Present,
     Sealed(Box<SealRecord>),
     Absent,
 }
 
-pub(crate) struct PendingSeal {
+pub struct PendingSeal {
     pub record: SealRecord,
     state: AgentIndexedState,
     key: SealRecordKey,
@@ -64,7 +65,7 @@ pub(crate) struct PendingSeal {
 /// it already owns the outer oplog service that holds this service.
 pub struct SealService {
     indexed: Arc<dyn IndexedStorage + Send + Sync>,
-    pub(crate) blobs: Arc<dyn BlobStorage + Send + Sync>,
+    pub blobs: Arc<dyn BlobStorage + Send + Sync>,
     kv: Arc<dyn KeyValueStorage + Send + Sync>,
     shard: Arc<dyn ShardService>,
     scheduler: Weak<dyn SchedulerService>,
@@ -108,11 +109,11 @@ impl SealService {
         }
     }
 
-    pub(crate) fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(crate) fn can_seal_mode(&self, mode: AgentMode) -> bool {
+    pub fn can_seal_mode(&self, mode: AgentMode) -> bool {
         self.sealing_enabled
             && (mode == AgentMode::Durable
                 || self.config.indexed_storage_layers.saturating_sub(1)
@@ -120,7 +121,7 @@ impl SealService {
                     > 1)
     }
 
-    pub(crate) fn deadline(&self, id: &OwnedAgentId, epoch: ShardEpoch) -> Option<SystemTime> {
+    pub fn deadline(&self, id: &OwnedAgentId, epoch: ShardEpoch) -> Option<SystemTime> {
         self.shard
             .lease_valid_until(&id.agent_id, epoch, self.config.skew_margin)
     }
@@ -135,7 +136,7 @@ impl SealService {
     }
 
     /// The publication caller holds the target lifecycle guard through any claim cleanup.
-    pub(crate) async fn check_target(
+    pub async fn check_target(
         &self,
         id: &OwnedAgentId,
     ) -> Result<(ShardEpoch, bool), CreateStagedError> {
@@ -153,7 +154,7 @@ impl SealService {
         Err(refusal)
     }
 
-    pub(crate) async fn record(
+    pub async fn record(
         &self,
         id: &OwnedAgentId,
     ) -> Result<Option<Box<SealRecord>>, OplogArchiveError> {
@@ -165,7 +166,7 @@ impl SealService {
         Ok(None)
     }
 
-    pub(crate) async fn record_in_mode(
+    pub async fn record_in_mode(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
@@ -309,23 +310,14 @@ impl SealService {
         creation: bool,
         ownership: ReadOwnership,
     ) -> OplogReadAttempt {
-        OplogReadAttempt {
-            id: id.clone(),
+        OplogReadAttempt::new(
+            id,
             mode,
-            observation: Arc::new(AgentObservationSink::new()),
-            source: if self.enabled() {
-                tokio::sync::OnceCell::new()
-            } else {
-                tokio::sync::OnceCell::new_with(Some(ReadSelection::Present(
-                    PresentReadSelection::default(),
-                )))
-            },
-            frozen_read_failed: Default::default(),
             creation,
             ownership,
-            claim: Default::default(),
-            blobs: self.blobs.clone(),
-        }
+            self.enabled(),
+            self.blobs.clone(),
+        )
     }
 
     pub async fn claim_for_acquisition(
@@ -428,10 +420,7 @@ impl SealService {
             }))
     }
 
-    pub(crate) async fn state(
-        &self,
-        id: &OwnedAgentId,
-    ) -> Result<AgentSealState, OplogArchiveError> {
+    pub async fn state(&self, id: &OwnedAgentId) -> Result<AgentSealState, OplogArchiveError> {
         self.read_with_authority(
             id,
             None,
@@ -458,7 +447,7 @@ impl SealService {
 
     /// Validates a whole resident read against release and same-epoch restoration. An absent
     /// observation also brackets record selection; a record never overrides present indexed data.
-    pub(crate) async fn read_with_authority<T, E, R, RF, S, SF, A>(
+    pub async fn read_with_authority<T, E, R, RF, S, SF, A>(
         &self,
         id: &OwnedAgentId,
         mode: Option<AgentMode>,
@@ -509,7 +498,7 @@ impl SealService {
         ))))
     }
 
-    pub(crate) async fn pending_promise(
+    pub async fn pending_promise(
         &self,
         environment_id: EnvironmentId,
         promise_id: &PromiseId,
@@ -530,7 +519,7 @@ impl SealService {
             }))
     }
 
-    pub(crate) async fn completed_promise(
+    pub async fn completed_promise(
         &self,
         environment_id: EnvironmentId,
         promise_id: &PromiseId,
@@ -550,25 +539,19 @@ impl SealService {
             }))
     }
 
-    pub(crate) async fn read_initial(
+    pub async fn read_initial(
         &self,
         id: &OwnedAgentId,
         record: &SealRecord,
     ) -> Result<golem_common::model::oplog::OplogEntry, WorkerExecutorError> {
-        super::super::sealed_reader::read_sealed(
-            self.blobs.as_ref(),
-            id,
-            record,
-            OplogIndex::INITIAL,
-            1,
-        )
-        .await
-        .map_err(OplogArchiveError::from)?
-        .remove(&OplogIndex::INITIAL)
-        .ok_or_else(|| WorkerExecutorError::runtime("Sealed oplog has no initial entry"))
+        read_sealed(self.blobs.as_ref(), id, record, OplogIndex::INITIAL, 1)
+            .await
+            .map_err(OplogArchiveError::from)?
+            .remove(&OplogIndex::INITIAL)
+            .ok_or_else(|| WorkerExecutorError::runtime("Sealed oplog has no initial entry"))
     }
 
-    pub(crate) async fn rejected_snapshots(
+    pub async fn rejected_snapshots(
         &self,
         id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
@@ -643,7 +626,7 @@ impl SealService {
 
     /// The claim and presence answer share the backend transaction. A release that wins first
     /// therefore sends this open to unseal instead of letting it recreate an empty primary.
-    pub(crate) async fn claim(
+    pub async fn claim(
         &self,
         id: &OwnedAgentId,
         epoch: ShardEpoch,
@@ -695,7 +678,7 @@ impl SealService {
         Ok(())
     }
 
-    pub(crate) async fn remove_claim(
+    pub async fn remove_claim(
         &self,
         id: &OwnedAgentId,
         epoch: ShardEpoch,
@@ -861,7 +844,7 @@ impl SealService {
         Ok(Some((manifest, state)))
     }
 
-    pub(crate) async fn prepare(
+    pub async fn prepare(
         &self,
         metadata: AgentMetadata,
         epoch: ShardEpoch,
@@ -983,10 +966,10 @@ impl SealService {
                 if key.ends_with(":completed") {
                     continue;
                 }
-                if let Some(index) = promise_index_from_key(key) {
-                    if !record.completed_promises.contains_key(&index) {
-                        record.pending_promises.insert(index);
-                    }
+                if let Some(index) = promise_index_from_key(key)
+                    && !record.completed_promises.contains_key(&index)
+                {
+                    record.pending_promises.insert(index);
                 }
             }
             record
@@ -1120,7 +1103,7 @@ impl SealService {
         .map_err(|error| Self::indexed_error(id, error))
     }
 
-    pub(crate) async fn remove_moved_copies(
+    pub async fn remove_moved_copies(
         &self,
         pending: &PendingSeal,
     ) -> Result<(), WorkerExecutorError> {
@@ -1190,7 +1173,7 @@ impl SealService {
         Ok(())
     }
 
-    pub(crate) async fn release(&self, pending: &PendingSeal) -> Result<bool, WorkerExecutorError> {
+    pub async fn release(&self, pending: &PendingSeal) -> Result<bool, WorkerExecutorError> {
         let id = pending.record.metadata.owned_agent_id();
         let released = retry_storage_op_fenceable(
             &self.indexed_retry,

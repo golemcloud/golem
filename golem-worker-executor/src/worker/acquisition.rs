@@ -23,13 +23,13 @@ use crate::services::oplog::{OpenContext, OplogOpenPurpose, OplogReadAttempt, Se
 use crate::worker::state_actor::{InvocationAppendOutcome, StoredAppend};
 use crate::worker::*;
 
-pub(crate) enum ExistingWorkerAcquisitionError {
+pub enum ExistingWorkerAcquisitionError {
     RetiredForSeal,
     Executor(WorkerExecutorError),
 }
 
 #[derive(Clone)]
-pub(crate) struct AcquisitionAdmission {
+pub struct AcquisitionAdmission {
     pub mode: Option<AgentMode>,
     pub freshness_key: Option<IdempotencyKey>,
     pub after_freshness: Result<(), WorkerExecutorError>,
@@ -50,7 +50,7 @@ impl AcquisitionAdmission {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ConstructionError {
+pub enum ConstructionError {
     RequestRejected(WorkerExecutorError),
     Failed(WorkerExecutorError),
 }
@@ -135,7 +135,7 @@ impl AcquisitionRetries {
             return Ok(true);
         }
         if let (Some(seal), Some(attempt)) = (seal, attempt) {
-            if attempt.observation.first().is_none() {
+            if attempt.observation().first().is_none() {
                 return Ok(false);
             }
             if !seal.validate_read_attempt(id, attempt).await? {
@@ -212,14 +212,14 @@ pub(super) fn decide_create(
     }
 }
 
-pub(in crate::worker) struct ConstructedWorker<Ctx: WorkerCtx> {
+pub struct ConstructedWorker<Ctx: WorkerCtx> {
     data: ResolvedWorkerData<Ctx>,
     reconstructed_ephemeral: bool,
     newly_created: bool,
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    pub(crate) async fn ensure_not_failed<T: HasAll<Ctx> + Send + Sync>(
+    pub async fn ensure_not_failed<T: HasAll<Ctx> + Send + Sync>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
@@ -228,7 +228,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Self::ensure_not_failed_with_reader(deps, owned_agent_id, agent_mode, status, None).await
     }
 
-    pub(crate) async fn ensure_not_failed_with_reader<T: HasAll<Ctx> + Send + Sync>(
+    pub async fn ensure_not_failed_with_reader<T: HasAll<Ctx> + Send + Sync>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
@@ -413,7 +413,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     /// Pins response metadata before normal ephemeral archival, or joins archival and reloads.
-    pub(crate) async fn get_or_create_suspended_for_response<T>(
+    pub async fn get_or_create_suspended_for_response<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         worker_env: Option<Vec<(String, String)>>,
@@ -579,7 +579,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
     }
 
-    pub(crate) async fn validate_freshness_from_metadata<T: HasComponentService + Sync>(
+    pub async fn validate_freshness_from_metadata<T: HasComponentService + Sync>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         idempotency_key: &IdempotencyKey,
@@ -760,7 +760,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None => Ok(()),
         }
     }
-    pub(crate) async fn ensure_created(
+    pub async fn ensure_created(
         self: &Arc<Self>,
         worker_env: Option<Vec<(String, String)>>,
         worker_agent_config: Result<Vec<AgentConfigEntryDto>, WorkerExecutorError>,
@@ -1047,7 +1047,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
     }
 
-    pub(crate) async fn ensure_existing_with_purpose(
+    pub async fn ensure_existing_with_purpose(
         self: &Arc<Self>,
         expected_fingerprint: Option<AgentFingerprint>,
         purpose: OplogOpenPurpose,
@@ -1133,7 +1133,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Shared completion reports whether construction wrote Create. Only its initiating caller
     /// can use that provenance to admit a newly created agent; followers still see an existing one.
-    pub(in crate::worker) async fn initialize_with(
+    pub async fn initialize_with(
         self: &Arc<Self>,
         build: BoxFuture<'static, Result<ConstructedWorker<Ctx>, ConstructionError>>,
         purpose: OplogOpenPurpose,
@@ -1256,7 +1256,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await;
         }
     }
-    pub(in crate::worker) async fn finish_construction(
+    pub async fn finish_construction(
         self: &Arc<Self>,
         start: std::time::Instant,
         metadata: Result<GetOrCreateWorkerResult, ConstructionError>,
@@ -1300,7 +1300,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             newly_created,
         })
     }
-    pub(in crate::worker) async fn prepare_worker_data(
+    async fn prepare_worker_data(
         self: &Arc<Self>,
         metadata: GetOrCreateWorkerResult,
         purpose: OplogOpenPurpose,
@@ -1636,7 +1636,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// `shard_epoch` is the epoch the opened oplog asserts, read by the caller with
     /// [`owned_shard_epoch`] before anything touches storage. See
     /// [`Self::get_or_create_worker_metadata`].
-    pub(crate) async fn get_existing_worker_metadata<
+    pub async fn get_existing_worker_metadata<
         T: HasWorkerService + HasComponentService + HasOplogService + HasConfig + Sync,
     >(
         this: &T,
@@ -1720,7 +1720,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::worker) async fn hydrate_existing_worker_metadata<
+    pub async fn hydrate_existing_worker_metadata<
         T: HasWorkerService + HasComponentService + HasOplogService + HasConfig + Sync,
     >(
         this: &T,
@@ -2091,7 +2091,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    pub(in crate::worker) async fn get_or_create_worker_metadata<T: HasAll<Ctx> + Send + Sync>(
+    async fn get_or_create_worker_metadata<T: HasAll<Ctx> + Send + Sync>(
         this: &T,
         lifecycle: &mut OplogLifecycleGuard,
         context: &mut OpenContext,

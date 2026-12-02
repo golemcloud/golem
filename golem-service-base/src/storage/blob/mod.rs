@@ -1567,7 +1567,7 @@ pub fn agent_path_segment(agent_id: &AgentId) -> String {
 /// fixed name, an id, an agent path segment ([`agent_path_segment`]) or a number. So the
 /// location of one namespace is never below the location of another, and a backend that lists or
 /// deletes below the location of a namespace touches no blob of another namespace.
-pub(crate) fn namespace_segments(namespace: &BlobStorageNamespace) -> Vec<String> {
+pub fn namespace_segments(namespace: &BlobStorageNamespace) -> Vec<String> {
     match namespace {
         BlobStorageNamespace::CompilationCache => vec!["compilation_cache".to_string()],
         BlobStorageNamespace::CustomStorage { environment_id } => {

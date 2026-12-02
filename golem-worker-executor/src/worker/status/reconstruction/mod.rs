@@ -85,7 +85,7 @@ impl<'a> StatusOplogReader<'a> {
         }
     }
 
-    pub(super) async fn read_exact(
+    pub async fn read_exact(
         &self,
         first: OplogIndex,
         count: u64,
@@ -280,7 +280,7 @@ where
     .await
 }
 
-pub(crate) async fn calculate_last_known_status_with_checkpoint_attempt_reader<T, Fut>(
+async fn calculate_last_known_status_with_checkpoint_attempt_reader<T, Fut>(
     this: &T,
     id: &OwnedAgentId,
     mode: AgentMode,

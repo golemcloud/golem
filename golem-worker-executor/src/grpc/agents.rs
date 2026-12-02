@@ -32,7 +32,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 {
     /// Creates the keyed agent of `constructor`, or, with `unkeyed_id`, an agent without a key at
     /// that pre-allocated ID. Returns the fingerprint and the ID of the agent.
-    pub(super) async fn create_worker_internal(
+    pub async fn create_worker_internal(
         &self,
         request: golem::workerexecutor::v1::CreateWorkerRequest,
         wait_until_initialized: bool,

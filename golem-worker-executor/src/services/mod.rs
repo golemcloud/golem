@@ -426,10 +426,7 @@ impl<Ctx: WorkerCtx> Clone for All<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> All<Ctx> {
-    pub(crate) fn with_worker_service(
-        mut self,
-        worker_service: Arc<dyn worker::WorkerService>,
-    ) -> Self {
+    pub fn with_worker_service(mut self, worker_service: Arc<dyn worker::WorkerService>) -> Self {
         self.worker_service = worker_service;
         self
     }

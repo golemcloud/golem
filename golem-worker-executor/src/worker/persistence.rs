@@ -17,7 +17,7 @@ use crate::worker::state_actor::StoredAppend;
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    pub(crate) async fn archive_oplog(
+    pub async fn archive_oplog(
         self: &Arc<Self>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
@@ -94,7 +94,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// The caller holds the oplog lifecycle guard through retirement and release.
-    pub(in crate::worker) async fn try_seal(
+    pub async fn try_seal(
         self: &Arc<Self>,
         seal: &crate::services::oplog::SealService,
         epoch: ShardEpoch,
@@ -128,7 +128,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// generation, whose status actor a deletion may already have stopped. That read fails
     /// instead of panicking: with the deletion's refusal when a deletion retired the generation,
     /// as a failed deletion leaves it resident, and with the routing miss when the shard was lost.
-    pub(crate) async fn try_get_last_known_status(
+    pub async fn try_get_last_known_status(
         &self,
     ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
         if self.retired_for_seal() {
@@ -182,9 +182,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// The projection as [`Self::get_last_known_status`] gives it, rebuilt first when a failed
     /// rebuild left it detached. A rebuild that fails again gives the refusal, reported as in
     /// [`Self::commit_oplog_and_update_state`].
-    pub(crate) async fn get_repaired_status(
-        &self,
-    ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+    pub async fn get_repaired_status(&self) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
         if self.retired_for_seal() {
             return Err(self.retirement_error());
         }

@@ -96,7 +96,7 @@ pub(crate) fn conflict(target: &OwnedAgentId) -> WorkerExecutorError {
 /// may already have run, archived, or lost its response; its creation prefix is immutable. Once
 /// the reconciliation read the `Create` of the target, it gives the instance id of the target,
 /// also when the target is not a fork of this request.
-pub(crate) async fn existing_fork(
+pub async fn existing_fork(
     service: &dyn OplogService,
     target: &OwnedAgentId,
     cut: OplogIndex,
@@ -153,7 +153,7 @@ pub(crate) async fn existing_fork(
 
 /// The instance id of the live durable target, from its `Create`, or `None` when no target with
 /// a `Create` is there or the oplog of the target does not read, so the outcome stays unknown.
-pub(crate) async fn live_instance(
+pub async fn live_instance(
     service: &dyn OplogService,
     target: &OwnedAgentId,
 ) -> Option<AgentFingerprint> {
@@ -207,7 +207,7 @@ pub(crate) fn found_after(
 
 /// Complete the copied fork call before publishing the target. The synthetic pair must never
 /// become visible without its terminal, even if the executor dies during creation.
-pub(crate) async fn write_guest_result(
+pub async fn write_guest_result(
     oplog: &dyn Oplog,
     owner: ForkCallOwner,
     forked_agent_id: &AgentId,

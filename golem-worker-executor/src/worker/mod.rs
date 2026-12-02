@@ -26,7 +26,7 @@ mod streaming;
 pub(crate) use streaming::sessions::fold_stream_session_suffix;
 
 use acquisition::ConstructionError;
-pub(crate) use acquisition::ExistingWorkerAcquisitionError;
+pub use acquisition::ExistingWorkerAcquisitionError;
 #[cfg(test)]
 use acquisition::snapshot_policy_of_mode;
 #[cfg(test)]
@@ -263,7 +263,7 @@ pub const PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT: &str =
 pub const PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH: &str = "install-recipient-mismatch";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WorkerCreationMode {
+pub enum WorkerCreationMode {
     ComponentAgent,
     EphemeralExternalTool,
     OplogProcessor,
@@ -531,14 +531,14 @@ enum StartupAttemptState {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DeletionHandle {
+pub struct DeletionHandle {
     completion: Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>,
 }
 
 /// Publishes the result of one deletion attempt to its `DeletionHandle`.
 type DeletionSender = oneshot::Sender<Result<(), WorkerExecutorError>>;
 
-pub(crate) enum DeleteOutcome {
+pub enum DeleteOutcome {
     Started(DeletionHandle),
     AlreadyDeleting(DeletionHandle),
 }
@@ -596,7 +596,7 @@ pub trait WorkerDeletionHook: Send + Sync {
 }
 
 #[derive(Debug)]
-struct DeletingWorker {
+pub struct DeletingWorker {
     runtime: DeletionRuntime,
     handle: DeletionHandle,
     completed_stage: WorkerDeletionStage,
@@ -779,7 +779,7 @@ pub(crate) type LostShard = tokio::sync::watch::Receiver<Option<RetirementReason
 
 /// Why this executor stops owning an agent.
 #[derive(Clone, Debug)]
-pub(crate) enum RetirementReason {
+pub enum RetirementReason {
     /// Asked for: an interrupt through the Golem API, or an environment unload.
     Requested,
     /// The oplog refused a write, because another executor claimed it at a newer epoch. `None`
@@ -1038,7 +1038,7 @@ impl Drop for WorkerStatusMetric {
 }
 
 #[derive(Debug)]
-enum WorkerInstance {
+pub enum WorkerInstance {
     Unresolved,
     Initializing(Shared<BoxFuture<'static, Result<bool, ConstructionError>>>),
     /// No invocation loop runs. `startup_failure` is the failed last start of a durable agent:
@@ -1094,7 +1094,7 @@ pub struct WorkerTrace {
 }
 
 #[derive(Debug)]
-struct WaitingWorker {
+pub struct WaitingWorker {
     handle: JoinHandle<()>,
     start_attempt: Uuid,
 }
@@ -1133,7 +1133,7 @@ pub(crate) enum UnloadReason {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct UnloadRequest {
+pub struct UnloadRequest {
     pub(crate) reason: UnloadReason,
     pub(crate) deadline: Instant,
 }
@@ -1150,7 +1150,7 @@ enum WorkerInterruptState {
 }
 
 #[derive(Debug)]
-struct RunningWorker {
+pub struct RunningWorker {
     handle: JoinHandle<()>,
     sender: UnboundedSender<WorkerCommand>,
     queue: Arc<RwLock<resident_queue::ResidentQueue>>,
@@ -1284,7 +1284,7 @@ pub(crate) struct FilesystemPressureEligibility {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum FinalWorkerState {
+pub enum FinalWorkerState {
     Unloaded {
         startup_failure: Option<WorkerExecutorError>,
     },
@@ -1294,13 +1294,13 @@ pub(crate) enum FinalWorkerState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingLiveInvocationDisposition {
+pub enum PendingLiveInvocationDisposition {
     Fail,
     Preserve,
 }
 
 #[derive(Debug)]
-struct StoppingWorker {
+pub struct StoppingWorker {
     notify: OneShotEvent,
     final_state: FinalWorkerState,
     pending_live_invocations: PendingLiveInvocationDisposition,
@@ -1460,7 +1460,7 @@ pub enum ResultOrSubscription {
     Pending(EventsSubscription),
 }
 
-pub(crate) struct GetOrCreateWorkerResult {
+pub struct GetOrCreateWorkerResult {
     pub(crate) initial_worker_metadata: AgentMetadata,
     pub(crate) current_status: Arc<arc_swap::ArcSwap<AgentStatusRecord>>,
     initial_moved_snapshot_rejections: Option<std::collections::BTreeSet<OplogIndex>>,
@@ -1492,7 +1492,7 @@ enum EphemeralInvocationState {
 }
 
 #[derive(Debug)]
-enum StopResult {
+pub enum StopResult {
     AlreadyStopping {
         notify: OneShotEvent,
     },
@@ -1506,7 +1506,7 @@ enum StopResult {
 #[cfg(test)]
 mod resource_release_tests;
 
-pub(crate) use acquisition::AcquisitionAdmission;
+pub use acquisition::AcquisitionAdmission;
 pub use acquisition::merge_agent_env_with_default_env;
 pub(crate) use ingress::{
     await_scalar_invocation, require_canonical_command_path,

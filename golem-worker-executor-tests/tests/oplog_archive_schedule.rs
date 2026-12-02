@@ -2976,7 +2976,7 @@ async fn rejected_session(
 }
 
 /// A startup restart after `Restart` is committed is terminal, but `Interrupted` is not sealable.
-/// Skipping the optional seal must not skip removal of the quiesced Worker shell.
+/// Skipping the optional seal must not skip removal of the stopped Worker shell.
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
@@ -3132,7 +3132,7 @@ async fn interrupted_ephemeral_retirement_evicts_without_sealing_under_a_valid_l
     Ok(())
 }
 
-/// Failure of optional seal storage must not retain a quiesced ephemeral Worker in the cache.
+/// Failure of optional seal storage must not retain a stopped ephemeral Worker in the cache.
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]

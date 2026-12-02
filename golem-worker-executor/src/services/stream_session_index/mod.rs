@@ -1034,7 +1034,7 @@ impl StreamSessionIndexService {
         }
     }
 
-    pub(crate) fn new_frozen(
+    pub fn new_frozen(
         oplog: Weak<dyn Oplog>,
         id: OwnedAgentId,
         mode: AgentMode,

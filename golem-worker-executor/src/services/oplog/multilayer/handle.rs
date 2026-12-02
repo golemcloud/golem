@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::OplogReadAttempt;
 
 impl MultiLayerOplog {
     #[allow(clippy::new_ret_no_self)]
@@ -105,7 +106,7 @@ impl MultiLayerOplog {
         }
         if observation.is_some_and(|observation| !observation.is_stable()) {
             close();
-            return Err(super::super::OplogReadAttempt::invalidated());
+            return Err(OplogReadAttempt::invalidated());
         }
         let last_transfer_point = AtomicOplogIndex::from_oplog_index(archived_through);
         let result = Arc::new(Self {

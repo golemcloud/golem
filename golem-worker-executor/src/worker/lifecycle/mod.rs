@@ -32,6 +32,8 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+const MAX_DELETION_ACQUISITION_ATTEMPTS: usize = 3;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateMode {
     Automatic,
@@ -176,7 +178,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
         let mut reacquiring = false;
-        for _ in 0..3 {
+        for _ in 0..MAX_DELETION_ACQUISITION_ATTEMPTS {
             let worker = deps
                 .active_agents()
                 .get_existing_for_purpose(

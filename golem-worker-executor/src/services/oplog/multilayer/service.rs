@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::reader::checked_range_end;
-use super::super::seal::{SealRecord, SealService};
 use super::*;
+use crate::services::oplog::reader::checked_range_end;
 use crate::services::oplog::retention::OplogRetention;
-use crate::services::oplog::{DeletionOutcome, OpenContext};
+use crate::services::oplog::seal::{SealRecord, SealService};
+use crate::services::oplog::sealed_reader::{read_sealed, read_sealed_source};
+use crate::services::oplog::{DeletionOutcome, OpenContext, PinnedReusableOplog};
 
 impl MultiLayerOplogService {
     async fn read_with_authority<T, E, R, RF, S, SF, A>(
@@ -284,7 +285,7 @@ impl MultiLayerOplogService {
     }
 
     #[cfg(test)]
-    pub(in crate::services::oplog) fn has_registered_transfer(
+    pub fn has_registered_transfer(
         &self,
         agent_id: &AgentId,
         transfer_fiber: &TransferFiber,
@@ -324,15 +325,15 @@ impl OplogService for MultiLayerOplogService {
         lifecycle: &OplogLifecycleGuard,
         agent_id: &AgentId,
         epoch: ShardEpoch,
-    ) -> Option<super::super::PinnedReusableOplog> {
+    ) -> Option<PinnedReusableOplog> {
         self.oplogs.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
-    fn set_seal_service(&self, service: Arc<super::super::SealService>) {
+    fn set_seal_service(&self, service: Arc<SealService>) {
         self.primary.set_seal_service(service);
     }
 
-    fn seal_service(&self) -> Option<Arc<super::super::SealService>> {
+    fn seal_service(&self) -> Option<Arc<SealService>> {
         self.primary.seal_service()
     }
 
@@ -740,15 +741,9 @@ impl OplogService for MultiLayerOplogService {
                                 .and_then(OplogRead::finish)
                                 .map_err(unreadable);
                         }
-                        super::super::sealed_reader::read_sealed(
-                            service.blobs.as_ref(),
-                            owned_agent_id,
-                            &record,
-                            idx,
-                            n,
-                        )
-                        .await
-                        .map_err(unreadable)
+                        read_sealed(service.blobs.as_ref(), owned_agent_id, &record, idx, n)
+                            .await
+                            .map_err(unreadable)
                     },
                     || {
                         OplogRead::<OplogEntry>::new(idx, n)
@@ -808,15 +803,9 @@ impl OplogService for MultiLayerOplogService {
                         if record.metadata.agent_mode != agent_mode {
                             return Ok(BTreeMap::new());
                         }
-                        super::super::sealed_reader::read_sealed_source(
-                            service.blobs.as_ref(),
-                            owned_agent_id,
-                            &record,
-                            idx,
-                            n,
-                        )
-                        .await
-                        .map_err(unreadable)
+                        read_sealed_source(service.blobs.as_ref(), owned_agent_id, &record, idx, n)
+                            .await
+                            .map_err(unreadable)
                     },
                     || Ok(BTreeMap::new()),
                     std::convert::identity,

@@ -482,7 +482,7 @@ pub(crate) enum PeriodicResult<Stop> {
 /// that fails writes no record. A record that does not reach the oplog drops the admission and
 /// discards the capture at one place. A written record of a tree of initial files gives its mark
 /// to the slot.
-pub(crate) async fn periodic_snapshot<Host: PeriodicSnapshotHost>(
+pub async fn periodic_snapshot<Host: PeriodicSnapshotHost>(
     host: &mut Host,
     snapshots: &AgentFilesystemSnapshots,
     agent: &AgentSnapshots,

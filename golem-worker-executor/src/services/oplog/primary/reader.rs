@@ -19,7 +19,7 @@ use crate::storage::indexed::AgentObservationSink;
 ///
 /// A storage failure is retried while the retry policy allows. An entry that does not decode is
 /// corruption of the primary oplog, and the error names its index and the decoder reason.
-pub(crate) async fn read_persisted_oplog_entries(
+pub async fn read_persisted_oplog_entries(
     indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
     retry_config: &RetryConfig,
     op_name: &'static str,

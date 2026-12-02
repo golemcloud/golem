@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::OpenContext;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::oplog::{OpenContext, PinnedReusableOplog, SealService};
+use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::AgentObservationSink;
 
 #[derive(Clone)]
@@ -210,23 +211,23 @@ impl OplogService for ForwardingOplogService {
         lifecycle: &OplogLifecycleGuard,
         agent_id: &AgentId,
         epoch: ShardEpoch,
-    ) -> Option<super::super::PinnedReusableOplog> {
+    ) -> Option<PinnedReusableOplog> {
         self.oplogs.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
-    fn set_seal_service(&self, service: Arc<super::super::SealService>) {
+    fn set_seal_service(&self, service: Arc<SealService>) {
         self.inner.set_seal_service(service);
     }
 
-    fn seal_service(&self) -> Option<Arc<super::super::SealService>> {
+    fn seal_service(&self) -> Option<Arc<SealService>> {
         self.inner.seal_service()
     }
 
-    fn set_stream_session_index(&self, index: Arc<super::super::StreamSessionIndexService>) {
+    fn set_stream_session_index(&self, index: Arc<StreamSessionIndexService>) {
         self.inner.set_stream_session_index(index);
     }
 
-    fn stream_session_index(&self) -> Option<Arc<super::super::StreamSessionIndexService>> {
+    fn stream_session_index(&self) -> Option<Arc<StreamSessionIndexService>> {
         self.inner.stream_session_index()
     }
 

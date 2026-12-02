@@ -140,7 +140,7 @@ fn retained_response_stream(
     ))
 }
 
-struct AcceptedInvocation {
+pub struct AcceptedInvocation {
     /// The agent that accepted the invocation, which a key target resolves to.
     agent_id: AgentId,
     idempotency_key: golem_common::model::InvocationId,

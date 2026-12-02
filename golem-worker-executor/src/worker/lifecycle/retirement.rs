@@ -16,15 +16,13 @@ use crate::services::worker::SealAdmission;
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
-    pub(crate) fn retired_for_seal(&self) -> bool {
+    pub fn retired_for_seal(&self) -> bool {
         self.state_actor.retired_for_seal()
     }
 
     /// Evicts a disposable frozen observation before deletion opens a writable generation.
     /// The caller holds the cold lifecycle guard and worker-service write gate.
-    pub(crate) async fn retire_frozen_for_deletion(
-        self: &Arc<Self>,
-    ) -> Result<(), WorkerExecutorError> {
+    pub async fn retire_frozen_for_deletion(self: &Arc<Self>) -> Result<(), WorkerExecutorError> {
         let mut cleanup = self.owner_cleanup.lock().await;
         let instance = self.instance.lock().await;
         instance.ensure_not_deleting()?;
@@ -41,9 +39,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.durable_stream_producer.fence();
         drop(instance);
         let forwarding = downcast_oplog::<ForwardingOplog>(&self.oplog);
-        let quiesced = self
-            .quiesce_for_owner_retirement(None, forwarding.as_deref())
-            .await;
+        let drained = self.stop_and_drain_owner(None, forwarding.as_deref()).await;
         self.remove_from_active_agents().await;
         let stopped = self
             .oplog
@@ -51,15 +47,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .map_err(WorkerExecutorError::runtime);
         *cleanup = OwnerCleanupState::Retired;
-        quiesced?;
+        drained?;
         stopped
     }
 
     /// The caller holds both the cold oplog lifecycle guard and the worker-service write gate.
     /// No deletion state or lost-shard reason is installed for this disposable generation.
-    pub(in crate::worker) async fn retire_for_seal(
-        self: &Arc<Self>,
-    ) -> Result<SealAdmission, WorkerExecutorError> {
+    pub async fn retire_for_seal(self: &Arc<Self>) -> Result<SealAdmission, WorkerExecutorError> {
         let mut cleanup = self.owner_cleanup.lock().await;
         let active_agent = self.active_agent_for_this_owner().await;
         let instance = self.instance.lock().await;
@@ -97,7 +91,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     /// Records retirement without taking the lifecycle lock. Owner writes stop immediately;
     /// `interrupt_and_retire` carries out the shared stop after that lock is released.
-    pub(crate) fn record_retirement(&self, kind: InterruptKind, reason: RetirementReason) {
+    pub fn record_retirement(&self, kind: InterruptKind, reason: RetirementReason) {
         self.owner_retirement.get_or_init(|| OwnerRetirement {
             kind,
             stop: tokio::sync::OnceCell::new(),
@@ -115,7 +109,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 });
         self.owner_retirement_requested.cancel();
         // A requested retirement keeps the producer until its stop has let an interrupted
-        // invocation record its streaming-session terminal (`quiesce_for_owner_retirement`).
+        // invocation record its streaming-session terminal (`stop_and_drain_owner`).
         if self.retired_for_lost_shard() {
             self.durable_stream_producer.fence();
         }
@@ -163,7 +157,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// A lost shard retries routing on its new owner. Seal eviction retries acquisition without
     /// claiming that the shard moved. Any other retirement is final here.
-    pub(crate) fn retirement_error(&self) -> WorkerExecutorError {
+    pub fn retirement_error(&self) -> WorkerExecutorError {
         if self.retired_for_lost_shard() {
             WorkerExecutorError::ShardingNotReady
         } else if self.retired_for_seal() {
@@ -222,7 +216,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ///
     /// A lost shard writes and caches nothing - the oplog is the new owner's - and answers every
     /// caller with the routing miss that sends it to the new owner.
-    pub(crate) async fn interrupt_and_retire(
+    pub async fn interrupt_and_retire(
         self: &Arc<Self>,
         interrupt: InterruptKind,
         reason: RetirementReason,
@@ -267,7 +261,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         }
                         let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
                         worker
-                            .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
+                            .stop_and_drain_owner(Some(interrupt), forwarding.as_deref())
                             .await?;
                         worker.remove_from_active_agents().await;
                         *cleanup = OwnerCleanupState::Retired;
@@ -288,7 +282,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .clone()
             .await
     }
-    pub(in crate::worker) async fn quiesce_for_owner_retirement(
+    pub async fn stop_and_drain_owner(
         self: &Arc<Self>,
         interrupt: Option<InterruptKind>,
         forwarding: Option<&ForwardingOplog>,
@@ -416,7 +410,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
 /// The shard epoch the agent's oplog is opened to assert, read from this executor's current
 /// assignment. See [`shard_epoch_to_assert`].
-pub(crate) fn owned_shard_epoch<T: HasShardService>(
+pub fn owned_shard_epoch<T: HasShardService>(
     this: &T,
     agent_id: &AgentId,
 ) -> Result<Option<ShardEpoch>, WorkerExecutorError> {

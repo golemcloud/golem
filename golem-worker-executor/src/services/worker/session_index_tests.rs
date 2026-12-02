@@ -1648,7 +1648,7 @@ async fn append_memory_hint(oplog: &dyn Oplog) -> OplogIndex {
 
 #[test]
 #[test_r::timeout("60s")]
-async fn quiescent_recovery_caches_only_read_new_committed_suffixes() {
+async fn idle_recovery_caches_only_read_new_committed_suffixes() {
     use crate::services::oplog::tests::ReadCountingIndexedStorage;
 
     let storage = Arc::new(ReadCountingIndexedStorage::new());
@@ -1673,7 +1673,7 @@ async fn quiescent_recovery_caches_only_read_new_committed_suffixes() {
     );
     let mut owners = Vec::new();
     for number in 0..1025 {
-        let owner = owned_agent(&format!("quiescent-{number}"));
+        let owner = owned_agent(&format!("idle-{number}"));
         let key = test_invocation_id("finished".into());
         let session = session_key(&owner, &key);
         let oplog = create_oplog(oplog_service.as_ref(), &owner).await;

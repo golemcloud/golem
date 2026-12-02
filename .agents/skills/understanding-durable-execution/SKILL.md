@@ -1379,7 +1379,7 @@ If normal archival already fenced the owner, lookup joins archival through cache
 resolves an observation-only owner from storage. Archive failure or cancellation rejects the lookup;
 it never grants access to the old poisoned producer or restarts the ephemeral invocation.
 
-Normal archival and explicit interruption share `Worker::quiesce_for_owner_retirement` under
+Normal archival and explicit interruption share `Worker::stop_and_drain_owner` under
 the owner-cleanup lock: stop execution, then retire the stream producer and drain that retirement
 and lifecycle/forwarding work, commit, then stop status writers. The producer is retired after the
 stop, so an interrupted streaming invocation records its session `Finished` while the stop unwinds

@@ -73,7 +73,7 @@ mod storage {
     );
 }
 
-pub(super) async fn pending_promise(
+async fn pending_promise(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,

@@ -58,7 +58,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot::Sender;
 use tracing::{Instrument, Level, debug, info, warn};
 
-pub(crate) type TransferFiber = Arc<Mutex<TransferFiberState>>;
+pub type TransferFiber = Arc<Mutex<TransferFiberState>>;
 
 /// A failed index or existence read of the archive `level` of the agent.
 fn unreadable_archive(
@@ -185,7 +185,7 @@ fn archive_retry_delay(failures: u32) -> Duration {
         .min(ARCHIVE_RETRY_MAX_DELAY)
 }
 
-pub(crate) struct TransferFiberState {
+pub struct TransferFiberState {
     transfer_fiber: Option<tokio::task::AbortHandle>,
     closed: Option<OplogCloseCompletion>,
     cancelled: bool,

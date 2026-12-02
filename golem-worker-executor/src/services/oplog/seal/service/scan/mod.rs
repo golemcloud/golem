@@ -126,7 +126,7 @@ fn fold_seal_page(
 }
 
 impl SealService {
-    pub(crate) async fn is_marked(
+    pub async fn is_marked(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
@@ -138,7 +138,7 @@ impl SealService {
         })
     }
 
-    pub(crate) async fn scan_for_type(
+    pub async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,
         type_id: TypeId,
@@ -175,7 +175,7 @@ impl SealService {
             }
         };
         let after = resume.as_ref().map(|resume| resume.after.as_path());
-        let max_keys = count.clamp(1, 1000) as u32;
+        let max_keys = count.clamp(1, u64::from(SEAL_RECORD_PAGE_SIZE)) as u32;
         let page = self
             .blobs
             .with("oplog_seal", "scan")

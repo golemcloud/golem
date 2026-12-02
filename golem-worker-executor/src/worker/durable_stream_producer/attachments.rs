@@ -33,7 +33,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.durable_stream_producer.has_history()
             || self.last_known_status.load().has_durable_stream_history
     }
-    pub(in crate::worker) async fn reconcile_durable_stream_attachments_for(
+    pub async fn reconcile_durable_stream_attachments_for(
         &self,
         data: &ResolvedWorkerData<Ctx>,
     ) -> Result<bool, WorkerExecutorError> {
@@ -658,7 +658,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         Ok(events)
     }
-    pub(crate) fn start_durable_stream_attachment_reconciler(this: &Arc<Self>) {
+    pub fn start_durable_stream_attachment_reconciler(this: &Arc<Self>) {
         if crate::services::oplog::downcast_oplog::<
             crate::services::oplog::sealed_reader::SealedOplog,
         >(&this.oplog)

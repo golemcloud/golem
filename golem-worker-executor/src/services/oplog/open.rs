@@ -128,7 +128,7 @@ impl OpenContext {
     ) -> Option<&Arc<crate::storage::indexed::AgentObservationSink>> {
         self.construction_observation
             .as_ref()
-            .or_else(|| self.attempt.as_ref().map(|attempt| &attempt.observation))
+            .or_else(|| self.attempt.as_ref().map(|attempt| attempt.observation()))
     }
 }
 

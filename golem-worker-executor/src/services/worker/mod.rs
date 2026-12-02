@@ -82,7 +82,7 @@ pub enum SealOutcome {
     WaitForIdle,
 }
 
-pub(crate) fn seal_status_is_eligible(status: &AgentStatusRecord) -> bool {
+pub fn seal_status_is_eligible(status: &AgentStatusRecord) -> bool {
     !matches!(
         status.status,
         AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Interrupted

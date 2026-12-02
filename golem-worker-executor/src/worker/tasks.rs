@@ -237,7 +237,7 @@ impl WorkerTasks {
 /// A transport can bind after validating its first request and acquiring the actual worker.
 /// The scope outlives the root future, including destruction of all captured stream handles.
 #[derive(Default)]
-pub(crate) struct TaskScope {
+pub struct TaskScope {
     binding: OnceLock<TaskBinding>,
     bound: Notify,
 }

@@ -15,7 +15,7 @@
 use super::*;
 
 impl DefaultWorkerService {
-    pub(super) async fn resolve_attempt_agent_identity(
+    pub async fn resolve_attempt_agent_identity(
         &self,
         id: &OwnedAgentId,
         attempt: &crate::services::oplog::OplogReadAttempt,
@@ -70,7 +70,7 @@ impl DefaultWorkerService {
         Ok(None)
     }
 
-    pub(super) fn seal_read_error(
+    pub fn seal_read_error(
         owned_agent_id: &OwnedAgentId,
         error: crate::services::oplog::OplogArchiveError,
     ) -> WorkerExecutorError {
@@ -84,7 +84,7 @@ impl DefaultWorkerService {
         .into()
     }
 
-    pub(super) async fn resolve_agent_identity_with_authority(
+    pub async fn resolve_agent_identity_with_authority(
         &self,
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
@@ -117,7 +117,7 @@ impl DefaultWorkerService {
             .await
     }
 
-    pub(super) async fn resolve_present_agent_identity(
+    pub async fn resolve_present_agent_identity(
         &self,
         owned_agent_id: &OwnedAgentId,
         observation: Option<&crate::storage::indexed::AgentObservationSink>,
@@ -181,7 +181,7 @@ impl DefaultWorkerService {
         Ok(resolved)
     }
 
-    pub(super) async fn read_sealed_agent_identity(
+    async fn read_sealed_agent_identity(
         &self,
         owned_agent_id: &OwnedAgentId,
         seal: &crate::services::oplog::SealService,
@@ -315,7 +315,7 @@ impl DefaultWorkerService {
         Ok(())
     }
 
-    pub(super) async fn read_agent_identity_in_mode(
+    async fn read_agent_identity_in_mode(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
@@ -360,7 +360,7 @@ impl DefaultWorkerService {
         }
     }
 
-    pub(super) async fn read_agent_identity_for_deletion(
+    pub async fn read_agent_identity_for_deletion(
         &self,
         owned_agent_id: &OwnedAgentId,
         deleting_mode: AgentMode,

@@ -49,7 +49,7 @@ inherit_test_dep!(
 
 const TEST_TTL: Duration = Duration::from_millis(50);
 
-pub(crate) struct ComponentLoadGate {
+pub struct ComponentLoadGate {
     armed: AtomicBool,
     metadata_armed: AtomicBool,
     error:
@@ -58,8 +58,14 @@ pub(crate) struct ComponentLoadGate {
     release: tokio::sync::Semaphore,
 }
 
+impl Default for ComponentLoadGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ComponentLoadGate {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
             metadata_armed: AtomicBool::new(false),
@@ -73,11 +79,11 @@ impl ComponentLoadGate {
         self.armed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn arm_metadata(&self) {
+    pub fn arm_metadata(&self) {
         self.metadata_armed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn fail_next_metadata(
+    pub fn fail_next_metadata(
         &self,
         error: golem_service_base::error::worker_executor::WorkerExecutorError,
     ) {

@@ -183,7 +183,7 @@ impl SerializedOplogAppend {
     }
 }
 
-pub(super) async fn retry_oplog_append(
+pub async fn retry_oplog_append(
     retry_config: &RetryConfig,
     indexed_storage: &(dyn IndexedStorage + Send + Sync),
     namespace: &IndexedStorageNamespace,
@@ -305,9 +305,7 @@ pub(super) mod tests {
     use futures::StreamExt;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 
-    pub(crate) async fn service(
-        storage: Arc<dyn IndexedStorage + Send + Sync>,
-    ) -> PrimaryOplogService {
+    pub async fn service(storage: Arc<dyn IndexedStorage + Send + Sync>) -> PrimaryOplogService {
         PrimaryOplogService::new(
             storage,
             Arc::new(InMemoryBlobStorage::new()),
@@ -326,7 +324,7 @@ pub(super) mod tests {
         .await
     }
 
-    pub(crate) async fn create(
+    pub async fn create(
         service: &PrimaryOplogService,
         agent_id: AgentId,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
@@ -355,7 +353,7 @@ pub(super) mod tests {
             .await
     }
 
-    pub(crate) async fn add_all(oplog: &Arc<dyn Oplog>, sizes: std::ops::RangeInclusive<u64>) {
+    pub async fn add_all(oplog: &Arc<dyn Oplog>, sizes: std::ops::RangeInclusive<u64>) {
         futures::stream::iter(sizes)
             .then(|size| {
                 let oplog = oplog.clone();

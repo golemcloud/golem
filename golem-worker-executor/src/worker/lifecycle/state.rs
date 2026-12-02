@@ -412,7 +412,7 @@ impl WorkerLifecycle {
 /// Reads and replaces the runtime that a phase holds. A deletion retains the runtime of the
 /// worker it claimed, so each method looks through `Deleting` to that runtime.
 impl WorkerInstance {
-    pub(in crate::worker) fn is_absent_for_seal(&self, mode: AgentMode) -> bool {
+    pub fn is_absent_for_seal(&self, mode: AgentMode) -> bool {
         matches!(
             self,
             Self::Unloaded {

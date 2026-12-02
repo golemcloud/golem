@@ -25,7 +25,7 @@ use golem_common::model::caller::{Caller, Principal};
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
 {
-    pub(super) async fn invoke_agent_internal(
+    pub async fn invoke_agent_internal(
         &self,
         request: &InvocationStart,
         acceptance_committed: tokio::sync::oneshot::Sender<()>,

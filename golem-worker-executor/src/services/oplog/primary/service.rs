@@ -15,7 +15,9 @@
 use super::storage::retry_storage_op_result;
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
-use crate::services::oplog::{OpenContext, OplogArchiveError};
+use crate::services::oplog::{
+    OpenContext, OplogArchiveError, OplogReadAttempt, PinnedReusableOplog, SealService,
+};
 use crate::storage::indexed::{
     AgentDataObservation, AgentObservationSink, DeleteFence, WriteFence,
 };
@@ -386,18 +388,18 @@ impl OplogService for PrimaryOplogService {
         lifecycle: &OplogLifecycleGuard,
         agent_id: &AgentId,
         epoch: ShardEpoch,
-    ) -> Option<super::super::PinnedReusableOplog> {
+    ) -> Option<PinnedReusableOplog> {
         self.oplogs.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
-    fn set_seal_service(&self, service: Arc<super::super::SealService>) {
+    fn set_seal_service(&self, service: Arc<SealService>) {
         assert!(
             self.seal_service.set(service).is_ok(),
             "seal service is already installed"
         );
     }
 
-    fn seal_service(&self) -> Option<Arc<super::super::SealService>> {
+    fn seal_service(&self) -> Option<Arc<SealService>> {
         self.seal_service.get().cloned()
     }
 
@@ -602,7 +604,7 @@ impl OplogService for PrimaryOplogService {
             let observation = context
                 .attempt
                 .as_ref()
-                .map(|attempt| attempt.observation.clone())
+                .map(|attempt| attempt.observation().clone())
                 .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
             let already_exists: bool = if let Some(claim) =
                 pending_claim.filter(|_| service.is_some())
@@ -649,7 +651,7 @@ impl OplogService for PrimaryOplogService {
                     if let Some(claim) = reconciled_claim {
                         service.remove_inserted_claim(owned_agent_id, claim).await?;
                     }
-                    return Err(super::super::OplogReadAttempt::invalidated());
+                    return Err(OplogReadAttempt::invalidated());
                 }
                 if observation
                     .first()

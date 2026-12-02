@@ -29,7 +29,7 @@ use tracing::warn;
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
 {
-    pub(super) async fn get_agent_metadata_internal(
+    pub async fn get_agent_metadata_internal(
         &self,
         request: golem::workerexecutor::v1::GetAgentMetadataRequest,
     ) -> Result<(golem::worker::AgentMetadata, Option<OplogIndex>), WorkerExecutorError> {
@@ -158,7 +158,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         Ok(result)
     }
 
-    pub(super) async fn get_workers_metadata_internal(
+    pub async fn get_workers_metadata_internal(
         &self,
         request: GetWorkersMetadataRequest,
     ) -> Result<

@@ -115,8 +115,10 @@ async fn id_only_absence_and_sealed_ephemeral_acquisition_make_no_claim() {
         pending.record.metadata.last_known_status.oplog_idx
     );
     let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
-    let mut context = OpenContext::default();
-    context.attempt = Some(Arc::new(attempt));
+    let mut context = OpenContext {
+        attempt: Some(Arc::new(attempt)),
+        ..Default::default()
+    };
     let oplog = service
         .open(
             &mut lifecycle,
@@ -179,8 +181,10 @@ async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
                 .is_empty()
         );
         assert!(attempt.is_absent());
-        let mut context = OpenContext::default();
-        context.attempt = Some(Arc::new(attempt));
+        let mut context = OpenContext {
+            attempt: Some(Arc::new(attempt)),
+            ..Default::default()
+        };
 
         // The other executor creates and fully releases while the stale constructor is paused.
         f.shard = Arc::new(ShardServiceDefault::new());
@@ -300,8 +304,10 @@ async fn ephemeral_open_released_after_its_first_layer_read_leaves_no_epoch_rows
     let metadata = f.metadata.clone();
     let opening = tokio::spawn(async move {
         let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
-        let mut context = OpenContext::default();
-        context.attempt = Some(attempt);
+        let mut context = OpenContext {
+            attempt: Some(attempt),
+            ..Default::default()
+        };
         service
             .open(
                 &mut lifecycle,
@@ -410,8 +416,10 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
     f.register(8, true);
 
     let mut lifecycle = stale_oplog.lock_lifecycle(&f.id().agent_id).await;
-    let mut context = OpenContext::default();
-    context.attempt = Some(Arc::new(attempt));
+    let mut context = OpenContext {
+        attempt: Some(Arc::new(attempt)),
+        ..Default::default()
+    };
     let opened = stale_oplog
         .open(
             &mut lifecycle,
@@ -520,8 +528,10 @@ async fn external_release_during_post_unseal_initialization_invalidates_owner() 
     let metadata = f.metadata.clone();
     let opening = tokio::spawn(async move {
         let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
-        let mut context = OpenContext::default();
-        context.attempt = Some(attempt);
+        let mut context = OpenContext {
+            attempt: Some(attempt),
+            ..Default::default()
+        };
         service
             .open(
                 &mut lifecycle,

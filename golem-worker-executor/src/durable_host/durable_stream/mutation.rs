@@ -342,7 +342,7 @@ impl DurableStreamStore {
     }
 
     /// Retires only when no durable or metadata work remains active.
-    pub(crate) fn try_retire_quiescent(&self) -> bool {
+    pub fn try_retire_if_idle(&self) -> bool {
         if self.ensure_healthy().is_err() || !self.durable_activity.try_close_if_idle() {
             return false;
         }

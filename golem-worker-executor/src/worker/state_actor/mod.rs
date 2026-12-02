@@ -105,7 +105,7 @@ enum SealLifecycle {
 }
 
 /// Handle to the worker-state actor's two job queues. Dropping it requests ordered shutdown.
-pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
+pub struct WorkerStateActor<Ctx: WorkerCtx> {
     commit: Arc<OwnerCommitController>,
     lifecycle_jobs: mpsc::UnboundedSender<LifecycleJob<Ctx>>,
     stop: Arc<WorkerStateActorStop>,
@@ -849,15 +849,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         self.stop.clone()
     }
 
-    pub(super) fn retired_for_seal(&self) -> bool {
+    pub fn retired_for_seal(&self) -> bool {
         *self.seal_lifecycle.borrow() == SealLifecycle::Retired
     }
 
-    pub(super) fn retire_for_seal(&self) {
+    pub fn retire_for_seal(&self) {
         self.seal_lifecycle.send_replace(SealLifecycle::Retired);
     }
 
-    pub(super) fn wait_for_seal_idle(&self) {
+    pub fn wait_for_seal_idle(&self) {
         self.seal_lifecycle.send_if_modified(|state| {
             if *state == SealLifecycle::Active {
                 *state = SealLifecycle::WaitingForIdle;
@@ -868,11 +868,11 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         });
     }
 
-    pub(super) fn seal_waits_for_idle(&self) -> bool {
+    pub fn seal_waits_for_idle(&self) -> bool {
         *self.seal_lifecycle.borrow() == SealLifecycle::WaitingForIdle
     }
 
-    pub(super) fn take_seal_idle_demand(&self) -> bool {
+    pub fn take_seal_idle_demand(&self) -> bool {
         self.seal_lifecycle.send_if_modified(|state| {
             if *state == SealLifecycle::WaitingForIdle {
                 *state = SealLifecycle::Active;
@@ -978,7 +978,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .unwrap_or_else(|| self.missing_reply())
     }
 
-    pub(crate) async fn append_and_commit_wallet(
+    pub async fn append_and_commit_wallet(
         &self,
         worker: Arc<Worker<Ctx>>,
         wallet_commit: WalletCommit,

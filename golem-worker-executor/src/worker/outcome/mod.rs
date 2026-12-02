@@ -328,7 +328,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Err(self.missing_initialization())
     }
 
-    pub(crate) async fn record_recovery_failure(&self, error: &WorkerExecutorError) {
+    pub async fn record_recovery_failure(&self, error: &WorkerExecutorError) {
         // A recovery that failed because the shard moved is recorded by nobody: the agent retires
         // here and is recovered by the shard's new owner. The caller stops the worker right after
         // this, and that stop is where the agent is dropped.

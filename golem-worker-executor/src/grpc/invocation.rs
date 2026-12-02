@@ -480,7 +480,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
     /// With an expected fingerprint, only that existing incarnation is looked up: a missing agent
     /// or another incarnation is `AgentNotFound`, and no agent is created.
-    pub(super) async fn get_or_create_pending_for_lookup<Req: CanStartWorker>(
+    pub async fn get_or_create_pending_for_lookup<Req: CanStartWorker>(
         &self,
         request: &Req,
         resolved: &ResolvedTarget,
@@ -548,7 +548,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
     /// With an expected fingerprint, only that existing incarnation is acquired: a missing agent
     /// or another incarnation is `AgentNotFound`, and no agent is created.
-    pub(super) async fn get_or_create_pending_with_freshness<Req: CanStartWorker>(
+    pub async fn get_or_create_pending_with_freshness<Req: CanStartWorker>(
         &self,
         request: &Req,
         resolved: &ResolvedTarget,
@@ -578,7 +578,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .map(|(worker, lease, _)| (worker, lease))
     }
 
-    pub(super) async fn get_or_create_pending_with_admission<Req: CanStartWorker>(
+    pub async fn get_or_create_pending_with_admission<Req: CanStartWorker>(
         &self,
         request: &Req,
         resolved: &ResolvedTarget,

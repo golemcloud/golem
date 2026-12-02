@@ -25,7 +25,7 @@ impl Drop for PrimaryOplog {
 
 impl PrimaryOplog {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub fn new(
         shard_epoch: Option<ShardEpoch>,
         fence: Option<OplogFence>,
         indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,

@@ -30,8 +30,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 mod service;
-pub(crate) use service::AgentSealState;
+pub use service::AgentSealState;
 pub use service::SealService;
+
+const SEAL_RECORD_PAGE_SIZE: u32 = 1000;
 
 pub enum AcquisitionReadOwnership {
     Claimed(EpochClaimToken),
@@ -69,11 +71,11 @@ impl From<OplogArchiveError> for AuthoritySelectionError {
 
 /// A selected authority for one cold construction attempt. Never retained by a live oplog.
 pub struct OplogReadAttempt {
-    pub(super) id: OwnedAgentId,
-    pub(super) mode: Option<AgentMode>,
-    pub observation: Arc<AgentObservationSink>,
+    id: OwnedAgentId,
+    mode: Option<AgentMode>,
+    observation: Arc<AgentObservationSink>,
     source: tokio::sync::OnceCell<ReadSelection>,
-    pub(super) frozen_read_failed: std::sync::atomic::AtomicBool,
+    frozen_read_failed: std::sync::atomic::AtomicBool,
     creation: bool,
     ownership: ReadOwnership,
     claim: tokio::sync::Mutex<Option<ReconciledEpochClaim>>,
@@ -81,6 +83,37 @@ pub struct OplogReadAttempt {
 }
 
 impl OplogReadAttempt {
+    fn new(
+        id: &OwnedAgentId,
+        mode: Option<AgentMode>,
+        creation: bool,
+        ownership: ReadOwnership,
+        enabled: bool,
+        blobs: Arc<dyn BlobStorage + Send + Sync>,
+    ) -> Self {
+        Self {
+            id: id.clone(),
+            mode,
+            observation: Arc::new(AgentObservationSink::new()),
+            source: if enabled {
+                tokio::sync::OnceCell::new()
+            } else {
+                tokio::sync::OnceCell::new_with(Some(ReadSelection::Present(
+                    PresentReadSelection::default(),
+                )))
+            },
+            frozen_read_failed: Default::default(),
+            creation,
+            ownership,
+            claim: Default::default(),
+            blobs,
+        }
+    }
+
+    pub fn observation(&self) -> &Arc<AgentObservationSink> {
+        &self.observation
+    }
+
     async fn take_pending_claim(&self) -> Option<EpochClaimToken> {
         match &self.ownership {
             ReadOwnership::Claimed(claim) => claim.lock().await.take(),
@@ -135,12 +168,12 @@ impl OplogReadAttempt {
         self.creation
     }
 
-    pub(crate) fn frozen_read_failed(&self) -> bool {
+    pub fn frozen_read_failed(&self) -> bool {
         self.frozen_read_failed
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn invalidated() -> golem_service_base::error::worker_executor::WorkerExecutorError {
+    pub fn invalidated() -> golem_service_base::error::worker_executor::WorkerExecutorError {
         golem_service_base::error::worker_executor::WorkerExecutorError::OplogReadInvalidated
     }
 
@@ -422,13 +455,13 @@ impl OplogReadAttempt {
 }
 
 /// The manifest codec is shared with the PostgreSQL-backed blob archive.
-pub(crate) type SealManifest = BTreeMap<usize, BTreeMap<OplogIndex, BlobChunkRef>>;
+pub type SealManifest = BTreeMap<usize, BTreeMap<OplogIndex, BlobChunkRef>>;
 
 #[derive(Debug, Clone, PartialEq, BinaryCodec)]
 pub struct SealRecord {
     pub writer_nonce: Uuid,
     pub writer_epoch: ShardEpoch,
-    pub(crate) manifest: SealManifest,
+    pub manifest: SealManifest,
     /// Includes the status folded through its `oplog_idx`.
     pub metadata: AgentMetadata,
     pub completed_promises: BTreeMap<OplogIndex, Vec<u8>>,
@@ -438,7 +471,7 @@ pub struct SealRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
-pub(crate) struct DeletionRecord {
+pub struct DeletionRecord {
     pub writer_nonce: Uuid,
     pub writer_epoch: ShardEpoch,
     pub fingerprint: AgentFingerprint,
@@ -446,14 +479,14 @@ pub(crate) struct DeletionRecord {
 
 /// Variant order deliberately puts deletion above every deadline at the same epoch and seq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum SealRecordKind {
+pub enum SealRecordKind {
     Sealed { valid_until_ms: u64 },
     Deleted { valid_until_ms: u64 },
 }
 
 /// Within an agent, order by epoch, sequence, kind/deadline, then fingerprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SealRecordKey {
+pub struct SealRecordKey {
     pub agent_id: AgentId,
     pub epoch: ShardEpoch,
     pub seq: u64,
@@ -532,11 +565,11 @@ fn parse_number(number: &str) -> Option<u64> {
         .flatten()
 }
 
-pub(crate) fn seal_prefix(agent_id: &AgentId) -> PathBuf {
+pub fn seal_prefix(agent_id: &AgentId) -> PathBuf {
     Path::new("seals").join(agent_path_segment(agent_id))
 }
 
-pub(crate) fn seal_namespace(
+pub fn seal_namespace(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
 ) -> BlobStorageNamespace {
@@ -548,7 +581,7 @@ pub(crate) fn seal_namespace(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ListedSealRecord {
+pub struct ListedSealRecord {
     pub key: SealRecordKey,
     pub entry: BlobPageEntry,
 }
@@ -569,7 +602,7 @@ impl ListedSealRecord {
     }
 }
 
-pub(crate) fn valid_record(records: &[ListedSealRecord]) -> Option<&ListedSealRecord> {
+pub fn valid_record(records: &[ListedSealRecord]) -> Option<&ListedSealRecord> {
     records
         .iter()
         .filter(|record| record.admissible())
@@ -581,7 +614,7 @@ fn next_sequence(sequences: impl Iterator<Item = u64>) -> Option<u64> {
 }
 
 /// Moved data remains owned by the indexed incarnation while PostgreSQL is authoritative.
-pub(crate) fn newest_seal_for_fingerprint(
+pub fn newest_seal_for_fingerprint(
     records: &[ListedSealRecord],
     fingerprint: AgentFingerprint,
 ) -> Option<&ListedSealRecord> {
@@ -597,7 +630,7 @@ pub(crate) fn newest_seal_for_fingerprint(
 
 /// All well-formed keys, including inadmissible ones, for sequence allocation and GC.
 /// Malformed objects are deliberately not returned to callers that delete records.
-pub(crate) async fn list_records(
+pub async fn list_records(
     storage: &dyn BlobStorage,
     owned_agent_id: &OwnedAgentId,
     mode: AgentMode,
@@ -613,7 +646,7 @@ pub(crate) async fn list_records(
                 seal_namespace(owned_agent_id, mode),
                 &prefix,
                 cursor.as_deref(),
-                1000,
+                SEAL_RECORD_PAGE_SIZE,
             )
             .await
             .map_err(|error| {
@@ -622,7 +655,7 @@ pub(crate) async fn list_records(
                     format!("failed to list seal records of {owned_agent_id}: {error}"),
                 )
             })?;
-        let full = page.len() == 1000;
+        let full = page.len() == SEAL_RECORD_PAGE_SIZE as usize;
         if let Some(last) = page.last() {
             cursor = Some(last.path.to_path_buf());
         }
@@ -676,7 +709,7 @@ async fn read_record_bytes(
         .ok_or_else(|| invalid_record(listed, "listed object is missing"))
 }
 
-pub(crate) async fn read_deletion_record(
+pub async fn read_deletion_record(
     storage: &dyn BlobStorage,
     owned_agent_id: &OwnedAgentId,
     mode: AgentMode,
@@ -693,7 +726,7 @@ pub(crate) async fn read_deletion_record(
     Ok(body)
 }
 
-pub(crate) async fn read_sealed_record(
+pub async fn read_sealed_record(
     storage: &dyn BlobStorage,
     owned_agent_id: &OwnedAgentId,
     mode: AgentMode,

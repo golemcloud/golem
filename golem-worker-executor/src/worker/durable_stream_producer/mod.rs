@@ -197,7 +197,7 @@ impl DurableStreamProducerSlot {
         wait_for_result(retirement)
     }
 
-    pub(super) fn try_retire_quiescent(&self) -> bool {
+    pub fn try_retire_if_idle(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.responses != 0 {
             return false;
@@ -212,7 +212,7 @@ impl DurableStreamProducerSlot {
             return false;
         }
         if let Some(producer) = &state.producer
-            && !producer.try_retire_quiescent()
+            && !producer.try_retire_if_idle()
         {
             return false;
         }
@@ -355,7 +355,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Fences an idle producer before cache eviction; admitted mutations keep the owner resident.
     pub fn try_retire_durable_stream_producer(&self) -> bool {
-        self.durable_stream_producer.try_retire_quiescent()
+        self.durable_stream_producer.try_retire_if_idle()
     }
     pub(crate) fn retire_durable_stream_producer(
         &self,
@@ -369,7 +369,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
         }
     }
-    pub(in crate::worker) async fn durable_stream_producer_for(
+    pub async fn durable_stream_producer_for(
         &self,
         data: &ResolvedWorkerData<Ctx>,
     ) -> Result<Arc<DurableStreamStore>, WorkerExecutorError> {
@@ -432,9 +432,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         })
     }
-    pub(in crate::worker) fn durable_stream_commit_for(
-        data: &ResolvedWorkerData<Ctx>,
-    ) -> DurableStreamCommit {
+    pub fn durable_stream_commit_for(data: &ResolvedWorkerData<Ctx>) -> DurableStreamCommit {
         let state_actor = data.state_actor.clone();
         let frozen = crate::services::oplog::downcast_oplog::<
             crate::services::oplog::sealed_reader::SealedOplog,

@@ -17,6 +17,7 @@ use uuid::Uuid;
 use golem_common::model::InvocationId;
 
 use super::*;
+use crate::services::oplog::OplogArchiveError;
 use crate::services::oplog::multilayer::{
     MultiLayerOplogService, OplogArchiveResult, OplogArchiveService, new_transfer_fiber,
 };
@@ -183,7 +184,7 @@ impl OplogArchiveService for SingletonArchiveService {
         _: &ReconciledEpochClaim,
         _: AgentFingerprint,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
-        Err(super::super::OplogArchiveError::Failed(
+        Err(OplogArchiveError::Failed(
             "The gated archive has no indexed epoch claim".into(),
         ))
     }
@@ -207,7 +208,7 @@ impl OplogArchiveService for SingletonArchiveService {
         _: EpochClaimToken,
         _: &AgentObservationSink,
     ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
-        Err(super::super::OplogArchiveError::Failed(
+        Err(OplogArchiveError::Failed(
             "The gated archive has no indexed epoch claim".into(),
         ))
     }

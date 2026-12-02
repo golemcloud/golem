@@ -367,7 +367,13 @@ impl RetainedOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         self.service
-            .read_exact(&self.owned_agent_id, AgentMode::Durable, idx(start), n, None)
+            .read_exact(
+                &self.owned_agent_id,
+                AgentMode::Durable,
+                idx(start),
+                n,
+                None,
+            )
             .await
             .map_err(|unreadable| unreadable.error)
     }

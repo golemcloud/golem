@@ -1358,7 +1358,7 @@ async fn nested_sibling_success_cannot_hide_failed_or_cancelled_effects() {
 }
 
 #[test]
-async fn quiescent_retirement_rejects_storage_activity_without_poisoning_the_producer() {
+async fn idle_retirement_rejects_storage_activity_without_poisoning_the_producer() {
     let identity = identity();
     let producer = DurableStreamStore::load(
         Arc::new(TestOplog::default()),
@@ -1370,11 +1370,11 @@ async fn quiescent_retirement_rejects_storage_activity_without_poisoning_the_pro
     .await
     .unwrap();
     let activity = producer.durable_activity.try_enter().unwrap();
-    assert!(!producer.try_retire_quiescent());
+    assert!(!producer.try_retire_if_idle());
     assert_eq!(producer.ensure_healthy(), Ok(()));
     assert!(producer.durable_activity.try_enter().is_some());
     drop(activity);
-    assert!(producer.try_retire_quiescent());
+    assert!(producer.try_retire_if_idle());
     assert_eq!(
         producer.ensure_healthy(),
         Err(StreamStoreError::RecoveryRequired)
@@ -1409,7 +1409,7 @@ async fn metadata_lookup_tracks_detached_storage_after_caller_cancellation() {
         }));
         assert!(futures::poll!(lookup.as_mut()).is_pending());
         ready.await.unwrap();
-        assert!(!producer.try_retire_quiescent());
+        assert!(!producer.try_retire_if_idle());
         producer.poison();
         let mut drain = Box::pin(producer.wait_durable_drained());
         if cancel_caller {

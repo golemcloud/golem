@@ -94,8 +94,8 @@ mod extensions;
 mod open;
 mod payload;
 mod scan;
-pub(crate) mod seal;
-pub(crate) mod sealed_reader;
+pub mod seal;
+pub mod sealed_reader;
 
 pub use seal::{AcquisitionReadOwnership, OplogReadAttempt, SealService};
 
@@ -227,7 +227,7 @@ pub enum ArchiveWait {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeletionOutcome {
+pub enum DeletionOutcome {
     Completed,
     DeleteIndexed { epoch: Option<ShardEpoch> },
 }
@@ -440,7 +440,8 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
         observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(owned_agent_id, agent_mode, observation).await
+        self.get_last_index(owned_agent_id, agent_mode, observation)
+            .await
     }
 
     /// The retention of the oplog of the agent: where its retained entries start; see

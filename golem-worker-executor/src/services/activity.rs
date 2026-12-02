@@ -21,7 +21,7 @@ tokio::task_local! {
     static CURRENT_ACTIVITY: ActivityGuard;
 }
 
-/// Admission and quiescence for owned work. Closing and registering use the same lock,
+/// Admission and draining for owned work. Closing and registering use the same lock,
 /// so work either belongs to the drain or is rejected before it starts.
 pub(crate) struct ActivityGate {
     state: Mutex<ActivityState>,

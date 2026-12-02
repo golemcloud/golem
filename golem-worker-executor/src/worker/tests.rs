@@ -1194,7 +1194,7 @@ async fn cancelled_reconciler_stop_retains_the_in_flight_pass_barrier() {
 }
 
 #[test]
-async fn quiescent_durable_stream_maintenance_waits_for_committed_state_change() {
+async fn idle_durable_stream_maintenance_waits_for_committed_state_change() {
     let shutdown = CancellationToken::new();
     let changed = tokio::sync::Notify::new();
     let notification = changed.notified();
@@ -1210,7 +1210,7 @@ async fn quiescent_durable_stream_maintenance_waits_for_committed_state_change()
         tokio::time::timeout(Duration::from_millis(10), &mut waiting)
             .await
             .is_err(),
-        "quiescent maintenance woke without a committed stream-state change"
+        "idle maintenance woke without a committed stream-state change"
     );
     changed.notify_waiters();
     assert!(

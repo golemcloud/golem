@@ -104,7 +104,7 @@ async fn websocket_reconnect_handshake_close_completion_before_quota_exhaustion(
     .await
 }
 
-pub(super) async fn pending_reconnect_handshake(
+async fn pending_reconnect_handshake(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,

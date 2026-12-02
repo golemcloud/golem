@@ -316,7 +316,7 @@ impl EphemeralOplogState {
 
 impl EphemeralOplog {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new(
+    pub async fn new(
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
         fingerprint: AgentFingerprint,

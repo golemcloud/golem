@@ -23,6 +23,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::sync::Arc;
 use tracing::Instrument;
 
+const MAX_EXISTING_WORKER_ATTEMPTS: u8 = 3;
+
 /// Readiness of a selected generation, independent of guest execution readiness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExistingWorkerReadiness {
@@ -32,7 +34,7 @@ pub enum ExistingWorkerReadiness {
 }
 
 impl ExistingWorkerReadiness {
-    pub(crate) fn of<Ctx: WorkerCtx>(worker: &Worker<Ctx>) -> Self {
+    pub fn of<Ctx: WorkerCtx>(worker: &Worker<Ctx>) -> Self {
         if !worker.is_resolved() {
             Self::Unresolved
         } else if worker.retired_for_seal() {
@@ -52,12 +54,12 @@ pub enum ExistingWorkerCheck {
 
 /// Pins the cache entry and its primary generation across existing-only resolution.
 pub struct ExistingWorkerSelection<Ctx: WorkerCtx> {
-    pub(super) active_agent: Arc<ActiveAgent<Ctx>>,
-    pub(super) worker: Arc<Worker<Ctx>>,
+    pub active_agent: Arc<ActiveAgent<Ctx>>,
+    worker: Arc<Worker<Ctx>>,
 }
 
 impl<Ctx: WorkerCtx> ExistingWorkerSelection<Ctx> {
-    pub(super) fn new(active_agent: Arc<ActiveAgent<Ctx>>) -> Self {
+    pub fn new(active_agent: Arc<ActiveAgent<Ctx>>) -> Self {
         let worker = active_agent.primary.clone();
         Self {
             active_agent,
@@ -118,7 +120,7 @@ pub struct ExistingWorkerRetries {
 
 impl ExistingWorkerRetries {
     pub fn begin_attempt(&mut self) -> Result<(), WorkerExecutorError> {
-        if self.attempts == 3 {
+        if self.attempts == MAX_EXISTING_WORKER_ATTEMPTS {
             return Err(WorkerExecutorError::OplogUnavailable {
                 details: "Worker generation was repeatedly evicted for oplog sealing".into(),
             });

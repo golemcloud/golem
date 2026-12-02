@@ -18,7 +18,7 @@ use crate::worker::*;
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Constructs a private generation while its cache entry is pending. Both preparation
     /// guards remain held by the caller until this generation has claimed deletion.
-    pub(crate) async fn initialize_for_deletion(
+    pub async fn initialize_for_deletion(
         self: &Arc<Self>,
         lifecycle: &mut OplogLifecycleGuard,
         context: &mut OpenContext,
@@ -148,7 +148,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Atomically claims worker-owned deletion and starts an executor-owned attempt. Overlapping
     /// callers share the retained result; after failure, the next explicit call claims one retry.
-    pub(crate) async fn start_deletion(
+    pub async fn start_deletion(
         self: &Arc<Self>,
         expected_fingerprint: AgentFingerprint,
     ) -> Result<Option<DeleteOutcome>, WorkerExecutorError> {
@@ -188,7 +188,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )))
     }
 
-    pub(crate) fn spawn_deletion_attempt(
+    pub fn spawn_deletion_attempt(
         self: &Arc<Self>,
         outcome: DeleteOutcome,
         sender: Option<DeletionSender>,
@@ -229,7 +229,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         outcome
     }
     /// Runs monotonic cleanup. A retry skips every stage already completed by an earlier attempt.
-    pub(in crate::worker) async fn run_deletion_attempt(
+    async fn run_deletion_attempt(
         self: &Arc<Self>,
         retry_cleanup: bool,
     ) -> Result<(), WorkerExecutorError> {

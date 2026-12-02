@@ -34,7 +34,7 @@ fn backward_scan_window(retention: OplogRetention, end: OplogIndex) -> Option<Op
 ///
 /// A possible future optimization is to maintain the relevant indices (last error, last invocation
 /// start) directly in the [`AgentStatusRecord`] so that no backward oplog scan is needed at all.
-pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
+pub async fn last_error<T: HasOplogService + HasConfig>(
     this: &T,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
@@ -43,7 +43,7 @@ pub(crate) async fn last_error<T: HasOplogService + HasConfig>(
     last_error_with_reader(this, owned_agent_id, agent_mode, latest_worker_status, None).await
 }
 
-pub(crate) async fn last_error_with_reader<T: HasOplogService + HasConfig>(
+pub async fn last_error_with_reader<T: HasOplogService + HasConfig>(
     this: &T,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
@@ -70,7 +70,11 @@ pub(crate) async fn last_error_with_reader<T: HasOplogService + HasConfig>(
                 .get_last_index(service.as_ref(), owned_agent_id, agent_mode)
                 .await
         }
-        None => service.get_last_index(owned_agent_id, agent_mode, None).await,
+        None => {
+            service
+                .get_last_index(owned_agent_id, agent_mode, None)
+                .await
+        }
     }?;
     if last_index == OplogIndex::NONE {
         return Ok(None);
@@ -185,7 +189,7 @@ pub(crate) async fn last_error_with_reader<T: HasOplogService + HasConfig>(
 
 /// Reads back oplog entries starting from `last_oplog_idx` and collects stderr logs, with a maximum
 /// number of entries, and at most until the beginning of the last invocation.
-pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
+pub async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     this: &T,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,

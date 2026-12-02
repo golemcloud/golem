@@ -552,7 +552,9 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index(owned_agent_id, agent_mode, observation).await
+        self.inner
+            .get_last_index(owned_agent_id, agent_mode, observation)
+            .await
     }
 
     async fn try_get_last_index(
@@ -620,7 +622,8 @@ impl OplogService for RetentionOplogService {
             agent_mode,
             idx,
             n,
-            self.inner.read_exact(owned_agent_id, agent_mode, idx, n, observation),
+            self.inner
+                .read_exact(owned_agent_id, agent_mode, idx, n, observation),
         )
         .await
     }
@@ -638,7 +641,8 @@ impl OplogService for RetentionOplogService {
             agent_mode,
             idx,
             n,
-            self.inner.read_source(owned_agent_id, agent_mode, idx, n, observation),
+            self.inner
+                .read_source(owned_agent_id, agent_mode, idx, n, observation),
         )
         .await
     }
@@ -657,7 +661,9 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         observation: Option<&AgentObservationSink>,
     ) -> Result<bool, String> {
-        self.inner.try_exists(owned_agent_id, agent_mode, observation).await
+        self.inner
+            .try_exists(owned_agent_id, agent_mode, observation)
+            .await
     }
 
     async fn scan_for_type(

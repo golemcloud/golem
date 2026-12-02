@@ -1456,7 +1456,7 @@ async fn public_host_request(
 /// index of the divergence holds, projected like the request of a public `Start`. The request
 /// stays unknown when the entry at the index is not a `Start` of the same function or its
 /// request does not read.
-pub(crate) async fn with_expected_request(
+pub async fn with_expected_request(
     mut divergence: Box<ReplayDivergence>,
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,

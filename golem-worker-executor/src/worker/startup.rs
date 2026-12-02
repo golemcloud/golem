@@ -262,7 +262,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 }
 
 impl RunningWorker {
-    pub async fn new<Ctx: WorkerCtx>(
+    async fn new<Ctx: WorkerCtx>(
         owned_agent_id: OwnedAgentId,
         queue: Arc<RwLock<resident_queue::ResidentQueue>>,
         parent: Arc<Worker<Ctx>>,

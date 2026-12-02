@@ -37,7 +37,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
         .await;
     }
-    pub(in crate::worker) async fn stop_internal(
+    pub async fn stop_internal(
         &self,
         origin: StopOrigin,
         fail_pending_invocations: Option<WorkerExecutorError>,
@@ -266,7 +266,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     // IMPORTANT: must not be called while holding the worker lifecycle lock
-    pub(in crate::worker) async fn handle_stop_result(&self, stop_result: StopResult) {
+    pub async fn handle_stop_result(&self, stop_result: StopResult) {
         match stop_result {
             StopResult::Stopped => {}
             StopResult::AlreadyStopping { notify } => notify.wait().await,

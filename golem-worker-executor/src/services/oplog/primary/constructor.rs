@@ -13,17 +13,19 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::seal::ReadSelection;
-use crate::services::oplog::{OpenContext, OplogArchiveError};
+use crate::services::oplog::seal::{AgentSealState, ReadSelection};
+use crate::services::oplog::{
+    OpenContext, OplogArchiveError, OplogOpenPurpose, OplogReadAttempt, SealService,
+};
 use crate::storage::indexed::AgentObservationSink;
 
 impl CreateOplogConstructor {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub fn new(
         shard_epoch: Option<ShardEpoch>,
         epoch_record: EpochRecord,
         indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
-        seal_service: Option<Arc<super::super::SealService>>,
+        seal_service: Option<Arc<SealService>>,
         blob_storage: Arc<dyn BlobStorage + Send + Sync>,
         replicas: u8,
         max_operations_before_commit: u64,
@@ -110,7 +112,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     let observations = context
                         .attempt
                         .as_ref()
-                        .map(|attempt| attempt.observation.clone())
+                        .map(|attempt| attempt.observation().clone())
                         .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
                     let api = self
                         .indexed_storage
@@ -147,27 +149,27 @@ impl OplogConstructor for CreateOplogConstructor {
                     post_claim_last_index = Some(OplogIndex::from_u64(last_id.unwrap_or_default()));
                     let present = observations
                         .first()
-                        .ok_or_else(super::super::OplogReadAttempt::invalidated)?
+                        .ok_or_else(OplogReadAttempt::invalidated)?
                         .has_data;
                     let selected_record = match context.attempt.as_ref() {
                         Some(attempt) => {
                             let record = match (present, attempt.selected_source()?) {
                                 (true, ReadSelection::Present(_)) => None,
                                 (false, ReadSelection::Sealed(record)) => Some(record),
-                                _ => return Err(super::super::OplogReadAttempt::invalidated()),
+                                _ => return Err(OplogReadAttempt::invalidated()),
                             };
                             if !service
                                 .validate_read_attempt(&self.owned_agent_id, attempt)
                                 .await?
                             {
-                                return Err(super::super::OplogReadAttempt::invalidated());
+                                return Err(OplogReadAttempt::invalidated());
                             }
                             record
                         }
                         None => None,
                     };
                     if !present {
-                        if context.purpose == super::super::OplogOpenPurpose::Archive {
+                        if context.purpose == OplogOpenPurpose::Archive {
                             return Err(WorkerExecutorError::worker_not_found(
                                 self.owned_agent_id.agent_id,
                             ));
@@ -181,13 +183,13 @@ impl OplogConstructor for CreateOplogConstructor {
                         }
                         .ok_or_else(|| {
                             if context.attempt.is_some() {
-                                super::super::OplogReadAttempt::invalidated()
+                                OplogReadAttempt::invalidated()
                             } else {
                                 WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id)
                             }
                         })?;
                         if selected_record.is_some_and(|selected| selected != &record) {
-                            return Err(super::super::OplogReadAttempt::invalidated());
+                            return Err(OplogReadAttempt::invalidated());
                         }
                         service
                             .restore_record(
@@ -221,7 +223,7 @@ impl OplogConstructor for CreateOplogConstructor {
                                     })
                             })
                         {
-                            return Err(super::super::OplogReadAttempt::invalidated());
+                            return Err(OplogReadAttempt::invalidated());
                         }
                         context.construction_observation = Some(restored);
                     }
@@ -267,7 +269,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         }
                     } else {
                         match service.state(&self.owned_agent_id).await {
-                            Ok(super::super::seal::AgentSealState::Sealed(_)) => {
+                            Ok(AgentSealState::Sealed(_)) => {
                                 close();
                                 return Err(WorkerExecutorError::OplogUnavailable {
                                     details: "Sealed durable oplog requires an owning open".into(),

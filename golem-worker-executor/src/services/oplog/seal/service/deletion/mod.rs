@@ -77,7 +77,7 @@ impl SealService {
     }
 
     /// Runs before deletion's early ownership assertion, which can itself write an epoch row.
-    pub(crate) async fn check_deletion_epoch(
+    pub async fn check_deletion_epoch(
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
@@ -124,7 +124,7 @@ impl SealService {
     }
 
     /// Returns whether deletion finished or requires the ordinary indexed deletion path.
-    pub(crate) async fn delete_with_tombstone(
+    pub async fn delete_with_tombstone(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         id: &OwnedAgentId,
@@ -365,7 +365,7 @@ impl SealService {
     }
 
     /// Reads only indexed authority, including its blob manifests, never a seal snapshot.
-    pub(super) async fn indexed_identity(
+    pub async fn indexed_identity(
         &self,
         id: &OwnedAgentId,
     ) -> Result<Option<AgentFingerprint>, OplogError> {
@@ -439,7 +439,7 @@ impl SealService {
         Ok(None)
     }
 
-    pub(crate) async fn collect_tombstone(
+    pub async fn collect_tombstone(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         id: &OwnedAgentId,

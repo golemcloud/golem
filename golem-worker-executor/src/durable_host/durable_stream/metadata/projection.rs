@@ -575,7 +575,7 @@ impl Projection<'_> {
 }
 
 /// Rebuilds metadata rows from committed producer history without changing that history.
-pub(crate) async fn project_producer_metadata(
+pub async fn project_producer_metadata(
     storage: &(dyn KeyValueStorage + Send + Sync),
     namespace: KeyValueStorageNamespace,
     oplog: &dyn OplogService,

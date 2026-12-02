@@ -122,7 +122,7 @@ impl From<StatusError> for WorkerExecutorError {
 }
 
 /// One immutable projection boundary, shared by region discovery and every baseline attempt.
-pub(super) struct StatusOplogReader<'a> {
+pub struct StatusOplogReader<'a> {
     service: Arc<dyn OplogService>,
     read_context: Option<crate::services::oplog::OplogReadContext<'a>>,
     owned_agent_id: &'a OwnedAgentId,

@@ -80,7 +80,7 @@ impl BlobOplogArchiveService {
     }
 
     #[cfg(test)]
-    pub(crate) async fn manifest_snapshot(
+    pub async fn manifest_snapshot(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
@@ -376,12 +376,12 @@ impl OplogArchiveService for BlobOplogArchiveService {
 /// holds. The manifest keys it by the chunk's last oplog index.
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
-pub(crate) struct BlobChunkRef {
-    pub(crate) object: String,
-    pub(crate) count: u64,
+pub struct BlobChunkRef {
+    pub object: String,
+    pub count: u64,
 }
 
-pub(super) enum ChunkManifest<'a> {
+pub enum ChunkManifest<'a> {
     Live {
         stream: &'a FencedIndexedStream,
         observation: Option<&'a AgentObservationSink>,
@@ -391,12 +391,12 @@ pub(super) enum ChunkManifest<'a> {
 
 /// The chunk read path shared by live archives and frozen sealed manifests. A frozen reader
 /// has no indexed stream and cannot record an epoch or an indexed observation.
-pub(super) struct BlobChunkReader<'a> {
-    pub(super) storage: &'a dyn BlobStorage,
-    pub(super) id: &'a OwnedAgentId,
-    pub(super) mode: AgentMode,
-    pub(super) level: usize,
-    pub(super) manifest: ChunkManifest<'a>,
+pub struct BlobChunkReader<'a> {
+    pub storage: &'a dyn BlobStorage,
+    pub id: &'a OwnedAgentId,
+    pub mode: AgentMode,
+    pub level: usize,
+    pub manifest: ChunkManifest<'a>,
 }
 
 impl BlobChunkReader<'_> {
@@ -492,7 +492,7 @@ impl BlobChunkReader<'_> {
         chunk.decode(source, last_idx).map(Some)
     }
 
-    pub(super) async fn fetch_range(
+    pub async fn fetch_range(
         &self,
         start: OplogIndex,
         end: OplogIndex,

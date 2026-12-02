@@ -291,7 +291,7 @@ impl PrimaryOplogState {
         self.append(entries).await
     }
 
-    pub(super) async fn committed_since_last_report(
+    pub async fn committed_since_last_report(
         &mut self,
         previously_committed_through: OplogIndex,
         mut newly_committed: BTreeMap<OplogIndex, OplogEntry>,
@@ -333,7 +333,7 @@ impl PrimaryOplogState {
     /// with in the same step. A refusal removes nothing and latches the fence: the oplog belongs to
     /// a newer owner, whose own transfer decides what leaves it, so there is nothing to retry. Any
     /// other failure is returned for the archive maintenance to retry later.
-    pub(super) async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), String> {
+    pub async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), String> {
         record_oplog_call("drop_prefix");
         if self.fence.get().is_some() {
             return Ok(());

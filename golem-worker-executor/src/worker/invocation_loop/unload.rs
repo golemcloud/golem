@@ -209,7 +209,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         .await;
     }
 
-    pub(super) fn archive_ephemeral_oplog(&self) {
+    pub fn archive_ephemeral_oplog(&self) {
         let worker = self.parent.clone();
         let shutdown_worker = worker.clone();
         let invocation_loops = worker.active_agents().invocation_loops();
@@ -235,7 +235,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             }
             let result: Result<(), WorkerExecutorError> = async {
                 worker
-                    .quiesce_for_owner_retirement(None, forwarding.as_deref())
+                    .stop_and_drain_owner(None, forwarding.as_deref())
                     .await?;
                 let mut fully_archived = false;
                 loop {

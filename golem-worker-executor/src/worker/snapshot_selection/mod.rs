@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 /// The automatic snapshot entries that the starts of one agent exclude.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SnapshotExclusions {
+pub struct SnapshotExclusions {
     /// The entries whose application snapshot did not load or whose replay diverged, or whose
     /// filesystem snapshot the store lost in a snapshot-assisted update. A start never selects
     /// them. The start that rejects one persists it for the incarnation after its fallback
@@ -842,7 +842,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     /// Loads the rejected entries that storage keeps for the incarnation, adds them to the
     /// exclusions of the agent for a start of `status`, and gives `read` of the exclusions.
-    pub(in crate::worker) async fn with_persisted_exclusions<T>(
+    pub async fn with_persisted_exclusions<T>(
         &self,
         status: &AgentStatusRecord,
         read: impl FnOnce(&SnapshotExclusions) -> T,
@@ -879,7 +879,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Settles the exclusions after the agent prepared with success: it stores the rejected
     /// entries for the incarnation, when there are any, and ends the skips of unavailable
     /// entries.
-    pub(crate) async fn settle_exclusions_after_prepare(&self) -> Result<(), WorkerExecutorError> {
+    pub async fn settle_exclusions_after_prepare(&self) -> Result<(), WorkerExecutorError> {
         if let Some(rejected) = self.read_exclusions(SnapshotExclusions::persisted_rejections) {
             let status = self.get_last_known_status().await;
             self.worker_service()

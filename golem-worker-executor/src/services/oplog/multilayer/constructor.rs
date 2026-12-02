@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::OpenContext;
-use crate::services::oplog::seal::ReadSelection;
+use crate::services::oplog::seal::{AgentSealState, ReadSelection};
+use crate::services::oplog::sealed_reader::SealedOplog;
+use crate::services::oplog::{OpenContext, OplogOpenPurpose, OplogReadAttempt};
 
 impl CreateOplogConstructor {
     #[allow(clippy::too_many_arguments)]
@@ -83,12 +84,11 @@ impl OplogConstructor for CreateOplogConstructor {
 
         // A deletion without stream history needs only the sealed fence path, not restored
         // indexed authority. The stream-history case has already unsealed under both guards.
-        if context.purpose == super::super::OplogOpenPurpose::Delete
+        if context.purpose == OplogOpenPurpose::Delete
             && let Some(seal) = self.primary.seal_service()
-            && let super::super::seal::AgentSealState::Sealed(record) =
-                seal.state(&self.owned_agent_id).await?
+            && let AgentSealState::Sealed(record) = seal.state(&self.owned_agent_id).await?
         {
-            return Ok(super::super::sealed_reader::SealedOplog::new(
+            return Ok(SealedOplog::new(
                 self.owned_agent_id,
                 record,
                 seal.blobs.clone(),
@@ -111,7 +111,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             Err(error) => return failed(close, error),
                         },
                         None => match seal.state(&self.owned_agent_id).await {
-                            Ok(super::super::seal::AgentSealState::Sealed(record)) => Some(record),
+                            Ok(AgentSealState::Sealed(record)) => Some(record),
                             Ok(_) => None,
                             Err(error) => {
                                 return failed(close, error.into());
@@ -119,7 +119,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         },
                     };
                     if let Some(record) = record {
-                        return Ok(super::super::sealed_reader::SealedOplog::new(
+                        return Ok(SealedOplog::new(
                             self.owned_agent_id,
                             record,
                             seal.blobs.clone(),
@@ -213,7 +213,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 let observations = context
                     .attempt
                     .as_ref()
-                    .map(|attempt| attempt.observation.clone())
+                    .map(|attempt| attempt.observation().clone())
                     .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
                 if let Some(attempt) = context.attempt.as_ref() {
                     if self.initial_entry.is_some()
@@ -225,7 +225,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             seal.remove_inserted_claim(&self.owned_agent_id, claim)
                                 .await?;
                         }
-                        return failed(close, super::super::OplogReadAttempt::invalidated());
+                        return failed(close, OplogReadAttempt::invalidated());
                     }
                     first_opened = attempt
                         .open_claimed_archive(
@@ -248,14 +248,10 @@ impl OplogConstructor for CreateOplogConstructor {
                         matches!(selected_source, Ok(Some(ReadSelection::Present(_))));
                     let state = match selected_source {
                         Ok(Some(ReadSelection::Sealed(record))) => {
-                            Some(super::super::seal::AgentSealState::Sealed(record.clone()))
+                            Some(AgentSealState::Sealed(record.clone()))
                         }
-                        Ok(Some(ReadSelection::Absent)) => {
-                            Some(super::super::seal::AgentSealState::Absent)
-                        }
-                        Ok(Some(ReadSelection::Present(_))) => {
-                            Some(super::super::seal::AgentSealState::Present)
-                        }
+                        Ok(Some(ReadSelection::Absent)) => Some(AgentSealState::Absent),
+                        Ok(Some(ReadSelection::Present(_))) => Some(AgentSealState::Present),
                         Err(error) => return failed(close, error),
                         Ok(None) if self.shard_epoch.is_some() => None,
                         Ok(None) => match seal.state(&self.owned_agent_id).await {
@@ -266,14 +262,14 @@ impl OplogConstructor for CreateOplogConstructor {
                         },
                     };
                     match state {
-                        Some(super::super::seal::AgentSealState::Sealed(record)) => {
+                        Some(AgentSealState::Sealed(record)) => {
                             if let Some(attempt) = context.attempt.as_ref()
                                 && let Some(claim) = attempt.take_claim().await
                             {
                                 seal.remove_inserted_claim(&self.owned_agent_id, claim)
                                     .await?;
                             }
-                            return Ok(super::super::sealed_reader::SealedOplog::new(
+                            return Ok(SealedOplog::new(
                                 self.owned_agent_id,
                                 record,
                                 seal.blobs.clone(),
@@ -281,13 +277,13 @@ impl OplogConstructor for CreateOplogConstructor {
                                 close,
                             ));
                         }
-                        Some(super::super::seal::AgentSealState::Absent) => {
+                        Some(AgentSealState::Absent) => {
                             return failed(
                                 close,
                                 WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id),
                             );
                         }
-                        Some(super::super::seal::AgentSealState::Present) | None => {}
+                        Some(AgentSealState::Present) | None => {}
                     }
                     if let Some(epoch) = self.shard_epoch.filter(|_| first_opened.is_none()) {
                         let layer = self.service.lower.first();
@@ -341,27 +337,23 @@ impl OplogConstructor for CreateOplogConstructor {
                                 }
                             },
                             None => {
-                                return failed(
-                                    close,
-                                    super::super::OplogReadAttempt::invalidated(),
-                                );
+                                return failed(close, OplogReadAttempt::invalidated());
                             }
                         };
                         let Some(current) = post_claim.first() else {
-                            return failed(close, super::super::OplogReadAttempt::invalidated());
+                            return failed(close, OplogReadAttempt::invalidated());
                         };
                         observations.observe(current);
                         if !current.has_data {
                             // Release may have published a different head after acquisition.
                             let record =
                                 seal.record_in_mode(&self.owned_agent_id, agent_mode).await;
-                            if let Some(claim) = reconciled {
-                                if let Err(error) = seal
+                            if let Some(claim) = reconciled
+                                && let Err(error) = seal
                                     .remove_inserted_claim(&self.owned_agent_id, claim)
                                     .await
-                                {
-                                    return failed(close, error);
-                                }
+                            {
+                                return failed(close, error);
                             }
                             let record = match record {
                                 Ok(record) => record,
@@ -377,19 +369,13 @@ impl OplogConstructor for CreateOplogConstructor {
                             };
                             observations.observe(after_list);
                             if after_list != current {
-                                return failed(
-                                    close,
-                                    super::super::OplogReadAttempt::invalidated(),
-                                );
+                                return failed(close, OplogReadAttempt::invalidated());
                             }
                             if context.attempt.is_some() {
-                                return failed(
-                                    close,
-                                    super::super::OplogReadAttempt::invalidated(),
-                                );
+                                return failed(close, OplogReadAttempt::invalidated());
                             }
                             return match record {
-                                Some(record) => Ok(super::super::sealed_reader::SealedOplog::new(
+                                Some(record) => Ok(SealedOplog::new(
                                     self.owned_agent_id,
                                     record,
                                     seal.blobs.clone(),
@@ -411,7 +397,7 @@ impl OplogConstructor for CreateOplogConstructor {
                                 seal.remove_inserted_claim(&self.owned_agent_id, claim)
                                     .await?;
                             }
-                            return failed(close, super::super::OplogReadAttempt::invalidated());
+                            return failed(close, OplogReadAttempt::invalidated());
                         }
                         reconciled_claims.extend(reconciled);
                         post_claim_first_index = Some(index);
@@ -495,10 +481,10 @@ impl OplogConstructor for CreateOplogConstructor {
                 // collide with it.
                 let stored_last_index = || async {
                     if let Some(mut index) = post_claim_primary_index {
-                        if index == OplogIndex::NONE {
-                            if let Some(first) = post_claim_first_index {
-                                index = first;
-                            }
+                        if index == OplogIndex::NONE
+                            && let Some(first) = post_claim_first_index
+                        {
+                            index = first;
                         }
                         if index == OplogIndex::NONE {
                             for (level, layer) in self.service.lower.iter().enumerate().skip(usize::from(post_claim_first_index.is_some())) {
@@ -544,7 +530,7 @@ impl OplogConstructor for CreateOplogConstructor {
                 if (post_claim_first_index.is_some() || context.attempt.is_some())
                     && !observations.is_stable()
                 {
-                    return Err(super::super::OplogReadAttempt::invalidated());
+                    return Err(OplogReadAttempt::invalidated());
                 }
 
                 if let Some(initial_entry) = self.initial_entry {

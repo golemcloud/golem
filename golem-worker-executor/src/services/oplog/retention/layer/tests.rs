@@ -175,9 +175,13 @@ async fn the_identity_read_through_the_service_gives_the_create_entry_at_a_start
     drop(handle);
     oplog.advance(4).await;
     let read_source = |start: u64, n: u64| {
-        oplog
-            .service
-            .read_source(&oplog.owned_agent_id, AgentMode::Durable, idx(start), n, None)
+        oplog.service.read_source(
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            idx(start),
+            n,
+            None,
+        )
     };
 
     let identity = read_source(1, 1).await.unwrap();

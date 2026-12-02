@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// An observation-only oplog over a frozen seal record. It owns no writer or transfer task.
-pub(crate) struct SealedOplog {
+pub struct SealedOplog {
     id: OwnedAgentId,
     record: Box<SealRecord>,
     blobs: Arc<dyn BlobStorage + Send + Sync>,
@@ -40,7 +40,7 @@ impl std::fmt::Debug for SealedOplog {
 }
 
 impl SealedOplog {
-    pub(crate) fn new(
+    pub fn new(
         id: OwnedAgentId,
         record: Box<SealRecord>,
         blobs: Arc<dyn BlobStorage + Send + Sync>,
@@ -68,7 +68,7 @@ impl SealedOplog {
         })
     }
 
-    pub(crate) fn stream_session_index(&self) -> Arc<StreamSessionIndexService> {
+    pub fn stream_session_index(&self) -> Arc<StreamSessionIndexService> {
         self.stream_session_index.clone()
     }
 

@@ -46,7 +46,7 @@ async fn first_load_and_retirement_wake_parked_recovery() {
 
     let mut changed = Box::pin(slot.changed().notified());
     changed.as_mut().enable();
-    assert!(slot.try_retire_quiescent());
+    assert!(slot.try_retire_if_idle());
     changed.await;
     assert!(slot.is_retired());
 }
@@ -106,7 +106,7 @@ async fn ephemeral_archive_waits_for_every_response_reader() {
     let reader = response.clone();
     let mut archive = Box::pin(slot.wait_for_responses_and_fence());
     assert!(futures::poll!(archive.as_mut()).is_pending());
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     producer.ensure_healthy().unwrap();
     drop(response);
     assert!(futures::poll!(archive.as_mut()).is_pending());
@@ -312,7 +312,7 @@ async fn shutdown_waits_for_admitted_commit_tail_after_cancelled_waiter() {
     assert!(futures::poll!(shutdown.as_mut()).is_pending());
     release.add_permits(1);
     shutdown.await.unwrap();
-    assert!(slot.try_retire_quiescent());
+    assert!(slot.try_retire_if_idle());
 }
 
 #[test]
@@ -351,7 +351,7 @@ async fn forced_retirement_wins_initial_and_recovery_publication_after_metadata_
             })
         }));
         drop(first);
-        assert!(!slot.try_retire_quiescent());
+        assert!(!slot.try_retire_if_idle());
         assert!(matches!(
             slot.get_or_load(unused_commit(), load).await,
             Err(StreamStoreError::RecoveryRequired)
@@ -370,7 +370,7 @@ async fn forced_retirement_wins_initial_and_recovery_publication_after_metadata_
             unpublished.ensure_healthy(),
             Err(StreamStoreError::RecoveryRequired)
         );
-        assert!(slot.try_retire_quiescent());
+        assert!(slot.try_retire_if_idle());
     }
 }
 
@@ -399,16 +399,16 @@ async fn cancelled_retirement_waiter_does_not_cancel_the_final_flush() {
     );
     drop(first);
     started.notified().await;
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     let mut second = Box::pin(slot.retire(unused_commit()));
     assert!(futures::poll!(second.as_mut()).is_pending());
     release.add_permits(1);
     second.await.unwrap();
-    assert!(slot.try_retire_quiescent());
+    assert!(slot.try_retire_if_idle());
 }
 
 #[test]
-async fn quiescent_retirement_fences_both_empty_and_loaded_slots() {
+async fn idle_retirement_fences_both_empty_and_loaded_slots() {
     for initialized in [false, true] {
         let slot = Arc::new(DurableStreamProducerSlot::default());
         let previous = if initialized {
@@ -416,8 +416,8 @@ async fn quiescent_retirement_fences_both_empty_and_loaded_slots() {
         } else {
             None
         };
-        assert!(slot.try_retire_quiescent());
-        assert!(slot.try_retire_quiescent());
+        assert!(slot.try_retire_if_idle());
+        assert!(slot.try_retire_if_idle());
         let result = slot
             .get_or_load(unused_commit(), || async {
                 panic!("retired slot must not start loading")
@@ -475,7 +475,7 @@ async fn failed_recovery_load_keeps_the_owner_fenced() {
         })
         .await;
     assert_eq!(retry.err(), first.err());
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
 }
 
 #[test]
@@ -495,7 +495,7 @@ async fn cancelled_initial_waiter_does_not_cancel_load_or_detached_metadata() {
     }));
     assert!(futures::poll!(first.as_mut()).is_pending());
     ready.await.unwrap();
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     drop(first);
     let mut joined = Box::pin(slot.get_or_load(unused_commit(), || async {
         panic!("second waiter started another load")
@@ -545,7 +545,7 @@ async fn recovery_is_single_flight_and_waits_for_the_full_flush_after_cancellati
     }));
     assert!(futures::poll!(first.as_mut()).is_pending());
     ready.await.unwrap();
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     drop(first);
     let mut second =
         Box::pin(slot.get_or_load(unused_commit(), || async { panic!("duplicate recovery") }));
@@ -570,7 +570,7 @@ async fn corrupt_recovery_stays_fenced_without_automatic_retries() {
     let old = slot.get_or_load(unused_commit(), load).await.unwrap();
     old.poison();
     let expected = StreamStoreError::CorruptHistory("invalid batch".to_string());
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     let error = expected.clone();
     let result = slot
         .get_or_load(Arc::new(|_| Box::pin(async {})), move || async {
@@ -578,7 +578,7 @@ async fn corrupt_recovery_stays_fenced_without_automatic_retries() {
         })
         .await;
     assert!(matches!(result, Err(error) if error == expected));
-    assert!(!slot.try_retire_quiescent());
+    assert!(!slot.try_retire_if_idle());
     let result = slot
         .get_or_load(unused_commit(), || async {
             panic!("corrupt recovery was retried")

@@ -1092,6 +1092,7 @@ pub(super) fn initial_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::worker_fork::tests::StageRace;
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         StreamSessionExpiryPolicy as ProtoExpiryPolicy, stream_session_expiry_policy,
     };
@@ -1101,7 +1102,6 @@ mod tests {
 
     #[test]
     async fn export_publication_receipt_survives_parallel_stage_writes_and_cleanup() {
-        use super::super::tests::StageRace;
         use crate::services::oplog::StagePublication;
         for (matching, expired) in [(true, false), (false, false), (true, true)] {
             for write in [None, Some("receipt"), Some("commit")] {
@@ -1249,7 +1249,6 @@ mod tests {
 
     #[test]
     async fn parallel_export_stages_do_not_create_a_visible_receipt() {
-        use super::super::tests::StageRace;
         let race = StageRace::new().await;
         let (stage_id, hidden) = race.hidden_stage().await;
         hidden.add(OplogEntry::suspend()).await.unwrap();
@@ -1271,7 +1270,6 @@ mod tests {
 
     #[test]
     async fn discarded_export_stage_does_not_create_a_visible_receipt() {
-        use super::super::tests::StageRace;
         let race = StageRace::new().await;
         let (stage_id, stage) = race.hidden_stage().await;
         stage.add(OplogEntry::suspend()).await.unwrap();
