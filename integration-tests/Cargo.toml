@@ -50,6 +50,7 @@ uuid = { workspace = true, features = ["v4"] }
 serde_yaml = { workspace = true }
 
 [dev-dependencies]
+golem-cli = { workspace = true }
 golem-shard-manager = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
