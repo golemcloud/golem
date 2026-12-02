@@ -404,7 +404,7 @@ declare_structs! {
         pub plugin_registration_id: Option<PluginRegistrationId>,
         /// The registered plugin's name, or the name of the processor component.
         pub plugin_name: String,
-        /// The registered plugin's version, or the hex content hash of the processor component's Wasm.
+        /// The registered plugin's version, or the hex hash of the processor component revision.
         pub plugin_version: String,
 
         // oplog processor only

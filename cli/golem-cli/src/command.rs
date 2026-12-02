@@ -2047,8 +2047,10 @@ pub mod worker {
         /// The processor must be one of the processor installations of the agent's type in its
         /// current component revision. Delivery starts again at the activation: the processor
         /// receives the entries that the agent records from now on. It does not receive the
-        /// entries that the agent recorded while the installation was deactivated. Use
-        /// `golem component get` to list the installations.
+        /// entries that the agent recorded while the installation was deactivated, unless a batch
+        /// was still outstanding at the deactivation and the installation is activated before the
+        /// processor confirms it: delivery then continues after that batch and includes those
+        /// entries. Use `golem component get` to list the installations.
         #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PROCESSOR)]
         ActivateProcessor {
             #[command(flatten)]
@@ -2061,8 +2063,10 @@ pub mod worker {
         ///
         /// The processor must be one of the processor installations of the agent's type in its
         /// current component revision. The processor stops receiving this agent's entries; the
-        /// entries that the agent records until the next activation are never delivered to it.
-        /// Other agents of the type keep their delivery. Use `golem component get` to list the
+        /// entries that the agent records until the next activation are not delivered to it,
+        /// except when a batch is still outstanding at the deactivation and the installation is
+        /// activated before the processor confirms it. Other agents of the type keep their
+        /// delivery. Use `golem component get` to list the
         /// installations.
         #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PROCESSOR)]
         DeactivateProcessor {

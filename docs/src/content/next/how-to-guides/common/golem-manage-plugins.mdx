@@ -197,7 +197,7 @@ golem agent deactivate-processor --processor-name audit 'CounterAgent("c1")'
 golem agent activate-processor --processor-name audit 'CounterAgent("c1")'
 ```
 
-Deactivation removes the processor's checkpoint for the agent. Activation seeds a new checkpoint at the activation. The processor therefore receives the entries that the agent records after the activation, and it never receives the entries that the agent recorded while the installation was deactivated.
+Deactivation removes the processor's checkpoint for the agent, and activation seeds a new checkpoint at the activation. The processor therefore receives the entries that the agent records after the activation, and it does not receive the entries that the agent recorded while the installation was deactivated. There is one exception. A batch that Golem was still delivering at the deactivation keeps its checkpoint until the processor confirms the batch. If you activate the installation again before that, delivery continues after that batch and includes the entries that the agent recorded in the inactive interval.
 
 ## Documentation
 

@@ -58,7 +58,7 @@ use crate::model::app::{
 };
 use crate::model::component::{
     PendingRemoteInitialFile, RemoteToolMiddlewareDeploymentPlan,
-    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig,
+    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig, processor_staging_order,
 };
 use crate::model::config::{collect_unused_leaf_paths, value_at_path};
 use crate::model::deploy::{
@@ -1680,16 +1680,22 @@ impl AppCommandHandler {
                 })
                 .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
-            for (component_name, component_deploy_properties) in &components {
+            // A processor component comes before the components that install it, because an
+            // installation compares the deployment hash of the whole processor component.
+            let mut component_hashes = BTreeMap::<ComponentName, diff::Hash>::new();
+            for component_name in processor_staging_order(&components)? {
                 let diffable_component = component_handler
                     .diffable_local_component(
                         &environment,
                         component_name,
-                        component_deploy_properties,
+                        &components[component_name],
                         &wasm_hashes,
+                        &component_hashes,
                     )
                     .await?;
-                diffable_components.insert(component_name.0.clone(), diffable_component.into());
+                let diffable_component: diff::HashOf<diff::Component> = diffable_component.into();
+                component_hashes.insert(component_name.clone(), diffable_component.hash()?);
+                diffable_components.insert(component_name.0.clone(), diffable_component);
             }
             diffable_components
         };

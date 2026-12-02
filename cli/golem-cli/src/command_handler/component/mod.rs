@@ -2170,16 +2170,17 @@ impl ComponentCommandHandler {
         Ok(component_hasher.finalize().into())
     }
 
-    /// `processor_hashes` holds the Wasm hash of every component of the application, which is
-    /// what an installation from a component compares.
+    /// `wasm_hashes` holds the Wasm hash of every component of the application. `processor_versions`
+    /// holds the deployment hash of every component that this component installs as a processor.
     pub async fn diffable_local_component(
         &self,
         environment: &ResolvedEnvironmentIdentity,
         component_name: &ComponentName,
         properties: &ComponentDeployProperties,
-        processor_hashes: &BTreeMap<ComponentName, diff::Hash>,
+        wasm_hashes: &BTreeMap<ComponentName, diff::Hash>,
+        processor_versions: &BTreeMap<ComponentName, diff::Hash>,
     ) -> anyhow::Result<diff::Component> {
-        let component_binary_hash = processor_hashes
+        let component_binary_hash = wasm_hashes
             .get(component_name)
             .copied()
             .with_context(|| format!("Missing binary hash of component {component_name}"))?;
@@ -2231,7 +2232,12 @@ impl ComponentCommandHandler {
                 .iter()
                 .enumerate()
                 .map(|(idx, plugin)| {
-                    staging::plugin_installation_diff(&plugin_grants, processor_hashes, idx, plugin)
+                    staging::plugin_installation_diff(
+                        &plugin_grants,
+                        processor_versions,
+                        idx,
+                        plugin,
+                    )
                 })
                 .collect::<anyhow::Result<_>>()?;
 
@@ -2334,7 +2340,7 @@ impl ComponentCommandHandler {
                 .map(|(index, plugin)| {
                     staging::plugin_installation_diff(
                         &plugin_grants,
-                        processor_hashes,
+                        processor_versions,
                         index,
                         plugin,
                     )
@@ -2391,7 +2397,7 @@ impl ComponentCommandHandler {
             .iter()
             .enumerate()
             .map(|(idx, plugin)| {
-                staging::plugin_installation_diff(&plugin_grants, processor_hashes, idx, plugin)
+                staging::plugin_installation_diff(&plugin_grants, processor_versions, idx, plugin)
             })
             .collect::<anyhow::Result<_>>()?;
         let middleware_by_name = properties
@@ -2449,7 +2455,7 @@ impl ComponentCommandHandler {
                 .map(|(index, plugin)| {
                     staging::plugin_installation_diff(
                         &plugin_grants,
-                        processor_hashes,
+                        processor_versions,
                         index,
                         plugin,
                     )

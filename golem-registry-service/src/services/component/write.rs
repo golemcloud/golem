@@ -2097,7 +2097,7 @@ impl ResolvedPluginSources {
                 })?;
                 Ok(InstalledPlugin {
                     plugin_name: component.component_name.0.clone(),
-                    plugin_version: component.wasm_hash.to_string(),
+                    plugin_version: component.hash.to_string(),
                     oplog_processor_component_id: Some(component.id),
                     oplog_processor_component_revision: Some(component.revision),
                     ..installed

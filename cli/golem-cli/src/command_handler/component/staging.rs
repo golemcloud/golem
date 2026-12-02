@@ -294,7 +294,7 @@ fn installs_same_source(current: &InstalledPlugin, requested: &PluginInstallatio
 }
 
 /// The creation request for the installation at `index` of an installation list, which sets its priority.
-pub(super) fn resolve_plugin_installation(
+pub fn resolve_plugin_installation(
     plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
     index: usize,
     plugin: &app_raw::PluginInstallation,
@@ -336,10 +336,13 @@ pub(super) fn resolve_plugin_installation(
 }
 
 /// The deployment diff entry for the installation at `index` of an installation list.
-/// `processor_hashes` holds the Wasm hash of each processor component of the application.
-pub(super) fn plugin_installation_diff(
+/// `processor_versions` holds the deployment hash of each component of the application that an
+/// installation can name. It covers the whole component, not only its Wasm, so a change of the
+/// environment, the files, the configuration or the permissions of a processor component changes
+/// the installation too.
+pub fn plugin_installation_diff(
     plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
-    processor_hashes: &BTreeMap<ComponentName, diff::Hash>,
+    processor_versions: &BTreeMap<ComponentName, diff::Hash>,
     index: usize,
     plugin: &app_raw::PluginInstallation,
 ) -> anyhow::Result<(String, diff::PluginInstallation)> {
@@ -354,7 +357,7 @@ pub(super) fn plugin_installation_diff(
             (name.to_string(), version.to_string(), Some(grant.id.0))
         }
         PluginSource::Component(component_name) => {
-            let hash = processor_hashes.get(component_name).ok_or_else(|| {
+            let hash = processor_versions.get(component_name).ok_or_else(|| {
                 anyhow!(
                     "Processor component {} of installation {} is not a component of this application",
                     component_name,
@@ -1843,6 +1846,34 @@ mod tests {
             &resolved[1].source,
             PluginInstallationSource::Component(source) if source.component_name.0 == "pkg:exporter"
         ));
+    }
+
+    #[test]
+    fn a_processor_component_that_changes_only_its_configuration_changes_the_installation() {
+        let installation = app_raw::PluginInstallation {
+            installation_name: "audit".to_string(),
+            account: None,
+            name: None,
+            version: None,
+            component: Some(ComponentName("pkg:processor".to_string())),
+            parameters: Default::default(),
+        };
+        let version = |hash: Hash| {
+            let versions = BTreeMap::from([(ComponentName("pkg:processor".to_string()), hash)]);
+            plugin_installation_diff(&HashMap::new(), &versions, 0, &installation)
+                .unwrap()
+                .1
+        };
+        // The same Wasm, with another environment or other files, is another deployment hash.
+        let before = version(Hash::new(blake3::hash(b"processor with env one")));
+        let after = version(Hash::new(blake3::hash(b"processor with env two")));
+
+        let change = <diff::PluginInstallation as diff::Diffable>::diff(&after, &before)
+            .unwrap()
+            .expect("the installation differs");
+
+        assert!(change.version_changed);
+        assert!(!change.source_changed);
     }
 
     #[test]

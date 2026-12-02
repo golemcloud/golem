@@ -26,7 +26,7 @@ pub struct PluginInstallation {
     pub name: String,
     pub version: String,
     /// The grant that made the plugin available. Absent for an installation from a component,
-    /// where `version` is the content hash of the processor component's Wasm.
+    /// where `version` is the hash of the processor component revision.
     pub grant_id: Option<Uuid>,
     pub parameters: BTreeMap<String, String>,
 }

@@ -193,6 +193,6 @@ golem agent activate-processor --processor-name audit 'MyAgent("my-agent")'
 golem agent deactivate-processor --processor-name audit 'MyAgent("my-agent")'
 ```
 
-Activation starts delivery at the activation point. The processor does not receive the entries that the agent recorded while the processor was deactivated.
+Activation starts delivery at the activation point. The processor does not receive the entries that the agent recorded while the processor was deactivated, unless a batch was still outstanding at the deactivation and the processor is activated again before it confirms that batch.
 
 For more details on plugin management, see the [How-To Guides](/next/how-to-guides).
