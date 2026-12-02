@@ -129,40 +129,66 @@ pub fn visible_params(Array[(String, ParamType)]) -> Array[(String, ParamType)]
 pub fn wire_to_pascal_case(String) -> String
 
 // Errors
+#derive(@debug.Debug)
 pub suberror AgentParseError {
   AgentParseError(String)
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub suberror ComponentRoleError {
   ComponentRoleError(String)
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub suberror HttpPathParseError {
   HttpPathParseError(String)
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub suberror ToolEmitError {
   ToolEmitError(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub suberror ToolMiddlewareEmitError {
   ToolMiddlewareEmitError(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub suberror ToolMiddlewareParseError {
   ToolMiddlewareParseError(String)
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub suberror ToolParseError {
   ToolParseError(String)
-} derive(@debug.Debug)
+}
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct A2aInfo {
+  handler : String
+  accepts : Array[String]
+  produces : Array[String]
+  skills : Array[A2aSkillInfo]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct A2aSkillInfo {
+  id : String
+  name : String
+  description : String?
+  tags : Array[String]
+  examples : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentIdBindingInfo {
   Path(String)
   Query(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct AgentInfo {
   name : String
   description : String
@@ -179,48 +205,56 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
-} derive(@debug.Debug)
+  a2a : A2aInfo?
+}
 pub fn AgentInfo::is_http_router(Self) -> Bool
 
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentSnapshotting {
   Disabled
   Default
   Periodic(UInt64)
   EveryNInvocation(UInt32)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct AgentsCommandOptions {
   project_root : String
   component_dir : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ConfigTypeInfo {
   name : String
   package_path : String
   fields : Array[(String, ParamType)]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
   max_concurrent_readers_per_stream : UInt32?
   max_append_requests_per_second_per_stream : UInt32?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct DurableStreamSlotInfo {
   source : DurableStreamSlotSourceInfo
   name : String?
   content_type : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum DurableStreamSlotSourceInfo {
   Input(String)
   Output(String)
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct FnSignature {
   gen_name : String
@@ -229,6 +263,7 @@ pub(all) struct FnSignature {
   return_type : String
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) struct HttpEndpointInfo {
   http_method : HttpMethodMatcher
   path : String
@@ -237,18 +272,21 @@ pub(all) struct HttpEndpointInfo {
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
   mode : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum HttpFileMapping {
   Exact(Array[String], String)
   Subtree(Array[String], String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum HttpMethodMatcher {
   Concrete(String)
   Any
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
@@ -262,8 +300,9 @@ pub(all) struct HttpMountInfo {
   filesystem_bindings : Array[HttpFileMapping]
   file_response_headers : Array[(String, String)]
   openapi_provider_method : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct MethodInfo {
   name : String
   description : String
@@ -272,30 +311,35 @@ pub(all) struct MethodInfo {
   return_type : ParamType?
   http_endpoint : HttpEndpointInfo?
   read_only : ReadOnlyInfo?
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct MonomorphicToolMiddlewareInfo {
   presented : ToolInfo
   expected : ToolInfo
   handlers : Array[ToolMiddlewareCommandInfo]
   underlying_methods : Array[ToolMiddlewareCommandInfo]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct MultimodalEnumInfo {
   name : String
   variants : Array[(String, ParamType)]
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct PackageInfo {
   rel_path : String
   dir : String
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct PackageScanResult {
   pkg : PackageInfo
   files : Array[(String, String)]
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ParamType {
   Simple(String)
   Optional(ParamType)
@@ -304,44 +348,52 @@ pub(all) enum ParamType {
   Tuple(Array[ParamType])
   MultimodalType(ParamType)
   Parameterized(String, Array[ParamType])
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PathSegmentInfo {
   kind : PathSegmentKind
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum PathSegmentKind {
   Literal(String)
   PathVariable(String)
   RemainingPathVariable(String)
   SystemVariable(SystemVariableKind)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct QueryVarInfo {
   query_param_name : String
   variable_name : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ReadOnlyCachePolicy {
   NoCache
   UntilWrite
   Ttl(UInt64)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ReadOnlyInfo {
   cache_policy : ReadOnlyCachePolicy
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum SystemVariableKind {
   AgentType
   AgentVersion
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolArgInfo {
   source_param : String
   name : String?
@@ -374,8 +426,9 @@ pub(all) struct ToolArgInfo {
   doc : String?
   description : String?
   value_name : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolCommandInfo {
   source_name : String
   name : String
@@ -398,8 +451,9 @@ pub(all) struct ToolCommandInfo {
   description : String
   is_root : Bool
   http : ToolHttpInfo?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolConstraintInfo {
   kind : String
   refs : Array[String]
@@ -410,8 +464,9 @@ pub(all) struct ToolConstraintInfo {
   lhs_value_is : Array[String]
   rhs_value_is : Array[String]
   value_is : Array[String]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolErrorCaseInfo {
   name : String
   payload : VariantPayload
@@ -421,25 +476,29 @@ pub(all) struct ToolErrorCaseInfo {
   exit_code : String?
   description : String
   examples : Array[ToolExample]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolExample {
   body : String
   title : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolHiddenType {
   InvocationContext
   InputStream
   OutputStream
   ErrorStream
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolHttpInfo {
   Prefix(String)
   Endpoint(HttpEndpointInfo, String?, Array[(String, String)])
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolInfo {
   source_name : String
   name : String
@@ -451,10 +510,11 @@ pub(all) struct ToolInfo {
   examples : Array[ToolExample]
   commands : Array[ToolCommandInfo]
   mut root_command : Int32?
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolInfo::client_pascal_case(Self) -> String
 pub fn ToolInfo::wire_name(Self) -> String
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolMiddlewareCommandInfo {
   command_path : Array[String]
   handler_name : String
@@ -464,8 +524,9 @@ pub(all) struct ToolMiddlewareCommandInfo {
   error_type : ParamType
   has_stdout : Bool
   has_stderr : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolMiddlewareInfo {
   source_name : String
   name : String
@@ -474,19 +535,22 @@ pub(all) struct ToolMiddlewareInfo {
   description : String
   parameter_type : ParamType?
   scope : ToolMiddlewareScopeInfo
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolMiddlewareParamSource {
   CanonicalInput(String)
   Stdin
   InvocationContext
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolMiddlewareScopeInfo {
   Monomorphic(MonomorphicToolMiddlewareInfo)
   Universal(UniversalToolMiddlewareInfo)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolParamType {
   Public(ParamType)
   LabelledPublic(ParamType)
@@ -495,42 +559,48 @@ pub(all) enum ToolParamType {
   LabelledHidden(ToolHiddenType)
   OptionalHidden(ToolHiddenType)
   LabelledOptionalHidden(ToolHiddenType)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ToolResultInfo {
   formatters : Array[String]
   formatter_docs : Array[(String, String)]
   defaults : Array[String]
   doc : String?
   description : String?
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct UniversalToolMiddlewareInfo {
   handler_name : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ValueCase {
   source_name : String
   name : String
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ValueTypeInfo {
   name : String
   kind : ValueTypeKind
   inline : Bool
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ValueTypeKind {
   Record(Array[(String, ParamType)])
   SimpleEnum(Array[ValueCase])
   VariantEnum(Array[(ValueCase, VariantPayload)])
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum VariantPayload {
   None
   Single(ParamType)
   Multi(Array[(String, ParamType)], Bool)
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

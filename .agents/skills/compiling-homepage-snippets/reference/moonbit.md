@@ -61,8 +61,8 @@ add. They are hand-formatted with 2-space indentation and are not
 
 ## Prerequisites and versions
 
-- **MoonBit toolchain**: `moon 0.1.20260827 (d0aaa07)`, `moonc
-  v0.10.11+6ff76a5f9 (2026-08-28)`, installed into a private `MOON_HOME` at
+- **MoonBit toolchain**: `moon 0.1.20261126 (ccd306a)`, `moonc
+  v1.0.0-rc1+3c0520448 (2026-11-26)`, installed into a private `MOON_HOME` at
   `.amp/in/langs/moonbit/moonhome` with the standard installer
   (`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=<dir> bash`).
   A recent toolchain is required: the SDK and harness use the `moon.mod` /
@@ -77,6 +77,7 @@ add. They are hand-formatted with 2-space indentation and are not
   ```sh
   cd sdks/moonbit/golem_sdk
   ./scripts/install-wit-bindgen.sh   # Golem fork, pinned rev of branch wit-bindgen-golem-2.0 (wit-bindgen-cli 0.63.0)
+  moon update                        # the package index; the script's last step (.mbti) needs it
   ./scripts/regen-bindings.sh
   ```
   In this checkout the fork binary is at
@@ -136,11 +137,11 @@ What each `harness.mbt` supplies:
 | `artifacts_overview` | application helpers `is_quarter(q)` (the `^Q[1-4]-\d{4}$` rule of the TS `Quarter` schema), `chart_png(q) -> FixedArray[Byte]`, `page_for(q)`, and **`run_model_loop(question, tool, max_steps~, tool_description~)`**: a real OpenAI Chat Completions tool-calling loop over the SDK's WASI HTTP client (`@http.send`, `json_post` with an `Authorization` header, `@json.parse`; key from the `OPENAI_API_KEY` environment variable via `wasi:cli/environment`) that offers the model one function tool `chart(quarter)` (JSON-schema `pattern` on `quarter`), calls the displayed closure for each tool call, appends `role: tool` results and returns the final text. It stands in for the Vercel AI SDK's `generateText` + `tool` + `stepCountIs` because MoonBit has no model library with tool calling (see "Model library" below) |
 | `artifacts_routes` | `#derive.golem_schema pub(all) struct Row { week, total : Double }`, `query_sales(region)` |
 | `artifacts_files` | `SaleRow`, `query_sales(team, quarter)`, `draw_chart(rows) -> Bytes` |
-| `artifacts_login` | `Chart { asked_by, png : Bytes }`, `answer_with_chart(question) -> Bytes`, `user_key(caller) -> String raise` (OIDC `[issuer, sub]` as JSON; fails for non-OIDC callers, as the TS prelude's `userKey`) |
-| `tools_middleware` | the Secrets `refund` tool (same name, version, positional `charge`, `amount`, `api_key : @secrets.SecretHandle[String]`, error `RefundError::Http`) with `customer_email` in `RefundResult` and a host-injected `principal : @tool.Principal` parameter (see "SDK gap: caller principal in typed middleware"); `check_rate_limit(principal) -> Result[Unit, @toolMiddleware.ToolInvokeError[E]]` (a constraint violation over 10 calls per principal, as the TS prelude's `checkRateLimit`), `ask_finance(approval, charge, amount)`, `approved(verdict : Bytes)` (`{"approved": true}`), `audit(charge, amount, refund_id)`. The middleware must be in the tool's package (`#derive.tool_middleware` resolves `presented=` same-package only, `golem_sdk_tools/lib/tool_middleware.mbt:308-331`) |
+| `artifacts_login` | `Png` (`@schema.AllowedMimeTypes` for `image/png`; moved here from the display file to stay within 31 lines, shown in artifacts/files), `Chart { asked_by : @agents.PrincipalRef?, png : Bytes }`, `answer_with_chart(question) -> Bytes` |
+| `tools_middleware` | the Secrets `refund` tool (same name, version, positional `charge`, `amount`, `api_key : @secrets.SecretHandle[String]`, error `RefundError::Http`) with `customer_email` in `RefundResult` and a runtime-supplied `ctx : @tool.InvocationContext` parameter (hidden from the tool input and the client; it becomes the middleware handler's context, see "SDK gap: caller in typed middleware"); `check_rate_limit(who : @agents.Principal) -> Result[Unit, @toolMiddleware.ToolInvokeError[E]]`, `ask_finance(approval, charge, amount)`, `approved(verdict : Bytes)`, `audit(charge, amount, refund_id)`. The middleware must be in the tool's package (`#derive.tool_middleware` resolves `presented=` same-package only) |
 | `artifacts_peruser` | `dashboard_for(user, request) -> String` (the model loop that builds the dashboard) |
 | `artifacts_routers` | the user's `#derive.agent struct AnalystAgent(chat)` with `export_csv(id) -> @schema.AgentStream[Array[Byte]]` (so the generator emits `AnalystAgentClient` in this component; the TS prelude declares it the same way, "defined elsewhere in the app"), `is_word` (the `[\w-]+` class), `header(name, value) -> @http.HttpHeader`, `empty()` (the TS prelude's `header`/`empty`) |
-| `artifacts_signin` | `Invoice`, `invoices_of(org, issuer, sub)`, `page_for(question, invoices)` |
+| `artifacts_signin` | `Invoice`, `invoices_of(org, issuer, subject)`, `page_for(question, invoices)` |
 | `tools_secrets` | a `refund` tool (same signature as the Requests harness, trivial body) and `RefundResult`, so the generator emits the typed tool client `RefundClient` in this component |
 | `agents_stream`, `agents_readonly` | nothing |
 
@@ -212,13 +213,13 @@ control; a final clean run must print `ALL_OK`.
 | triage_agent | `#derive.golem_schema` → `#derive.golem_scheme` | moonc: `Email does not implement trait WireSchema` (generated dispatch) |
 | draft_agent | `fn DraftAgent::new(` → `fn DraftAgent::create(` | golem_sdk_tools: `AgentParseError` (agents need `new`) |
 | planner_agent | `.trigger_post(` → `.post.trigger(` | moonc: `SlackAgentClient has no field post` |
-| checkout_agent | `schedule_cancelable_remind(` → `schedule_remind(` | moonc: `Unit has no method cancel` |
+| checkout_agent | `.schedule_remind(in_days(1))` → `.trigger_remind(in_days(1))` | moonc: `requires 1 arguments, but is given 2 arguments` (`trigger_remind` takes no `scheduled_at`) |
 | writer_agent | `out.write_one(reply)` → `out.write_all(reply)` | moonc: type mismatch |
 | stock_agent | `#derive.agent` → `#derive.agent("ephemeral")` | golem_sdk_tools: `AgentParseError` (read-only methods need a durable agent, `lib/agents.mbt:1839`; the same file with `#derive.read_only` also removed passes) |
 | analyst_agent | `expose_files("/*", "/out/$1")` → `expose_files("/*", "/out")` | golem_sdk_tools: `AgentParseError` (a `/*` subtree needs a `/$1` target) |
 | app_tool | `get="/sales?region={region}"` → `get="/sales?region={area}"` | golem_sdk_tools: `AgentParseError` (query variable is not a parameter) |
 | chart_agent | `UnstructuredBinary[Png]` → `UnstructuredBinary[String]` | moonc: `String does not implement trait AllowedMimeTypes` |
-| private_charts_agent | `caller : @common.Principal` → `caller : String` (both methods) | moonc: type mismatch (`String` vs `@common.Principal` at `user_key(caller)`) |
+| private_charts_agent | `ctx : @agents.InvocationContext` → `ctx : String` in `ask` | moonc: `Type String has no method caller.` (at `ctx.caller()`) |
 | digest_agent | `SummarizeClient::new().summarize(` → `Summarize::client().summarize(` | moonc: `Summarize has no method client` |
 | build_agent | `OutlineClient::new().outline(` → `Outline::client().outline(` | moonc: `Outline has no method client` |
 | stripe_refund | drop `.unwrap()` after `@http.send(...)` | moonc: type mismatch (`Result` vs `@http.Response`) |
@@ -227,7 +228,7 @@ control; a final clean run must print `ALL_OK`.
 | refund_policy (middleware) | `@api.await_promise(approval)` → `@api.get_promise(approval)` | moonc: type mismatch (`@api.PromiseResult` vs `Bytes` at `approved(verdict)`) |
 | dashboard_agent | `fn DashboardAgent::new(user : String)` → `(name : String)` | golem_sdk_tools: `AgentParseError` (mount variable `{user}` is not a constructor parameter) |
 | exports_router | `AnalystAgentClient::upsert(` → `AnalystAgent::upsert(` | moonc: `Type AnalystAgent has no method upsert` |
-| billing_agent | `caller : @common.Principal` → `caller : String` | moonc: `The value identifier Oidc is unbound` |
+| billing_agent | `ctx : @agents.InvocationContext` → `caller : @common.Principal` (the 1.6 parameter) | golem_sdk_tools (`reexports` step): `Principal and Caller cannot appear in a method, constructor or tool signature, or inside a value type.` |
 | support_agent (secrets) | pass `self.config.stripe_key` (a `@config.Secret[String]`) straight to `RefundClient::refund` | moonc: type mismatch (`@config.Secret[String]` vs `@secrets.SecretHandle[String]`) |
 
 The code generator prints only the error type (`AgentParseError`), not its
@@ -242,14 +243,14 @@ message, so those six controls are identified by the failing
   `Map[String, Label]` result; `#derive.mount("/checkout/{order_id}")`;
   `@webhook.create`, `WebhookHandler::url`, `wait`,
   `WebhookRequestPayload::text`; generated same-component client
-  `MailerAgentClient::upsert(id).schedule_cancelable_remind(at)` →
-  `@agentHost.CancellationToken::cancel`; `@monotonicClock.wait_for(ns)`
+  `MailerAgentClient::upsert(id).schedule_remind(at)` →
+  `@rpc.Invocation::cancel` and `drop`; `@monotonicClock.wait_for(ns)`
   (WASI P3 clock, made durable by the worker executor,
   `golem-worker-executor/src/durable_host/p3/clocks.rs`);
   `@reflection.get_all_agent_types` / `AgentType::name` / `methods` /
   `AgentMethod::name`, `@reflection.get_all_tool_types` /
   `ToolType::lookup_name`; guest-client shapes `get`, awaited call,
-  `trigger_<m>`; `#derive.read_only` on a plain method (generated
+  `trigger_<m>` (its `@rpc.Invocation` handle dropped); `#derive.read_only` on a plain method (generated
   `read_only: Some({ cache_policy: UntilWrite })`).
 - Tools: `#derive.tool("summarize")` with an `async fn` returning a plain
   `String` (no error enum), generated `SummarizeClient::new().summarize(url)`
@@ -289,14 +290,13 @@ message, so those six controls are identified by the failing
   `docs/src/content/v1.6/how-to-guides/moonbit/golem-tools-middleware-moonbit.mdx`;
   SDK sample `golem_sdk/tool-middleware-authoring-test/authoring.mbt:76,136-148`),
   with a `pub async fn RefundPolicy::refund(underlying : RefundUnderlying,
-  <the tool's parameters>, principal : @tool.Principal)` handler whose
+  <the tool's parameters>, ctx : @tool.InvocationContext)` handler whose
   parameters and return type `Result[RefundResult,
   @toolMiddleware.ToolInvokeError[RefundError]]` the generator checks
   (`tool_middleware.mbt:742-797`). The generated
   `RefundUnderlying::refund(charge, amount, api_key)` returns the same
   `Result` (`harness/tools_middleware/golem_tool_middlewares.mbt:283`), and
-  the generated dispatcher passes `__golem_invocation.principal()` to the
-  handler (same file, line 475). Rejections are
+  the generated dispatcher passes the invocation context to the handler. Rejections are
   `@toolMiddleware.ToolInvokeError::ConstraintViolation(String)`
   (`golem_sdk/tool-middleware/runtime.mbt:2`), the TS
   `ToolInvokeError({ tag: 'constraint-violation' })`.
@@ -331,10 +331,10 @@ message, so those six controls are identified by the failing
   `@api.generate_idempotency_key()`). `harness/artifacts_peruser/moon.pkg.in`
   imports `golemcloud/golem_sdk/api` for it.
 - Sign-in (`artifacts/signin`): `#derive.mount_auth(true)`
-  (`golem_sdk_tools/lib/agents.mbt:798`) and a host-injected `caller :
-  @common.Principal` parameter; `guard caller is Oidc(oidc)` then `let {
-  issuer, sub, .. } = oidc` (`OidcPrincipal`,
-  `golem_sdk/interface/golem/agent/common/top.mbt:207,220`).
+  (`golem_sdk_tools/lib/agents.mbt`) and a runtime-supplied `ctx :
+  @agents.InvocationContext` parameter; `guard ctx.caller().original is
+  User(user)` then `let { issuer, subject } = user.principal_ref`
+  (`golem_sdk/caller/caller.mbt`, `UserPrincipal`, `PrincipalRef`).
 - Artifacts (all four older ones are made on request, nothing is pre-built):
   `#derive.expose_files("/*", "/out/$1")` on a mounted agent (live-file
   binding, generated as `@common.FileMapping::Subtree({ public_prefix: [],
@@ -359,9 +359,9 @@ message, so those six controls are identified by the failing
   (`["image/png"]`, the MoonBit form of `s.unstructuredBinary({ mimeTypes
   })`, `golem_sdk/schema/unstructured.mbt`) returned as `Inline(bytes~,
   mime_type=Some("image/png"))`; `#derive.mount_auth(true)` (generated
-  `auth_details: Some({ required: true })`); `caller :
-  @common.Principal` parameters (host-injected; `Oidc({ issuer, sub, .. })`,
-  `golem_sdk/interface/golem/agent/common/top.mbt:207`).
+  `auth_details: Some({ required: true })`); `ctx :
+  @agents.InvocationContext` parameters (runtime-supplied; `ctx.caller()`,
+  `golem_sdk/caller/caller.mbt`).
 
 ## Model library for `artifacts/overview`
 
@@ -398,7 +398,7 @@ module names, package and type names:
 
 | Module (alias) | Source | Behaviour |
 |---|---|---|
-| `research-agent-guest-client/client` (`@research`) | Output of the in-tree `golem_sdk_tools agents` for an agent `ResearchAgent(topic)` with `gather() -> Facts` and `refresh()`, plus the generated `golem_derive` impls for `Facts { summary, sources }` (type id `research.Facts`) | Real Golem RPC through `@rpc.AgentClient` (`get`, `drop`, `gather`, `trigger_*`, `schedule_*`, `schedule_cancelable_*`). The real bridge for a Rust agent comes from `cli/golem-cli/src/bridge_gen/moonbit` with the same signatures. |
+| `research-agent-guest-client/client` (`@research`) | Output of the in-tree `golem_sdk_tools agents` for an agent `ResearchAgent(topic)` with `gather() -> Facts` and `refresh()`, plus the generated `golem_derive` impls for `Facts { summary, sources }` (type id `research.Facts`) | Real Golem RPC through `@rpc.AgentClient` (`get`, `drop`, `gather`, `trigger_*`, `schedule_*`, `get_*_invocation`). The real bridge for a Rust agent comes from `cli/golem-cli/src/bridge_gen/moonbit` with the same signatures. |
 | `slack-agent-guest-client/client` (`@slack`) | Same generator, agent `SlackAgent(channel)` with `post(text)` | Real RPC, as above. |
 | `bash-tool-guest-client/client` (`@bash`) | Hand-written after `bridge_gen/moonbit/tool.rs` and the bash 0.2.x schema (`cli/golem-cli/src/command_handler/ssh/bash-0.2.0.json`): `BashClient::new()`, `new_for`, `drop`, `async run(script, cwd, timeout : UInt) -> Result[BashResult, @tool.ToolError[BashError]]`, `BashResult { stdout, stderr, exit_code : Byte, cwd }` | `run` aborts at runtime. |
 | `crm-find-customer-tool-guest-client/client` (`@crm`) | **Stand-in, labelled as such in the file.** Hand-written after `bridge_gen/moonbit/tool.rs` for the MCP import `{ name: crm, prefix: crm }` whose tool `find_customer` has input `{ email: string }` (`additionalProperties: false`, so no extra-properties map parameter) and output schema `{ name: string, plan: string }`: `pub(all) struct CrmFindCustomerClient { client : @tool.ToolClient, inherited }`, `new()`, `drop()`, `crm_find_customer(email) -> Result[@tool.TypedToolInvocation[CrmFindCustomerResult, CrmFindCustomerError], @tool.ToolError[CrmFindCustomerError]]`, `CrmFindCustomerResult { structured : CrmFindCustomerStructured { name, plan }, content }`, `CrmFindCustomerError::McpToolError(String)`. The record type names and the `content` type are placeholders (the snippet names neither); `collect()` and `TypedToolInvocation` are the real SDK types. | `crm_find_customer` aborts at runtime. |
@@ -448,32 +448,26 @@ declaring the tool parameter as `@config.Secret[String]`, fails):
   implement `IntoSchema`/`WireSchema`/`IntoWire` for `@config.Secret[T]`
   so lowering loads a fresh owned handle from the config key.
 
-## SDK gap: caller principal in typed middleware (Middleware snippet)
+## SDK gap: caller in typed middleware (Middleware snippet)
 
 TS gives every typed middleware handler the caller in its context
-(`refund: async (args, { underlying, principal })`). MoonBit typed
-middleware handlers receive the caller principal only when the presented
-tool itself declares a host-injected `principal : @tool.Principal`
-parameter.
+(`refund: async (args, { underlying, caller })`). MoonBit typed middleware
+handlers receive the invocation context when the presented tool declares a
+runtime-supplied `ctx : @tool.InvocationContext` parameter: the generator
+turns that hidden tool parameter into the handler's `@tool.InvocationContext`
+parameter (`golem_sdk_tools/lib/tool_middleware.mbt`, `Hidden(InvocationContext)`),
+and drops it from the tool input and from the generated `RefundClient` and
+`RefundUnderlying::refund(charge, amount, api_key)`. The handler reads
+`ctx.caller().original`. (In 1.6 the same role was played by a hidden
+`principal : @tool.Principal` parameter.)
 
-- Where: `sdks/moonbit/golem_sdk_tools/lib/tool_middleware.mbt:366-390`
-  (`projected_middleware_param`: a `Hidden(Principal)` tool parameter
-  becomes the handler's `@tool.Principal` parameter; nothing else adds
-  one) and `:1110` (`middleware_surfaces(presented, …, true)`), checked by
-  `validate_handler_signature` (`:750-797`, exact parameter list).
-- What fails: with the Secrets `refund` tool exactly as it is (no
-  principal parameter), a handler `RefundPolicy::refund(underlying, charge,
-  amount, api_key, principal : @tool.Principal)` makes both generator
-  commands fail with `AgentParseError` (tried by temporarily removing the
-  parameter from `harness/tools_middleware/harness.mbt`; restored).
-- Workaround used: the harness's `refund` tool declares `principal :
-  @tool.Principal` (a real SDK feature; the host injects it, so callers and
-  the generated `RefundClient` still pass only `charge, amount, api_key`).
-  The display file is the natural code.
-- Fix: always offer the invocation principal to typed handlers (the
-  generated dispatcher already has it: `__golem_invocation.principal()`,
-  `golem_sdk/tool-middleware/raw.mbt:440`), e.g. as an optional trailing
-  `principal : @tool.Principal` handler parameter.
+The gap: a typed middleware handler sees the caller only through that
+hidden tool parameter, so a middleware that wraps a tool without one cannot
+read the caller. The snippet still compiles, because the harness `refund`
+tool declares the parameter.
+
+- Fix idea (2.0): give typed middleware handlers the invocation context even
+  when the presented tool declares none.
 
 ## Tools gap: `lexmatch` with captures is rejected by the code generator (found with the Routers snippet)
 
@@ -536,7 +530,8 @@ parameter.
   the generated `trigger_post(...)`. Method names come from
   `AgentType::methods()` / `AgentMethod::name()`.
 - `agents/waits`: TS `setTimeout` sleep → `@monotonicClock.wait_for` in
-  nanoseconds; the cancelable schedule is `schedule_cancelable_remind`.
+  nanoseconds; `schedule_remind` returns an `@rpc.Invocation` handle,
+  which the snippet cancels and then drops.
 - `agents/readonly`: TS `init: () => ({ units: 0 })` is `units: 0` in the
   constructor; `z.int()` is `Int`.
 - `tools/overview`: TS `fetch(url)` + `.text()` is `@http.send(get(url))`
@@ -639,11 +634,12 @@ parameter.
   .exportCsv({ id })` is `AnalystAgentClient::upsert(chat.to_string())
   .export_csv(id.to_string())` (highlight on the first line, as TS).
 - `artifacts/signin`: `{ auth: true }` is `#derive.mount_auth(true)`
-  (highlighted, comment above); `caller: s.principal()` is the highlighted
-  `caller : @common.Principal` parameter with its comment above. `if
-  (caller.tag !== 'oidc') throw` is `guard caller is Oidc(oidc) else {
-  fail("sign-in required") }`; `const { issuer, sub } = caller` is the
-  highlighted `let { issuer, sub, .. } = oidc`.
+  (highlighted, comment above); the handler takes `ctx :
+  @agents.InvocationContext`. TS `const user = ctx.caller.original` plus `if
+  (user.kind !== 'user') throw` is the highlighted `guard
+  ctx.caller().original is User(user) else { fail("sign-in required") }`
+  under the "passes in the user" comment; `const { issuer, subject } = user`
+  is the highlighted `let { issuer, subject } = user.principal_ref`.
 - `agents/stream`: the TS comment above `returns:` sits directly above the
   `) -> @schema.AgentStream[String]` line.
 - Every `mkdirSync('/dir', { recursive: true })` is
@@ -681,3 +677,37 @@ parameter.
 ## artifacts/overview: UUID file names (Oct 22 2026)
 
 The chart tool names the PNG and the HTML page with one fresh UUID, as artifacts/peruser does, and `pageFor(q, name)` points the page's `<img>` at `<name>.png`. `let name = @api.generate_idempotency_key_string()`; `harness/artifacts_overview/moon.pkg.in` imports `golemcloud/golem_sdk/api`. The HTML write is wrapped onto two highlighted lines to fit 68 columns. No comment explains the UUID (owner ruling). Re-verified: `check.sh` ALL_OK, `neg.sh` passing.
+
+## Caller identity 2.0 (Nov 24 2026)
+
+`artifacts/login`, `artifacts/signin` and `tools/middleware` read the caller
+from a runtime-supplied `@agents.InvocationContext` (agents) or
+`@tool.InvocationContext` (middleware) parameter with `ctx.caller()`. The 1.6
+`@common.Principal` parameters, `Oidc(...)` and `@tool.Principal` are gone.
+`login` stores `ctx.caller().original.principal_ref()` (a `PrincipalRef?`) and
+compares with `==` (`PrincipalRef` derives `Eq`); its `Png` type moved into the
+harness for height, and `tools/middleware` lost one blank line for height.
+
+Compiled on Nov 30 2026 at this branch's head, with a toolchain at the
+release CI's pin (`moonc v1.0.0-rc1+3c0520448`,
+`.github/workflows/prepare-golem-release.yaml`). The newest MoonBit
+(`moonc v0.10.22`) rejects a pinned dependency
+(`moonbit-community/prettyprinter`), so use the CI pin.
+
+In a fresh checkout the SDK's generated bindings are partly missing
+(`golem_sdk/async-core` holds only its two tracked files, so
+`stream_transfer.mbt` finds no `Stream`). Regenerate them first, from
+`sdks/moonbit/golem_sdk`:
+
+```sh
+./scripts/install-wit-bindgen.sh   # the pinned Golem fork (cargo install)
+moon update                        # the package index; the .mbti step of the next script needs it
+./scripts/regen-bindings.sh
+```
+
+The regeneration changes no tracked file. Then these steps pass for all
+three snippets: the display rules, the comment comparison with the
+TypeScript, the Golem codegen (`reexports` and `agents`), `moon build
+--target wasm`, and the component link and validation. The three
+negative-control rows above fail as expected, and a clean run after them
+passes.

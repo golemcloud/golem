@@ -54,6 +54,11 @@ impl DurableStreamStore {
         {
             return Err(StreamStoreError::InvalidAttachmentState);
         }
+        // The control metadata starts at the retained start, so it does not know a reader that
+        // a record below the start introduced. That reader is expired, not unknown.
+        self.oplog
+            .retention()
+            .check_agent_from(&self.producer, reader_id.introducing_oplog_index)?;
         let mut metadata = SessionControlMetadata::default();
         self.refresh_control_metadata(&key.session_key, &mut metadata)
             .await
@@ -80,10 +85,8 @@ impl DurableStreamStore {
                 ..
             } => {
                 let value = self
-                    .oplog
-                    .download_payload(result)
-                    .await
-                    .map_err(StreamStoreError::Oplog)?;
+                    .download_result_payload(reader_id.introducing_oplog_index, result)
+                    .await?;
                 ((reader_id.binding_slot as usize) < value.stream_bindings.len())
                     .then_some(StreamRegistrationInvocation::Local(invocation_id))
             }

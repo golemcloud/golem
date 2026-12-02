@@ -292,7 +292,10 @@ stderr while draining both outputs concurrently with stdin.
 
 `worker/invocation.rs` drives `invoke_external_tool` through a registered `NativeToolTask` under
 the same invocation start, deadline, principal/scope, tail settlement and committed completion as
-methods. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
+methods. On an agent that is not serial, `spawn_export` spawns a Store task of the busy period,
+scoped to the tool invocation's own key, that runs the same task inline
+(`ExternalToolCall::run_in_task`), so its body overlaps the agent's methods and other tool
+invocations, and a host error of the body names the tool invocation in the `Error` entry. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
 idle-store deadlock. Native dispatch uses the same entity boundary without an outer call-tool
 `Start`; its root result is delivered directly, with no guest completion marker. Replay runs the
 dispatcher again using the activation pinned when the invocation was accepted and reconstructs
@@ -310,9 +313,27 @@ Tool owners use the resolved component baseline, never an arbitrary exported age
 component-implemented standalone invocation persists `OwnerKind::StandaloneTool` (wire value 3)
 and a non-reserved tool type tag. Its T3 address derives from the environment, registered tool
 type ID and invocation's unique part; that unique part is also its `InvocationId`. `Create`
-records the tool name, command path, invocation ID and caller. The accepted pending payload pins
-the activation, and `Create` pins the component revision. Another component or argument set at
-the same address is an idempotency conflict, not another invocation.
+records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
+along with the component revision. Fresh creation validates the expected deployment and canonical
+command before Create. Pending derives its activation from the returned owner's winning Create
+pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
+revision must match that winning pin, including Create-only recovery and concurrent creation.
+Already-accepted same-key retries retain the recorded invocation. Existing owners need no deployment or discovery
+lookup, including after a crash between Create and Pending. Acceptance still requires committed
+Pending. Another component or argument set at the same address is an idempotency conflict, not
+another invocation.
+
+Standalone processor selection uses that pin: tool installations, then each middleware occurrence's
+installations in chain order. Repeated environment grants share one checkpoint and use the first
+descriptor and parameters. Status records membership only. New forwarding batches and locality
+recovery use pinned descriptors, not component baseline plugins. Hosted tool entries stay with
+the agent's processors. Standalone activation and deactivation are refused. Public Create and
+confirmed checkpoint descriptions use the pin internally without exposing the activation.
+Enrichment resolves the pinned descriptors once per batch; public oplog readers resolve them once
+per page, including across search chunks. Guest enrichment of standalone Create projections and
+checkpoints requires an oplog grant for index 1 as well as the supplied and divergence indexes.
+Guest standalone page/search reads also require index 1, including incomplete-call repair. An
+already-resolved identity is not authority to disclose processor parameters from its Create pin.
 
 `RunningWorker::create_instance` reads owner
 metadata and instantiates that component through `InstanceHost::instantiate`, with normal executable,
@@ -433,11 +454,11 @@ release nested filesystem work; its resources and admitted children remain retai
 
 The owner state is `Open`, `Unloading`, or `Failed { winner, cleanup }`. `Unloading` fences physical admission without selecting a logical failure. An independent failure can still win during unload, but a tool's `select_trap` refuses closed admission. The first selected owner failure remains authoritative. These transitions use the existing owner state lock and notifications; there is no new coordinator or lock.
 
-Per-operation body progress, terminal winner and `LaneOwnership` remain distinct. Private state transitions own paired mutations and watch publication, so callers cannot update one half and publish the other later. Explicit `SettledWithoutBody` is legal from either `Staging` or `Ready`, with deferred-cohort coordination; it is not evidence that a body started.
+Per-operation body admission (`Staging`, `Running`, `SettledWithoutBody`) and the terminal winner remain distinct. Private state transitions own paired mutations and watch publication, so callers cannot update one half and publish the other later. An operation is `Staging` from its acceptance until its body starts; `SettledWithoutBody` is legal only from `Staging` and is not evidence that a body started.
 
-Checked matches produce borrowed `ReadyBody`, `StartingAcquisition`, `AcquiringBody` and `OpenTerminal` capabilities. Their queue, install, grant-install and ordinary-reservation methods consume those capabilities. Each capability borrows the operation state under the owner mutex and cannot outlive that access. There is no automatic `Drop` rollback. These type-level rules replace transition assertions, not the existing lock-poisoning convention or unrelated error handling; they do not make the whole executor panic-free.
+A checked match produces a borrowed `OpenTerminal` capability, and the ordinary reservation consumes it. The capability borrows the operation state under the owner mutex and cannot outlive that access. There is no automatic `Drop` rollback. These type-level rules replace transition assertions, not the existing lock-poisoning convention or unrelated error handling; they do not make the whole executor panic-free.
 
-Ordinary or cancelled terminal selection is reserved before terminal persistence. After commit, the winner publishes before parent preparation, while the lane stays held. Successful preparation detaches and drains the lane; failed preparation leaves it for owner cleanup. Cancellation rollback retains any lane grant already held by the acquisition task. The acquisition drain guard releases its permit before notifying waiters that it drained. Registry removal ends operation ownership: a surviving cloned handle observes the result but does not keep the operation registered.
+Ordinary or cancelled terminal selection is reserved before terminal persistence. After commit, the winner publishes before parent preparation. The body's call-graph registration stays until its filesystem close finishes; failed preparation leaves it for owner cleanup. Registry removal ends operation ownership: a surviving cloned handle observes the result but does not keep the operation registered.
 
 Shared terminal resolution returns an error for invalid state or inactive registration instead of panicking. A mismatched resolution never replaces the selected winner. Settling an active nonterminal operation returns an error without unregistering it. Settling an already-removed operation is an idempotent `Ok(())`, including through a surviving clone: removal is authoritative. Valid settlement of an active terminal operation removes the registration and notifies waiters before draining the detached lane; preparation failure still leaves the lane for owner cleanup.
 
@@ -450,9 +471,9 @@ future first, then the Store/context. Retained cleanup then closes the invocatio
 admission and joins its admitted calls and descriptor closes before dropping the registration.
 Abandoned writes and late opens retain invocation leases through completion and close; draining
 one invocation does not seal its siblings. Registration destruction is the sole slot-removal event.
-Explicit failure release requests disposal and joins cleanup before completing its permit. If
-the observer drops the completion resources, retained cleanup owns that permit until drainage
-finishes. A canceled destruction join keeps its handle; a completed join removes it even on error.
+Explicit failure release requests disposal and joins cleanup before it ends the body's call-graph
+registration. If the observer drops the completion resources, retained cleanup owns that
+registration until drainage finishes. A canceled destruction join keeps its handle; a completed join removes it even on error.
 Normal settlement never runs on the disposed Store. Executor shutdown and a retained callback's
 Rust panic can bypass asynchronous drainage. Isolated permanent guest traps destroy the physical
 Wasmtime Store but retain its original `Ctx` for cleanup.
@@ -469,11 +490,10 @@ success.
 Before component construction starts, the invocation task owns the body's filesystem scope.
 Canceling construction or an active body drops its context or Store before closing admission and
 joining admitted calls and descriptor closes. Native construction/setup failures and active
-cancellation follow the same order. The task retains its registration and lane permit throughout
+cancellation follow the same order. The task retains its slot and call-graph registrations throughout
 drainage. A body abort cancels a child token without tearing the drain task; lifecycle fencing
 cancels its parent and therefore both body and retained Store. A late body abort leaves completed
-resources available for preparation and settlement. Queued cancellation withdraws lane acquisition
-without waiting for a grant. Cancellation preserves an already-selected trapped terminal.
+resources available for preparation and settlement. Cancellation preserves an already-selected trapped terminal.
 Once a body result is observed, `EntityBodyFinalization` prevents local reconstruction abort from
 discarding pending settlement, cleanup or failure election. Owner lifecycle cancellation remains
 separate and is not shielded by that handoff.
@@ -535,7 +555,8 @@ body reads or writes is the agent's own state. Replaying the agent must therefor
 filesystem effects, which only re-running the body does; the recorded terminal is then used to
 *validate* the reconstruction and to hand the recorded result to the owner. External effects made
 through durable host calls inside the body are not repeated: they replay from the owner oplog.
-This is also why `OwnerLane` serializes filesystem-capable bodies (see Scheduling).
+Bodies run at once, so replay applies their file operations in the recorded order (see
+Scheduling).
 
 ### Execution modes
 
@@ -729,9 +750,11 @@ of this stdin is run as a started body, not through the empty-scope shortcut of
 ### Scheduling
 
 `EntitySlot` (`worker/entity_slot.rs`) only registers active invocations and "never grants
-execution"; `OwnerLane` (`worker/owner_lane.rs`) "serializes filesystem-capable guest bodies at
-causal invocation boundaries" while filesystem-incapable invocations get an immediate off-lane
-permit. A synchronous call from a body back into its blocked owner must pass
+execution". `OwnerLane` (`worker/owner_lane.rs`) holds only the owner's call graph: each
+invocation's parent and lineage, and the invocations it waits on. Every tool body, filesystem
+capable or not, is registered at its acceptance and starts at once with live attachments; no
+lane serializes bodies, and no per-owner bound limits how many run, beyond executor memory
+admission. A synchronous call from a body back into its blocked owner must pass
 `OwnerLane::ensure_synchronous_owner_call` and is otherwise rejected with `WouldDeadlock` instead
 of hanging; asynchronous owner calls are allowed. `permanent_tool_guest_trap` in
 `worker/invocation.rs` isolates only its fixed Wasm instruction-trap allowlist and uncaught Wasm
@@ -747,16 +770,12 @@ already-completed stream stays completed. Allocation-dependent `memory.grow` bac
 returning -1 and leading to panic is a separate preexisting nondeterminism limitation. This is
 not a universal isolation guarantee and introduces no fork or snapshot recovery.
 
-An asynchronous incapable admission does not transfer the filesystem lane. An actual result await
-temporarily connects its caller to the awaited subtree, including children retained after a body
-terminal. Before returning a result, the await withdraws its incapable edges and waits for any
-already-running capable descendant to return the lane. Later capable work stays queued until a
-new causal await or caller completion; an output producer must not depend on an unawaited ambient
-capable call after its caller resumes. For an agent method or constructor that records its result
-at the export's return, tool children that already run, or need no admission, settle before the
-result is recorded, and their failure fails the invocation; capable children staged until their
-parent ends are admitted at the end of the drain (`end_tool_parent` in `worker/invocation.rs`)
-and settle before `AgentInvocationSettled`.
+A result await connects its caller to the awaited subtree in the call graph until it returns
+(`OwnerLaneAwait`), including children retained after a body terminal, so a synchronous call back
+into the waiting owner is detected as a deadlock. For an agent method or constructor that records
+its result at the export's return, tool children settle before the result is recorded, and their
+failure fails the invocation; tool children that the drain starts settle at its end
+(`end_tool_parent` in `worker/invocation.rs`), before `AgentInvocationSettled`.
 
 Owner failure selection is a runtime teardown boundary, like executor loss: unfinished durable
 calls remain incomplete rather than applying guest cancellation or non-cancellable-drop policies.

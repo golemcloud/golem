@@ -36,6 +36,9 @@
 //! - the observer fills under the epoch captured at enqueue, never the epoch
 //!   at completion, and `populate_read_only_cache` rechecks the live epoch
 //!   before insert to drop populates raced by an intervening mutation;
+//! - on an agent that is not serial a miss runs alongside writers, and a
+//!   writer's changes reach the epoch only when it records its result, so a
+//!   result is cached only if its miss also ran alone ([`ReadOnlyMisses`]);
 //! - dropped together with the `Worker`.
 
 use golem_common::model::AgentInvocation;
@@ -252,8 +255,11 @@ pub fn build_read_only_cache_key(
     }
 }
 
+mod misses;
 #[cfg(test)]
 mod tests;
+
+pub use misses::{MissWatch, ReadOnlyMisses};
 
 use crate::worker::*;
 
@@ -326,6 +332,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn bump_read_only_cache_epoch(&self) {
         self.read_only_cache_epoch.fetch_add(1, Ordering::SeqCst);
     }
+
+    /// The read-only cache misses that callers watch.
+    pub fn read_only_misses(&self) -> &Arc<ReadOnlyMisses> {
+        &self.read_only_misses
+    }
     /// Classifies a just-completed `AgentMethod` invocation by `method_name`
     /// against the worker's in-memory component snapshot.
     ///
@@ -389,7 +400,7 @@ pub(in crate::worker) async fn populate_read_only_cache(
         ro.component_revision,
         epoch,
     );
-    let entry = build_read_only_cache_entry(ro, output);
+    let entry = build_read_only_cache_entry(ro, output, true);
     // First-writer-wins.
     let _ = cache
         .get_or_insert(
@@ -404,13 +415,16 @@ pub(in crate::worker) async fn populate_read_only_cache(
 /// using `ro.cfg.cache_policy` to derive the optional TTL expiry. Shared by
 /// the detached observer (see [`populate_read_only_cache`]) and the
 /// `invoke_and_await` coalescing path so both produce identical entries.
+/// The entry of a miss that did not run alone (`ran_alone`, [`MissWatch`]) is
+/// already expired: it still carries the result to coalesced callers.
 pub(in crate::worker) fn build_read_only_cache_entry(
     ro: &ReadOnlyContext,
     output: AgentInvocationOutput,
+    ran_alone: bool,
 ) -> Arc<read_only_cache::ReadOnlyCacheEntry> {
     // Revisions are immutable: equality preserves the selected method's read-only,
     // cache and principal policy. A different execution cannot serve this observation.
-    let expires_at = if output.component_revision != Some(ro.component_revision) {
+    let expires_at = if !ran_alone || output.component_revision != Some(ro.component_revision) {
         Some(tokio::time::Instant::now())
     } else {
         match &ro.cfg.cache_policy {

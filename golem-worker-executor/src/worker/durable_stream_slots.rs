@@ -1084,7 +1084,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     content_status.session_key.unwrap_or(*session_key),
                 )
                 .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                .map_err(|error| {
+                    crate::durable_host::durable_stream::SessionError::from(error)
+                        .into_worker_executor_error(WorkerExecutorError::runtime)
+                })?;
             if schema.is_stream {
                 let mappings = self
                     .durable_stream_producer()
@@ -1605,11 +1608,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     })?,
                 )
                 .await?;
+            // The method may count as started before its session is prepared, as on an ephemeral
+            // target whose execution began; its streams then stay open for it.
+            if self.cancel_invocation(session_key).await? == super::CancelInvocationOutcome::Running
+            {
+                return Err(WorkerExecutorError::CannotCancelRunningInvocation);
+            }
             streams
                 .cancel_session_streams()
                 .await
                 .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-            self.cancel_invocation(session_key).await?;
             return Ok(ExportStreamControlResult::Applied);
         };
         if !matches!(&prepared.attempt.invocation.target,

@@ -1,8 +1,9 @@
 ///|
 /// Direct conversion failure for the schema-value wire carrier.
+#derive(Debug, Eq)
 pub(all) suberror WireError {
   Invalid(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend WireError with Debug::{to_repr}
@@ -471,10 +472,10 @@ fn WireReader::discard(
     @types.SchemaValueNode::VariantValue({ payload: Some(child), .. })
     | @types.SchemaValueNode::OptionValue(Some(child))
     | @types.SchemaValueNode::ResultValue(
-      @types.ResultValuePayload::OkValue(Some(child))
+      @types.ResultValuePayload::OkValue(Some(child)),
     )
     | @types.SchemaValueNode::ResultValue(
-      @types.ResultValuePayload::ErrValue(Some(child))
+      @types.ResultValuePayload::ErrValue(Some(child)),
     )
     | @types.SchemaValueNode::UnionValue({ body: child, .. }) =>
       self.discard(child)
@@ -763,10 +764,10 @@ pub impl[T : FromWire, E : FromWire] FromWire for Result[T, E] with fn read_wire
 ) {
   match wire_node(tree, index) {
     @types.SchemaValueNode::ResultValue(
-      @types.ResultValuePayload::OkValue(value)
+      @types.ResultValuePayload::OkValue(value),
     ) => Ok(T::read_result_payload(tree, value))
     @types.SchemaValueNode::ResultValue(
-      @types.ResultValuePayload::ErrValue(value)
+      @types.ResultValuePayload::ErrValue(value),
     ) => Err(E::read_result_payload(tree, value))
     _ => raise WireError::Invalid("expected result value")
   }
@@ -841,6 +842,25 @@ pub impl FromWire for Bytes with fn read_wire(tree, index) {
 ///|
 pub impl IntoWire for Uuid with fn append_wire(self, encoder) {
   encoder.push(@types.SchemaValueNode::UuidValue(self.to_wit()))
+}
+
+///|
+pub impl IntoWire for Json with fn append_wire(self, encoder) {
+  validate_json_depth(self) catch {
+    error => raise WireError::Invalid(repr(error))
+  }
+  encoder.push(@types.SchemaValueNode::JsonValue(self.stringify()))
+}
+
+///|
+pub impl FromWire for Json with fn read_wire(tree, index) {
+  match wire_node(tree, index) {
+    @types.SchemaValueNode::JsonValue(text) =>
+      parse_json_value(text) catch {
+        error => raise WireError::Invalid(repr(error))
+      }
+    _ => raise WireError::Invalid("expected JSON value")
+  }
 }
 
 ///|

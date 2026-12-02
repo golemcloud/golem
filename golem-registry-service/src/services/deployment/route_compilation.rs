@@ -1390,6 +1390,7 @@ mod tests {
             }],
             dependencies: vec![],
             mode,
+            serial: true,
             http_mount: Some(HttpMountDetails {
                 path_prefix: vec![golem_common::model::agent::PathSegment::Segment(
                     schema_http::PathSegment::Literal(LiteralSegment {
@@ -1411,6 +1412,7 @@ mod tests {
             }),
             snapshotting: Snapshotting::Disabled(Default::default()),
             config: vec![],
+            a2a: None,
         }
     }
 

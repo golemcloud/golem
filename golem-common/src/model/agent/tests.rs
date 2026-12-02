@@ -319,6 +319,38 @@ fn constructor_roundtrip_has_no_key_length_limit() {
 }
 
 #[test]
+fn json_constructor_keys_round_trip_at_the_numeric_boundary() {
+    let agent_type = make_agent_type("JsonAgent", vec![("payload", SchemaType::json())]);
+    for sign in ["", "-"] {
+        let mut keys = Vec::new();
+        for number in ["179769313486231580e291", "179769313486231580E+0291"] {
+            let parameters = TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(vec![record_field(
+                    "payload",
+                    SchemaType::json(),
+                )])),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(format!("{sign}{number}"))],
+                },
+            );
+            let constructor =
+                ParsedAgentKey::try_new(agent_type.type_name.clone(), parameters).unwrap();
+            let canonical = constructor.canonical_constructor(&agent_type).unwrap();
+            let key = constructor.canonical_key(&agent_type).unwrap();
+            assert_eq!(canonical.canonical_key(&agent_type).unwrap(), key);
+            assert_eq!(
+                super::AgentKey::parse(&key.to_string(), &agent_type)
+                    .unwrap()
+                    .0,
+                key
+            );
+            keys.push(key);
+        }
+        assert_eq!(keys[0], keys[1]);
+    }
+}
+
+#[test]
 fn a_phantom_suffix_is_not_part_of_a_key() {
     failure_test_with_string(
         "agent-1()[550e8400-e29b-41d4-a716-446655440000]",
@@ -665,9 +697,11 @@ fn make_agent_type(name: &str, fields: Vec<(&str, SchemaType)>) -> AgentTypeSche
         methods: Vec::new(),
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -958,8 +992,9 @@ mod agent_error_tests {
                 }),
                 SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                     config_key: None,
-                    version: 0,
                     resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),

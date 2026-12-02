@@ -73,6 +73,32 @@ describe('agent metadata (Phase 3)', () => {
     expect(get('ephemeralAgent')!.mode).toBe('ephemeral');
   });
 
+  it('marks an agent serial unless it sets serial: false', () => {
+    defineAgent({
+      name: 'serialByDefault',
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('serialByDefault')!.serial).toBe(true);
+
+    defineAgent({
+      name: 'explicitlySerial',
+      serial: true,
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('explicitlySerial')!.serial).toBe(true);
+
+    defineAgent({
+      name: 'notSerial',
+      serial: false,
+      id: {},
+      methods: {},
+    });
+    expect(get('notSerial')!.serial).toBe(false);
+    expect(AgentTypeRegistry.getRegistrationError('notSerial')).toBeUndefined();
+  });
+
   it('propagates per-method description / promptHint / readOnly', () => {
     defineAgent({
       name: 'methodMeta',
@@ -791,5 +817,84 @@ describe('agent metadata (Phase 3)', () => {
     selectSelfAgent('DeferredValidAgent');
     await expect(guest.initialize('DeferredValidAgent', emptyInput)).resolves.toBeUndefined();
     expect(guest.getDefinition()).toBe(get('DeferredValidAgent'));
+  });
+});
+
+describe('A2A handler declaration', () => {
+  it('surfaces the handler, media types and skills as agent-type.a2a', () => {
+    defineAgent({
+      name: 'A2aDeclared',
+      id: {},
+      methods: {
+        onMessage: method({ input: { message: s.multimodal() }, returns: s.multimodal() }),
+        updates: method({ input: {}, returns: s.stream(s.taskUpdate()) }),
+      },
+      a2a: {
+        handler: 'onMessage',
+        accepts: ['text/plain'],
+        produces: ['application/json'],
+        skills: [{ id: 'order-help', name: 'Order help', tags: ['orders'] }],
+      },
+    });
+    expect(AgentTypeRegistry.getRegistrationError('A2aDeclared')).toBeUndefined();
+    expect(get('A2aDeclared')!.a2a).toEqual({
+      handler: 'onMessage',
+      accepts: ['text/plain'],
+      produces: ['application/json'],
+      skills: [
+        {
+          id: 'order-help',
+          name: 'Order help',
+          description: undefined,
+          tags: ['orders'],
+          examples: [],
+        },
+      ],
+    });
+  });
+
+  it('leaves agent-type.a2a absent without a declaration', () => {
+    defineAgent({ name: 'A2aAbsent', id: {}, methods: {} });
+    expect(get('A2aAbsent')!.a2a).toBeUndefined();
+  });
+
+  it.each([
+    [
+      'A2aMissingHandler',
+      { other: method({ input: { m: s.multimodal() }, returns: s.multimodal() }) },
+      'declares A2A handler "onMessage", but it has no method with that name',
+    ],
+    [
+      'A2aTwoInputs',
+      {
+        onMessage: method({
+          input: { m: s.multimodal(), extra: z.string() },
+          returns: s.multimodal(),
+        }),
+      },
+      'A2A handler "onMessage" must take exactly one s.multimodal() input',
+    ],
+    [
+      'A2aCustomMultimodalInput',
+      {
+        onMessage: method({
+          input: { m: s.multimodal([{ name: 'text', schema: z.string() }]) },
+          returns: s.multimodal(),
+        }),
+      },
+      'A2A handler "onMessage" must take exactly one s.multimodal() input',
+    ],
+  ] as const)('rejects %s at definition time', (name, methods, message) => {
+    defineAgent({
+      name,
+      id: {},
+      methods,
+      // The handler name is checked at runtime too, for definitions built without literal types.
+      a2a: { handler: 'onMessage' as never },
+    });
+    expect(get(name)).toBeUndefined();
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      `Definition failed: Agent "${name}" ${message}`,
+    ]);
   });
 });

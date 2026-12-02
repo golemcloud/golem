@@ -18,7 +18,7 @@ use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::model::ExecutionStatus;
 use golem_common::model::Timestamp;
 use golem_common::model::agent::AgentMode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use test_r::test;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +32,7 @@ use wasmtime_wasi::p2::pipe::{AsyncReadStream, MemoryInputPipe, MemoryOutputPipe
 struct Sources {
     status: RwLock<ExecutionStatus>,
     signal: Arc<tokio::sync::broadcast::Sender<InterruptKind>>,
-    invocation_deadline: AtomicBool,
+    invocation_deadline: AtomicUsize,
     tail_deadline: AtomicBool,
     owner: Arc<OwnerToolOperations>,
     cancellation: CancellationToken,
@@ -60,7 +60,7 @@ impl Sources {
                 }
             }),
             signal,
-            invocation_deadline: AtomicBool::new(false),
+            invocation_deadline: AtomicUsize::new(0),
             tail_deadline: AtomicBool::new(false),
             owner: OwnerToolOperations::new(),
             cancellation: CancellationToken::new(),
@@ -81,7 +81,7 @@ impl Sources {
         let kind = InterruptKind::Interrupt(Timestamp::now_utc());
         match source {
             Source::InvocationDeadline => {
-                self.invocation_deadline.store(true, Ordering::Release);
+                self.invocation_deadline.fetch_add(1, Ordering::AcqRel);
                 let _ = self.signal.send(kind);
                 Some(kind)
             }

@@ -22,10 +22,11 @@ When the agent struct derives `ToJson` and `@json.FromJson`, the SDK's code gene
 
 ```moonbit
 #derive.agent(snapshotting="every_n(1)")
+#derive(ToJson, @json.FromJson)
 struct Counter {
   name : String
   mut value : UInt64
-} derive(ToJson, @json.FromJson)
+}
 
 fn Counter::new(name : String) -> Counter {
   { name, value: 0 }
@@ -90,7 +91,7 @@ pub fn Counter::get_value(self : Self) -> UInt64 {
 }
 
 ///|
-pub impl @agents.Snapshottable for Counter with save_snapshot(self) {
+pub impl @agents.Snapshottable for Counter with fn save_snapshot(self) {
   // Serialize value as 8 big-endian bytes
   let arr : Array[Byte] = []
   for i = 7; i >= 0; i = i - 1 {
@@ -112,7 +113,7 @@ pub fn Counter::load_snapshot(
     v = v | (bytes[i].to_uint64() << ((7 - i) * 8))
   }
   let name : String = context.identity(0) catch {
-    error => return Err(error.to_string())
+    error => return Err(Show::to_string((error : Error)))
   }
   Ok({ name, value: v })
 }
@@ -147,7 +148,7 @@ A snapshot holds only the agent's in-memory state: the JSON of the agent, or the
 - Do not write files in `save_snapshot` or `load_snapshot`, and do not copy file contents into the snapshot to keep them. Golem does not run `save_snapshot` again in a replay, and `load_snapshot` runs in read-only mode.
 - On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## How the SDK Wires Snapshots
 

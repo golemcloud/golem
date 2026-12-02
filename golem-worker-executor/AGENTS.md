@@ -27,7 +27,9 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
    the target persists one invocation and one
    result. Attempts are not executions. This persistence rule applies to RPCs that execute: a
    settled read-only cache hit or coalesced follower returns the shared cached result without a
-   separate target invocation, result, or alias.
+   separate target invocation, result, or alias. A trigger admits with `requires_own_record`
+   and skips the cache hit: its handle observes the target invocation by its ID, so the target
+   must record it.
 
 ## Durable versus resident state
 
@@ -56,20 +58,56 @@ The result of a successful constructor and of an agent method whose declared res
 return, when the guest calls `task.return`. A constructor error is not recorded at the return: its
 background work drains first, within both `max_invocation_duration` and
 `tail_work_settle_timeout`, and the error then takes the constructor's fatal path with no
-`awaits_settlement` terminal. Tool children that already run, or need no admission,
-settle before the result is recorded, and their failure fails the invocation. The background work
-of that invocation (spawned guest tasks, active store tasks, retained durable calls) then drains,
-bounded by neither `max_invocation_duration` nor `tail_work_settle_timeout`; capable tool children
-staged until their parent ends are admitted at the end of the drain (`end_tool_parent`) and settle
-before `AgentInvocationSettled`. The end of the drain records the hint
-`AgentInvocationSettled { invocation_id, consumed_fuel }`, and only then does the next invocation
-start (`worker/invocation.rs::record_at_return_and_drain`). Stream inputs do not delay this terminal.
-Input reads after the return are background work. An input still open at the end of the drain
-ends consumer-cancelled before `AgentInvocationSettled`; session completion waits for every
-input terminal, including forwarded inputs. Methods whose declared result type contains a stream,
-snapshot save and load (including a manual update's),
-oplog-processor batches and external-tool invocations keep the settled path: their terminal comes after their work, and they write no
-`AgentInvocationSettled`.
+`awaits_settlement` terminal. Tool children settle before the result is recorded, and their
+failure fails the invocation. The background work
+of that invocation (spawned guest tasks, active store tasks, retained durable calls) then drains
+until its own work ended (its export task group exited and none of its own store tasks is
+active) or until the agent is idle (D8, `RuntimeStore::idle_or`), bounded by neither
+`max_invocation_duration` nor `tail_work_settle_timeout`; a guest task that waits only on in-guest
+state keeps the task group, so its invocation settles at idle. Agent-level work and work that
+resumes after its own invocation settled never hold another invocation's settlement; tool
+children that the drain starts settle at its end (`end_tool_parent`), before
+`AgentInvocationSettled`. The end of the drain records the
+hint `AgentInvocationSettled { invocation_id, consumed_fuel }`. On a serial agent the serial gate
+then runs the Store until the agent is idle, and only then does the next invocation start
+(`worker/invocation.rs::InFlightInvocation`, `continue_at_return`). On an agent that is not
+serial (`serial = false`), the invocations that record at the return overlap in a busy period:
+each export runs as a task of the Store, and one run of the event loop drives all of them until
+one reaches its next phase (`run_busy_period`, `worker/invocation_loop/busy_period.rs`), with no
+serial gate. A new invocation joins while others are in flight only where the guest blocks: the
+loop runs the Store until the first blocked poll (`run_until_guest_blocks`, which consumes that
+block's edge) before it records the `AgentInvocationStarted`, so a start is one async event per
+block, like a completion, and a guest that only yields, or that waits in a synchronous call,
+delays it. The busy period ends at the
+agent's idle: the last invocation in flight waits after its settlement until the agent is idle
+(`InFlightPhase::AwaitingIdle`), as the serial gate does, so agent-level work and work that
+resumed after its invocation settled run without another invocation, and their entries lie
+before the next start; while another invocation is in flight it ends at once. Between the runs
+of a busy period, resident requests that only read the Store run; a guest snapshot and a pending
+update wait for the period's end, and nothing new starts while an update waits. An interrupt
+stops every invocation of the busy period at its next run, also when each one waits on in-guest
+state. Stream inputs do
+not delay this terminal. Input reads after the return are background work. An input still open
+at the end of the drain ends consumer-cancelled before `AgentInvocationSettled`; session
+completion waits for every input terminal, including forwarded inputs. Snapshot save and load
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their terminal comes after their work, and they
+write no `AgentInvocationSettled`. Methods whose declared result type contains a stream also
+record their terminal after their work and write no `AgentInvocationSettled`. On a serial
+agent they keep the settled path, which runs the Store until every guest task exited. On an agent
+that is not serial they join the busy period: after the export's return the invocation waits for
+its own work (its export task group, which holds the guest tasks that produce its streams, and its
+own store tasks) or the agent's idle (`InFlightPhase::Draining`), materializes its result in its
+streaming session (`InFlightPhase::Materializing`), settles its own schema producers
+(`InvocationStreams`, in its `InvocationExecutionState`) and then records its terminal. Its replay
+reads the terminal at the same point (`TerminalRead::AfterOwnWork`), while the
+other invocations keep replaying. External-tool invocations of an agent that is not serial join
+the busy period the same way and count against the running bound: the task that runs the tool's
+body is a Store task under the invocation's own attribution, and after the body returned the
+invocation waits for its own work (`InFlightPhase::Draining`), ends its tool parent and then
+records its terminal; it writes no `AgentInvocationSettled`. Snapshot save and load and
+oplog-processor batches still run alone: admission waits for the end of the busy period before
+them (`AgentStart::WaitsForIdle`).
 
 A method whose declared result type contains a stream records `AgentInvocationReturned` with
 the value and its bindings in the same batch as its `StreamRegistered` entries. This includes
@@ -89,7 +127,21 @@ stays inline.
 - **Replay** consumes the terminal at the return, where the live run wrote it. The invocation's
   replay anchor stays open until its `AgentInvocationSettled` or the replay tail, so its
   `Start`/`End` entries may follow its terminal; abandoned-`Start` and closed-anchor checks run
-  when the anchor closes.
+  when the anchor closes. On an agent that is not serial, replay runs the same busy period:
+  it starts each recorded invocation at its `AgentInvocationStarted`, drives the invocations in
+  flight in one event-loop run until the next `AgentInvocationStarted` is at the cursor's head
+  and then until the guest blocks, and on a durable agent hands the invocations still in flight
+  at the replay tail over to the invocation loop (`PreparedInstance::Ready`), once no
+  filesystem call holds a lease. File streams lease only while an operation runs and take the
+  Store's current generation handle at each operation, so a stream that replay opened does not
+  delay the hand-over and keeps working after it. The replay
+  tail counts only when nothing consumed is still on its way: no entry waits buffered at the
+  head, no guest delivery of a consumed entry and no read of an invocation terminal is in
+  progress (a terminal read also consumes the hints after the terminal, so an invocation handed
+  over before it received its terminal would record its `AgentInvocationSettled` again). On a
+  serial agent, replay runs the Store until the agent is idle after each
+  `AgentInvocationSettled`, before it reads the next `AgentInvocationStarted`, as the live serial
+  gate does, so the entries of work that outlived the settlement replay in place.
   Background work can continue live at the replay tail once that terminal is read, before the
   result is recorded. The consumed terminal still decides the result: a Store that switched to
   live in between records no second terminal.
@@ -113,11 +165,21 @@ stays inline.
   no background work is left: a durable agent reconstructs to write `Settled`, and an ephemeral
   agent fails (`EphemeralCannotSuspend`) while keeping the recorded result.
 - **Session failure** is decided in `on_invocation_failure` after all trap conversions. Durable suspend and restart leave the session open, including failures while recording completion. Ephemeral suspend and restart become invocation errors; session observers read the recorded failure. A user interrupt finishes with its interrupt kind. Jump and shard loss write no session terminal. Retry teardown passes no session.
+- **A trap stops every running invocation.** On an agent that is not serial, a trap stops every
+  invocation in flight and all background work, and the retry policy applies to the agent: each
+  invocation without a result shows `retrying`, and a give-up fails each of them with the trap and
+  makes each recorded success `background-failed`. The `Error` names the invocation whose code
+  trapped when Wasmtime reports its task group (`TaskGroupHook::handle_trap`,
+  `InvocationAttribution::trapped`), and no invocation otherwise; its retry point is the
+  `AgentInvocationStarted` of the oldest invocation in flight, so all retries of the agent count
+  against one retry state. A rejection still names only its own invocation, and an in-function
+  retry stays the retry of its own call. The schema producers of every invocation in flight settle
+  with the trap (`Invocations::settle_producers`).
 - **Read-only strictness** of a read-only method lasts through its drain: background work that
   attempts a write side effect (`WriteLocal` or `WriteRemote`) traps with `ReadOnlyViolation`
   after the result, which fails the agent without replacing the recorded result.
 - **Status** stays `Running` from a terminal with `awaits_settlement` until its
-  `AgentInvocationSettled` (`AgentStatusRecord::settling_invocation`), so interrupts, crash
+  `AgentInvocationSettled` (`Settling` in `AgentStatusRecord::running`), so interrupts, crash
   recovery and shard assignment treat a draining agent as running.
 - **The `Settled` commit** of a live durable invocation whose next work is a due queued
   invocation is left to the `AgentInvocationStarted` commit of that invocation, which stores both

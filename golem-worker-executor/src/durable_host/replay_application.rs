@@ -263,7 +263,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 config
                                     .plugins
                                     .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
+                                    .map(|plugin| plugin.installation_id)
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -347,7 +347,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 active.fence_entity_bodies(winner).await;
                             } else {
                                 cleanup_operations.close_failed_attachments();
-                                cleanup_operations.drain_owner_failure_lanes().await;
+                                cleanup_operations.remove_owner_failure_operations();
                             }
                             Ok(())
                         },

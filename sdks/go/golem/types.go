@@ -94,7 +94,20 @@ type (
 	TextModality                    = values.TextModality
 	BinaryModality                  = values.BinaryModality
 	MultimodalOf[T any]             = values.MultimodalOf[T]
-	Multimodal                      = values.Multimodal
+)
+
+// The standard multimodal value and the task update of an A2A handler; see
+// the core values package.
+type (
+	Multimodal      = values.Multimodal
+	Part            = values.Part
+	PartAnnotations = values.PartAnnotations
+	TextPart        = values.TextPart
+	BinaryPart      = values.BinaryPart
+	DataPart        = values.DataPart
+	TaskUpdate      = values.TaskUpdate
+	ProgressUpdate  = values.ProgressUpdate
+	ArtifactUpdate  = values.ArtifactUpdate
 )
 
 // Secret is a handle to a secret, obtained from the agent's config ([Context.Config] /

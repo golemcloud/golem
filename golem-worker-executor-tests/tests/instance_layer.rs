@@ -43,7 +43,10 @@ use golem_common::model::entity::{
 };
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
-use golem_common::model::oplog::payload::types::SerializablePermissionCardLiveness;
+use golem_common::model::oplog::payload::types::{
+    RecordedToolResult, SerializableEntityBodyExecution, SerializablePermissionCardLiveness,
+    SerializableToolOperationTerminal, SerializableToolStructuredResult,
+};
 use golem_common::model::oplog::payload::{
     HostRequest, HostRequestEntityInvocation, HostRequestNoInput,
     HostRequestPermissionCardLiveness, HostResponse, HostResponseEntityInvocation,
@@ -61,7 +64,7 @@ use golem_common::model::tool::{
 use golem_common::model::{AgentInvocation, AgentInvocationResult, InvocationId, OwnedAgentId};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::SchemaValue;
-use golem_common::schema::{SchemaGraph, SecretValuePayload};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, SecretValuePayload};
 use golem_common::{agent_key, data_value, widen_infallible};
 use golem_schema::schema::wit::{SecretResolver, decode_value, decode_value_with, encode_graph};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -125,6 +128,29 @@ struct FixedSecretsEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for FixedSecretsEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        Option<golem_common::model::card::owner::EnvironmentOwnerPattern>,
+        WorkerExecutorError,
+    > {
+        if !self
+            .secrets
+            .values()
+            .any(|secret| secret.environment_id == environment_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            },
+        ))
+    }
+
     async fn get_agent_deployment(
         &self,
         _environment: golem_common::model::environment::EnvironmentId,
@@ -307,12 +333,7 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
     for historical in [false, true] {
         let parent_start = stage_invocation_started(&active).await?;
         let parent_id = OwnerInvocationId::Agent(parent_start);
-        let parent = active
-            .execution()
-            .lane()
-            .enter_primary(parent_start)?
-            .acquire()
-            .await?;
+        let parent = active.execution().lane().enter_primary(parent_start)?;
         let caller = callers::agent(worker_id.agent_id, agent.agent_type.clone());
         let scope = if historical {
             replay_invocation_scope(
@@ -578,7 +599,6 @@ async fn record_entity_call(
             function_name,
             invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
-            driver: None,
             request,
             durable_function_type,
             span_started: None,
@@ -759,12 +779,7 @@ async fn cross_store_wallet_change(
         .await
         .next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
-    let parent = active
-        .execution()
-        .lane()
-        .enter_primary(parent_start)?
-        .acquire()
-        .await?;
+    let parent = active.execution().lane().enter_primary(parent_start)?;
     let caller = callers::agent(worker_id.agent_id, agent.agent_type.clone());
     let entity =
         AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("wallet-observer").unwrap());
@@ -1200,7 +1215,7 @@ async fn gol838_retained_replay_preparation_is_helped_or_fails_closed(
     Ok(())
 }
 
-async fn initialize_entity(
+pub(crate) async fn initialize_entity(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1277,7 +1292,7 @@ async fn invoke_sleep_p3(
     Ok(())
 }
 
-async fn invoke_entity_method(
+pub(crate) async fn invoke_entity_method(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1491,9 +1506,6 @@ where
     let parent_id = OwnerInvocationId::Agent(parent_start);
     let parent = lane
         .enter_primary(parent_start)
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-        .acquire()
-        .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let caller = callers::agent(
         owner_id.agent_id,
@@ -1712,7 +1724,6 @@ async fn stage_entity_boundary(
             function_name: HostFunctionName::GolemEntityInvoke,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(
                 HostRequest::EntityInvocation(HostRequestEntityInvocation {
                     metadata: desert_rust::serialize_to_byte_vec(&metadata).unwrap(),
@@ -1743,7 +1754,6 @@ async fn record_entity_self_wallet(
             function_name: HostFunctionName::GolemPermissionsSelfWallet,
             invocation_id: Some(DurableInvocationId::new(entity_start_index, ordinal)),
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(HostRequest::NoInput(
                 HostRequestNoInput {},
             )))),
@@ -1788,7 +1798,6 @@ async fn record_live_card_liveness(
             function_name: HostFunctionName::GolemPermissionsCardLiveness,
             invocation_id: Some(DurableInvocationId::new(entity_start, ordinal)),
             observational_owner: None,
-            driver: None,
             request: Some(OplogPayload::Inline(Box::new(
                 HostRequest::PermissionCardLiveness(HostRequestPermissionCardLiveness {
                     card_id: card.card_id().0,
@@ -1824,6 +1833,13 @@ async fn finish_entity_boundary(
     active: &ActiveAgent<TestWorkerCtx>,
     start_index: OplogIndex,
 ) -> Result<(), WorkerExecutorError> {
+    let terminal = SerializableToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Executed,
+        result: RecordedToolResult::Inline(Ok(SerializableToolStructuredResult { result: None })),
+        admission_refusal: None,
+    }
+    .into_typed_schema_value()
+    .unwrap();
     active
         .execution()
         .oplog()
@@ -1832,10 +1848,7 @@ async fn finish_entity_boundary(
             start_index,
             response: Some(OplogPayload::Inline(Box::new(
                 HostResponse::EntityInvocation(HostResponseEntityInvocation {
-                    result: Ok(golem_common::schema::TypedSchemaValue::new(
-                        SchemaGraph::anonymous(SchemaType::tuple(vec![])),
-                        SchemaValue::Tuple { elements: vec![] },
-                    )),
+                    result: Ok(terminal),
                 }),
             ))),
             forced_commit: false,
@@ -1846,7 +1859,7 @@ async fn finish_entity_boundary(
     Ok(())
 }
 
-fn middleware_activation(
+pub(crate) fn middleware_activation(
     executable: ExecutableTarget,
     middleware_name: ToolMiddlewareName,
 ) -> EntityActivation {
@@ -1957,7 +1970,7 @@ async fn completed_entity_replay_rejects_positional_calls(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
     let lane = active.execution().lane();
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let live_scope = invocation_scope(
         &owner_id,
         &entity,
@@ -2006,7 +2019,7 @@ async fn completed_entity_replay_rejects_positional_calls(
             None,
         )
         .await?;
-    let replay_primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let replay_primary = lane.enter_primary(parent_start)?;
     active
         .execution()
         .test_replay_invocation_started(parent_start)
@@ -2139,7 +2152,7 @@ async fn retry_decisions_replay_jitter_and_typed_errors(
     };
     let mut live_result = None;
     for replay in [false, true] {
-        let primary = lane.enter_primary(parent_start)?.acquire().await?;
+        let primary = lane.enter_primary(parent_start)?;
         let claim = if replay {
             active
                 .execution()
@@ -2402,8 +2415,9 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let expected_plaintext = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let secret_snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };
@@ -2412,7 +2426,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     stage_entity_boundary(
         &active_agent,
         &invocation_scope(
@@ -2520,7 +2534,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
         )
         .await?;
 
-    let replay_primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let replay_primary = lane.enter_primary(parent_start)?;
     active_agent
         .execution()
         .test_replay_invocation_started(parent_start)
@@ -2688,8 +2702,9 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let expected = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };
@@ -2698,7 +2713,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     stage_entity_boundary(
         &active_agent,
         &invocation_scope(
@@ -2791,7 +2806,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
             .queue_card_install(&worker_id.agent_id, registry_test_card())
             .await?;
     }
-    let replay_primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let replay_primary = lane.enter_primary(parent_start)?;
     active_agent
         .execution()
         .test_replay_invocation_started(parent_start)
@@ -2913,12 +2928,7 @@ async fn gol838_retained_entity_roots_survive_body_cleanup_and_detached_settleme
         .await
         .next();
     let parent_id = OwnerInvocationId::Agent(start);
-    let parent = active
-        .execution()
-        .lane()
-        .enter_primary(start)?
-        .acquire()
-        .await?;
+    let parent = active.execution().lane().enter_primary(start)?;
     let shared = CardId::new();
     let first_root = CardId::new();
     let second_root = CardId::new();
@@ -3345,7 +3355,7 @@ async fn transient_entity_store_uses_owner_execution_and_scoped_cleanup(
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn entity_slots_lane_and_all_live_call_modes(
+async fn entity_slots_and_all_live_call_modes(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -3398,11 +3408,11 @@ async fn entity_slots_lane_and_all_live_call_modes(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let slot = active_agent.entity_slot(&entity);
 
-    // Incapable synchronous, asynchronous, and fire-and-forget calls all begin immediately while
-    // the primary still owns the filesystem lane, and same-entity calls use distinct Stores.
+    // Synchronous, asynchronous, and fire-and-forget calls all begin immediately while the primary
+    // runs, and same-entity calls use distinct Stores.
     let overlap_started = Arc::new(tokio::sync::Barrier::new(4));
     let overlap_release = Arc::new(tokio::sync::Barrier::new(4));
     let sync_scope = invocation_scope(
@@ -3533,7 +3543,8 @@ async fn entity_slots_lane_and_all_live_call_modes(
     assert_eq!(slot.active_invocation_count(), 0);
     assert_eq!(slot.charged_linear_memory_bytes(), 0);
 
-    // Two synchronous capable calls to the same slot serialize on the owner lane, not the slot.
+    // Two synchronous filesystem-capable calls to the same slot run at once: the owner lane
+    // only tracks the call graph and never serializes bodies.
     let first_start = root_start.next().next().next().next();
     let first_scope = invocation_scope(
         &owner_id,
@@ -3543,10 +3554,10 @@ async fn entity_slots_lane_and_all_live_call_modes(
         capable_activation.clone(),
         caller.clone(),
     );
-    let (first_started, first_started_rx) = tokio::sync::oneshot::channel();
-    let (release_first, release_first_rx) = tokio::sync::oneshot::channel();
-    let (first_finalizing, first_finalizing_rx) = tokio::sync::oneshot::channel();
-    let (release_first_finalizer, release_first_finalizer_rx) = tokio::sync::oneshot::channel();
+    let capable_started = Arc::new(tokio::sync::Barrier::new(3));
+    let capable_release = Arc::new(tokio::sync::Barrier::new(3));
+    let first_started = capable_started.clone();
+    let first_release = capable_release.clone();
     let first = active_agent.start_entity_invocation(
         root_id.clone(),
         first_scope,
@@ -3566,16 +3577,12 @@ async fn entity_slots_lane_and_all_live_call_modes(
                     2,
                     "filesystem-capable entity Stores retain the standard preopens"
                 );
-                let _ = first_started.send(());
-                let _ = release_first_rx.await;
+                first_started.wait().await;
+                first_release.wait().await;
                 Ok(())
             })
         },
-        move |result| async move {
-            let _ = first_finalizing.send(());
-            let _ = release_first_finalizer_rx.await;
-            result
-        },
+        std::future::ready,
     )?;
     let second_scope = invocation_scope(
         &owner_id,
@@ -3585,7 +3592,8 @@ async fn entity_slots_lane_and_all_live_call_modes(
         capable_activation.clone(),
         caller.clone(),
     );
-    let (second_started, second_started_rx) = tokio::sync::oneshot::channel();
+    let second_started = capable_started.clone();
+    let second_release = capable_release.clone();
     let second = active_agent.start_entity_invocation(
         root_id.clone(),
         second_scope,
@@ -3593,49 +3601,24 @@ async fn entity_slots_lane_and_all_live_call_modes(
         EntityCallMode::Synchronous,
         move |_, _| {
             Box::pin(async move {
-                let _ = second_started.send(());
+                second_started.wait().await;
+                second_release.wait().await;
                 Ok(())
             })
         },
         std::future::ready,
     )?;
-    tokio::time::timeout(std::time::Duration::from_secs(10), first_started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(10), capable_started.wait())
         .await
-        .expect("first capable body must start")?;
-    let mut second_started_rx = Box::pin(second_started_rx);
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            &mut second_started_rx
-        )
-        .await
-        .is_err(),
-        "the second capable body must wait for the first terminal"
-    );
-    let _ = release_first.send(());
-    let first_root = root_id.clone();
-    let first_waiter = tokio::spawn(async move { first.await_result(&first_root).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), first_finalizing_rx)
-        .await
-        .expect("outer-terminal finalizer must run after the body")?;
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            &mut second_started_rx
-        )
-        .await
-        .is_err(),
-        "the lane must remain held until the durable outer-terminal finalizer completes"
-    );
-    let _ = release_first_finalizer.send(());
-    first_waiter.await??;
-    tokio::time::timeout(std::time::Duration::from_secs(10), &mut second_started_rx)
-        .await
-        .expect("second capable body must start after first terminal")?;
+        .expect("both filesystem-capable bodies must run at once");
+    assert_eq!(lane.metadata().active_invocation_count, 3);
+    capable_release.wait().await;
+    first.await_result(&root_id).await?;
     second.await_result(&root_id).await?;
+    assert_eq!(lane.metadata().active_invocation_count, 1);
 
-    // A body panic is converted to a terminal error while the registration and lane remain held
-    // through the durable outer-terminal finalizer.
+    // A body panic is converted to a terminal error while the slot registration and the call
+    // graph registration remain through the durable outer-terminal finalizer.
     let panic_start = first_start.next().next();
     let panic_scope = invocation_scope(
         &owner_id,
@@ -3645,7 +3628,6 @@ async fn entity_slots_lane_and_all_live_call_modes(
         capable_activation.clone(),
         caller.clone(),
     );
-    let panic_invocation = OwnerInvocationId::Entity(panic_scope.invocation_id().clone());
     let (panic_finalizing, panic_finalizing_rx) = tokio::sync::oneshot::channel();
     let (release_panic_finalizer, release_panic_finalizer_rx) = tokio::sync::oneshot::channel();
     let panicking = active_agent.start_entity_invocation(
@@ -3673,11 +3655,11 @@ async fn entity_slots_lane_and_all_live_call_modes(
         .await
         .expect("a body panic must reach the outer-terminal finalizer")?;
     assert_eq!(slot.active_invocation_count(), 1);
-    assert_eq!(lane.holder(), Some(panic_invocation));
+    assert_eq!(lane.metadata().active_invocation_count, 2);
     let _ = release_panic_finalizer.send(());
     assert!(panic_waiter.await?.is_err());
 
-    // A capable async body is launch-deferred until get/await establishes the causal lane grant.
+    // A capable asynchronous body starts at its Start, before anything awaits it.
     let async_capable_scope = invocation_scope(
         &owner_id,
         &entity,
@@ -3702,30 +3684,16 @@ async fn entity_slots_lane_and_all_live_call_modes(
         },
         std::future::ready,
     )?;
-    let mut async_started_rx = Box::pin(async_started_rx);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut async_started_rx)
-            .await
-            .is_err(),
-        "capable async body must not start at Start"
-    );
-    assert_eq!(slot.active_invocation_count(), 1);
-    assert_eq!(
-        slot.charged_linear_memory_bytes(),
-        0,
-        "a launch-deferred invocation has no Store charge before its lane grant"
-    );
-    let wait_root = root_id.clone();
-    let async_waiter = tokio::spawn(async move { async_capable.await_result(&wait_root).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), &mut async_started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(10), async_started_rx)
         .await
-        .expect("await must grant the capable body the lane")?;
+        .expect("a capable asynchronous body must start without an await")?;
+    assert_eq!(slot.active_invocation_count(), 1);
     assert!(slot.charged_linear_memory_bytes() > 0);
     let _ = release_async.send(());
-    async_waiter.await??;
+    async_capable.await_result(&root_id).await?;
 
-    // A dropped capable fire-and-forget handle does not suppress its body; it becomes eligible at
-    // the launching invocation's terminal and still drops its Store when done.
+    // A dropped capable fire-and-forget handle does not suppress its body, and the body drops its
+    // Store when done.
     let fire_capable_scope = invocation_scope(
         &owner_id,
         &entity,
@@ -3749,20 +3717,14 @@ async fn entity_slots_lane_and_all_live_call_modes(
         },
         std::future::ready,
     )?;
-    let mut fire_started_rx = Box::pin(fire_started_rx);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut fire_started_rx)
-            .await
-            .is_err()
-    );
     drop(fire_capable);
-    drop(root);
-    tokio::time::timeout(std::time::Duration::from_secs(10), &mut fire_started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(10), fire_started_rx)
         .await
-        .expect("primary terminal must grant a queued fire-and-forget body")?;
+        .expect("a capable fire-and-forget body must start at its Start")?;
     tokio::time::timeout(std::time::Duration::from_secs(10), fire_completed_rx)
         .await
         .expect("dropped fire-and-forget handle must not abort its body")?;
+    drop(root);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while slot.active_invocation_count() != 0 {
             tokio::task::yield_now().await;
@@ -3831,7 +3793,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
     let lane = active_agent.execution().lane();
     let root_start = stage_invocation_started(&active_agent).await?;
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let middleware_start = root_start.next();
     let middleware_scope = invocation_scope(
         &owner_id,
@@ -3958,7 +3920,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
 
     let delete_parent_start = stage_invocation_started(&active_agent).await?;
     let delete_parent = OwnerInvocationId::Agent(delete_parent_start);
-    let delete_parent_permit = lane.enter_primary(delete_parent_start)?.acquire().await?;
+    let delete_parent_permit = lane.enter_primary(delete_parent_start)?;
     let delete_start = delete_parent_start.next();
     let delete_scope = invocation_scope(
         &owner_id,
@@ -4042,7 +4004,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
+async fn entity_filesystem_streams_share_root_and_run_beside_executor_inspection(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -4088,7 +4050,7 @@ async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let scope = invocation_scope(
         &owner_id,
         &entity,
@@ -4135,28 +4097,20 @@ async fn entity_filesystem_streams_share_root_and_block_executor_inspection(
         .await
         .expect("filesystem-capable entity body must start")?;
 
-    let inspecting_executor = executor.clone();
-    let inspecting_worker = worker_id.clone();
-    let mut inspection = tokio::spawn(async move {
-        inspecting_executor
-            .get_file_contents(&inspecting_worker, "/entity-stream.bin")
-            .await
-    });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut inspection)
-            .await
-            .is_err(),
-        "executor filesystem inspection must not overlap a capable entity body"
-    );
+    // The inspection runs while the capable entity body holds the lane, and sees what it wrote
+    // in the owner's root.
+    let contents = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.get_file_contents(&worker_id, "/entity-stream.bin"),
+    )
+    .await
+    .expect("executor filesystem inspection must not wait for a capable entity body")?;
+    assert_eq!(contents.len(), 131_072);
+    assert!(contents.iter().all(|byte| *byte == 0));
 
     let _ = release_body.send(());
     body.await_result(&root_id).await?;
     drop(root);
-    let contents = tokio::time::timeout(std::time::Duration::from_secs(10), inspection)
-        .await
-        .expect("inspection must resume after the entity returns the lane")??;
-    assert_eq!(contents.len(), 131_072);
-    assert!(contents.iter().all(|byte| *byte == 0));
     Ok(())
 }
 
@@ -4205,7 +4159,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
     let entity_start = parent_start.next();
     let parent_id = OwnerInvocationId::Agent(parent_start);
 
-    let primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let primary = lane.enter_primary(parent_start)?;
     let authority_wallet = active_agent.primary().get_wallet_cards().await?;
     let live_scope = invocation_scope(
         &owner_id,
@@ -4273,7 +4227,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
         )
         .await?;
 
-    let replay_primary = lane.enter_primary(parent_start)?.acquire().await?;
+    let replay_primary = lane.enter_primary(parent_start)?;
     active_agent
         .execution()
         .test_replay_invocation_started(parent_start)
@@ -4450,7 +4404,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         .await
         .next();
     let root_id = OwnerInvocationId::Agent(root_start);
-    let root = lane.enter_primary(root_start)?.acquire().await?;
+    let root = lane.enter_primary(root_start)?;
     let authority_wallet = active_agent.primary().get_wallet_cards().await?;
 
     let first_scope = invocation_scope(
@@ -4755,7 +4709,7 @@ async fn entity_secret_policy_denies_unreadable_owner_secret(
     let denial_invocation = before_denial.next();
     let config_parent_id = OwnerInvocationId::Agent(denial_invocation);
     let lane = active_agent.execution().lane();
-    let replay_primary = lane.enter_primary(denial_invocation)?.acquire().await?;
+    let replay_primary = lane.enter_primary(denial_invocation)?;
     active_agent
         .execution()
         .test_replay_invocation_started(denial_invocation)
@@ -4949,7 +4903,7 @@ async fn entity_secret_policy_denies_unreadable_owner_secret(
     let reveal_invocation = before_reveal_denial.next();
     let parent_id = OwnerInvocationId::Agent(reveal_invocation);
     let lane = active_agent.execution().lane();
-    let replay_primary = lane.enter_primary(reveal_invocation)?.acquire().await?;
+    let replay_primary = lane.enter_primary(reveal_invocation)?;
     active_agent
         .execution()
         .test_replay_invocation_started(reveal_invocation)
@@ -5018,7 +4972,7 @@ async fn entity_secret_policy_denies_unreadable_owner_secret(
             None,
         )
         .await?;
-    let replay_primary = lane.enter_primary(reveal_invocation)?.acquire().await?;
+    let replay_primary = lane.enter_primary(reveal_invocation)?;
     active_agent
         .execution()
         .test_replay_invocation_started(reveal_invocation)

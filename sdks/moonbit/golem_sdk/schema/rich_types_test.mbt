@@ -1,6 +1,99 @@
 ///|
+test "native JSON uses the host depth boundary in native and wire codecs" {
+  for depth in [126, 127, 128, 200] {
+    for empty in [false, true] {
+      let mut value : Json = if empty {
+        []
+      } else {
+        "quoted \\\" [{}] \\ brackets"
+      }
+      for i in (if empty { 1 } else { 0 })..<depth {
+        value = if i % 2 == 0 { [value] } else { { "child": value } }
+      }
+      let raw = @model.SchemaValue::Json(value.stringify())
+      let wire : @types.SchemaValueTree = {
+        value_nodes: [@types.JsonValue(value.stringify())],
+        root: 0,
+      }
+      if depth <= 127 {
+        let decoded : Json = from_value_as(raw)
+        assert_eq(decoded, value)
+        let decoded : Json = from_wire(into_wire(value))
+        assert_eq(decoded, value)
+        let decoded : Json = from_wire(wire)
+        assert_eq(decoded, value)
+      } else {
+        try {
+          let _ : Json = from_value_as(raw)
+        } catch {
+          FromSchemaError::Custom(message) =>
+            assert_true(message.contains("maximum depth of 127"))
+          error => fail("unexpected error: \{repr(error)}")
+        } noraise {
+          _ => fail("expected depth error")
+        }
+        try into_wire(value) catch {
+          WireError::Invalid(message) =>
+            assert_true(message.contains("maximum depth of 127"))
+        } noraise {
+          _ => fail("expected depth error")
+        }
+        try {
+          let _ : Json = from_wire(wire)
+        } catch {
+          WireError::Invalid(message) =>
+            assert_true(message.contains("maximum depth of 127"))
+        } noraise {
+          _ => fail("expected depth error")
+        }
+      }
+    }
+  }
+}
+
+///|
+test "native JSON schema and wire roundtrip every top-level kind" {
+  let values : Array[Json] = [
+    { "b": [1, null, { "x": "y" }], "a": 1.5 },
+    [false, 2],
+    null,
+    false,
+    3.5,
+    "text",
+  ]
+  assert_eq(
+    into_schema_graph((type_tag() : TypeTag[Json])).root,
+    @model.schema_type(@model.Json),
+  )
+  for value in values {
+    assert_eq(rich_roundtrip(value), value)
+    let decoded : Json = from_wire(into_wire(value))
+    assert_eq(decoded, value)
+    let nested : Array[Json?] = [Some(value), None]
+    let decoded_nested : Array[Json?] = from_wire(into_wire(nested))
+    assert_eq(decoded_nested, nested)
+  }
+  try {
+    let _ : Json = from_value_as(@model.SchemaValue::Json("{"))
+  } catch {
+    FromSchemaError::Custom(_) => ()
+    error => fail("unexpected error: \{repr(error)}")
+  } noraise {
+    _ => fail("expected malformed JSON rejection")
+  }
+  try {
+    let _ : Json = from_wire({ value_nodes: [@types.JsonValue("{")], root: 0, })
+  } catch {
+    WireError::Invalid(_) => ()
+  } noraise {
+    _ => fail("expected malformed JSON wire rejection")
+  }
+}
+
+///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct TestBytesUnit {} derive(Debug, Eq)
+struct TestBytesUnit {}
 
 ///|
 impl QuantityUnit for TestBytesUnit with fn type_id() {
@@ -18,8 +111,9 @@ impl QuantityUnit for TestBytesUnit with fn allowed_suffixes() {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct DigestText {} derive(Debug, Eq)
+struct DigestText {}
 
 ///|
 impl TextSpec for DigestText with fn type_id() {

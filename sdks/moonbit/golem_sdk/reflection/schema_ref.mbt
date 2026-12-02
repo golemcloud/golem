@@ -5,11 +5,12 @@
 /// can omit. They apply only to the JSON surface (`pack_json` and
 /// `to_json_schema`); the graph, the root, and value validation stay the
 /// unchanged record.
+#derive(Debug, Eq)
 pub struct SchemaRef {
   graph : @model.SchemaGraph
   root : @model.SchemaType
   priv root_defaults : Map[String, @model.SchemaValue]
-} derive(Debug, Eq)
+}
 
 ///|
 fn SchemaRef::new(
@@ -359,6 +360,11 @@ fn SchemaRef::validate_refinements(
     (U64(r), U64(v)) => check_unsigned_refinement(r, v)
     (F32(r), F32(v)) => check_numeric_refinement(r, v.to_double())
     (F64(r), F64(v)) => check_numeric_refinement(r, v)
+    (Json, Json(text)) => {
+      let _ = @schema.parse_json_value(text) catch {
+        error => raise Schema(repr(error))
+      }
+    }
     (Record(fields), Record(values)) =>
       for index in 0..<fields.length() {
         self.validate_refinements(fields[index].body, values[index])
@@ -708,7 +714,7 @@ fn json_int64_string(value : Json) -> Int64 raise ReflectError {
   guard re"^(?:0|-[1-9][0-9]*|[1-9][0-9]*)$".execute(text) is Some(_) else {
     raise json_error("expected a canonical signed integer string")
   }
-  @string.parse_int64(text.view(), base=10) catch {
+  @string.parse_int64(text[:], radix=10) catch {
     _ => raise json_error("signed integer is outside the s64 range")
   }
 }
@@ -719,7 +725,7 @@ fn json_uint64_string(value : Json) -> UInt64 raise ReflectError {
   guard re"^(?:0|[1-9][0-9]*)$".execute(text) is Some(_) else {
     raise json_error("expected a canonical unsigned integer string")
   }
-  @string.parse_uint64(text.view(), base=10) catch {
+  @string.parse_uint64(text[:], radix=10) catch {
     _ => raise json_error("unsigned integer is outside the u64 range")
   }
 }
@@ -737,7 +743,7 @@ fn required_field(
 
 ///|
 fn binary_to_json(bytes : FixedArray[Byte]) -> String {
-  @base64.encode(Bytes::from_array(bytes).view(), padding=false)
+  @base64.encode(Bytes::from_array(bytes)[:], padding=false)
   .replace_all(old="+", new="-")
   .replace_all(old="/", new="_")
 }
@@ -1072,6 +1078,10 @@ fn SchemaRef::unpack(
       Json::string(value)
     (@model.SchemaTypeBody::Uuid, @model.SchemaValue::Uuid(value)) =>
       Json::string(@types.uuid_to_string(value))
+    (@model.SchemaTypeBody::Json, @model.SchemaValue::Json(text)) =>
+      @schema.parse_json_value(text) catch {
+        error => raise Schema(repr(error))
+      }
     (
       @model.SchemaTypeBody::Union(branches),
       @model.SchemaValue::Union(tag, value),
@@ -1350,6 +1360,12 @@ fn SchemaRef::pack(
     }
     Path(_) => Path(json_string(json))
     Url(_) => Url(json_string(json))
+    Json => {
+      @schema.validate_json_depth(json) catch {
+        error => raise json_error(repr(error))
+      }
+      @model.SchemaValue::Json(json.stringify())
+    }
     Uuid =>
       match @types.parse_uuid(json_string(json)) {
         Ok(value) => Uuid(value)

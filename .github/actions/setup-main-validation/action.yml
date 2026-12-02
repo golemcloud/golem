@@ -14,7 +14,7 @@ runs:
     - uses: ./.validation-control/.github/actions/setup-js-wasm-tools
       with:
         node-version: '24'
-        wasm-rquickjs-version: '0.5.6'
+        wasm-rquickjs-version: '0.5.7'
         install-cargo-component: 'true'
     - uses: oven-sh/setup-bun@v2
     - name: Install validation tooling for selected and control sources
@@ -30,8 +30,8 @@ runs:
     - uses: ./.validation-control/.github/actions/setup-mill
     - uses: hustcer/setup-moonbit@v1
       with:
-        version: '0.10.18+6c83a7f62'
-        core-version: '0.10.18+6c83a7f62'
+        version: '1.0.0-rc1+3c0520448'
+        core-version: '1.0.0-rc1+3c0520448'
     - uses: actions/setup-go@v5
       with:
         go-version-file: sdks/go/golem/go.mod

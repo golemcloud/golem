@@ -17,35 +17,12 @@ use test_r::test;
 
 #[test]
 fn dropped_p3_write_progress_sender_reports_error() {
-    let (chunks_tx, _chunks_rx) = tokio::sync::mpsc::unbounded_channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let mut consumer = FilesystemWriteConsumer {
-        chunks_tx: Some(chunks_tx),
-        pending_chunk: Some(PendingFilesystemWriteChunk { result_rx }),
-    };
+    let mut pending = PendingFilesystemWriteChunk { result_rx };
     drop(result_tx);
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    assert!(matches!(
-        consumer.poll_pending_result(&mut cx),
-        Poll::Ready(Err(_))
-    ));
-}
-
-#[test]
-async fn dropped_p3_result_future_does_not_cancel_the_stream_write() {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    drop(result_rx);
-    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let completed_by_operation = completed.clone();
-
-    complete_filesystem_write_task(result_tx, async move {
-        completed_by_operation.store(true, std::sync::atomic::Ordering::Release);
-        Ok(Ok(()))
-    })
-    .await;
-
-    assert!(completed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(matches!(pending.poll_result(&mut cx), Poll::Ready(Err(_))));
 }
 
 #[test]

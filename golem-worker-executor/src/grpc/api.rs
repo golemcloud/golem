@@ -362,13 +362,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .instrument(record.span.clone())
             .await;
         match result {
-            Ok(result) => record.succeed(Ok(Response::new(
+            Ok((result, retained_start)) => record.succeed(Ok(Response::new(
                 golem::workerexecutor::v1::GetAgentMetadataResponse {
                     result: Some(
                         golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
                             result,
                         ),
                     ),
+                    retained_start: retained_start.map(|start| start.as_u64()),
                 },
             ))),
             Err(err @ WorkerExecutorError::AgentNotFound { .. }) => record.succeed(Ok(
@@ -378,6 +379,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             err.clone().into(),
                         ),
                     ),
+                    retained_start: None,
                 }),
             )),
             Err(mut err) => record.fail(
@@ -388,6 +390,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 err.clone().into(),
                             ),
                         ),
+                        retained_start: None,
                     },
                 )),
                 &mut err,
@@ -866,6 +869,35 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             Err(mut err) => record.fail(
                 Ok(Response::new(GetInvocationResponse {
                     result: Some(get_invocation_response::Result::Failure(err.clone().into())),
+                })),
+                &mut err,
+            ),
+        }
+    }
+
+    async fn invocation_handle(
+        &self,
+        request: Request<golem::workerexecutor::v1::InvocationHandleRequest>,
+    ) -> Result<Response<golem::workerexecutor::v1::InvocationHandleResponse>, Status> {
+        use golem::workerexecutor::v1::{InvocationHandleResponse, invocation_handle_response};
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "invocation_handle",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+        match self
+            .invocation_handle_internal(request)
+            .instrument(record.span.clone())
+            .await
+        {
+            Ok(success) => record.succeed(Ok(Response::new(InvocationHandleResponse {
+                result: Some(invocation_handle_response::Result::Success(success)),
+            }))),
+            Err(mut err) => record.fail(
+                Ok(Response::new(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Failure(
+                        err.clone().into(),
+                    )),
                 })),
                 &mut err,
             ),

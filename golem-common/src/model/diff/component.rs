@@ -26,7 +26,6 @@ use crate::schema::ComponentConfigSchema;
 use crate::schema::tool::{Tool, ToolMiddleware};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 /// Top-level diffable component state.
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +129,7 @@ pub struct ComponentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ComponentConfig {
@@ -147,7 +146,7 @@ pub struct ToolMiddlewareDeploymentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ToolMiddlewareDeploymentConfig {
@@ -189,7 +188,7 @@ pub struct ToolDeploymentConfig {
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_binding: Option<ToolBindingInput>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,7 +213,7 @@ pub struct ToolDeploymentConfigDiff {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub file_changes: BTreeMapDiff<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugin_changes: BTreeMapDiff<Uuid, PluginInstallation>,
+    pub plugin_changes: BTreeMapDiff<String, PluginInstallation>,
     pub environment_binding_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub component_binding_changes: BTreeMapDiff<String, ToolBindingInput>,
@@ -234,8 +233,8 @@ impl Diffable for ToolDeploymentConfig {
             .diff_with_current(&current.files_by_path)?
             .unwrap_or_default();
         let plugin_changes = new
-            .plugins_by_grant_id
-            .diff_with_current(&current.plugins_by_grant_id)?
+            .plugins_by_installation_name
+            .diff_with_current(&current.plugins_by_installation_name)?
             .unwrap_or_default();
         let environment_binding_changed = new.environment_binding != current.environment_binding;
         let component_binding_changes = new
@@ -312,7 +311,7 @@ mod tests {
             config: NormalizedJsonValue::new(serde_json::json!({})),
             env: BTreeMap::new(),
             files_by_path: BTreeMap::new(),
-            plugins_by_grant_id: BTreeMap::new(),
+            plugins_by_installation_name: BTreeMap::new(),
             environment_binding,
             component_bindings: BTreeMap::new(),
             agent_bindings: BTreeMap::new(),
@@ -381,9 +380,11 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: crate::model::agent::AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
+            a2a: None,
         }
     }
 
@@ -406,6 +407,66 @@ mod tests {
             diff.agent_type_changes.get("Counter"),
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
                 if *diff == counter_agent_type(crate::schema::SchemaType::u64())
+        ));
+    }
+
+    #[test]
+    fn a2a_handler_metadata_changes_component_hash_and_diff() {
+        let with_a2a = |handler: Option<&str>| {
+            let mut agent_type = counter_agent_type(crate::schema::SchemaType::string());
+            agent_type.a2a = handler.map(|handler| crate::model::agent::A2aDetails {
+                handler: handler.to_string(),
+                accepts: vec![],
+                produces: vec![],
+                skills: vec![],
+            });
+            Component {
+                agent_types: BTreeMap::from([("Counter".to_string(), agent_type.into())]),
+                ..component(tool_config(None))
+            }
+        };
+        let without = with_a2a(None);
+        let first = with_a2a(Some("on-message"));
+        let second = with_a2a(Some("on-other-message"));
+
+        assert_ne!(without.hash().unwrap(), first.hash().unwrap());
+        assert_ne!(first.hash().unwrap(), second.hash().unwrap());
+        for (new, current) in [(&first, &without), (&second, &first)] {
+            let diff = new.diff_with_current(current).unwrap().unwrap();
+            assert!(!diff.wasm_changed);
+            assert!(matches!(
+                diff.agent_type_changes.get("Counter"),
+                Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn json_tool_field_changes_deployment_hash_and_definition_diff() {
+        let mut current_config = tool_config(None);
+        current_config.definition.schema.root =
+            crate::schema::SchemaType::record(vec![crate::schema::NamedFieldType {
+                name: "payload".to_string(),
+                body: crate::schema::SchemaType::string(),
+                metadata: Default::default(),
+            }]);
+        let mut new_config = current_config.clone();
+        new_config.definition.schema.root =
+            crate::schema::SchemaType::record(vec![crate::schema::NamedFieldType {
+                name: "payload".to_string(),
+                body: crate::schema::SchemaType::json(),
+                metadata: Default::default(),
+            }]);
+        let current = component(current_config);
+        let new = component(new_config);
+
+        assert_ne!(current.hash().unwrap(), new.hash().unwrap());
+        let diff = new.diff_with_current(&current).unwrap().unwrap();
+        assert!(!diff.wasm_changed);
+        assert!(matches!(
+            diff.tool_deployment_config_changes.get("grep"),
+            Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
+                if diff.definition_changed
         ));
     }
 

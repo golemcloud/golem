@@ -33,10 +33,9 @@ pub(super) fn calculate_revoked_cards(
 /// leaves the list when a `PendingUpdate` pairs it, when a `FailedUpdate` ends it, or when an
 /// entry in a deleted region consumes it, so a revert does not make it run again.
 ///
-/// Skipped regions do not matter here: they represent jumps and updates, and anything that happens
-/// in them is part of the history (for example a new pending invocation arrives during an earlier
-/// iteration of a retried transaction). In a deleted region, an incoming invocation that has not
-/// been processed yet stays pending, and an invocation that was attempted there leaves the list.
+/// Skipped history can still contain pending invocations, for example one queued during an
+/// update. In a deleted region, an incoming invocation that has not been processed yet stays
+/// pending, and an invocation that was attempted there leaves the list.
 ///
 /// The list keeps a lightweight reference to the originating oplog entry; the full invocation
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
@@ -331,7 +330,7 @@ pub(super) fn calculate_source_card_transfers(
     transfers
 }
 
-// Jumps retain external stream effects; explicit reverts discard the removed history.
+// Reverts discard stream effects in the removed history.
 pub(super) fn calculate_durable_stream_sessions(
     mut sessions: DurableStreamSessionIndex,
     deleted_regions: &DeletedRegions,
@@ -345,8 +344,7 @@ pub(super) fn calculate_durable_stream_sessions(
     Ok(sessions)
 }
 
-// Jumps retain admitted external effects. Reverts force a fold from an earlier baseline,
-// where records in their deleted regions are excluded before this index is reconstructed.
+// Reconstruct the index from retained admissions only.
 pub(super) fn calculate_export_fork_admissions(
     mut admissions: ExportForkAdmissions,
     deleted_regions: &DeletedRegions,
@@ -381,14 +379,9 @@ pub(super) fn calculate_export_fork_admissions(
                 bytes,
                 cached: None,
             } => {
-                decoded = try_deserialize(bytes)
-                    .map_err(|error| {
-                        format!("failed to decode inline durable stream session record: {error}")
-                    })?
-                    .ok_or_else(|| {
-                        "failed to decode inline durable stream session record: unsupported serialization version"
-                            .to_string()
-                    })?;
+                decoded = decode(bytes).map_err(|error| {
+                    format!("failed to decode inline durable stream session record: {error}")
+                })?;
                 &decoded
             }
             OplogPayload::External { cached: None, .. } => {
@@ -618,7 +611,7 @@ pub(super) fn calculate_invocation_results(
     requests: InvocationRequests,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> (InvocationResultMembership, InvocationRequests) {
+) -> (InvocationResultMembership, InvocationRequests, RunningAfter) {
     let mut invocation_results = invocation_results;
     let revert_count = entries
         .values()
@@ -631,29 +624,65 @@ pub(super) fn calculate_invocation_results(
     );
     let mut requests = requests;
 
-    fold_invocation_result_entries(&mut requests, deleted_regions, entries, |key, position| {
-        // A withdrawal never replaces a result the membership holds. A key that only the
-        // Bloom filter may contain still records its withdrawal: the recent results must
-        // hold every result after the oldest one they keep, so the persisted index can
-        // answer a miss from them.
-        if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
-            return;
-        }
-        // A rejection `Error` names its cancelled request only when the cancellation was
-        // folded with it; otherwise the earlier fold has recorded the request.
-        let position = match invocation_results.position(key) {
-            Some(known) if position.request.is_none() => InvocationResultPosition {
-                request: known.request,
-                operation: known.operation.clone(),
-                accepted_at: known.accepted_at,
-                ..position
-            },
-            _ => position,
-        };
-        invocation_results.insert(*key, position)
-    });
+    let running_after =
+        fold_invocation_result_entries(&mut requests, deleted_regions, entries, |key, position| {
+            // A withdrawal never replaces a result the membership holds. A key that only the
+            // Bloom filter may contain still records its withdrawal: the recent results must
+            // hold every result after the oldest one they keep, so the persisted index can
+            // answer a miss from them.
+            if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
+                return;
+            }
+            // A rejection `Error` names its cancelled request only when the cancellation was
+            // folded with it; otherwise the earlier fold has recorded the request.
+            let position = match invocation_results.position(key) {
+                Some(known) if position.request.is_none() => InvocationResultPosition {
+                    request: known.request,
+                    operation: known.operation.clone(),
+                    accepted_at: known.accepted_at,
+                    ..position
+                },
+                _ => position,
+            };
+            invocation_results.insert(*key, position)
+        });
 
-    (invocation_results, requests)
+    (invocation_results, requests, running_after)
+}
+
+/// Whether the agent holds a running invocation after each entry of a fold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningAfter {
+    initially: bool,
+    changes: Vec<(OplogIndex, bool)>,
+}
+
+impl RunningAfter {
+    fn new(initially: bool) -> Self {
+        Self {
+            initially,
+            changes: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, index: OplogIndex, running: bool) {
+        if self
+            .changes
+            .last()
+            .map_or(self.initially, |(_, last)| *last)
+            != running
+        {
+            self.changes.push((index, running));
+        }
+    }
+
+    /// Whether the agent holds a running invocation after the entry at `index`.
+    pub fn at(&self, index: OplogIndex) -> bool {
+        match self.changes.partition_point(|(change, _)| *change <= index) {
+            0 => self.initially,
+            after => self.changes[after - 1].1,
+        }
+    }
 }
 
 /// The request entries of the invocations whose results a fold has not seen yet: the
@@ -661,7 +690,9 @@ pub(super) fn calculate_invocation_results(
 /// entries of the pending ones. A result takes the position of its request from here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, desert_rust::BinaryCodec)]
 pub struct InvocationRequests {
-    pub current: Option<RunningInvocation>,
+    /// The invocations that started and have not settled. Kept across folds, and in the status as
+    /// `AgentStatusRecord::running`, so a give-up in a later fold is attributed to a settling one.
+    pub running: RunningInvocations,
     pub pending: HashMap<InvocationId, InvocationRequestRef>,
     /// The last invocation cancelled before it started, with its `PendingAgentInvocation` entry.
     /// A rejection `Error` can follow the cancellation and name the same invocation.
@@ -671,17 +702,13 @@ pub struct InvocationRequests {
     /// cancellation stays its result. Kept across folds, and in the status as
     /// `AgentStatusRecord::withdrawn_again`, so a split pair is attributed the same.
     pub withdrawn_again: Option<InvocationId>,
-    /// The invocation whose result was recorded at the export's return and whose background work
-    /// has not settled. Kept across folds, and in the status as
-    /// `AgentStatusRecord::settling_result`, so a give-up in a later fold is attributed to it.
-    pub settling: Option<SettlingInvocation>,
 }
 
 impl InvocationRequests {
     /// The requests at `status`, whose pending invocations still hold their request entries.
     pub fn of_status(status: &AgentStatusRecord) -> Self {
         Self {
-            current: status.running.clone(),
+            running: status.running.clone(),
             pending: status
                 .pending_invocations
                 .iter()
@@ -700,13 +727,12 @@ impl InvocationRequests {
                 .collect(),
             cancelled: None,
             withdrawn_again: status.withdrawn_again,
-            settling: status.settling_result.clone(),
         }
     }
 
     fn request_of(&self, key: &InvocationId) -> Option<&InvocationRequestRef> {
-        match &self.current {
-            Some(running) if running.key == *key => Some(&running.request),
+        match self.running.get(key) {
+            Some(running) if running.is_executing() => Some(running.request()),
             _ => self
                 .cancelled
                 .as_ref()
@@ -714,27 +740,23 @@ impl InvocationRequests {
                 .map(|(_, request)| request),
         }
     }
-
-    fn is_current(&self, key: &InvocationId) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|running| running.key == *key)
-    }
 }
 
 /// Gives every invocation result in `entries` to `observe_result`, with the position of its
-/// request, and keeps `requests` as the running and pending invocations.
+/// request, and keeps `requests` as the running and pending invocations. Returns whether an
+/// invocation runs after each entry.
 ///
 /// `AgentInvocationFinished` entries name their invocation, so they are attributed by that name
 /// and not by their position. An invocation `Error` is attributed to the invocation it names only
-/// while that invocation runs, or when it is the agent's `InvalidRequest` or `PermissionDenied`
-/// rejection of a cancelled pending invocation. A retry error of a background task that outlives
-/// its invocation, or of an entity body, therefore never replaces a finished result. `Exited`
-/// names no invocation and is attributed to the running one.
+/// while that invocation executes, or when it is the agent's `InvalidRequest` or
+/// `PermissionDenied` rejection of a cancelled pending invocation. A retry error of a background
+/// task that outlives its invocation, or of an entity body, therefore never replaces a finished
+/// result. `Exited` names no invocation and is attributed to every executing one.
 ///
 /// A result recorded at the export's return (`awaits_settlement`) stays settling until its
-/// `AgentInvocationSettled`. When the agent gives up while a successful result settles and no
-/// invocation runs, the result becomes [`InvocationEnd::BackgroundFailed`]. The give-up is an
+/// `AgentInvocationSettled`, also while other invocations start and end. When the agent gives up
+/// while a successful result settles, the result becomes
+/// [`InvocationEnd::BackgroundFailed`]. The give-up is an
 /// `Exited`, or an invocation `Error` that names no invocation, belongs to no entity body and has
 /// an exhausted retry state: every give-up during the drain writes one, and every retry that may
 /// still recover writes a state that is not exhausted. The background failure stays when a revived
@@ -750,7 +772,8 @@ pub(crate) fn fold_invocation_result_entries(
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     mut observe_result: impl FnMut(&InvocationId, InvocationResultPosition),
-) {
+) -> RunningAfter {
+    let mut running_after = RunningAfter::new(!requests.running.is_empty());
     for (oplog_idx, entry) in entries {
         // Pending requests follow `calculate_pending_invocations`, which keeps them in deleted
         // regions too.
@@ -797,27 +820,18 @@ pub(crate) fn fold_invocation_result_entries(
                     Some(pending) => (pending.accepted_at, pending.operation),
                     None => (changed_at, request_operation(entry)),
                 };
-                requests.settling = None;
-                requests.current = Some(RunningInvocation {
-                    key: *invocation_id,
-                    request: InvocationRequestRef {
+                requests.running.start(
+                    *invocation_id,
+                    InvocationRequestRef {
                         index: *oplog_idx,
                         accepted_at,
                         operation,
                     },
-                    returned: None,
-                    last_change: *oplog_idx,
-                    last_change_at: changed_at,
-                });
+                    changed_at,
+                );
             }
             OplogEntry::AgentInvocationReturned { invocation_id, .. } => {
-                if let Some(current) = requests
-                    .current
-                    .as_mut()
-                    .filter(|current| current.key == *invocation_id)
-                {
-                    current.returned = Some(*oplog_idx);
-                }
+                requests.running.record_returned(invocation_id, *oplog_idx);
             }
             OplogEntry::AgentInvocationFinished {
                 invocation_id,
@@ -836,24 +850,16 @@ pub(crate) fn fold_invocation_result_entries(
                     InvocationEnd::Failed
                 };
                 let result = position(end, requests.request_of(invocation_id));
-                if *awaits_settlement {
-                    requests.settling = Some(SettlingInvocation {
-                        key: *invocation_id,
-                        result: result.clone(),
-                    });
-                }
+                requests
+                    .running
+                    .end(invocation_id, awaits_settlement.then(|| result.clone()));
                 observe_result(invocation_id, result);
-                if requests.is_current(invocation_id) {
-                    requests.current = None;
-                }
             }
             OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
-                requests
-                    .settling
-                    .take_if(|settling| settling.key == *invocation_id);
+                requests.running.settle(invocation_id);
             }
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
-                if !requests.is_current(invocation_id) {
+                if !requests.running.is_executing(invocation_id) {
                     observe_result(
                         invocation_id,
                         position(InvocationEnd::Cancelled, pending_request.as_ref()),
@@ -862,100 +868,94 @@ pub(crate) fn fold_invocation_result_entries(
                     requests.cancelled = pending_request.map(|request| (*invocation_id, request));
                 }
             }
+            // A rejection names the invocation it rejects, and fails only that one.
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(invocation_id),
+                entity_parent_start_index: None,
+                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                ..
+            } => {
+                if requests.running.is_executing(invocation_id)
+                    || requests.withdrawn_again.as_ref() != Some(invocation_id)
+                {
+                    observe_result(
+                        invocation_id,
+                        position(InvocationEnd::Failed, requests.request_of(invocation_id)),
+                    );
+                    requests.running.end(invocation_id, None);
+                }
+            }
+            // A failure inside the named invocation, which the invocation retries alone: the
+            // trap of an entity body it runs, or an in-function retry of one of its host calls.
             OplogEntry::Error {
                 kind: OplogErrorKind::Invocation,
                 invocation_id: Some(invocation_id),
                 entity_parent_start_index,
-                error,
+                retry_at,
                 ..
-            } if requests.is_current(invocation_id)
-                || (entity_parent_start_index.is_none()
-                    && requests.withdrawn_again.as_ref() != Some(invocation_id)
-                    && matches!(
-                        error,
-                        AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
-                    )) =>
-            {
-                let rejection = entity_parent_start_index.is_none()
-                    && matches!(
-                        error,
-                        AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
+            } if entity_parent_start_index.is_some() || retry_at.is_some() => {
+                if requests.running.is_executing(invocation_id) {
+                    observe_result(
+                        invocation_id,
+                        position(InvocationEnd::Retrying, requests.request_of(invocation_id)),
                     );
-                let end = if rejection {
-                    InvocationEnd::Failed
-                } else {
-                    InvocationEnd::Retrying
-                };
-                observe_result(
-                    invocation_id,
-                    position(end, requests.request_of(invocation_id)),
-                );
-                if let Some(running) = &mut requests.current
-                    && running.key == *invocation_id
-                {
-                    running.last_change = *oplog_idx;
-                    running.last_change_at = changed_at;
+                    requests
+                        .running
+                        .record_change(invocation_id, *oplog_idx, changed_at);
                 }
             }
+            // A trap of the agent stops every running invocation, whichever one it names: each
+            // invocation without a result retries with the agent, and a give-up fails the
+            // background work of each invocation that recorded its result.
             OplogEntry::Error {
                 kind: OplogErrorKind::Invocation,
-                invocation_id: None,
                 entity_parent_start_index: None,
-                retry_policy_state: Some(retry_policy_state),
+                retry_at: None,
+                retry_policy_state,
                 ..
-            } if retry_policy_state.is_exhausted() => {
-                observe_background_failure(requests, *oplog_idx, changed_at, &mut observe_result);
+            } => {
+                for running in requests.running.executing() {
+                    observe_result(
+                        running.key(),
+                        position(InvocationEnd::Retrying, Some(running.request())),
+                    );
+                }
+                requests
+                    .running
+                    .record_change_of_all(*oplog_idx, changed_at);
+                if retry_policy_state
+                    .as_ref()
+                    .is_some_and(|state| state.is_exhausted())
+                {
+                    for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
+                        observe_result(&key, result);
+                    }
+                }
             }
             OplogEntry::Exited { .. } => {
-                if let Some(running) = &requests.current {
+                for running in requests.running.executing() {
                     observe_result(
-                        &running.key,
-                        position(InvocationEnd::Failed, Some(&running.request)),
+                        running.key(),
+                        position(InvocationEnd::Failed, Some(running.request())),
                     );
-                } else {
-                    observe_background_failure(
-                        requests,
-                        *oplog_idx,
-                        changed_at,
-                        &mut observe_result,
-                    );
+                }
+                for (key, result) in requests.running.fail_settling(*oplog_idx, changed_at) {
+                    observe_result(&key, result);
                 }
             }
             OplogEntry::Interrupted { .. }
             | OplogEntry::Suspend { .. }
-            | OplogEntry::Resumed { .. }
-            | OplogEntry::Jump { .. } => {
-                if let Some(running) = &mut requests.current {
-                    running.last_change = *oplog_idx;
-                    running.last_change_at = changed_at;
-                }
+            | OplogEntry::Resumed { .. } => {
+                requests
+                    .running
+                    .record_change_of_all(*oplog_idx, changed_at);
             }
             _ => {}
         }
+        running_after.record(*oplog_idx, !requests.running.is_empty());
     }
-}
-
-/// Makes the successful result that settles [`InvocationEnd::BackgroundFailed`], at the give-up
-/// entry `failure`, when no invocation runs. The first give-up stays the failure.
-fn observe_background_failure(
-    requests: &mut InvocationRequests,
-    failure: OplogIndex,
-    changed_at: Timestamp,
-    observe_result: &mut impl FnMut(&InvocationId, InvocationResultPosition),
-) {
-    if requests.current.is_some() {
-        return;
-    }
-    if let Some(settling) = &mut requests.settling
-        && settling.result.end == InvocationEnd::Completed
-    {
-        settling.result = InvocationResultPosition {
-            end: InvocationEnd::BackgroundFailed { failure },
-            changed_at,
-            ..settling.result.clone()
-        };
-        observe_result(&settling.key, settling.result.clone());
-    }
+    running_after
 }
 
 pub(super) fn calculate_total_linear_memory_size(
@@ -1030,129 +1030,135 @@ pub(super) fn collect_resources(
     result
 }
 
-pub(super) fn calculate_active_plugins(
-    initial: HashSet<EnvironmentPluginGrantId>,
-    deleted_regions: &DeletedRegions,
-    entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> HashSet<EnvironmentPluginGrantId> {
-    let mut result = initial;
-    for (idx, entry) in entries {
-        // Skipping entries in deleted regions as they are not applied during replay
-        if deleted_regions.is_in_deleted_region(*idx) {
-            continue;
-        }
-
-        match entry {
-            OplogEntry::Create { parameters, .. } => {
-                result = parameters.initial_active_plugins.clone();
-            }
-            OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result.insert(*plugin_grant_id);
-            }
-            OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result.remove(plugin_grant_id);
-            }
-            OplogEntry::SuccessfulUpdate {
-                new_active_plugins, ..
-            } => {
-                result = new_active_plugins.clone();
-            }
-            _ => {}
-        }
-    }
-    result
+/// True when the status keeps the [`OplogProcessorCheckpointState`] of `grant_id`: the plugin is
+/// active, or it has entries in flight (sent and not confirmed).
+fn keeps_processor_checkpoint(
+    active: &HashSet<PluginInstallationId>,
+    grant_id: &PluginInstallationId,
+    state: &OplogProcessorCheckpointState,
+) -> bool {
+    active.contains(grant_id) || state.sending_up_to > state.confirmed_up_to
 }
 
-pub(super) fn calculate_oplog_processor_checkpoints(
-    mut result: HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState>,
-    active_plugins: &HashSet<EnvironmentPluginGrantId>,
+/// The [`OplogProcessorCheckpointState`] of a plugin that starts at the activation at `idx`.
+fn fresh_processor_checkpoint(idx: OplogIndex) -> OplogProcessorCheckpointState {
+    OplogProcessorCheckpointState {
+        target_agent_id: None,
+        confirmed_up_to: idx,
+        sending_up_to: idx,
+        last_batch_start: idx,
+        delivery: None,
+    }
+}
+
+/// The active plugins and the oplog processor checkpoints of a status.
+pub(super) type PluginStatus = (
+    HashSet<PluginInstallationId>,
+    HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
+);
+
+/// Applies `entry` to the active plugins and the oplog processor checkpoints of a status.
+/// `Create` sets the initial plugins. `ActivatePlugin` adds a plugin, and `DeactivatePlugin`
+/// removes it. `SuccessfulUpdate` sets the plugins of the new revision. An activation keeps the
+/// checkpoint state of a plugin that has one. After the entry, the status keeps a checkpoint
+/// state only for a plugin that is active or has entries in flight
+/// ([`keeps_processor_checkpoint`]).
+fn apply_plugin_entry(
+    (mut active, mut checkpoints): PluginStatus,
+    idx: OplogIndex,
+    entry: &OplogEntry,
+) -> PluginStatus {
+    match entry {
+        OplogEntry::Create { parameters, .. } => {
+            active = parameters.initial_active_plugins.clone();
+            checkpoints
+                .retain(|grant_id, state| keeps_processor_checkpoint(&active, grant_id, state));
+        }
+        OplogEntry::ActivatePlugin {
+            installation_id, ..
+        } => {
+            active.insert(*installation_id);
+            checkpoints
+                .entry(*installation_id)
+                .or_insert_with(|| fresh_processor_checkpoint(idx));
+        }
+        OplogEntry::DeactivatePlugin {
+            installation_id, ..
+        } => {
+            active.remove(installation_id);
+            if checkpoints
+                .get(installation_id)
+                .is_some_and(|state| !keeps_processor_checkpoint(&active, installation_id, state))
+            {
+                checkpoints.remove(installation_id);
+            }
+        }
+        OplogEntry::SuccessfulUpdate {
+            new_active_plugins, ..
+        } => {
+            active = new_active_plugins.clone();
+            checkpoints
+                .retain(|grant_id, state| keeps_processor_checkpoint(&active, grant_id, state));
+            new_active_plugins.iter().for_each(|grant_id| {
+                checkpoints
+                    .entry(*grant_id)
+                    .or_insert_with(|| fresh_processor_checkpoint(idx));
+            });
+        }
+        OplogEntry::OplogProcessorCheckpoint {
+            installation_id,
+            target_agent_id,
+            confirmed_up_to,
+            sending_up_to,
+            last_batch_start,
+            delivery,
+            ..
+        } => {
+            let state = OplogProcessorCheckpointState {
+                target_agent_id: Some(*target_agent_id),
+                confirmed_up_to: *confirmed_up_to,
+                sending_up_to: *sending_up_to,
+                last_batch_start: *last_batch_start,
+                delivery: delivery.clone(),
+            };
+            if keeps_processor_checkpoint(&active, installation_id, &state) {
+                checkpoints.insert(*installation_id, state);
+            } else {
+                checkpoints.remove(installation_id);
+            }
+        }
+        _ => {}
+    }
+    (active, checkpoints)
+}
+
+/// The active plugins and the oplog processor checkpoints after `entries`, folded from
+/// `active_plugins` and `checkpoints` of the status before `entries`. `deleted_regions` are the
+/// deleted regions of the whole range that the fold covers.
+///
+/// After every entry, the result holds a checkpoint state only for a plugin that is active or has
+/// entries in flight. Before the first entry, the fold removes every state of the start status
+/// that this rule does not keep. Thus a fold from a status that this fold gave (an accepted
+/// status baseline) gives the result of a fold of the whole oplog. A fold in chunks gives the
+/// same result.
+///
+/// A second activation of an active plugin does not reset its progress. After a deactivation, a
+/// confirmation of the last entries in flight and a new activation, the state starts at the new
+/// activation.
+pub(super) fn calculate_plugin_status(
+    active_plugins: HashSet<PluginInstallationId>,
+    mut checkpoints: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-    finalize: bool,
-) -> HashMap<EnvironmentPluginGrantId, OplogProcessorCheckpointState> {
-    for (idx, entry) in entries {
-        if deleted_regions.is_in_deleted_region(*idx) {
-            continue;
-        }
-
-        match entry {
-            OplogEntry::OplogProcessorCheckpoint {
-                plugin_grant_id,
-                target_agent_id,
-                confirmed_up_to,
-                sending_up_to,
-                last_batch_start,
-                delivery,
-                ..
-            } => {
-                result.insert(
-                    *plugin_grant_id,
-                    OplogProcessorCheckpointState {
-                        target_agent_id: Some(*target_agent_id),
-                        confirmed_up_to: *confirmed_up_to,
-                        sending_up_to: *sending_up_to,
-                        last_batch_start: *last_batch_start,
-                        delivery: delivery.clone(),
-                    },
-                );
-            }
-            OplogEntry::ActivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                result
-                    .entry(*plugin_grant_id)
-                    .or_insert(OplogProcessorCheckpointState {
-                        target_agent_id: None,
-                        confirmed_up_to: *idx,
-                        sending_up_to: *idx,
-                        last_batch_start: *idx,
-                        delivery: None,
-                    });
-            }
-            OplogEntry::DeactivatePlugin {
-                plugin_grant_id, ..
-            } => {
-                // Remove non-in-flight checkpoint so a later same-fold ActivatePlugin
-                // can seed a fresh checkpoint at the new activation index
-                let keep_in_flight = result
-                    .get(plugin_grant_id)
-                    .is_some_and(|state| state.sending_up_to > state.confirmed_up_to);
-                if !keep_in_flight {
-                    result.remove(plugin_grant_id);
-                }
-            }
-            OplogEntry::SuccessfulUpdate {
-                new_active_plugins, ..
-            } => {
-                result.retain(|grant_id, state| {
-                    new_active_plugins.contains(grant_id)
-                        || state.sending_up_to > state.confirmed_up_to
-                });
-                for grant_id in new_active_plugins {
-                    result
-                        .entry(*grant_id)
-                        .or_insert(OplogProcessorCheckpointState {
-                            target_agent_id: None,
-                            confirmed_up_to: *idx,
-                            sending_up_to: *idx,
-                            last_batch_start: *idx,
-                            delivery: None,
-                        });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if finalize {
-        result.retain(|grant_id, state| {
-            active_plugins.contains(grant_id) || state.sending_up_to > state.confirmed_up_to
-        });
-    }
-
-    result
+) -> PluginStatus {
+    checkpoints
+        .retain(|grant_id, state| keeps_processor_checkpoint(&active_plugins, grant_id, state));
+    // Replay does not apply the entries of a deleted region.
+    entries
+        .iter()
+        .filter(|(idx, _)| !deleted_regions.is_in_deleted_region(**idx))
+        .fold(
+            (active_plugins, checkpoints),
+            |plugin_status, (idx, entry)| apply_plugin_entry(plugin_status, *idx, entry),
+        )
 }

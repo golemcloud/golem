@@ -1,6 +1,7 @@
 ///|
 /// What a connection does after runtime reconstruction (suspension, restart
 /// or crash), when its physical session is gone.
+#derive(Debug, Eq)
 pub(all) enum ReconstructionPolicy {
   /// Opens a replacement connection with the same URL and headers on the
   /// first live access. Choose it only when the peer accepts a new session in
@@ -10,17 +11,19 @@ pub(all) enum ReconstructionPolicy {
   /// connection stays lost. This is the host default, used when `connect`
   /// gets no policy.
   ReportConnectionLoss
-} derive(Debug, Eq)
+}
 
 ///|
 /// A WebSocket message: text or binary.
+#derive(Debug, Eq)
 pub(all) enum Message {
   Text(String)
   Binary(Bytes)
-} derive(Debug, Eq)
+}
 
 ///|
 /// The `golem:websocket/client` error variant.
+#derive(Debug, Eq)
 pub(all) suberror WebsocketError {
   ConnectionFailure(String)
   SendFailure(String)
@@ -33,7 +36,7 @@ pub(all) suberror WebsocketError {
   /// connection that reports connection loss. An earlier send may still have
   /// reached the peer.
   SessionLost
-} derive(Debug, Eq)
+}
 
 ///|
 /// An open outbound WebSocket connection.

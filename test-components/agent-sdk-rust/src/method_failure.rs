@@ -1,12 +1,15 @@
+use golem_rust::SchemaValue;
 use golem_rust::agentic::{
-    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, BaseAgent, DirectAgentInput,
-    EnrichedAgentMethod, EnrichedParameterSchema, ExtendedAgentConstructor, ExtendedAgentType,
-    InvocationContext, ResolvedAgent, Schema, SnapshotData, SnapshotRestoreContext, custom_error,
-    get_agent_id, get_agent_type_by_name, register_agent_initiator, register_agent_type,
+    AgentInitiator, AgentInvocationResult, AgentStream, AgentTypeName, DirectAgentInput,
+    EnrichedAgentMethod, EnrichedParameterSchema, ExclusiveAgent, ExtendedAgentConstructor,
+    ExtendedAgentType, InvocationContext, ResolvedAgent, Schema, SnapshotData,
+    SnapshotRestoreContext, custom_error, get_agent_id, get_agent_type_by_name,
+    register_agent_initiator, register_agent_type,
 };
 use golem_rust::golem_agentic::golem::agent::common::{
     AgentError, AgentMode, AgentType, AgentTypeKind, Snapshotting,
 };
+use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
 use golem_rust::schema::wit::{direct, wire::SchemaValueTree};
 
 struct MethodFailure {
@@ -40,10 +43,10 @@ impl MethodFailure {
     }
 }
 
-// The Rust macro encodes Result as a declared value. Use the SDK's BaseAgent
+// The Rust macro encodes Result as a declared value. Use the SDK's ExclusiveAgent
 // error channel explicitly to distinguish it from a declared Result and a trap.
 #[golem_rust::async_trait::async_trait(?Send)]
-impl BaseAgent for MethodFailure {
+impl ExclusiveAgent for MethodFailure {
     fn get_agent_id(&self) -> golem_rust::AgentId {
         get_agent_id()
     }
@@ -88,6 +91,26 @@ impl BaseAgent for MethodFailure {
             return Err(custom_error("method gave up"));
         }
         input.finish().map_err(custom_error)?;
+        if method_name == "fail_stream_after_dropping_rpc" {
+            let rpc = WasmRpc::upsert(
+                self.type_name,
+                golem_rust::encode_schema_value(&SchemaValue::Record {
+                    fields: vec![SchemaValue::String("rpc-target".into())],
+                })
+                .map_err(custom_error)?,
+            )
+            .map_err(|error| custom_error(format!("{error:?}")))?;
+            let input = golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
+                .map_err(custom_error)?;
+            let mut call = Box::pin(rpc.invoke_and_await("value".into(), input, None));
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(call.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            return Err(custom_error(format!(
+                "method gave up after dropping a call (pending: {pending})"
+            )));
+        }
         let value = match method_name.as_str() {
             "fail" => {
                 self.fail();
@@ -127,7 +150,7 @@ impl AgentInitiator for Initiator {
         if name == "fail-constructor" {
             return Err(custom_error("constructor gave up"));
         }
-        Ok(ResolvedAgent::new(Box::new(MethodFailure::new(self.0))))
+        Ok(ResolvedAgent::exclusive(MethodFailure::new(self.0)))
     }
 
     async fn restore(
@@ -170,6 +193,7 @@ golem_rust::ctor::__support::ctor_parse!(
                         "fail_input",
                         "fail_after_http",
                         "fail_stream_after_http",
+                        "fail_stream_after_dropping_rpc",
                         "value",
                         "increment",
                         "declared_error",
@@ -204,7 +228,9 @@ golem_rust::ctor::__support::ctor_parse!(
                                 <Result<i64, String>>::get_type()
                                     .get_schema_graph()
                                     .unwrap()
-                            } else if name == "fail_stream_after_http" {
+                            } else if name == "fail_stream_after_http"
+                                || name == "fail_stream_after_dropping_rpc"
+                            {
                                 <AgentStream<String>>::get_type()
                                     .get_schema_graph()
                                     .unwrap()
@@ -218,9 +244,11 @@ golem_rust::ctor::__support::ctor_parse!(
                     sorted_method_indices: vec![],
                     dependencies: vec![],
                     mode,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled,
                     config: vec![],
+                    a2a: None,
                 },
             );
             register_agent_initiator(type_name, std::sync::Arc::new(Initiator(type_name)));

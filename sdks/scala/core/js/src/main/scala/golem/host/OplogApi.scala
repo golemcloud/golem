@@ -42,6 +42,8 @@ object OplogApi {
   // ---------------------------------------------------------------------------
 
   final case class PluginInstallationDescription(
+    installationId: java.util.UUID,
+    installationName: String,
     name: String,
     version: String,
     parameters: Map[String, String]
@@ -125,8 +127,7 @@ object OplogApi {
     request: Option[TypedSchemaValue],
     wrappedFunctionType: DurabilityApi.DurableFunctionType,
     spanStarted: Option[SpanStarted] = None,
-    denial: Option[String] = None,
-    driver: Option[OplogIndex] = None
+    denial: Option[String] = None
   )
 
   final case class EndParameters(
@@ -268,13 +269,9 @@ object OplogApi {
 
   final case class OplogRegion(start: OplogIndex, end: OplogIndex)
 
-  final case class JumpParameters(
-    timestamp: ContextApi.DateTime,
-    jump: OplogRegion
-  )
-
   final case class SetRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String,
     priority: Long,
     predicateJson: String,
@@ -283,6 +280,7 @@ object OplogApi {
 
   final case class RemoveRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String
   )
 
@@ -488,9 +486,6 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Jump(params: JumpParameters) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = params.timestamp
-    }
     final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -580,11 +575,18 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SpanClosed(
       ts: ContextApi.DateTime,
       resourceStartIndex: Option[OplogIndex],
       spanFinished: SpanFinished
     ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class FilesystemOrderingPoint(ts: ContextApi.DateTime, anchor: OplogIndex, point: BigInt)
+        extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
@@ -668,7 +670,6 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "jump"               => Jump(parseJumpParameters(v.asInstanceOf[JsJumpParameters]))
         case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
@@ -727,12 +728,22 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "secret-stand-in-created" =>
+          val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
+          SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
         case "span-closed" =>
           val sc = v.asInstanceOf[JsSpanClosedParameters]
           SpanClosed(
             ts = parseDateTime(sc.timestamp),
             resourceStartIndex = sc.resourceStartIndex.toOption.map(index => BigInt(index.toString)),
             spanFinished = parseSpanFinished(sc.spanFinished)
+          )
+        case "filesystem-ordering-point" =>
+          val fp = v.asInstanceOf[JsFilesystemOrderingPointParameters]
+          FilesystemOrderingPoint(
+            ts = parseDateTime(fp.timestamp),
+            anchor = BigInt(fp.anchor.toString),
+            point = BigInt(fp.point.toString)
           )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
@@ -813,6 +824,8 @@ object OplogApi {
 
   private def parsePluginInstallationDescription(raw: JsPluginInstallationDescription): PluginInstallationDescription =
     PluginInstallationDescription(
+      installationId = JsUuid.toUuid(raw.installationId.uuid),
+      installationName = raw.installationName,
       name = raw.pluginName,
       version = raw.pluginVersion,
       parameters = raw.parameters.toSeq.map(t => t._1 -> t._2).toMap
@@ -860,8 +873,7 @@ object OplogApi {
       request = raw.request.toOption.map(typedFromJs),
       wrappedFunctionType = DurabilityApi.DurableFunctionType.fromJs(raw.durableFunctionType),
       spanStarted = raw.spanStarted.toOption.map(parseSpanStarted),
-      denial = raw.denial.toOption,
-      driver = raw.driver.toOption.map(index => BigInt(index.toString))
+      denial = raw.denial.toOption
     )
 
   private def parseEndParameters(raw: JsEndParameters): EndParameters =
@@ -1088,16 +1100,11 @@ object OplogApi {
       retryFrom = BigInt(raw.retryFrom.toString)
     )
 
-  private def parseJumpParameters(raw: JsJumpParameters): JumpParameters =
-    JumpParameters(
-      timestamp = parseDateTime(raw.timestamp),
-      jump = OplogRegion(BigInt(raw.jump.start.toString), BigInt(raw.jump.end.toString))
-    )
-
   private def parseSetRetryPolicyParameters(raw: JsSetRetryPolicyParameters): SetRetryPolicyParameters = {
     val p = raw.policy
     SetRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = p.name,
       priority =
         if (
@@ -1115,6 +1122,7 @@ object OplogApi {
   private def parseRemoveRetryPolicyParameters(raw: JsRemoveRetryPolicyParameters): RemoveRetryPolicyParameters =
     RemoveRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = raw.name
     )
 

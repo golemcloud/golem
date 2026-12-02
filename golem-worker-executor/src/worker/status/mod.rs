@@ -4,8 +4,8 @@ use crate::services::oplog::{
 };
 use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::StreamSessionRecord;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
@@ -19,10 +19,9 @@ use golem_common::model::{
     InvocationResultMembership, InvocationResultPosition, OplogProcessorCheckpointState,
     OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
     ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig, RetryPolicyState,
-    RunningInvocation, SettlingInvocation, SnapshotFiles, SuccessfulUpdateRecord, Timestamp,
-    UsableAutomaticSnapshot,
+    RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp, UsableAutomaticSnapshot,
 };
-use golem_common::serialization::try_deserialize;
+use golem_common::serialization::decode;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -40,13 +39,12 @@ pub(crate) use update_queue::request_operation;
 #[cfg(test)]
 pub(crate) use entity_replay::calculate_entity_replay_progress;
 use execution::calculate_latest_worker_status;
-use fields::calculate_active_plugins;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
-use fields::calculate_oplog_processor_checkpoints;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
+use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
 use fields::calculate_source_card_transfers;
@@ -145,7 +143,6 @@ pub fn update_status_with_new_entries(
         new_entries,
         default_retry_policy,
         true,
-        true,
     )
 }
 
@@ -155,7 +152,6 @@ fn update_status_with_new_entries_internal(
     new_entries: BTreeMap<OplogIndex, OplogEntry>,
     default_retry_policy: &RetryConfig,
     validate_baseline: bool,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<Option<AgentStatusRecord>, String> {
     let pending_updates = std::mem::take(&mut last_known.pending_updates);
     let RegionFold {
@@ -166,11 +162,7 @@ fn update_status_with_new_entries_internal(
         unreplayed,
     } = fold_regions_from(&last_known, pending_updates, &new_entries);
 
-    // If the last known status is from a deleted region based on the latest deleted region status,
-    // we cannot fold the new status from the new entries only, and need to recalculate the whole status
-    // (Note that this is a rare case - for Jumps, this is not happening if the executor successfully writes out
-    // the new status before performing the jump; for Reverts, the status is recalculated anyway, but only once, when
-    // the revert is applied)
+    // A baseline inside a newly dropped or skipped region cannot be folded forward.
     if validate_baseline && baseline_is_invalidated(&last_known, &deleted, &skipped) {
         return Ok(None);
     }
@@ -188,7 +180,6 @@ fn update_status_with_new_entries_internal(
             steps: &steps,
         },
         pending_updates,
-        finalize_oplog_processor_checkpoints,
     )?))
 }
 
@@ -256,7 +247,6 @@ fn update_status_with_precomputed_regions(
     default_retry_policy: &RetryConfig,
     regions: FoldedRegions<'_>,
     pending_updates: VecDeque<PendingUpdateRef>,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<AgentStatusRecord, String> {
     let FoldedRegions {
         deleted,
@@ -266,31 +256,30 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let active_plugins = last_known.active_plugins.clone();
     let requests = InvocationRequests::of_status(&last_known);
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
-    let (
-        status,
-        last_error_kind,
-        current_retry_state,
-        current_retry_at,
-        overridden_retry_config,
-        settling_invocation,
-    ) = calculate_latest_worker_status(
-        last_known.status,
-        last_known.last_error_kind,
-        last_known.current_retry_state,
-        last_known.current_retry_at,
-        last_known.overridden_retry_config,
-        last_known.settling_invocation,
-        default_retry_policy,
-        skipped_regions,
+    let (invocation_results, requests, running_after) = calculate_invocation_results(
+        last_known.invocation_results,
+        requests,
         deleted_regions,
         &new_entries,
-        &mut terminal_failure_at,
-        &mut terminal_failure_index,
     );
+    let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
+        calculate_latest_worker_status(
+            last_known.status,
+            last_known.last_error_kind,
+            last_known.current_retry_state,
+            last_known.current_retry_at,
+            last_known.overridden_retry_config,
+            &running_after,
+            default_retry_policy,
+            skipped_regions,
+            deleted_regions,
+            &new_entries,
+            &mut terminal_failure_at,
+            &mut terminal_failure_index,
+        );
 
     let pending_invocations =
         calculate_pending_invocations(last_known.pending_invocations, steps, &new_entries);
@@ -300,6 +289,24 @@ fn update_status_with_precomputed_regions(
         calculate_received_card_transfers(last_known.received_card_transfers, &new_entries);
     let source_card_transfers =
         calculate_source_card_transfers(last_known.source_card_transfers, &new_entries);
+    let mut secret_stand_ins = last_known.secret_stand_ins;
+    for (index, entry) in &new_entries {
+        if !deleted_regions.is_in_deleted_region(*index)
+            && let OplogEntry::SecretStandInCreated { mapping, .. } = entry
+        {
+            if secret_stand_ins.iter().any(|existing| {
+                existing.holder_environment_id == mapping.holder_environment_id
+                    && existing.holder == mapping.holder
+                    && existing.identity == mapping.identity
+                    && existing != mapping.as_ref()
+            }) {
+                return Err("conflicting secret stand-in mapping".into());
+            }
+            if !secret_stand_ins.contains(mapping) {
+                secret_stand_ins.push(mapping.as_ref().clone());
+            }
+        }
+    }
     let entity_replay_progress = entity_replay::calculate_entity_replay_progress(
         last_known.entity_replay_progress,
         skipped_regions,
@@ -409,13 +416,6 @@ fn update_status_with_precomputed_regions(
         &new_entries,
     )?;
 
-    let (invocation_results, requests) = calculate_invocation_results(
-        last_known.invocation_results,
-        requests,
-        deleted_regions,
-        &new_entries,
-    );
-
     let total_linear_memory_size = calculate_total_linear_memory_size(
         last_known.total_linear_memory_size,
         skipped_regions,
@@ -425,16 +425,13 @@ fn update_status_with_precomputed_regions(
     let owned_resources =
         collect_resources(last_known.owned_resources, skipped_regions, &new_entries);
 
-    let active_plugins = calculate_active_plugins(active_plugins, deleted_regions, &new_entries);
-
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
-    let oplog_processor_checkpoints = calculate_oplog_processor_checkpoints(
+    let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
+        last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
-        &active_plugins,
         deleted_regions,
         &new_entries,
-        finalize_oplog_processor_checkpoints,
     );
 
     Ok(AgentStatusRecord {
@@ -463,6 +460,7 @@ fn update_status_with_precomputed_regions(
         invocation_results,
         received_card_transfers,
         source_card_transfers,
+        secret_stand_ins,
         entity_replay_progress,
         resolved_names,
         durable_stream_sessions,
@@ -471,10 +469,8 @@ fn update_status_with_precomputed_regions(
         ephemeral_execution_begun,
         never_live,
         pending_durable_stream_cancellations,
-        running: requests.current,
+        running: requests.running,
         withdrawn_again: requests.withdrawn_again,
-        settling_invocation,
-        settling_result: requests.settling,
         component_revision,
         component_size,
         owned_resources,

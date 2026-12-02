@@ -535,6 +535,18 @@ catalog! {
             "Internal gRPC call attempts retried after a reconnectable error");
     }
 
+    section "Authorization" {
+        metric AUTHORIZATION_DECISIONS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_decisions_total", NoUnit, &["class", "outcome"],
+            "Authorization decisions, by the class of each decided part and the outcome");
+        metric AUTHORIZATION_DENIALS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_denials_total", NoUnit, &["class", "surface"],
+            "Authorization denials, by the class of the failing part and the surface");
+        metric AUDIT_RECORDS_LOST_TOTAL: IntCounterVec = Metric::new(
+            "golem_audit_records_lost_total", NoUnit, &["surface"],
+            "Denials whose audit record could not be written, by surface");
+    }
+
     section "External calls" {
         metric EXTERNAL_CALL_SUCCESS_SECONDS: HistogramVec = Metric::histogram(
             "golem_external_call_success_seconds", Seconds, &["target", "op"],
@@ -1378,6 +1390,10 @@ pub fn render_docs_page() -> String {
          intent, and application), not unique logical cancellations. One cancellation can \
          produce several records. A session result and its eventual stream or session terminal \
          are separate events; an early result is not stream completion.\n\n\
+         `session-result` counts each callee `AgentInvocationReturned` and each caller \
+         `RemoteResult` journal summary. Scalar invocation terminals do not contribute. The \
+         later callee `AgentInvocationFinished(Returned)` does not count the early result \
+         again.\n\n\
          Collector delivery is best effort even though source lifecycle state advances when a \
          batch is accepted.\n\n\
          </div>\n\n\

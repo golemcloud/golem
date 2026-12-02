@@ -15,7 +15,7 @@
 //! The environment-scoped invocation reads and cancel.
 
 use super::{
-    AgentPermission, ManagedAgent, WorkerResult, WorkerService, WorkerServiceError,
+    AgentAccess, AgentPermission, ManagedAgent, WorkerResult, WorkerService, WorkerServiceError,
     native_tool_result,
 };
 use crate::api::invocation::{
@@ -26,6 +26,7 @@ use crate::api::invocation::{
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
+use golem_common::model::authority::{CatalogOperation, Resource};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{AgentInvocationIdPattern, AgentResourcePattern, AgentVerb};
 use golem_common::model::environment::EnvironmentId;
@@ -36,6 +37,7 @@ use golem_common::model::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use jiff::Timestamp;
 use std::time::SystemTime;
 use tracing::warn;
@@ -58,6 +60,7 @@ impl WorkerService {
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Invocation> {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -67,8 +70,12 @@ impl WorkerService {
                 environment_id,
                 &agent_id,
                 &auth_ctx,
-                AgentVerb::View,
-                AgentResourcePattern::Any,
+                &AgentAccess::on_named_invocation(
+                    CatalogOperation::ReadInvocation,
+                    invocation_id,
+                    AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
+                ),
+                surface,
             )
             .await?;
         let summary = self
@@ -78,7 +85,7 @@ impl WorkerService {
             InvocationState::Completed
             | InvocationState::BackgroundFailed
             | InvocationState::Failed => {
-                self.invocation_outcome(&agent, invocation_id, &summary, auth_ctx)
+                self.invocation_outcome(&agent, invocation_id, &summary, auth_ctx, surface)
                     .await?
             }
             _ => None,
@@ -92,20 +99,29 @@ impl WorkerService {
         agent_id: &AgentId,
         query: InvocationListQuery,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationPage> {
         self.require_agent_address(
             &OwnedAgentId::new(environment_id, agent_id),
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(
             environment_id,
             agent_id,
             &auth_ctx,
-            AgentVerb::View,
-            AgentResourcePattern::Any,
+            &AgentAccess::new(
+                CatalogOperation::ListInvocations,
+                Resource::None,
+                [AgentPermission::Agent(
+                    AgentVerb::View,
+                    AgentResourcePattern::Any,
+                )],
+            ),
+            surface,
         )
         .await?;
         let request = executor::ListInvocationsRequest {
@@ -155,6 +171,7 @@ impl WorkerService {
         tool_name: Option<&ToolName>,
         command: Option<&str>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<InvocationSummary>> {
         if let Some(tool_name) = tool_name {
             if let Some(agent_id) = agent_id {
@@ -163,6 +180,7 @@ impl WorkerService {
                     &auth_ctx,
                     AgentVerb::View,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
             }
@@ -201,8 +219,11 @@ impl WorkerService {
                             environment_id,
                             agent_id,
                             &auth_ctx,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
+                            &AgentAccess::unclassified([AgentPermission::Agent(
+                                AgentVerb::View,
+                                AgentResourcePattern::Any,
+                            )]),
+                            surface,
                         )
                         .await?;
                     let agent_type_name = agent
@@ -277,6 +298,7 @@ impl WorkerService {
                             idempotency_key,
                             Some(operation),
                             auth_ctx.clone(),
+                            surface,
                         )
                         .await
                     {
@@ -285,7 +307,7 @@ impl WorkerService {
                         Err(error) => return Err(error),
                     }
                 } else {
-                    let Some(scope) = auth_ctx.idempotency_scope() else {
+                    let Some(scope) = self.rest_idempotency_scope(&auth_ctx) else {
                         continue;
                     };
                     let unique = StandaloneToolInvocation::unique_part(
@@ -298,7 +320,7 @@ impl WorkerService {
                     let id =
                         OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), unique);
                     match self
-                        .get_invocation(environment_id, &id, auth_ctx.clone())
+                        .get_invocation(environment_id, &id, auth_ctx.clone(), surface)
                         .await
                     {
                         Ok(found) => matches.push(found.summary),
@@ -330,6 +352,7 @@ impl WorkerService {
             idempotency_key,
             operation,
             auth_ctx,
+            surface,
         )
         .await
     }
@@ -341,32 +364,47 @@ impl WorkerService {
         idempotency_key: &IdempotencyKey,
         operation: Option<String>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<InvocationSummary>> {
         self.require_agent_address(
             &OwnedAgentId::new(environment_id, agent_id),
             &auth_ctx,
             AgentVerb::View,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
         self.agent_for_invocation_read(
             environment_id,
             agent_id,
             &auth_ctx,
-            AgentVerb::View,
-            AgentResourcePattern::Any,
+            &AgentAccess::new(
+                CatalogOperation::ListInvocations,
+                Resource::None,
+                [AgentPermission::Agent(
+                    AgentVerb::View,
+                    AgentResourcePattern::Any,
+                )],
+            ),
+            surface,
         )
         .await?;
-        let invocations = self
-            .worker_client
-            .lookup_invocations(
-                agent_id,
-                idempotency_key,
-                operation,
-                environment_id,
-                auth_ctx,
-            )
-            .await?;
+        // A caller without a scope never started an invocation with a key.
+        let invocations = match self.rest_idempotency_scope(&auth_ctx) {
+            Some(scope) => {
+                self.worker_client
+                    .lookup_invocations(
+                        agent_id,
+                        &scope,
+                        idempotency_key,
+                        operation,
+                        environment_id,
+                        auth_ctx,
+                    )
+                    .await?
+            }
+            None => Vec::new(),
+        };
         if invocations.is_empty() {
             return Err(WorkerServiceError::InvocationNotFound(format!(
                 "no invocation of {agent_id} has this idempotency key"
@@ -385,6 +423,7 @@ impl WorkerService {
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationSummary> {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -399,10 +438,17 @@ impl WorkerService {
                 environment_id,
                 &agent_id,
                 &auth_ctx,
-                AgentVerb::CancelInvocation,
-                AgentResourcePattern::InvocationId(AgentInvocationIdPattern::Uuid(
-                    invocation_id.uuid(),
-                )),
+                &AgentAccess::on_named_invocation(
+                    CatalogOperation::CancelInvocation,
+                    invocation_id,
+                    AgentPermission::Agent(
+                        AgentVerb::CancelInvocation,
+                        AgentResourcePattern::InvocationId(AgentInvocationIdPattern::Uuid(
+                            invocation_id.uuid(),
+                        )),
+                    ),
+                ),
+                surface,
             )
             .await?;
         // The executor rejects an unknown ID as an invalid request, so the ID is resolved first.
@@ -418,7 +464,6 @@ impl WorkerService {
                 &invocation_id.id(),
                 environment_id,
                 auth_ctx.clone(),
-                None,
                 Some(agent.metadata.fingerprint),
             )
             .await?;
@@ -454,21 +499,22 @@ impl WorkerService {
         }
     }
 
-    /// The invocation owner after the caller is authorized for `verb` on `resource` of it.
+    /// The invocation owner after the caller is authorized for `access`.
     /// This also accepts standalone tool owners and tag-0 owners for result reads.
     async fn agent_for_invocation_read(
         &self,
         environment_id: EnvironmentId,
         agent_id: &AgentId,
         auth_ctx: &AuthCtx,
-        verb: AgentVerb,
-        resource: AgentResourcePattern,
+        access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
         self.managed_agent(
             &OwnedAgentId::new(environment_id, agent_id),
             None,
             auth_ctx,
-            &[AgentPermission::Agent(verb, resource)],
+            access,
+            surface,
         )
         .await
     }
@@ -497,6 +543,7 @@ impl WorkerService {
         invocation_id: &OwnedInvocationId,
         summary: &InvocationSummary,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Option<InvocationOutcome>> {
         let agent_id = &agent.agent_id.agent_id;
         let start = InvocationStart {
@@ -513,7 +560,7 @@ impl WorkerService {
             attempt_id: Some(uuid::Uuid::new_v4().into()),
             ..Default::default()
         };
-        let output = match self.lookup_agent_invocation(start, auth_ctx).await {
+        let output = match self.lookup_agent_invocation(start, auth_ctx, surface).await {
             Ok(output) => output,
             Err(error) => {
                 if summary.state == InvocationState::Failed

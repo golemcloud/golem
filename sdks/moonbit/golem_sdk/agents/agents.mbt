@@ -61,11 +61,12 @@ pub(open) trait MultipartSnapshottable {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum SnapshotData {
   Json(Bytes)
   Binary(Bytes)
   Multipart(MultipartSnapshot)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SnapshotData with Debug::{to_repr}
@@ -75,10 +76,11 @@ pub extend SnapshotData with Eq::{equal, not_equal}
 
 ///|
 /// Indicates the serialization format used for snapshots.
+#derive(Debug, Eq)
 pub(all) enum SnapshotFormat {
   Json
   Binary
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SnapshotFormat with Debug::{to_repr}

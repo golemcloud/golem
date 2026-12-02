@@ -185,10 +185,11 @@ test "a context made from a caller never refuses" {
 }
 
 ///|
+#derive(ToJson, FromJson)
 priv struct CreatorState {
   creator : PrincipalRef
   approvers : Array[PrincipalRef]
-} derive(ToJson, FromJson)
+}
 
 ///|
 test "a default snapshot saves and restores a PrincipalRef held in state" {

@@ -1,10 +1,15 @@
 use super::*;
 use crate::durable_host::tool::operation::OwnerToolOperation;
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+use golem_common::model::AgentId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 
 pub(super) type AdmissionRefusal = (OwnerToolOperation, String);
 
+/// Whether `claim` is the claim of the recorded admission refusal of `admission`. A recorded claim
+/// that does not decode is a read error of `owner` at the terminal that holds the refusal.
 pub(super) fn matching_admission_refusal(
+    owner: &AgentId,
     admission: Option<&AdmissionRefusal>,
     claim: &StartClaim,
 ) -> Result<Option<(SerializableToolAdmissionRefusal, OplogIndex)>, WorkerExecutorError> {
@@ -20,9 +25,15 @@ pub(super) fn matching_admission_refusal(
             claim: encoded,
         } => {
             function == initiating_function
-                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|error| {
-                    WorkerExecutorError::runtime(format!(
-                        "invalid recorded admission claim: {error}"
+                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|_| {
+                    WorkerExecutorError::from(UnreadableOplog::new(
+                        owner,
+                        OplogReadError::corruption(
+                            OplogReadSource::Other("tool admission refusal"),
+                            format!(
+                                "failed to decode the recorded admission claim at oplog index {terminal_index}"
+                            ),
+                        ),
                     ))
                 })? == claim.clone().with_abandoned_host_internal_calls(false)
         }
@@ -78,11 +89,6 @@ pub(crate) struct StartClaim {
     /// guest call at return, so its host-internal records need no reconstruction.
     #[transient(false)]
     abandon_incomplete_host_internal_calls: bool,
-    /// The `driver` the claimed `Start` must record: the invocation that drives the claiming call
-    /// when it is not the invocation the call belongs to, else `None`. Every claim checks it. The
-    /// driver is not part of the identity: a claimed `Start` with another driver is a divergence,
-    /// not a reason to look for another `Start`.
-    driver: Option<OplogIndex>,
 }
 
 impl StartClaim {
@@ -102,7 +108,6 @@ impl StartClaim {
             custom_invocation: false,
             host_internal_calls: false,
             abandon_incomplete_host_internal_calls: false,
-            driver: None,
         }
     }
 
@@ -177,36 +182,6 @@ impl StartClaim {
         self
     }
 
-    /// Requires the claimed `Start` to record `driver`, the invocation that drives the claiming
-    /// call when it is not the invocation the call is numbered under.
-    pub(crate) fn with_driver(mut self, driver: Option<OplogIndex>) -> Self {
-        self.driver = driver;
-        self
-    }
-
-    /// Checks the `driver` of the claimed `Start` at `start_index` against the driver of the
-    /// claiming call. A claimed `Start` driven by another invocation is a divergence.
-    pub(super) fn validate_driver(
-        &self,
-        start_index: OplogIndex,
-        entry: &OplogEntry,
-    ) -> Result<(), WorkerExecutorError> {
-        let Some(recorded) = RecordedStart::of(entry) else {
-            return Ok(());
-        };
-        if recorded.driver == self.driver {
-            Ok(())
-        } else {
-            Err(WorkerExecutorError::replay_divergence(ReplayDivergence {
-                oplog_index: start_index,
-                expected: ReplayStep::HostCall(recorded.replay_host_call()),
-                actual: ReplayStep::HostCall(self.replay_host_call()),
-                mismatched: vec![StartIdentityField::Driver],
-                replay_start: None,
-            }))
-        }
-    }
-
     /// Marks the call as one that makes host-internal calls under its own `Start`.
     pub(crate) fn with_host_internal_calls(mut self, host_internal_calls: bool) -> Self {
         self.host_internal_calls = host_internal_calls;
@@ -276,7 +251,6 @@ impl StartClaim {
             parent_start_index: self.parent_start_index,
             invocation_id: self.invocation_id,
             observational_owner: self.observational_owner,
-            driver: self.driver,
             carries_request: self.carries_request(),
             request: None,
         }
@@ -360,12 +334,11 @@ impl StartClaim {
 /// The identity of a recorded `Start` entry: the fields a [`StartClaim`] matches.
 #[derive(Debug, Clone)]
 pub(super) struct RecordedStart {
-    function_name: HostFunctionName,
+    pub(super) function_name: HostFunctionName,
     function_type: DurableFunctionType,
     parent_start_index: Option<OplogIndex>,
     observational_owner: Option<OplogIndex>,
     invocation_id: Option<DurableInvocationId>,
-    driver: Option<OplogIndex>,
     carries_request: bool,
 }
 
@@ -377,7 +350,6 @@ impl RecordedStart {
             parent_start_index: self.parent_start_index,
             invocation_id: self.invocation_id,
             observational_owner: self.observational_owner,
-            driver: self.driver,
             carries_request: self.carries_request,
             request: None,
         }
@@ -392,7 +364,6 @@ impl RecordedStart {
                 request,
                 durable_function_type,
                 parent_start_index,
-                driver,
                 ..
             } => Some(Self {
                 function_name: function_name.clone(),
@@ -400,7 +371,6 @@ impl RecordedStart {
                 parent_start_index: *parent_start_index,
                 observational_owner: *observational_owner,
                 invocation_id: *invocation_id,
-                driver: *driver,
                 carries_request: request.is_some(),
             }),
             _ => None,
@@ -579,6 +549,20 @@ impl ReplayState {
         on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
         admission: Option<AdmissionRefusal>,
     ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
+        self.claim_start_for_store_with_observation(claim, store_live, on_claim, admission, false)
+            .await
+    }
+
+    /// An observation records nothing until its input is ready, so its Start may follow
+    /// other guest calls or remain absent at the replay tail.
+    pub(crate) async fn claim_start_for_store_with_observation(
+        &self,
+        claim: StartClaim,
+        store_live: bool,
+        on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
+        admission: Option<AdmissionRefusal>,
+        deferred_observation: bool,
+    ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
         enum Missing {
             ReplayEnded,
             DeletedRegion(OplogIndex),
@@ -640,6 +624,9 @@ impl ReplayState {
                                 if store_live {
                                     return Ok((None, None, Some(Missing::StoreAlreadyLive)));
                                 }
+                                if deferred_observation {
+                                    return Ok((None, Some(BlockedOn::CursorProgress), None));
+                                }
                                 if let Some(bodies) = tx.active_body_owning_head(
                                     tx.buffered_head_owner(),
                                     owned_claim.expected_parent_start_index(),
@@ -680,7 +667,6 @@ impl ReplayState {
                 })
                 .await?;
             if let Some(claimed) = claimed {
-                claim.validate_driver(claimed.0.start_idx(), &claimed.1)?;
                 return Ok(ReplayStartClaimOutcome::Claimed {
                     handle: claimed.0,
                     entry: claimed.1,

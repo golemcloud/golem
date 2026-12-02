@@ -21,7 +21,10 @@
 
 use crate::Tracing;
 use golem_common::model::OwnedAgentId;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::PromiseId;
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, count_agent_invocation_pair_since};
@@ -371,6 +374,319 @@ async fn t4_read_only_bypasses_queue_during_slow_write(
     );
 
     let _ = mutator.await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// T4 on an agent that is not serial — a miss runs alongside writers
+// ---------------------------------------------------------------------------
+
+const SHARED_TALLY_TYPE: &str = "SharedTally";
+
+/// The `read_total` invocations the agent started: the misses of the read-only cache.
+async fn read_total_misses<E: TestDsl + Sync>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<usize> {
+    read_only_misses(executor, worker_id, "read_total").await
+}
+
+/// The invocations of the read-only `method` that the agent started: the misses of the
+/// read-only cache.
+async fn read_only_misses<E: TestDsl + Sync>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+    method: &str,
+) -> anyhow::Result<usize> {
+    let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    Ok(entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(params)
+                    if matches!(
+                        &params.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == method
+                    )
+            )
+        })
+        .count())
+}
+
+/// Waits until every invocation that started has settled, so nothing runs alongside the next
+/// one. Every `SharedTally` method these tests call records its result at the export's return.
+async fn wait_until_settled<E: TestDsl + Sync>(
+    executor: &E,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+        let count = |settled: bool| {
+            entries
+                .iter()
+                .filter(|entry| match &entry.entry {
+                    PublicOplogEntry::AgentInvocationStarted(_) => !settled,
+                    PublicOplogEntry::AgentInvocationSettled(_) => settled,
+                    _ => false,
+                })
+                .count()
+        };
+        if count(false) == count(true) {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "the agent did not settle within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn read_total<E: TestDsl + Sync>(
+    executor: &E,
+    component: &golem_common::model::component::ComponentDto,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+) -> anyhow::Result<u64> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.invoke_and_await_agent(component, agent_id, "read_total", data_value!()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("read_total did not return within 10s"))??
+    .into_typed::<u64>()
+}
+
+/// On an agent that is not serial, a read-only miss runs while a slow writer is in flight: it
+/// returns at once, and its result is not cached, because the writer's changes reach the epoch
+/// only when it records its result. The next read is another miss.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t4_read_only_miss_alongside_a_slow_writer_returns_at_once_and_is_not_cached(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let release = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_release", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    wait_until_settled(&executor, &worker_id).await?;
+
+    let writer = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent_id = agent_id.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent_id,
+                    "add_when_released",
+                    data_value!(Some(release), 5u64),
+                )
+                .await?
+                .into_typed::<u64>()
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let writer_started = entries.iter().any(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(params)
+                    if matches!(
+                        &params.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "add_when_released"
+                    )
+            )
+        });
+        if writer_started {
+            break;
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "add_when_released did not start within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
+    assert_eq!(
+        read_total_misses(&executor, &worker_id).await?,
+        2,
+        "a miss that ran alongside the writer must not be cached"
+    );
+    assert!(
+        !writer.is_finished(),
+        "the writer still waits for its release"
+    );
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    assert_eq!(writer.await??, 5);
+    wait_until_settled(&executor, &worker_id).await?;
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 5);
+
+    Ok(())
+}
+
+/// On an agent that is not serial, a read-only miss that runs with nothing alongside is cached:
+/// the next read is served from the cache.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t4_read_only_miss_without_overlap_is_cached(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    wait_until_settled(&executor, &worker_id).await?;
+
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
+    wait_until_settled(&executor, &worker_id).await?;
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
+    assert_eq!(
+        read_total_misses(&executor, &worker_id).await?,
+        1,
+        "the second read must be served from the cache"
+    );
+
+    Ok(())
+}
+
+/// On an agent that is not serial, a read-only miss that runs while the background work of an
+/// earlier writer is alive is not cached: the background work changes the state after the
+/// writer bumped the epoch, and nothing bumps it again. The reads after the background work
+/// ended see its change.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t4_read_only_miss_during_background_work_is_not_cached(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!(SHARED_TALLY_TYPE, context.redis_prefix());
+    executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let release = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_release", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    let returned = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "add_in_background",
+            data_value!(release.clone(), 5u64),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(returned, "returned");
+
+    assert_eq!(read_total(&executor, &component, &agent_id).await?, 0);
+
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    // A cached first read would answer 0 from here on.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if read_total(&executor, &component, &agent_id).await? == 5 {
+            break;
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "the reads did not see the background work's change within 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Ok(())
+}
+
+/// On a serial agent, a task that an earlier invocation left waiting on in-guest state is not
+/// background work (D8): the agent is idle, and a read-only miss after it is cached. Until
+/// `wake_waiters` runs, nothing can change what the read returns.
+#[test]
+#[timeout("60s")]
+#[tracing::instrument]
+async fn t4_read_only_miss_beside_a_parked_task_of_a_serial_agent_is_cached(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("BackgroundWork", context.redis_prefix());
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let returned = executor
+        .invoke_and_await_agent(&component, &agent_id, "leave_waiter", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(returned, "returned");
+    wait_until_settled(&executor, &worker_id).await?;
+
+    for _ in 0..3 {
+        let completions = executor
+            .invoke_and_await_agent(&component, &agent_id, "read_completions", data_value!())
+            .await?
+            .into_typed::<u64>()?;
+        assert_eq!(completions, 0);
+        wait_until_settled(&executor, &worker_id).await?;
+    }
+    assert_eq!(
+        read_only_misses(&executor, &worker_id, "read_completions").await?,
+        1,
+        "the reads after the first one must be served from the cache"
+    );
 
     Ok(())
 }
@@ -886,7 +1202,6 @@ fn method_invocation_input(
     entries: &[PublicOplogEntryWithIndex],
     method_name: &str,
 ) -> Option<golem_common::schema::TypedSchemaValue> {
-    use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
     entries.iter().find_map(|e| match &e.entry {
         PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
             PublicAgentInvocation::AgentMethodInvocation(p) if p.method_name == method_name => {
@@ -1977,4 +2292,272 @@ async fn coalesced_read_only_followers_persist_no_durable_entries(
     );
 
     Ok(())
+}
+
+/// The UUID of the invocation that a guest invocation ID names.
+fn invocation_uuid(id: &str) -> uuid::Uuid {
+    let (_, invocation) = id.split_once('.').expect("an invocation ID");
+    invocation.parse().expect("an invocation UUID")
+}
+
+#[derive(Debug)]
+struct SlowReadRun {
+    invocation: uuid::Uuid,
+    started: OplogIndex,
+    finished: OplogIndex,
+}
+
+/// The `slow_read` invocations the target ran, with the indexes of their `AgentInvocationStarted`
+/// and `AgentInvocationFinished` entries.
+fn slow_read_runs(entries: &[PublicOplogEntryWithIndex]) -> Vec<SlowReadRun> {
+    let mut runs: Vec<SlowReadRun> = Vec::new();
+    for entry in entries {
+        match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => {
+                if let PublicAgentInvocation::AgentMethodInvocation(call) = &started.invocation
+                    && call.method_name == "slow_read"
+                {
+                    runs.push(SlowReadRun {
+                        invocation: call.invocation_id.0,
+                        started: entry.oplog_index,
+                        finished: OplogIndex::NONE,
+                    });
+                }
+            }
+            PublicOplogEntry::AgentInvocationFinished(_) => {
+                if let Some(run) = runs.last_mut()
+                    && run.finished == OplogIndex::NONE
+                {
+                    run.finished = entry.oplog_index;
+                }
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+/// The number of `AgentInvocationStarted` entries of the invocation with this UUID.
+fn starts_of_invocation(entries: &[PublicOplogEntryWithIndex], invocation: uuid::Uuid) -> usize {
+    entries
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.invocation_id.0 == invocation))
+        })
+        .count()
+}
+
+/// The target's oplog once the invocation with this UUID has finished. A trigger returns when
+/// the target accepts the invocation, before the target runs it.
+async fn oplog_after_invocation_finished(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    target: &OwnedAgentId,
+    invocation: uuid::Uuid,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let entries = executor.get_oplog(target, OplogIndex::INITIAL).await?;
+        let started = entries.iter().position(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.invocation_id.0 == invocation))
+        });
+        if let Some(started) = started
+            && entries[started..]
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        {
+            return Ok(entries);
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("invocation {invocation} did not finish on {target} within 30s");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// After a restart of the executor, the caller rebuilds the handle of the triggered read from
+/// its ID: it awaits the read's own result and then sees it completed.
+async fn assert_triggered_read_is_reachable_after_a_restart(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    component: &golem_common::model::component::ComponentDto,
+    caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
+    id: &str,
+) -> anyhow::Result<()> {
+    let executor = start(deps, context).await?;
+    let value = executor
+        .invoke_and_await_agent(component, caller_agent_id, "await_read", data_value!(id))
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value, 0, "the triggered read answers its own result");
+    let status = executor
+        .invoke_and_await_agent(component, caller_agent_id, "read_status", data_value!(id))
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(status, "Completed");
+    Ok(())
+}
+
+/// A trigger of a read-only method gets its own durable invocation on the target even when the
+/// target's read-only cache holds a result for the same caller and input, so its ID stays
+/// reachable after the caller and the target are reconstructed.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let unique_id = context.redis_prefix();
+    let target_str = format!("trigger-warm-target-{unique_id}");
+    let target_worker_id = executor
+        .start_agent(&component.id, agent_key!(AGENT_TYPE, target_str.clone()))
+        .await?;
+    let caller_agent_id = agent_key!(CALLER_TYPE, format!("trigger-warm-caller-{unique_id}"));
+    executor
+        .start_agent(&component.id, caller_agent_id.clone())
+        .await?;
+
+    // Warm the target's cache for this caller: an awaited read is answered without a new
+    // `AgentInvocationStarted`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let before = executor.oplog_max_index(&target_worker_id).await?;
+        let warm = executor
+            .invoke_and_await_agent(
+                &component,
+                &caller_agent_id,
+                "read_via_rpc",
+                data_value!(target_str.clone()),
+            )
+            .await?
+            .into_typed::<u64>()?;
+        assert_eq!(warm, 0);
+        let entries = executor
+            .get_oplog(&target_worker_id, OplogIndex::INITIAL)
+            .await?;
+        if count_agent_invocation_pair_since(&entries, before).0 == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected an RPC read-only cache hit within 5s for the calling agent"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let id = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_agent_id,
+            "trigger_read",
+            data_value!(target_str.clone()),
+        )
+        .await?
+        .into_typed::<String>()?;
+    let entries =
+        oplog_after_invocation_finished(&executor, &target_worker_id, invocation_uuid(&id)).await?;
+    assert_eq!(
+        starts_of_invocation(&entries, invocation_uuid(&id)),
+        1,
+        "the triggered read runs as its own invocation instead of the cached result"
+    );
+
+    drop(executor);
+    assert_triggered_read_is_reachable_after_a_restart(
+        deps,
+        &context,
+        &component,
+        &caller_agent_id,
+        &id,
+    )
+    .await
+}
+
+/// A trigger of a read-only method gets its own durable invocation on the target even while an
+/// equivalent awaited call of the same caller is in flight there. Only awaited calls coalesce, so
+/// this guards against a trigger joining the in-flight awaited call.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn read_only_trigger_beside_an_in_flight_equivalent_call_records_its_own_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let unique_id = context.redis_prefix();
+    let target_str = format!("trigger-in-flight-target-{unique_id}");
+    let target_worker_id = executor
+        .start_agent(&component.id, agent_key!(AGENT_TYPE, target_str.clone()))
+        .await?;
+    let caller_agent_id = agent_key!(CALLER_TYPE, format!("trigger-in-flight-caller-{unique_id}"));
+    executor
+        .start_agent(&component.id, caller_agent_id.clone())
+        .await?;
+
+    let (awaited, id) = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_agent_id,
+            "trigger_read_beside_slow_read",
+            data_value!(target_str.clone(), 1500u64),
+        )
+        .await?
+        .into_typed::<(u64, String)>()?;
+    assert_eq!(awaited, 0);
+    let triggered = invocation_uuid(&id);
+    let entries = oplog_after_invocation_finished(&executor, &target_worker_id, triggered).await?;
+    let accepted_at = entries
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::PendingAgentInvocation(pending)
+                if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.invocation_id.0 == triggered) =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("the triggered read is accepted by the target");
+    let awaited_run = slow_read_runs(&entries)
+        .into_iter()
+        .find(|run| run.invocation != triggered)
+        .expect("the awaited read ran on the target");
+    assert!(
+        awaited_run.started < accepted_at && accepted_at < awaited_run.finished,
+        "the trigger is accepted while the equivalent awaited read is in flight: {awaited_run:?}, accepted at {accepted_at}"
+    );
+    assert_eq!(
+        starts_of_invocation(&entries, triggered),
+        1,
+        "the triggered read runs as its own invocation instead of joining the awaited one"
+    );
+
+    drop(executor);
+    assert_triggered_read_is_reachable_after_a_restart(
+        deps,
+        &context,
+        &component,
+        &caller_agent_id,
+        &id,
+    )
+    .await
 }
