@@ -402,6 +402,73 @@ describe('snapshot — typed state', () => {
     }
   });
 
+  it('restores a root option and a root discriminated union state with a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    let seen: Record<string, unknown> = {};
+    const cases = [
+      {
+        name: 'MarkerRootOption',
+        state: s.option(z.object({ note: z.string() })),
+        init: { note: 'retained' },
+      },
+      {
+        name: 'MarkerRootUnion',
+        state: z.discriminatedUnion('kind', [
+          z.object({ kind: z.literal('a'), creator: s.principalRef() }),
+          z.object({ kind: z.literal('b') }),
+        ]),
+        init: { kind: 'a', creator },
+      },
+    ];
+    for (const { name, state, init } of cases) {
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: state as never },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => init as never,
+        methods: {
+          check(this: Record<string, unknown>) {
+            seen = { ...this };
+          },
+        },
+      } as never);
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      const restored = await restore(name, snapshot.data);
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+      for (const [key, value] of Object.entries(init)) {
+        if (value instanceof PrincipalRef) {
+          expect(seen[key]).toBeInstanceOf(PrincipalRef);
+          expect((seen[key] as PrincipalRef).equals(value)).toBe(true);
+        } else {
+          expect(seen[key]).toEqual(value);
+        }
+      }
+    }
+  });
+
+  it('refuses at save a state with a marker that holds a key its schema drops', async () => {
+    const name = 'PrincipalSnapshotExtraKey';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({ creator: s.principalRef(), nested: z.object({ a: z.string() }) }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+        nested: { a: 'x', extra: 1 } as { a: string },
+      }),
+      methods: { check() {} },
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs at nested.extra',
+    );
+  });
+
   it.each(['config', 'getId'])(
     'rejects the reserved top-level state field %s during initialization and restoration',
     async (key) => {

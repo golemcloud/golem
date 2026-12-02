@@ -47,7 +47,7 @@ import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegistry';
 import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
-import type { InvocationContext } from './caller';
+import { PrincipalRef, type InvocationContext } from './caller';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
@@ -1017,22 +1017,82 @@ function assertNoNestedSnapshotResources(
 /**
  * Encode snapshot state through the codec of its schema, as canonical JSON. A
  * `PrincipalRef` field becomes the record `{ issuer, subject }`. The codec does
- * not check leaf types when it encodes, so the encoded JSON is decoded once, as
- * restoration reads it: state that restoration would refuse is refused here.
+ * not check leaf types and drops keys that its schema does not declare, so the
+ * encoded JSON is decoded as restoration reads it and compared with the state:
+ * state that restoration would refuse or change is refused here.
  */
 function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
-  const declared = new Set((codec.fields ?? []).map((field) => field.name));
-  const undeclared = Object.keys(state).filter((key) => !declared.has(key));
-  if (undeclared.length > 0) {
-    throw `snapshot state contains undeclared fields: ${undeclared.join(', ')}`;
-  }
+  let json: JsonValue;
+  let restored: unknown;
   try {
-    const json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
-    fromCanonicalJson(codec.graph, codec.graph.root, JSON.parse(JSON.stringify(json)));
-    return json;
+    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    restored = decodeCodecSnapshotState(codec, JSON.parse(JSON.stringify(json)));
   } catch (e) {
     throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
   }
+  const difference = snapshotStateDifference(state, restored, []);
+  if (difference !== undefined) {
+    throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+  }
+  return json;
+}
+
+/**
+ * The path of the first difference between saved and restored snapshot state,
+ * or `undefined` when they are equal. `PrincipalRef` values compare with
+ * `equals`. A key whose value is `undefined` counts as an absent key.
+ */
+function snapshotStateDifference(
+  saved: unknown,
+  restored: unknown,
+  path: readonly (string | number)[],
+): string | undefined {
+  const here = () => (path.length === 0 ? 'the root' : path.join('.'));
+  if (Object.is(saved, restored)) return undefined;
+  if (
+    saved === null ||
+    restored === null ||
+    typeof saved !== 'object' ||
+    typeof restored !== 'object' ||
+    Object.getPrototypeOf(saved) !== Object.getPrototypeOf(restored)
+  ) {
+    return here();
+  }
+  if (saved instanceof PrincipalRef) {
+    return saved.equals(restored as PrincipalRef) ? undefined : here();
+  }
+  if (saved instanceof Map) {
+    const other = restored as Map<unknown, unknown>;
+    if (saved.size !== other.size) return here();
+    for (const [key, value] of saved) {
+      if (!other.has(key)) return here();
+      const nested = snapshotStateDifference(value, other.get(key), [...path, String(key)]);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+  if (Array.isArray(saved) || ArrayBuffer.isView(saved)) {
+    const left = saved as ArrayLike<unknown>;
+    const right = restored as ArrayLike<unknown>;
+    if (left.length !== right.length) return here();
+    for (let index = 0; index < left.length; index++) {
+      const nested = snapshotStateDifference(left[index], right[index], [...path, index]);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+  const left = saved as Record<string, unknown>;
+  const right = restored as Record<string, unknown>;
+  const keys = new Set(
+    [...Object.keys(left), ...Object.keys(right)].filter(
+      (key) => left[key] !== undefined || right[key] !== undefined,
+    ),
+  );
+  for (const key of keys) {
+    const nested = snapshotStateDifference(left[key], right[key], [...path, key]);
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
 }
 
 /** Decode canonical JSON snapshot state through the codec of its schema. */
