@@ -615,6 +615,56 @@ fn exceptions_apply_before_containment() {
         .is_err()
     );
 
+    let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
+    let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));
+    let source = w.card(1, &viewing.each_ref().map(String::as_str), &[]);
+    let check = |except: &[String]| {
+        let except: Vec<&str> = except.iter().map(String::as_str).collect();
+        source.contains(
+            &Card {
+                ancestors: vec![source.id.clone()],
+                ..w.card(2, &[&fs("*", "/data/**")], &except)
+            },
+            &w,
+        )
+    };
+    let without =
+        |verbs: &[&str]| -> Vec<String> { verbs.iter().map(|verb| fs(verb, "/data/**")).collect() };
+    assert!(check(&without(&["write", "delete", "mount"])).is_ok());
+    assert!(matches!(
+        check(&without(&["write", "mount"])),
+        Err(ContainmentError::GrantNotContained(piece))
+            if piece.to_string() == fs("delete", "/data/**")
+    ));
+    let mut partial = without(&["write", "mount"]);
+    partial.push(fs("delete", "/data/tmp/**"));
+    assert!(check(&partial).is_err());
+    let every =
+        ["read", "write", "list", "stat", "delete", "mount"].map(|verb| fs(verb, "/data/**"));
+    let named = w.card(3, &every.each_ref().map(String::as_str), &[]);
+    assert!(
+        named
+            .contains(
+                &Card {
+                    ancestors: vec![named.id.clone()],
+                    ..w.card(4, &[&fs("*", "/data/**")], &[])
+                },
+                &w
+            )
+            .is_ok()
+    );
+    assert!(
+        named
+            .contains(
+                &Card {
+                    ancestors: vec![named.id.clone()],
+                    ..w.card(4, &[&fs("*", "/**")], &[])
+                },
+                &w
+            )
+            .is_err()
+    );
+
     let tool = "tool(/acme/customer-1/-/shop/prod/git)";
     let source = w.card(
         1,
@@ -963,7 +1013,8 @@ mod generated {
         "golem",
         "[@0, person]",
     ];
-    const VERBS: &[&str] = &["read", "write", "*"];
+    const VERBS: &[&str] = &["read", "write", "list", "stat", "delete", "mount", "*"];
+    const STAR: usize = VERBS.len() - 1;
     const PATHS: &[&str] = &[
         "/**",
         "/data/**",
@@ -1164,7 +1215,7 @@ mod generated {
     fn ops() -> impl Iterator<Item = Op> {
         PRINCIPALS.iter().flat_map(|who| {
             (0..AGENTS.len()).flat_map(move |agent| {
-                ["read", "write"].into_iter().flat_map(move |verb| {
+                VERBS[..STAR].iter().flat_map(move |verb| {
                     OP_PATHS.iter().flat_map(move |path| {
                         OP_IPS.iter().flat_map(move |ip| {
                             OP_DAYS.iter().map(move |day| Op {
@@ -1278,7 +1329,7 @@ mod generated {
     }
 
     fn narrowing(source: CardSpec) -> BoxedStrategy<CardSpec> {
-        let grants: Vec<BoxedStrategy<GrantSpec>> = source
+        let grants: Vec<BoxedStrategy<(GrantSpec, Vec<GrantSpec>)>> = source
             .grants
             .iter()
             .map(|g| {
@@ -1297,12 +1348,31 @@ mod generated {
                     prop::sample::select(recipients),
                     prop::sample::select(verbs),
                     prop::sample::select(narrower_paths(g.path)),
+                    any::<bool>(),
                 )
-                    .prop_map(|(owner, recipient, verb, path)| GrantSpec {
-                        owner,
-                        recipient,
-                        verb,
-                        path,
+                    .prop_map(|(owner, recipient, verb, path, split)| {
+                        let grant = GrantSpec {
+                            owner,
+                            recipient,
+                            verb,
+                            path,
+                        };
+                        if split && verb != STAR {
+                            // `*` with an exception for every other verb allows only `verb`.
+                            let except = (0..STAR)
+                                .filter(|&other| other != verb)
+                                .map(|verb| GrantSpec { verb, ..grant })
+                                .collect();
+                            (
+                                GrantSpec {
+                                    verb: STAR,
+                                    ..grant
+                                },
+                                except,
+                            )
+                        } else {
+                            (grant, Vec::new())
+                        }
                     })
                     .boxed()
             })
@@ -1323,12 +1393,19 @@ mod generated {
             prop::sample::select(ends),
             prop::sample::select(tokens),
         )
-            .prop_map(|(grants, except, network, end_days, token)| CardSpec {
-                grants,
-                except,
-                network,
-                end_days,
-                token,
+            .prop_map(|(pieces, mut except, network, end_days, token)| {
+                let mut grants = Vec::new();
+                for (grant, verb_except) in pieces {
+                    grants.push(grant);
+                    except.extend(verb_except);
+                }
+                CardSpec {
+                    grants,
+                    except,
+                    network,
+                    end_days,
+                    token,
+                }
             })
             .boxed()
     }

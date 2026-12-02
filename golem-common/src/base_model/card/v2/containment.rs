@@ -177,33 +177,44 @@ impl Card {
         Ok(card)
     }
 
-    /// Whether `child` narrows this card: each child grant, as written, is inside one grant of
-    /// this card, the child's own `except` grants keep each exception of this card that may
-    /// overlap it, the child keeps every condition, bound, ancestor and the confinement, and it
-    /// carries the token permission only where this card does. The child's `except` grants are
-    /// not subtracted from its grants first, so a child that is narrower only through its own
-    /// exceptions is refused.
+    /// Whether `child` narrows this card: each child grant is split into one grant per verb that
+    /// it covers, each piece that no child `except` grant contains is inside one grant of this
+    /// card, the child's own `except` grants keep each exception of this card that may overlap
+    /// such a piece, the child keeps every condition, bound, ancestor and the confinement, and it
+    /// carries the token permission only where this card does. A child `except` grant removes a
+    /// piece only when it contains the whole piece. Resources and owners are compared as
+    /// written, so a child that is narrower only through an exception on part of a resource or
+    /// an owner is refused.
     pub fn contains(
         &self,
         child: &Card,
         directory: &dyn Directory,
     ) -> Result<(), ContainmentError> {
         for grant in &child.grants {
-            if !self
-                .grants
-                .iter()
-                .any(|source| source.contains(grant, directory))
-            {
-                return Err(ContainmentError::GrantNotContained(Box::new(grant.clone())));
-            }
-            for except in &self.except {
-                if may_overlap(except, grant, directory)
-                    && !except_kept(except, grant, &child.except, directory)
+            for piece in verb_pieces(grant)? {
+                if child
+                    .except
+                    .iter()
+                    .any(|except| except.contains(&piece, directory))
                 {
-                    return Err(ContainmentError::ExceptNotKept {
-                        grant: Box::new(grant.clone()),
-                        except: Box::new(except.clone()),
-                    });
+                    continue;
+                }
+                if !self
+                    .grants
+                    .iter()
+                    .any(|source| source.contains(&piece, directory))
+                {
+                    return Err(ContainmentError::GrantNotContained(Box::new(piece)));
+                }
+                for except in &self.except {
+                    if may_overlap(except, &piece, directory)
+                        && !except_kept(except, &piece, &child.except, directory)
+                    {
+                        return Err(ContainmentError::ExceptNotKept {
+                            grant: Box::new(piece),
+                            except: Box::new(except.clone()),
+                        });
+                    }
                 }
             }
         }
@@ -890,6 +901,31 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
         narrowed.agent_fingerprints.insert(*agent_id, *fingerprint);
     }
     Ok(narrowed)
+}
+
+/// The grant split into one grant per verb that it covers. A grant with a named verb is one
+/// piece. A wildcard grant has one piece for each verb that the wildcard covers for its owner.
+fn verb_pieces(grant: &Grant) -> Result<Vec<Grant>, ContainmentError> {
+    if grant.verb().is_some() {
+        return Ok(vec![grant.clone()]);
+    }
+    grant
+        .class()
+        .verbs()
+        .into_iter()
+        .filter(|verb| grant.covers_verb(*verb))
+        .map(|verb| {
+            let mut piece = Grant::new(
+                grant.class(),
+                grant.owner().clone(),
+                grant.recipient().clone(),
+                Some(verb),
+                grant.resource().clone(),
+            )?;
+            piece.agent_fingerprints = grant.agent_fingerprints.clone();
+            Ok(piece)
+        })
+        .collect()
 }
 
 /// Whether two grants may allow a common operation. Every answer that the patterns cannot
