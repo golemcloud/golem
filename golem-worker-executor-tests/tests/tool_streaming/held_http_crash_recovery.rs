@@ -48,7 +48,7 @@ inherit_test_dep!(
 
 const NAP_MS: u32 = 300;
 const WATCHDOG_MS: u32 = 600_000;
-const CHECKPOINT_RESPONSE: &str = "checkpoint";
+pub(super) const CHECKPOINT_RESPONSE: &str = "checkpoint";
 const FIRST_GET_TIMEOUT: Duration = Duration::from_secs(30);
 const RESENT_GET_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,7 +77,7 @@ fn repetitions() -> usize {
 }
 
 /// Holds every `GET /checkpoint` until released and records each arrival.
-struct HeldCheckpointServer {
+pub(super) struct HeldCheckpointServer {
     port: u16,
     started: Instant,
     arrivals: tokio::sync::watch::Receiver<Vec<Duration>>,
@@ -106,7 +106,7 @@ async fn held_checkpoint(State(state): State<HeldCheckpointState>) -> &'static s
 }
 
 impl HeldCheckpointServer {
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let started = Instant::now();
@@ -133,15 +133,19 @@ impl HeldCheckpointServer {
         })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn arrival_count(&self) -> usize {
+    pub(super) fn arrival_count(&self) -> usize {
         self.arrivals.borrow().len()
     }
 
-    async fn wait_for_arrivals(&mut self, count: usize, timeout: Duration) -> anyhow::Result<()> {
+    pub(super) async fn wait_for_arrivals(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let arrivals = &mut self.arrivals;
         let reached = tokio::time::timeout(timeout, async move {
             arrivals
@@ -159,7 +163,7 @@ impl HeldCheckpointServer {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.send_replace(true);
     }
 
@@ -269,7 +273,7 @@ async fn fixture(
     })
 }
 
-fn clock_race_input(
+pub(super) fn clock_race_input(
     definition: &golem_common::schema::tool::Tool,
     command: &str,
     values: Vec<(&str, SchemaValue)>,
@@ -303,7 +307,7 @@ fn clock_race_input(
     ))
 }
 
-fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
+pub(super) fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
     let AgentInvocationResult::ExternalTool { result: Ok(result) } = output else {
         anyhow::bail!("expected a successful external tool result, got {output:?}");
     };

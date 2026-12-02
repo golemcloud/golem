@@ -93,6 +93,8 @@ const (
 	Snapshot = oplogwit.PublicOplogEntrySnapshot
 	// Checkpoint for oplog processor plugin delivery tracking
 	OplogProcessorCheckpoint = oplogwit.PublicOplogEntryOplogProcessorCheckpoint
+	// A committed secret stand-in, with its token redacted by the host.
+	SecretStandInCreated = oplogwit.PublicOplogEntrySecretStandInCreated
 	// Sets or overwrites a named retry policy
 	SetRetryPolicy = oplogwit.PublicOplogEntrySetRetryPolicy
 	// Removes a named retry policy by name

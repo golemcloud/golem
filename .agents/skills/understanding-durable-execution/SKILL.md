@@ -2232,6 +2232,14 @@ failure. External peers must deduplicate ambiguous writes. Preview 2 HTTP is not
 Rust uses `golem_rust::http`.
 Tests: `tests/http/concurrent_recovery.rs`.
 
+**Guest request writes have their own observation boundary.** In primary Agent Stores outside observational owners, `request.new` prepares contents and trailers recorders (`p3/http/request_write.rs`). `client.send` installs their interceptors synchronously, contents then trailers, before its first await or native body construction. A write already pending at installation reserves its identity there; later writes reserve at synchronous native issue, never at first poll. Each identified write takes a distinct ordinal in the guest import order under the invocation anchor and prevents earlier imports from reserving lazily after it. Writes inside a custom invocation body or observational owner, during snapshotting or outside an invocation remain unidentified. A request handle whose send or writes cross a completed custom invocation boundary is unsupported: replay skips that body's guest state. Pre-send consume-body and request drop discard uninstalled interceptors, preserving guest-to-guest reads and cancellation. Host-produced contents bypass both interceptors because recovering a native HTTP body can close its trailers reader. `HostStreamFrame` records transmitted data, not the guest's accepted count. Each write's Start records its identity, sequence, offered count and accepted Completed/Dropped/Cancelled outcome; its End is empty. Replay forwards exactly the recorded prefix and delivers the acknowledgement at the recorded completion boundary. Entity Stores, observational owners and requests with host-produced contents retain native acknowledgement behavior, including for guest-written trailers; their existing live/replay acknowledgement divergence remains a limitation.
+
+Native acceptance waits before Start, parked without a live-call permit: a later guest action can be needed to make the consumer accept. Start and End then append as active work. Repair of an incomplete Start takes the accepted outcome from Start rather than waiting for native acceptance again. An observation claim waits for cursor progress when other guest calls precede its Start; an unaccepted observation may remain absent through the replay tail. A different function or parent with the same identity is indexed divergence, including a new contents write at the ordinal of recorded trailers. Sequence and offered-count mismatches retain the write Start's index. A genuinely absent write whose guest now awaits it before reaching later ordinals can still wait; identities do not prove global quiescence. Ordinary host-call claims remain strict. A pending canonical guest write keeps its invocation alive, so this claim does not park across invocation finishes. The Wasmtime placeholder consumer preserves canonical queued cancellation and EOF when the guest drops an unwritten stream before installation.
+
+Each write takes its ordinal from the issuing invocation's `ImportOrdinals` and captures that invocation's attribution and tail-work tracker at the same synchronous issue boundary. The recorder creates the write's activity only when it receives the write at the first poll, so an issued write that the consumer has not polled holds neither settlement nor idle. Its recorder runs under that capture, not the invocation that created the request. A request retained across agent invocations therefore records and settles each write for the invocation that issues it. A deferred observation whose Start was reverted waits for the natural replay tail before recording a new outcome; deleted history does not release it ahead of surviving history.
+
+Request construction and `consume-body` classify their transmission pipes as relays, as response construction and consumption do: they wait for guest action and cannot keep the owner busy. These scopes end before send, but a pipe keeps its relay classification after send. A guest that needs upload completion must await the transmission result. If the server responds early and the guest never demands that result, the remaining upload does not hold the owner's idle: the invocation can settle and the next invocation can start while it continues. A live transmission relay still vetoes automatic suspension. Relay classification makes no completion guarantee for an undemanded upload across Store loss.
+
 The outgoing request's `body-transmission` result is also a guest input. Its Store task uses
 deferred completion and the transmission `FutureReader` retains the delivery token until its
 terminal observer confirms consumption or discard. Live and replay both use the fresh-block
@@ -2583,6 +2591,8 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   retained `Start` — which may be that `Start`'s late owner — is exempt; retained `Start`s of
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
+
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. Both reply variants carry a duration. The executor counts that duration from the successful RPC attempt's send time. An unused amount can still return to a retained bounded lease with the same epoch. A renewal error at or after the holder deadline can mark that lease lost earlier than under the former grantor deadline, so a later commit can skip the refund.
 
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,
@@ -3108,20 +3118,27 @@ agent. `Settled` is committed on its own when nothing is queued, for ephemeral a
 `Settled`: replay reaches the replay tail with the anchor open and settles it live. Only the
 constructor and agent methods whose declared result contains no stream can record at the return
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
-(including a manual update's), oplog-processor batches and external-tool invocations keep the
-settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
-the settled path, which runs the whole Store until every guest task exited: they run in the busy
-period. After the export's return, `InFlightPhase::Draining` waits until the
-invocation's own work ended (its export task group, which holds the guest tasks that produce its
-streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
-producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
-materializes the result in the invocation's streaming session as a task of the Store, and a result
-with streams produces again before `settle_after_own_work` settles the invocation's own schema
-producers and checks its schema outputs. The producers and output tasks are per invocation
-(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
-sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
-trapped, and the producers that agent-level work registered settle with the next settlement of an
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their work settles before their terminal, and they write no
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams and
+external-tool invocations do not take the settled path, which runs the whole Store until every
+guest task exited: they run in the busy period, under the running bound. An external-tool
+invocation's task runs the tool's body under the invocation's own attribution (not an armed
+export call: host code starts no task group); after the body returned it waits in
+`InFlightPhase::Draining` for its own work, ends its tool parent (`AfterOwnWork::EndToolParent`)
+and records its terminal, read in replay with `TerminalRead::AfterOwnWork`. Snapshot save and
+load and oplog-processor batches still run alone: admission waits for the end of the busy period
+before them (`AgentStart::WaitsForIdle`). After the export's return, `InFlightPhase::Draining`
+waits until the invocation's own work ended (its export task group, which holds the guest tasks
+that produce its streams, and its own store tasks) or the agent is idle; an agent error waits
+there first, so the producers of streams in the error run before it is mapped.
+`InFlightPhase::Materializing` then materializes the result in the invocation's streaming session
+as a task of the Store, and a result with streams produces again before `settle_after_own_work`
+settles the invocation's own schema producers and checks its schema outputs. The producers and
+output tasks are per invocation (`InvocationStreams` in `InvocationExecutionState`), so one
+invocation's settlement never settles a sibling's. A trap stops every invocation in flight, so it
+settles the producers of each of them as trapped, and the producers that agent-level work
+registered settle with the next settlement of an
 invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
 (`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
 `TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
@@ -4565,9 +4582,7 @@ mechanics and crash windows: `reference/streams.md`.
 
 External Durable Streams use reader/writer resources in `durable_host/external_durable_stream/`,
 not a new native stream source or session journal. Serialized `ReadLocal` constructors record
-immutable descriptors and pinned secrets; replay validates and restores those descriptors.
-Content-based resource identities survive snapshot initialization and exclude diagnostic secret
-resolution timestamps, not pinned revisions. Resources own no cursor or producer progress.
+immutable options and an operation-selected auth revision or typed refusal; replay restores that descriptor without another lookup. Each read/append request also records the options and auth, so an incomplete operation can recover its revision after a snapshot skipped its constructor. Resource identity includes that selected revision, not diagnostic resolution time. Resources own no cursor or producer progress.
 Finite async reads record a complete payload/checkpoint as `ReadRemote`; appends record the
 resource ID and immutable sequence/body/close as `WriteRemote`. SDKs own pending buffers,
 producer progress and durable retry timers. Methods use exact request claims and the existing
@@ -4576,7 +4591,13 @@ Completed replay performs no HTTP or secret fetch. Golem forks retain external U
 identities; they do not issue DS-level forks. See `reference/streams.md` for protocol, auth and
 memory boundaries.
 
-Secret handles pin an environment-owned secret revision. A new reveal reads that fixed revision in `Live` mode, so a handle held across secret or environment deletion returns `VersionNotFound` on its next reveal. The durable reveal records the error without plaintext. Replay returns a recorded error without a registry read; a recorded success re-materializes its fixed revision in `Historical` mode and traps if that revision is gone. Rotation does not change a held handle's revision. External durable-stream authentication also uses `Historical` reads. Owners, revision selectors and read modes pass explicitly through `EnvironmentStateService` to the registry; the environment catalog contains only environment-owned secrets. The held-handle deletion/reconstruction regression runs in `integration-tests/tests/agent_config/shared_agent_config_live_mutation.rs` for both SDKs and databases.
+Recovery snapshot loads defer stream auth selection, including loads whose cursor is already live. `PrivateDurableWorkerState::is_recovery_snapshot_load` combines suppressed durability with the explicit recovery-load marker or a non-live cursor. Read/append during that load return typed `InvalidRequest` without a lookup or send. Completed operation replay uses its recorded result; incomplete repair validates stable identity and all operation inputs before using the recorded auth. The first new live operation authorizes and selects Current before Start; replayed suffix descriptors do not initialize that new resource's selection. Manual-update loads remain distinct: their constructors authorize and select Current, and their operations run live. Do not widen the existing suppressed-and-not-live authorization bypass to manual updates.
+
+Secret handles carry stable environment, typed owner and secret ID, not a revision (`durable_host/secrets/types.rs`). Synchronous metadata reports `version: none`. Each new reveal authorizes against the handle environment's uncached current owner before a Current+Live read. Success records its selected revision, not plaintext; failure records no successful revision. Completed success replay rematerializes Fixed(recorded)+Historical and validates identity and type; a recorded error performs no registry read. Rotation can therefore change the next reveal of one held handle, while deletion returns typed Unavailable. Stream sends retain the existing Reveal/network/entity restrictions and Historical material reads. Tests: `scope_cards::one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions`, the rotation test in `integration-tests/tests/agent_config/shared_agent_config.rs`, and the Rust/TS deletion tests in `shared_agent_config_live_mutation.rs`.
+
+Async `golem:secrets/disguise` borrows the core secret resource independently of reveal. Its resolver checks Hold, not Reveal, and returns no material. Environment owners select `secret`; unsupported agent/tool-owned `principal-secret` and tool/entity egress contexts fail closed before bypass. Host-client resolution additionally checks network permission before the internal revision read, discards any returned plaintext, and checks destinations even under operator authority. HTTP/WebSocket substitution is not implemented here.
+
+`disguise` records a holder-scoped `golem_secret_` token plus 64 random lowercase hex characters only in the `SecretStandInCreated` hint. Each new live call authorizes before reusing or joining the Store-local per-identity reservation. A Store-owned tail task commits the hint before publishing the mapping or releasing successful waiters; pending tokens cannot resolve. No Store borrow or ordinary mutex spans an await, and cancelling the creator cannot cancel that commit or strand followers. Refused commits publish no success. The call's `End` holds a token-free reference to that committed mapping, including the recorded holder. Construction seeds committed mappings from retained status folded through the captured recovery horizon, including hints after an older snapshot, rather than waiting on the status cache. Completed replay resolves the reference through that table without minting or authorizing again; a missing mapping is a recovery error. Suppressed/read-only calls may reuse a committed token but cannot mint one. Revert before mint removes the mapping. Fork copies its original holder and secret owner: completed prefix replay returns the source token, live fork lookup refuses it, and a new authorized fork disguise mints its own token. Public oplog/search render the hint and typed disguise result as `‹secret <path>›`. Processor projection redacts only the hint and forwards token-free terminals without reading their Starts or payloads; arbitrary guest strings are not globally scrubbed. Integration tests live in `scope_cards.rs`; unit tests live in the colocated disguise/status/resolver modules.
 
 The custom Durable Streams HTTP surface maps an opaque public session ID to a concrete invocation
 key through `DurableStreamPublicBinding::{Live, Retired}` in the independently persisted session

@@ -620,16 +620,12 @@ retries from the committed intent.
 
 `durable_host/external_durable_stream/mod.rs` implements `durable-stream-reader` and
 `durable-stream-writer` resources in `golem:agent/durable-streams@2.0.0`. Their serialized,
-non-cancellable `ReadLocal` constructors journal immutable options and a pinned secret snapshot,
-without HTTP or plaintext. Replay validates the guest descriptor and restores the recorded
-descriptor/secret into the resource table. Resource identity is a role-separated content hash,
-including the secret ID, pinned revision, config key and category but excluding diagnostic
-`resolved_at`. It does not depend on a table slot or constructor oplog index: snapshot initializers
-recreate resources with durability suppressed. Drop only deletes the table entry.
+non-cancellable `ReadLocal` constructors authorize before selecting Current+Live authentication. The internal revision read may include plaintext, which selection discards. Constructors record immutable options and a stable secret identity with the selected revision or typed refusal, never plaintext. A refusal remains authenticated-but-refused, not anonymous. Infrastructure errors propagate without a fabricated selection. Completed constructor replay validates the guest descriptor and restores the recorded auth without another lookup. Resource identity is a role-separated hash of options, secret identity and selection outcome, including config key and category but excluding diagnostic `resolved_at`. Drop only deletes the table entry.
+
+Recovery snapshot loads recreate resources with deferred auth, without owner or revision lookups. `is_recovery_snapshot_load` includes both non-live recovery and the explicit recovery-load marker when the cursor is already live. Read/append during that load return typed `InvalidRequest` with no effect. Replaying a completed operation returns its result with zero secret fetch. Incomplete repair validates stable identity, options and operation inputs against the recorded request, then uses its recorded auth revision. Replayed suffix auth does not initialize the deferred resource: its first new live operation authorizes and selects Current before Start. Concurrent first calls retain one winning successful selection; a refusal does not initialize that selection. Manual-update snapshot loads are different: their constructors still authorize/select Current, and their operations run live. This preserves the existing authorization bypass, which applies only while durability is suppressed and the cursor is not live.
 
 The finite async `reader.read` (`ReadRemote`) and `writer.append` (`WriteRemote`) methods use
-cancellable `DurableCallSession`s with exact request-payload identity. Their compact requests
-contain the resource ID and operation-specific fields, not the immutable descriptor or auth.
+cancellable `DurableCallSession`s with exact request-payload identity. Their requests contain the resource ID, immutable options, selected auth and operation-specific fields. The operation-local descriptor makes repair independent of a native handle or constructor skipped by snapshot recovery.
 Resources hold no cursor or producer progress. There is no new session journal, background
 ingestion task, or top-level oplog entry. External reads are positional host inputs; forwarding
 their values into native agent streams uses the ordinary stream machinery above.
@@ -662,10 +658,9 @@ An acknowledgment ahead of the submitted sequence is a producer-diverged error f
 non-pipelined writers, not permission to renumber data.
 
 Both methods resolve replay before current authorization, secret lookup or network I/O.
-Constructors retain the borrowed secret's pinned identity/metadata independently of the secret
-handle's lifetime. The live path requires
+Constructors retain the borrowed secret's stable identity and their selected revision independently of the secret handle's lifetime. The live send path still requires
 network permission, secret Reveal permission and any entity `secret_keys_revealable` restriction;
-it fetches one pinned string secret and sends it as Bearer without exposing it to the SDK. HTTP
+it fetches the selected string revision in Historical mode and sends it as Bearer without exposing it to the SDK. This does not adopt the new resolver's Hold/destination policy. HTTP
 is restricted to literal loopback IPs and case-insensitive `localhost` names or dot-delimited
 subdomains, with at most one terminal DNS dot. A reusable local HTTP client bypasses proxies and
 resolves localhost names to IPv4/IPv6 loopback candidates without rewriting the URL authority.

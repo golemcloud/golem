@@ -1023,6 +1023,41 @@ fn an_external_payload_keeps_its_reference() {
 }
 
 #[test]
+fn a_secret_stand_in_reaches_a_processor_without_its_token() {
+    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use crate::schema::schema_value::SecretOwner;
+
+    let mapping = SecretStandInMapping {
+        holder_environment_id: EnvironmentId(Uuid::from_u128(1)),
+        holder: AgentId::from_parts(7, 4),
+        identity: SecretStandInIdentity {
+            environment_id: EnvironmentId(Uuid::from_u128(2)),
+            owner: SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            secret_id: Uuid::from_u128(3),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: format!("golem_secret_{}", "b7".repeat(32)),
+    };
+    let original = OplogEntry::SecretStandInCreated {
+        timestamp: Timestamp::from(0),
+        mapping: Box::new(mapping.clone()),
+    };
+    let mut expected = original.clone();
+    let OplogEntry::SecretStandInCreated { mapping, .. } = &mut expected else {
+        unreachable!()
+    };
+    mapping.stand_in = "‹secret service.token›".into();
+
+    let received = original.clone().for_oplog_processor().unwrap();
+
+    assert_eq!(received, expected);
+    assert_eq!(received.clone().for_oplog_processor().unwrap(), received);
+    assert_ne!(original, received);
+}
+
+#[test]
 fn an_entry_without_claims_keeps_its_bytes() {
     let no_user = Caller::entry(account_principal());
     let user_without_claims = Caller::entry(user_without_claims());

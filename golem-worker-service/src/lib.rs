@@ -114,8 +114,7 @@ impl WorkerService {
         prometheus_registry: Registry,
     ) -> anyhow::Result<Self> {
         config.validate_http_limits().map_err(anyhow::Error::msg)?;
-        // The installation's Golem issuer lives in the registry database; every service of the
-        // installation asks the registry for it.
+        // The registry stores the installation's Golem issuer; the worker service asks for it at startup.
         let golem_issuer = GrpcRegistryService::new(&config.registry_service)
             .get_golem_issuer()
             .await
