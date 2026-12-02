@@ -272,7 +272,10 @@ pub const AGENT_DELETE: &str = "Examples:
   golem-cli agent delete 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'
+
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent delete --yes 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_LIST: &str = "Examples:
   # List all (durable) agents in the current environment
@@ -348,9 +351,12 @@ pub const AGENT_SIMULATE_CRASH: &str = "Examples:
   # Simulate a crash on an agent (it recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
 
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent simulate-crash --yes 'CounterAgent(\"my-counter\")'
+
   # Useful test loop: invoke, crash, invoke again, verify state survived
   golem-cli agent invoke   'Counter(\"c1\")' increment
-  golem-cli agent simulate-crash 'Counter(\"c1\")'
+  golem-cli agent simulate-crash --yes 'Counter(\"c1\")'
   golem-cli agent invoke   'Counter(\"c1\")' get_value";
 
 pub const AGENT_OPLOG: &str = "Examples:

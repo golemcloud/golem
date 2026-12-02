@@ -539,7 +539,7 @@ async fn get_by_id_keeps_the_recorded_schema_live_and_after_reconstruction() {
     )
     .await;
     assert!(
-        ctx.cli([cmd::AGENT, "simulate-crash", &caller_id])
+        ctx.cli([flag::YES, cmd::AGENT, "simulate-crash", &caller_id])
             .await
             .success_or_dump()
     );

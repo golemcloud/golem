@@ -1928,7 +1928,8 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately.
+        /// The agent starts recovering and resuming immediately. Use `-Y/--yes` to skip the
+        /// interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]

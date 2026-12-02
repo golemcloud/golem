@@ -54,7 +54,7 @@ steps:
       language: "ts"
     shell:
       command: "golem"
-      args: ["agent", "simulate-crash", 'SqliteNotes("db-test")']
+      args: ["agent", "simulate-crash", 'SqliteNotes("db-test")', "--yes"]
       cwd: "test-app"
     expect:
       exit_code: 0

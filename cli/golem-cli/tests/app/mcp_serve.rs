@@ -14,6 +14,7 @@
 
 //! `golem mcp serve` against a local server, driven as a child process by an MCP client.
 
+use super::remote_releases::{create_registry_user, registry_client};
 use super::{TestContext, cmd, flag};
 use crate::{Tracing, workspace_path};
 use golem_cli::command_table::{COMMAND_TABLE, CommandClass, CommandRow};
@@ -21,6 +22,9 @@ use golem_cli::config::{AuthenticationConfig, Config, Profile, ProfileDeletion, 
 use golem_cli::{fs, versions};
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
 use golem_common::model::environment::{EnvironmentName, EnvironmentUpdate};
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
 use indoc::{formatdoc, indoc};
 use itertools::Itertools;
 use rmcp::model::{CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, Tool};
@@ -68,7 +72,7 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
 }
 
 /// A local server with the counters component deployed to each of `environments`.
-async fn counters_context(environments: &[&str]) -> TestContext {
+pub(super) async fn counters_context(environments: &[&str]) -> TestContext {
     counters_context_with(environments, "", &[]).await
 }
 
@@ -99,7 +103,7 @@ async fn counters_context_with(
     ctx
 }
 
-async fn invoke(ctx: &TestContext, environment: &str, agent: &str) {
+pub(super) async fn invoke(ctx: &TestContext, environment: &str, agent: &str) {
     let outputs = ctx
         .cli([
             "-E",
@@ -540,6 +544,14 @@ async fn mcp_serve_destructive_tools_run_only_with_confirm() {
     let get = call(&client, "agent_get", json!({"agent_id": agent})).await;
     structured(&get);
 
+    // `confirm` answers the question that the command asks.
+    let crashed = call(
+        &client,
+        "agent_simulate_crash",
+        json!({"agent_id": agent, "confirm": true}),
+    )
+    .await;
+    assert_eq!(structured(&crashed)["$type"], "agent.simulate-crash");
     let deleted = call(
         &client,
         "agent_delete",
@@ -549,6 +561,132 @@ async fn mcp_serve_destructive_tools_run_only_with_confirm() {
     structured(&deleted);
     let get = call(&client, "agent_get", json!({"agent_id": agent})).await;
     assert_eq!(error_code(&get), "agent-not-found");
+    client.cancel().await.unwrap();
+
+    // On the CLI, `cli.autoConfirm` of the environment answers the question.
+    let auto = r#"Counter("auto-confirmed-delete")"#;
+    invoke(&ctx, "local", auto).await;
+    let deleted = ctx.cli(["-E", "local", cmd::AGENT, "delete", auto]).await;
+    assert!(deleted.success_or_dump());
+    let get = ctx.cli(["-E", "local", cmd::AGENT, "get", auto]).await;
+    assert!(!get.success(), "cli.autoConfirm did not answer the delete");
+}
+
+/// A confirmed call has the grants of the profile that serves it, and nothing more: `confirm`
+/// answers a question, it grants nothing. The grantee gets the owner's environment through a
+/// permission share that lets it find agent K, view it and read its oplog.
+#[test]
+#[timeout("10 minutes")]
+async fn mcp_serve_confirm_grants_nothing() {
+    let ctx = counters_context(&["local"]).await;
+    let agent = r#"Counter("mcp-grant")"#;
+    invoke(&ctx, "local", agent).await;
+    let get = cli_json(&ctx, &["-E", "local", cmd::AGENT, "get", agent]).await;
+    let environment_id = get[0]["metadata"]["environmentId"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+
+    let router = url::Url::parse(&format!("http://localhost:{}", ctx.router_port())).unwrap();
+    let admin = registry_client(&router, golem_client::LOCAL_WELL_KNOWN_TOKEN);
+    let environment = admin.get_environment(&environment_id).await.unwrap();
+    let grantee = create_registry_user(&admin, &router, "mcp-grantee")
+        .await
+        .unwrap();
+    let prefix = format!(
+        "{}/{}/{}",
+        environment.owner_account_email.as_str(),
+        environment.application_name.0,
+        environment.name.0
+    );
+    let recipient = grantee.account_email.as_str();
+    let reads = [
+        format!("environment({prefix}) @ {recipient} : view :"),
+        format!("environment({prefix}) @ {recipient} : view-deployment :"),
+        format!("environment({prefix}) @ {recipient} : view-agent-types :"),
+        format!("component({prefix}/*) @ {recipient} : view : *"),
+        format!("agent({prefix}/*/*) @ {recipient} : view : *"),
+        format!("oplog({prefix}/*/*) @ {recipient} : read : *"),
+    ];
+    let share = |name: &str, extra: &[String]| PermissionShareCreation {
+        target_account_email: grantee.account_email.clone(),
+        name: PermissionShareName(name.to_string()),
+        data: PermissionShareData {
+            lower_positive: reads.iter().chain(extra).cloned().collect(),
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+        },
+    };
+    admin
+        .create_permission_share(&environment.owner_account_id.0, &share("reads", &[]))
+        .await
+        .unwrap();
+    let profile = ProfileName("mcp-grantee".to_string());
+    assert!(
+        Config::add_profile(
+            profile.clone(),
+            Profile {
+                custom_url: Some(router.clone()),
+                custom_worker_url: None,
+                allow_insecure: false,
+                config: Default::default(),
+                auth: AuthenticationConfig::static_token(grantee.token.secret().to_string()),
+            },
+            false,
+            ctx.config_dir.path(),
+        )
+        .unwrap()
+    );
+    let client = mcp_client(&ctx, &["--profile", &profile.0, "-E", &prefix]).await;
+
+    // The share lets the grantee find K, view it and read its oplog.
+    structured(&call(&client, "agent_get", json!({"agent_id": agent})).await);
+    structured(&call(&client, "agent_oplog", json!({"agent_id": agent})).await);
+    let owners_oplog = async || cli_json(&ctx, &["-E", "local", cmd::AGENT, "oplog", agent]).await;
+    let oplog = owners_oplog().await;
+
+    // A confirmed delete or revert fails as for an unknown agent, and changes nothing.
+    let unknown = call(
+        &client,
+        "agent_delete",
+        json!({"agent_id": r#"Counter("mcp-never-created")"#, "confirm": true}),
+    )
+    .await;
+    assert_eq!(error_code(&unknown), "agent-not-found", "{unknown:?}");
+    let delete = json!({"agent_id": agent, "confirm": true});
+    let refused = call(&client, "agent_delete", delete.clone()).await;
+    assert_eq!(error_code(&refused), error_code(&unknown), "{refused:?}");
+    let refused = call(
+        &client,
+        "agent_revert",
+        json!({"agent_id": agent, "number_of_invocations": 1, "confirm": true}),
+    )
+    .await;
+    assert_eq!(error_code(&refused), error_code(&unknown), "{refused:?}");
+    assert!(
+        ctx.cli(["-E", "local", cmd::AGENT, "get", agent])
+            .await
+            .success_or_dump()
+    );
+    assert_eq!(owners_oplog().await, oplog);
+
+    // A share that also grants the delete lets the same confirmed call delete K.
+    let delete_grant = format!("agent({prefix}/*/*) @ {recipient} : delete :");
+    admin
+        .create_permission_share(
+            &environment.owner_account_id.0,
+            &share("reads-and-delete", &[delete_grant]),
+        )
+        .await
+        .unwrap();
+    structured(&call(&client, "agent_delete", delete).await);
+    let get = ctx.cli(["-E", "local", cmd::AGENT, "get", agent]).await;
+    assert!(
+        !get.success(),
+        "the granted delete did not delete the agent"
+    );
     client.cancel().await.unwrap();
 }
 
