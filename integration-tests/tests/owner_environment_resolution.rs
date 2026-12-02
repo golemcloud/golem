@@ -13,28 +13,13 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::environment_probe::{CALLER, RESOURCE, TOOL, remote_hash_input, remote_tool};
-use golem_client::api::RegistryServiceClient;
-use golem_client::model::{AgentSecretCreation, DeploymentCreation};
-use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::model::agent_secret::AgentSecretPath;
-use golem_common::model::diff::Deployment as DiffDeployment;
-use golem_common::model::diff::Hashable;
-use golem_common::model::environment::Environment;
-use golem_common::model::environment_tool_grant::{
-    EnvironmentToolGrantCreation, EnvironmentToolGrantWithDetails,
+use crate::environment_probe::{
+    CALLER, ConsumerSpec, EnvironmentEvidence, PublishedProbe, invoke_probe, prepare_consumer,
 };
-use golem_common::model::quota::{
-    EnforcementAction, ResourceCapacityLimit, ResourceDefinitionCreation, ResourceLimit,
-    ResourceName,
-};
-use golem_common::model::tool::ToolName;
-use golem_common::model::tool_release::{ToolReleaseByCoordinates, ToolReleaseReference};
-use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_key, data_value};
-use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_common::agent_key;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended, deployment_from_plan};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::registry::config_entry;
 use serde_json::json;
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -42,106 +27,14 @@ use test_r::{inherit_test_dep, test, timeout};
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
-async fn prepare_consumer_environment(
-    deps: &EnvBasedTestDependencies,
-    user: &TestUserContext<EnvBasedTestDependencies>,
-    env: &Environment,
-    release: &EnvironmentToolGrantWithDetails,
-    marker: &str,
-    secret: &str,
-    capacity: u64,
-) -> anyhow::Result<golem_common::model::component::ComponentDto> {
-    let client = deps.registry_service().client(&user.token).await;
-    let component = user
-        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-        .name(&format!("golem-it:owner-environment-caller-{marker}"))
-        .with_agent_config(
-            CALLER,
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: json!("component-default").into(),
-            }],
-        )
-        .store()
-        .await?;
-
-    client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(vec!["secret".to_string()]),
-                secret_type: SchemaGraph::anonymous(SchemaType::string()),
-                secret_value: Some(
-                    ExternalSchemaValue::try_from(SchemaValue::String(secret.to_string()))
-                        .map_err(anyhow::Error::msg)?,
-                ),
-            },
-        )
-        .await?;
-    client
-        .create_resource(
-            &env.id.0,
-            &ResourceDefinitionCreation {
-                name: ResourceName(RESOURCE.to_string()),
-                limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: capacity }),
-                enforcement_action: EnforcementAction::Reject,
-                unit: "operation".to_string(),
-                units: "operations".to_string(),
-            },
-        )
-        .await?;
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let request = remote_tool(release);
-    let mut hash_input: DiffDeployment = plan.to_diffable();
-    hash_input
-        .remote_tools
-        .insert(TOOL.to_string(), remote_hash_input(release).into());
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                expected_deployment_hash: hash_input.hash()?,
-                remote_tools: vec![request],
-                ..deployment_from_plan(&plan, &format!("consumer-{marker}"))
-            },
-        )
-        .await?;
-
-    Ok(component)
-}
-
-fn assert_evidence(value: SchemaValue, marker: &str, secret: &str, reserved: bool) {
-    assert_eq!(
-        value,
-        SchemaValue::Record {
-            fields: vec![
-                SchemaValue::String(marker.to_string()),
-                SchemaValue::String(secret.to_string()),
-                SchemaValue::Bool(reserved),
-            ],
-        }
-    );
-}
-
-async fn invoke_probe(
-    user: &TestUserContext<EnvBasedTestDependencies>,
-    component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
-    expected_use: u64,
-    amount: u64,
-    commit_amount: u64,
-) -> anyhow::Result<SchemaValue> {
-    user.invoke_and_await_agent(
-        component,
-        agent,
-        "observe_owner_environment",
-        data_value!(expected_use, amount, commit_amount),
-    )
-    .await?
-    .into_return_value()
-    .ok_or_else(|| anyhow::anyhow!("environment probe returned no value"))
+fn consumer(marker: &str, secret: &'static str, capacity: u64) -> ConsumerSpec<'static> {
+    ConsumerSpec {
+        component_name: format!("golem-it:owner-environment-caller-{marker}"),
+        default_marker: "component-default".to_string(),
+        deployment_version: format!("consumer-{marker}"),
+        secret,
+        capacity,
+    }
 }
 
 #[test]
@@ -151,133 +44,68 @@ async fn granted_tool_uses_calling_owner_environment_for_config_secrets_and_name
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let publisher = deps.user().await?.with_auto_deploy(false);
-    let publisher_client = publisher.registry_service_client().await;
-    let (_, publisher_env) = publisher.app_and_env().await?;
-    publisher
-        .component(
-            &publisher_env.id,
-            "golem_it_tool_streaming_rust_provider_release",
-        )
-        .name("golem-it:owner-environment-provider")
-        .store()
-        .await?;
+    let probe =
+        PublishedProbe::publish(deps, "golem-it:owner-environment-provider", "publisher").await?;
 
-    let tool_name = ToolName::try_from(TOOL).map_err(anyhow::Error::msg)?;
-    let publisher_plan = publisher_client
-        .get_environment_deployment_plan(&publisher_env.id.0)
-        .await?;
-    let mut publisher_hash_input = publisher_plan.to_diffable();
-    publisher_hash_input
-        .published_tools
-        .insert(TOOL.to_string());
-    publisher_client
-        .deploy_environment(
-            &publisher_env.id.0,
-            &DeploymentCreation {
-                expected_deployment_hash: publisher_hash_input.hash()?,
-                publish_tools: vec![tool_name.clone()],
-                ..deployment_from_plan(&publisher_plan, "publisher")
-            },
-        )
-        .await?;
-    let release = publisher_client
-        .list_account_tool_releases(&publisher.account_id.0)
-        .await?
-        .values
-        .into_iter()
-        .find(|release| release.name == tool_name)
-        .expect("environment probe release is published");
+    let consumer_user = deps.user().await?.with_auto_deploy(false);
+    let (consumer_app, env1) = consumer_user.app_and_env().await?;
+    let env2 = consumer_user.env(&consumer_app.id).await?;
+    let consumer_client = consumer_user.registry_service_client().await;
+    let grant1 = probe.grant(&consumer_client, &env1).await?;
+    let grant2 = probe.grant(&consumer_client, &env2).await?;
 
-    let consumer = deps.user().await?.with_auto_deploy(false);
-    let (consumer_app, env1) = consumer.app_and_env().await?;
-    let env2 = consumer.env(&consumer_app.id).await?;
-    let consumer_client = consumer.registry_service_client().await;
-    let grant1 = consumer_client
-        .create_environment_tool_grant(
-            &env1.id.0,
-            &EnvironmentToolGrantCreation {
-                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-                    account: publisher.account_email.clone(),
-                    name: tool_name.clone(),
-                    version: release.version.clone(),
-                }),
-                automatic: false,
-            },
-        )
-        .await?;
-    let grant2 = consumer_client
-        .create_environment_tool_grant(
-            &env2.id.0,
-            &EnvironmentToolGrantCreation {
-                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-                    account: publisher.account_email.clone(),
-                    name: tool_name,
-                    version: release.version,
-                }),
-                automatic: false,
-            },
-        )
-        .await?;
-
-    let component1 =
-        prepare_consumer_environment(deps, &consumer, &env1, &grant1, "e1", "secret-e1", 2).await?;
-    let component2 =
-        prepare_consumer_environment(deps, &consumer, &env2, &grant2, "e2", "secret-e2", 4).await?;
+    let component1 = prepare_consumer(
+        &consumer_user,
+        &env1,
+        &grant1,
+        consumer("e1", "secret-e1", 2),
+    )
+    .await?;
+    let component2 = prepare_consumer(
+        &consumer_user,
+        &env2,
+        &grant2,
+        consumer("e2", "secret-e2", 4),
+    )
+    .await?;
     let agent1 = agent_key!(CALLER, "e1-caller");
     let agent2 = agent_key!(CALLER, "e2-caller");
-    consumer
+    consumer_user
         .start_agent_with(
             &component1.id,
             agent1.clone(),
             HashMap::new(),
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: json!("e1").into(),
-            }],
+            vec![config_entry(&["marker"], json!("e1"))],
         )
         .await?;
-    consumer
+    consumer_user
         .start_agent_with(
             &component2.id,
             agent2.clone(),
             HashMap::new(),
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: json!("e2").into(),
-            }],
+            vec![config_entry(&["marker"], json!("e2"))],
         )
         .await?;
 
-    assert_evidence(
-        invoke_probe(&consumer, &component1, &agent1, 2, 2, 2).await?,
-        "e1",
-        "secret-e1",
-        true,
+    assert_eq!(
+        invoke_probe(&consumer_user, &component1, &agent1, 2, 2, 2).await?,
+        EnvironmentEvidence::new("e1", "secret-e1", true)
     );
-    assert_evidence(
-        invoke_probe(&consumer, &component2, &agent2, 3, 3, 3).await?,
-        "e2",
-        "secret-e2",
-        true,
+    assert_eq!(
+        invoke_probe(&consumer_user, &component2, &agent2, 3, 3, 3).await?,
+        EnvironmentEvidence::new("e2", "secret-e2", true)
     );
-    assert_evidence(
-        invoke_probe(&consumer, &component1, &agent1, 1, 1, 1).await?,
-        "e1",
-        "secret-e1",
-        false,
+    assert_eq!(
+        invoke_probe(&consumer_user, &component1, &agent1, 1, 1, 1).await?,
+        EnvironmentEvidence::new("e1", "secret-e1", false)
     );
-    assert_evidence(
-        invoke_probe(&consumer, &component2, &agent2, 1, 1, 1).await?,
-        "e2",
-        "secret-e2",
-        true,
+    assert_eq!(
+        invoke_probe(&consumer_user, &component2, &agent2, 1, 1, 1).await?,
+        EnvironmentEvidence::new("e2", "secret-e2", true)
     );
-    assert_evidence(
-        invoke_probe(&consumer, &component2, &agent2, 1, 1, 1).await?,
-        "e2",
-        "secret-e2",
-        false,
+    assert_eq!(
+        invoke_probe(&consumer_user, &component2, &agent2, 1, 1, 1).await?,
+        EnvironmentEvidence::new("e2", "secret-e2", false)
     );
 
     Ok(())
