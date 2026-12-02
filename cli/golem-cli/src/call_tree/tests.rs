@@ -75,6 +75,14 @@ struct Oplog {
     entries: Vec<PublicOplogEntryWithIndex>,
     /// The first index that a page may start at; the entries before it expired.
     retained_start: u64,
+    /// The reads that the server refuses, although it reads the entries one at a time.
+    refused: Option<Refused>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refused {
+    Search,
+    RangeRead,
 }
 
 impl Oplog {
@@ -82,6 +90,7 @@ impl Oplog {
         let mut oplog = Self {
             entries: vec![],
             retained_start: 1,
+            refused: None,
         };
         oplog.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -301,6 +310,14 @@ impl WorkerClient for FakeServer {
             .unwrap_or(oplog.retained_start);
         if start < oplog.retained_start {
             return Err(expired());
+        }
+        let refused = if query.is_some() {
+            Refused::Search
+        } else {
+            Refused::RangeRead
+        };
+        if oplog.refused == Some(refused) {
+            return Err(not_found());
         }
         let entries_from = |index: u64| oplog.entries[(index - 1) as usize..].iter();
         if let Some(query) = query {
@@ -604,4 +621,67 @@ async fn a_host_call_that_the_search_matches_is_not_the_start_of_the_invocation(
         .await;
     assert_eq!(tree.root.start_index, None);
     assert_eq!(tree.root.state, CallTreeNodeState::NotStarted);
+}
+
+#[test]
+async fn an_opaque_awaited_callee_shows_only_how_its_caller_called_it() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let receipt = agent(3);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    oplog.awaited_call(Owner::Anchor(started), receipt, "send", 0x21);
+    oplog.settled(invocation);
+    let mut billing_oplog = callee_oplog(billing, "charge", 0x20);
+    billing_oplog.refused = Some(Refused::Search);
+    let mut receipt_oplog = callee_oplog(receipt, "send", 0x21);
+    receipt_oplog.refused = Some(Refused::RangeRead);
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, billing_oplog),
+        (receipt, receipt_oplog),
+    ]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| {
+            (
+                child.agent_id,
+                child.invocation_id.clone(),
+                child.operation.clone(),
+                child.start_index,
+                child.state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (
+                billing,
+                None,
+                Some("charge".to_string()),
+                None,
+                CallTreeNodeState::Opaque
+            ),
+            (
+                receipt,
+                None,
+                Some("send".to_string()),
+                None,
+                CallTreeNodeState::Opaque
+            ),
+        ]
+    );
 }
