@@ -1854,6 +1854,54 @@ mod tests {
     }
 
     #[test]
+    fn exported_invocation_span_leads_to_the_invocation_of_an_agent_or_a_tool() {
+        for (target_key, target, invocation_id) in [
+            (
+                "golem.agent.id",
+                "counter(\"a\")",
+                "counter(\"a\").00000000-0000-0000-0000-000000000001",
+            ),
+            (
+                "golem.tool.name",
+                "weather",
+                "weather.00000000-0000-0000-0000-000000000001",
+            ),
+        ] {
+            let mut state = state();
+            let SpanData::LocalSpan(mut invocation_span) = local_span("invocation", None, false)
+            else {
+                unreachable!()
+            };
+            invocation_span.attributes = vec![
+                attribute("name", "invoke-exported-function"),
+                attribute("golem.invocation.id", invocation_id),
+                attribute(target_key, target),
+            ];
+            let started = process_entries(
+                &mut state,
+                vec![invocation_started(
+                    "trace-a",
+                    vec![SpanData::LocalSpan(invocation_span)],
+                )],
+            );
+            assert!(started.spans.is_empty());
+
+            let finished = process_entries(&mut state, vec![invocation_finished()]);
+            let [span] = finished.spans.as_slice() else {
+                panic!("expected one exported span, got {:?}", finished.spans.len())
+            };
+            let value = |key: &str| {
+                span.attributes
+                    .iter()
+                    .find(|attribute| attribute.key == key)
+                    .map(|attribute| attribute.value.string_value.as_str())
+            };
+            assert_eq!(value("golem.invocation.id"), Some(invocation_id));
+            assert_eq!(value(target_key), Some(target));
+        }
+    }
+
+    #[test]
     fn replacement_create_cannot_inherit_previous_incarnation_state() {
         let mut state = state();
         process_entries(&mut state, vec![create(10, 64)]);
