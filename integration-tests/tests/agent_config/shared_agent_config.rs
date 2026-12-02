@@ -12,20 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::TestContext;
+use super::context::{TestContext, default_secrets, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
-use assert2::let_assert;
-use golem_client::api::{AgentError, RegistryServiceClient};
+use golem_client::api::RegistryServiceClient;
 use golem_client::model::AgentSecretCreation;
+use golem_common::agent_key;
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
-use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_key, data_value};
-use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_common::schema::{SchemaGraph, SchemaType};
+use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_status;
+use integration_tests::registry::ManualDeployEnv;
 use pretty_assertions::assert_eq;
-use pretty_assertions::assert_matches;
 use serde_json::json;
 use std::sync::Arc;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
@@ -50,8 +49,7 @@ async fn agent_reads_secret_created_from_default(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -60,19 +58,7 @@ async fn agent_reads_secret_created_from_default(
         .await?;
 
     user.deploy_environment_with(env.id, |d| {
-        d.agent_secret_defaults = vec![
-            DeploymentAgentSecretDefault {
-                path: AgentSecretPath(vec!["secret".into()]),
-                secret_value: json!("foo"),
-            },
-            DeploymentAgentSecretDefault {
-                path: AgentSecretPath(vec![ctx.case_config_path_segment("complex-secret")]),
-                secret_value: json!({
-                    "foo": "foo",
-                    "bar": 1,
-                }),
-            },
-        ];
+        d.agent_secret_defaults = default_secrets(ctx, json!("foo"));
     })
     .await?;
 
@@ -80,20 +66,7 @@ async fn agent_reads_secret_created_from_default(
 
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
@@ -116,9 +89,9 @@ async fn agent_reads_secret_updated_from_default(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -139,19 +112,7 @@ async fn agent_reads_secret_updated_from_default(
         .await?;
 
     user.deploy_environment_with(env.id, |d| {
-        d.agent_secret_defaults = vec![
-            DeploymentAgentSecretDefault {
-                path: AgentSecretPath(vec!["secret".into()]),
-                secret_value: json!("foo"),
-            },
-            DeploymentAgentSecretDefault {
-                path: AgentSecretPath(vec![ctx.case_config_path_segment("complex-secret")]),
-                secret_value: json!({
-                    "foo": "foo",
-                    "bar": 1,
-                }),
-            },
-        ];
+        d.agent_secret_defaults = default_secrets(ctx, json!("foo"));
     })
     .await?;
 
@@ -159,20 +120,7 @@ async fn agent_reads_secret_updated_from_default(
 
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
@@ -195,8 +143,7 @@ async fn agent_fails_on_missing_environment_secret_value(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -212,10 +159,7 @@ async fn agent_fails_on_missing_environment_secret_value(
         .try_start_agent(&component.id, agent_id.clone())
         .await?;
 
-    assert_matches!(
-        response,
-        Err(golem_client::Error::Item(AgentError::Error400(_)))
-    );
+    assert_api_status(&response, 400);
 
     Ok(())
 }
@@ -227,8 +171,7 @@ async fn agent_reads_secret_with_different_casing(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -248,20 +191,7 @@ async fn agent_reads_secret_with_different_casing(
 
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
@@ -280,8 +210,7 @@ async fn agent_reads_secret_with_mixed_case_path(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, ctx.test_component_file())
@@ -301,20 +230,7 @@ async fn agent_reads_secret_with_mixed_case_path(
 
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
