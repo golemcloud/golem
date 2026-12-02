@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::retention::{OplogRange, OplogRetention};
+use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 
 /// Number of oplog entries read per backward-scan window. Sized to match the compressed oplog
 /// archive's chunk and cache sizes so that each window generally costs a single chunk decompression.
@@ -21,7 +21,7 @@ const BACKWARD_OPLOG_SCAN_WINDOW: u64 = 4096;
 
 /// The inclusive backward-scan window that ends at `end`: at most [`BACKWARD_OPLOG_SCAN_WINDOW`]
 /// retained entries. `None` when `end` is below the retained start, which ends the scan.
-fn backward_scan_window(retention: OplogRetention, end: OplogIndex) -> Option<OplogRange> {
+fn backward_scan_window(retention: OplogRetention, end: OplogIndex) -> Option<OplogReadBatch> {
     retention.range(
         OplogIndex::from_u64(end.as_u64().saturating_sub(BACKWARD_OPLOG_SCAN_WINDOW - 1)),
         end,

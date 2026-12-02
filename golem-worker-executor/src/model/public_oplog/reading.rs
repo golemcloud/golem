@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::services::golem_config::ScanBudget;
-use crate::services::oplog::retention::{OplogRange as OplogReadBatch, OplogRetention};
+use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 use golem_common::model::oplog::{
     OplogCursor, OplogRange, OplogScan, OplogScanAllowance, OplogSearchResume,
 };
