@@ -230,8 +230,8 @@ mod create_config_admission;
 #[path = "invocation_receipts.rs"]
 mod invocation_receipts;
 
-/// A constructor that calls its own agent through RPC is rejected, and it records no method
-/// invocation.
+/// A constructor that calls its own agent through RPC is refused with `reentrant-call`, and it
+/// records no method invocation.
 #[test]
 #[timeout("3m")]
 async fn constructor_self_call_is_rejected(
@@ -267,10 +267,8 @@ async fn constructor_self_call_is_rejected(
     .await??
     .expect_err("a constructor that calls its own agent must fail the create");
     assert!(
-        error
-            .to_string()
-            .contains("RPC calls to the same agent are not supported"),
-        "{error}"
+        error.to_string().contains("RpcError::ReentrantCall"),
+        "a self-call from the constructor waits for the constructor, so it is refused: {error}"
     );
 
     let history = executor.stored_oplog(&id.agent_id).await;

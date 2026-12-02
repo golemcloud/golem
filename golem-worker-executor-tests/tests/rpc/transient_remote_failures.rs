@@ -55,6 +55,7 @@ impl Rpc for TransientFailures {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -65,7 +66,7 @@ impl Rpc for TransientFailures {
             return Err(WorkerExecutorError::ShardingNotReady);
         }
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 

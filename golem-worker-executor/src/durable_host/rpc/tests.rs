@@ -336,6 +336,7 @@ impl Rpc for ActivatingRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -460,6 +461,7 @@ impl Rpc for RecordingScopeCardRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<

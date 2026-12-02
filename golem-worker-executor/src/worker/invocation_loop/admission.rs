@@ -32,7 +32,8 @@
 use crate::durable_host::replay_state::InvocationOverlap;
 use golem_common::base_model::AncestorInvocation;
 use golem_common::model::{
-    AgentStatusRecord, InvocationOperation, PendingInvocationRef, RunningInvocations, Timestamp,
+    AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
+    Timestamp,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -257,6 +258,45 @@ impl AdmissionPolicy {
         } else {
             AppendCheck::Append
         }
+    }
+
+    /// Whether an `await()` on the pending invocation `key`, from a call tree that lists
+    /// `ancestors_here` on this agent, would wait for an invocation of that call tree, so it
+    /// would never end. A listed invocation occupies the agent as for [`Self::check_append`].
+    /// The awaited invocation then waits when the rules of [`Self::next`] hold it behind the due
+    /// invocations ahead of it. A schedule that is not due yet is judged as if it were due: the
+    /// awaiter waits for its deadline, and it then starts if the rules let it. An invocation
+    /// that is no longer pending is not refused.
+    pub fn await_reenters(
+        &self,
+        status: &AgentStatusRecord,
+        key: &InvocationId,
+        ancestors_here: &BTreeSet<AncestorInvocation>,
+        agent_work_runs: bool,
+        now: Timestamp,
+    ) -> bool {
+        if !occupies(ancestors_here, &status.running, agent_work_runs) {
+            return false;
+        }
+        let Some(position) = status
+            .pending_invocations
+            .iter()
+            .position(|pending| pending.has_idempotency_key(key))
+        else {
+            return false;
+        };
+        let awaited = &status.pending_invocations[position];
+        let Some(operation) = &awaited.operation else {
+            return false;
+        };
+        self.would_wait(
+            &status.pending_invocations[..position],
+            operation,
+            !status.pending_updates.is_empty(),
+            agent_work_runs,
+            Occupancy::new(&status.running, status.running.settling().next().is_some()),
+            now,
+        )
     }
 
     fn wait(
@@ -763,6 +803,53 @@ mod tests {
                 check(overlapping(4), &due, &[], false),
                 AppendCheck::PendingBoundFull
             );
+        }
+
+        fn awaits(
+            policy: AdmissionPolicy,
+            status: &AgentStatusRecord,
+            awaited: u64,
+            ancestors: &[AncestorInvocation],
+        ) -> bool {
+            policy.await_reenters(
+                status,
+                &InvocationId(Uuid::from_u128(awaited as u128)),
+                &listing(ancestors),
+                false,
+                Timestamp::from(NOW),
+            )
+        }
+
+        #[test]
+        fn an_await_on_an_unstarted_invocation_reenters_when_it_would_wait_for_its_caller() {
+            // The awaiter (invocation 1) runs; the awaited call has room to start.
+            let room = status(vec![method_call(6)]);
+            assert!(!awaits(overlapping(2), &room, 6, &[invocation(1)]));
+            // The running bound is full, or the agent is serial: it waits for its awaiter.
+            assert!(awaits(overlapping(1), &room, 6, &[invocation(1)]));
+            assert!(awaits(serial(), &room, 6, &[invocation(1)]));
+            // A due call ahead takes the last slot.
+            let behind = status(vec![method_call(5), method_call(6)]);
+            assert!(awaits(overlapping(2), &behind, 6, &[invocation(1)]));
+            assert!(!awaits(overlapping(2), &behind, 5, &[invocation(1)]));
+            // A schedule that is not due yet starts at its deadline if the rules let it then.
+            let scheduled = status(vec![PendingInvocationRef {
+                operation: Some(method()),
+                ..pending(6, Some(NOW + 1))
+            }]);
+            assert!(!awaits(overlapping(4), &scheduled, 6, &[invocation(1)]));
+            assert!(awaits(serial(), &scheduled, 6, &[invocation(1)]));
+        }
+
+        #[test]
+        fn an_await_that_does_not_occupy_the_agent_is_not_refused() {
+            let room = status(vec![method_call(6)]);
+            // The awaiter's call tree lists no running invocation of this agent: a finished
+            // ancestor, or none at all, does not hold the awaited call back.
+            assert!(!awaits(serial(), &room, 6, &[invocation(9)]));
+            assert!(!awaits(overlapping(1), &room, 6, &[]));
+            // An invocation that is no longer pending is awaited as before.
+            assert!(!awaits(overlapping(1), &room, 7, &[invocation(1)]));
         }
 
         /// `would_wait` with nothing ahead is the answer `next` gives for the same invocation.

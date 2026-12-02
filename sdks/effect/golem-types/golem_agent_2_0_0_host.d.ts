@@ -71,8 +71,9 @@ declare module 'golem:agent/host@2.0.0' {
      * Normal RPC client construction reuses an initialized agent without running
      * its constructor again, but waits if initialization is still in progress.
      * Calling it on self from the constructor would therefore deadlock.
-     * Binding does not make awaited self-calls reentrant. Scheduled work runs
-     * after construction finishes. Method calls still require method authority.
+     * A call to self that would wait for an invocation of its own call tree,
+     * any call to self on a serial agent included, fails with `reentrant-call`.
+     * Scheduled work runs after construction finishes. Method calls still require method authority.
      * Typed clients must validate the returned agent type. The returned ID and
      * connection preserve the recorded incarnation during replay.
      * @throws RpcError

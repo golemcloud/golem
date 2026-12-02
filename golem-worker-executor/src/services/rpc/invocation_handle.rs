@@ -39,6 +39,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         target: &OwnedAgentId,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -60,7 +61,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .await?
         {
             HandleAccess::Owner(worker) => {
-                let result = answer(&worker, target, key, caller, operation).await;
+                let result = answer(&worker, target, key, caller, ancestors, operation).await;
                 answer_after_deletion(&worker, result).await
             }
             HandleAccess::NotFound => Ok(not_found()),
@@ -172,6 +173,7 @@ async fn answer<Ctx: WorkerCtx>(
     target: &OwnedAgentId,
     key: InvocationId,
     caller: &Caller,
+    ancestors: &golem_common::base_model::InvocationAncestors,
     operation: InvocationHandleOperation,
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
@@ -180,7 +182,9 @@ async fn answer<Ctx: WorkerCtx>(
             InvocationHandleOperation::Status => invocation_handle_success::Result::Status(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
-            InvocationHandleOperation::Await => awaited(worker, target, key).await?,
+            InvocationHandleOperation::Await => {
+                awaited(worker, target, key, entry.state, ancestors).await?
+            }
             InvocationHandleOperation::Cancel => {
                 cancelled(worker, key, entry.state, caller).await?
             }
@@ -195,12 +199,23 @@ async fn answer<Ctx: WorkerCtx>(
     })
 }
 
-/// Waits for the invocation's result.
+/// Waits for the invocation's result. An invocation that has not started is refused with
+/// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
+/// would never end; a started one is awaited whatever the call tree.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
+    state: InvocationState,
+    ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+    if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
+        && worker.await_reenters(&key, ancestors).await?
+    {
+        return Ok(invocation_handle_success::Result::InvocationFailure(
+            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
+        ));
+    }
     let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
         idempotency_key: Some(key.into()),

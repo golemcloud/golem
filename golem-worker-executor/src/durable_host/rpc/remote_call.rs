@@ -229,6 +229,7 @@ pub fn rpc_wait_target<Ctx: WorkerCtx>(
                     .invocation_handle(
                         &id,
                         &caller,
+                        &Default::default(),
                         InvocationHandleOperation::RegisterWaiter,
                         &auth,
                     )
