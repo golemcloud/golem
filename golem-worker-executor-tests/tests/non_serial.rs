@@ -23,12 +23,14 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
@@ -3400,8 +3402,9 @@ async fn await_probe_reports(
 ) -> anyhow::Result<Vec<String>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let reports: Vec<String> =
-            invoke(executor, component, agent, "probe_reports", data_value!()).await?;
+        let reports: Vec<String> = executor
+            .invoke_and_await_typed(component, agent, "probe_reports", data_value!())
+            .await?;
         if reports.len() >= n {
             return Ok(reports);
         }
@@ -3438,14 +3441,9 @@ async fn overlapping_invocations_call_out_with_their_own_callers(
     let cast = Cast::new(&agent_id.agent_id);
     let (probe_a, _) = start_probe(&executor, &component, &context, "probe-a").await?;
     let (probe_b, _) = start_probe(&executor, &component, &context, "probe-b").await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let (alice, bob) = (cast.alice, cast.bob);
     let call_as = |account: AccountId, probe: String| {
@@ -3524,14 +3522,9 @@ async fn overlapping_invocations_call_out_with_their_own_callers(
     );
     drop(executor);
     let executor = start(deps, &context).await?;
-    let replayed: Vec<String> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "probe_reports",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
     assert_eq!(replayed, live);
 
     drop(executor);
@@ -3562,22 +3555,12 @@ async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
     let cast = Cast::new(&agent_id.agent_id);
     let (probe_a, probe_a_id) = start_probe(&executor, &component, &context, "probe-a").await?;
     let (probe_b, _) = start_probe(&executor, &component, &context, "probe-b").await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let (alice, bob) = (cast.alice, cast.bob);
     let returned: String = invoke_as(
@@ -3665,14 +3648,9 @@ async fn background_work_after_the_result_calls_out_with_its_invocations_caller(
 
     drop(executor);
     let executor = start(deps, &context).await?;
-    let replayed: Vec<String> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "probe_reports",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
     assert_eq!(replayed, live);
 
     drop(executor);
@@ -3702,14 +3680,9 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_beside_a_r
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
     let cast = Cast::new(&agent_id.agent_id);
     let (probe, probe_id) = start_probe(&executor, &component, &context, "probe").await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let (alice, bob) = (cast.alice, cast.bob);
     let left: String = invoke_as(
@@ -3772,14 +3745,9 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_beside_a_r
 
     drop(executor);
     let executor = start(deps, &context).await?;
-    let replayed: Vec<String> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "probe_reports",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
     assert_eq!(replayed, live);
 
     drop(executor);
@@ -3854,14 +3822,9 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_
 
     drop(executor);
     let executor = start(deps, &context).await?;
-    let replayed: Vec<String> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "probe_reports",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "probe_reports", data_value!())
+        .await?;
     assert_eq!(replayed, live);
 
     drop(executor);
