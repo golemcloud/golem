@@ -19,6 +19,9 @@
 use crate::Tracing;
 use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::within;
+use golem_worker_executor_test_utils::Teardown;
 
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
@@ -487,7 +490,7 @@ async fn wait_for_effects(
     target_name: &str,
     expected: (u64, u64),
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    within(Duration::from_secs(60), "the condition", async {
         loop {
             if effects(executor, component, target_name).await? == expected {
                 return anyhow::Ok(());
@@ -576,13 +579,16 @@ async fn sleep_until(instant: jiff::Timestamp) {
 async fn wait_for_acknowledged_duplicate(
     acknowledged: &Arc<Mutex<Vec<ScheduleId>>>,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while acknowledged.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
+    within(
+        Duration::from_secs(60),
+        "the duplicate wake was never acknowledged",
+        async {
+            while acknowledged.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        },
+    )
     .await
-    .map_err(|_| anyhow::anyhow!("the duplicate wake was never acknowledged"))
 }
 
 /// A file read on a target that cannot start now must be answered, not parked until a start.
@@ -636,9 +642,7 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
     let before = shape(&before);
     assert_eq!((before.restarts, before.starts), (0, 0));
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_inspection_is_answered(&executor, &target).await?;
     assert!(
         jiff::Timestamp::now() < due,
@@ -700,9 +704,7 @@ async fn cancelled_scheduled_ephemeral_target_case(
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(20);
     schedule(&executor, &component, name, 0, due).await?;
     let target = ephemeral_target(&executor, &component).await?;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     if public_cancel {
         let key = scheduled_key(&executor.get_oplog(&target, OplogIndex::INITIAL).await?)
             .expect("the schedule must commit in the target oplog");
@@ -724,9 +726,7 @@ async fn cancelled_scheduled_ephemeral_target_case(
     executor.resume(&target, false).await?;
     assert_inspection_is_answered(&executor, &target).await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let error = executor.resume(&target, false).await.unwrap_err();
     assert!(
         error
@@ -782,7 +782,7 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
         })
         .await;
 
-    tokio::time::timeout(Duration::from_secs(30), restart.entered()).await?;
+    within(SETTLE_TIMEOUT, "the restart gate", restart.entered()).await?;
     let worker = executor
         .active_agent(&OwnedAgentId::new(
             component.environment_id,
@@ -795,7 +795,7 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
     assert!(futures::poll!(&mut cancellation).is_pending());
     drop(restart);
     assert_ne!(
-        tokio::time::timeout(Duration::from_secs(30), cancellation).await??,
+        within(SETTLE_TIMEOUT, "the cancellation", cancellation).await??,
         golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn,
         "a cancellation behind the begun start must cancel nothing"
     );
@@ -894,7 +894,7 @@ async fn lost_schedule_response_case(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
+    within(SETTLE_TIMEOUT, "the held signal", held.notified()).await?;
     let created = ephemeral_target(&executor, &component).await?;
     if !commit {
         // Starting the target now would run its constructor and use it up before the schedule.
@@ -903,11 +903,10 @@ async fn lost_schedule_response_case(
     let pending_before_loss = shape(&executor.get_oplog(&created, OplogIndex::INITIAL).await?);
     invocation.abort();
     let _ = invocation.await;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    let executor = executor.restart(Teardown::Drop).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &client,
@@ -991,11 +990,9 @@ async fn scheduled_ephemeral_target_lost_after_it_began_never_runs(
     let mut started = executor
         .gate_next_invocation_started_append(&target.agent_id)
         .await;
-    tokio::time::timeout(Duration::from_secs(30), started.entered()).await?;
+    within(SETTLE_TIMEOUT, "the started gate", started.entered()).await?;
     started.abort();
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     wait_for_acknowledged_duplicate(&acknowledged).await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
     let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
@@ -1056,9 +1053,12 @@ async fn deleted_scheduled_ephemeral_target_is_not_recreated_by_its_wake(
     executor.delete_worker(&target).await?;
 
     release.cancel();
-    tokio::time::timeout(Duration::from_secs(60), acknowledged.notified())
-        .await
-        .map_err(|_| anyhow::anyhow!("the invocation wake was never acknowledged"))?;
+    within(
+        Duration::from_secs(60),
+        "the invocation wake was never acknowledged",
+        acknowledged.notified(),
+    )
+    .await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
     assert_eq!(executor.get_worker_metadata_opt(&target).await?, None);
     Ok(())

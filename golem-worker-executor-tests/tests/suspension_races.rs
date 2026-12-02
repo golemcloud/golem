@@ -9,6 +9,21 @@
 use crate::Tracing;
 use crate::lifecycle_support::{InnerSchedulerStorage, SchedulerStorageDecorator};
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ResumeWorkerRequest, resume_worker_response,
+};
+use golem_common::model::oplog::AgentError;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::dsl::within;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 
 use golem_common::agent_key;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
@@ -44,10 +59,6 @@ async fn run_retirement_during_insert(
     host_api_tests: &PrecompiledComponent,
     shard_lost: bool,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
-    };
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let armed = Arc::new(AtomicBool::new(false));
@@ -118,13 +129,19 @@ async fn run_retirement_during_insert(
     executor
         .invoke_agent_with_key(&component, &agent_id, &key, "sleep_p3", data_value!(12u64))
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), entered.notified()).await?;
+    within(
+        Duration::from_secs(10),
+        "the entered signal",
+        entered.notified(),
+    )
+    .await?;
     assert!(executor.worker_is_loaded(&owned).await);
     // Completion of the service request proves retirement reached the owner while the
     // automatic decision is still blocked; elapsed time is not evidence of arrival.
     if shard_lost {
-        let response = tokio::time::timeout(
+        let response = within(
             Duration::from_secs(10),
+            "the shard revoke",
             client.revoke_shards(RevokeShardsRequest {
                 shard_ids: vec![golem_api_grpc::proto::golem::shardmanager::ShardId { value: 0 }],
                 revision: 1,
@@ -139,7 +156,12 @@ async fn run_retirement_during_insert(
             Some(revoke_shards_response::Result::Success(_))
         ));
     } else {
-        tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&worker_id)).await??;
+        within(
+            Duration::from_secs(10),
+            "the interrupt",
+            executor.interrupt(&worker_id),
+        )
+        .await??;
         assert_eq!(
             executor.get_worker_metadata(&worker_id).await?.status,
             AgentStatus::Interrupted
@@ -178,8 +200,9 @@ async fn run_retirement_during_insert(
         executor.resume(&worker_id, false).await?;
     }
     assert!(
-        tokio::time::timeout(
+        within(
             Duration::from_secs(20),
+            "the invocation",
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &agent_id,
@@ -287,12 +310,15 @@ async fn invocation_deadline_unwinds_parked_p3_wait(
         }) => { parked??; }
     }
     assert!(executor.worker_is_loaded(&worker_id.clone()).await);
-    let error = tokio::time::timeout(Duration::from_secs(10), invocation)
+    let error = within(Duration::from_secs(10), "the invocation", invocation)
         .await?
         .expect_err("deadline must fail the invocation");
-    assert!(
-        error.to_string().contains("maximum invocation duration"),
-        "{error}"
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(details),
+            ..
+        } if details.contains("maximum invocation duration")
     );
     executor
         .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
@@ -455,9 +481,6 @@ async fn run_insert_race(
         entered = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => { entered?; }
     }
     if matches!(position, InsertGatePosition::AfterResume) {
-        use golem_api_grpc::proto::golem::workerexecutor::v1::{
-            ResumeWorkerRequest, resume_worker_response,
-        };
         let loads = executor.instance_load_count(&worker_id.agent_id);
         let response = executor
             .client
@@ -491,7 +514,7 @@ async fn run_insert_race(
         assert!(executor.instance_load_count(&worker_id.agent_id) > loads);
     }
     // The real timer must complete even while its suspension policy is blocked in persistence.
-    let result = tokio::time::timeout(Duration::from_secs(15), &mut invocation).await??;
+    let result = within(Duration::from_secs(15), "the invocation", &mut invocation).await??;
     release.notify_one();
 
     assert!(result.into_typed::<bool>()?);
@@ -744,10 +767,6 @@ async fn promise_completion_during_suspend_handoff_is_not_lost(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
     let executor = start_with_overrides(
@@ -784,18 +803,23 @@ async fn promise_completion_during_suspend_handoff_is_not_lost(
     executor
         .invoke_agent_with_key(&component, &agent_id, &key, "await_promise", params.clone())
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            gate.entered().await;
-            if executor.get_worker_metadata(&worker_id).await?.status == AgentStatus::Suspended {
-                break;
+    within(
+        Duration::from_secs(10),
+        "the agent to suspend at the gate",
+        async {
+            loop {
+                gate.entered().await;
+                if executor.get_worker_metadata(&worker_id).await?.status == AgentStatus::Suspended
+                {
+                    break;
+                }
+                let next = faults.pause_next("update_status");
+                gate.release();
+                gate = next;
             }
-            let next = faults.pause_next("update_status");
-            gate.release();
-            gate = next;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
+            Ok::<(), anyhow::Error>(())
+        },
+    )
     .await??;
     let owned = worker_id.clone();
     // The suspended status is committed, but its forced cache flush holds the runtime
@@ -867,11 +891,18 @@ async fn promise_completion_after_unload_resumes_with_exact_data(
         .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
         .await?;
     let owned = worker_id.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned).await {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        "the agent to unload",
+        || async {
+            Ok(if executor.worker_is_loaded(&owned).await {
+                Err("not yet".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     assert!(!executor.worker_is_loaded(&owned).await);
     executor

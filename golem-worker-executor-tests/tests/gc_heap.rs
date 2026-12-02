@@ -24,6 +24,7 @@ use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentI
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::golem_config::GolemConfig;
@@ -286,7 +287,7 @@ async fn wait_for_memory_growth(
     agent_id: &OwnedAgentId,
     at_least: u64,
 ) -> anyhow::Result<u64> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(Duration::from_secs(10), "the committed oplog", async {
         loop {
             // A lifecycle growth hint can arrive after the invocation's final commit.
             executor.commit_oplog(&agent_id.agent_id).await?;
@@ -308,27 +309,31 @@ async fn settled_memory_history(
     expected_bytes: u64,
     expected_growth: Option<u64>,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            // Lifecycle growth requests can reach the status actor after invocation success.
-            // Join the real commit/fold and wait until both persisted observations catch up.
-            worker
-                .commit_oplog_and_update_state(CommitLevel::Always)
-                .await?;
-            let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-            let errors = errors(&entries);
-            assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-            let (growth, baseline) = memory_history(&entries);
-            let metadata = executor.get_worker_metadata(worker_id).await?;
-            if baseline == expected_bytes
-                && metadata.total_linear_memory_size == expected_bytes
-                && expected_growth.is_none_or(|expected| growth == expected)
-            {
-                return Ok(entries);
+    within(
+        Duration::from_secs(10),
+        "the committed oplog and agent state",
+        async {
+            loop {
+                // Lifecycle growth requests can reach the status actor after invocation success.
+                // Join the real commit/fold and wait until both persisted observations catch up.
+                worker
+                    .commit_oplog_and_update_state(CommitLevel::Always)
+                    .await?;
+                let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                let errors = errors(&entries);
+                assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+                let (growth, baseline) = memory_history(&entries);
+                let metadata = executor.get_worker_metadata(worker_id).await?;
+                if baseline == expected_bytes
+                    && metadata.total_linear_memory_size == expected_bytes
+                    && expected_growth.is_none_or(|expected| growth == expected)
+                {
+                    return Ok(entries);
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
+        },
+    )
     .await?
 }
 
@@ -944,7 +949,7 @@ async fn initializer_replay_cutover_counts_each_allocation_once(
     let start =
         tokio::spawn(async move { starter.start_agent(&component_id, starting_agent).await });
     let (prefix, read_one_start) = loop {
-        tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+        within(Duration::from_secs(15), "the gate gate", gate.entered()).await?;
         let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         let index = gate.start_index();
         if entries.iter().any(|entry| entry.oplog_index == index

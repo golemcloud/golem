@@ -18,6 +18,10 @@
 //! Exercises the `BackgroundWork` and `Tally` agents of the shared `agent_sdk_rust` component.
 
 use crate::Tracing;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationLifecycleState, InvocationSummary,
+};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
@@ -27,7 +31,14 @@ use golem_common::model::{
     AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, RetryConfig,
 };
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::dsl::within;
 use golem_test_framework::dsl::{AgentResult, TestDsl};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start, start_with_overrides,
@@ -154,8 +165,9 @@ impl Agents {
         release: &PromiseId,
         url: &str,
     ) -> anyhow::Result<String> {
-        tokio::time::timeout(
+        within(
             RESULT_WAIT,
+            "the result of add_after_http did not arrive",
             executor.invoke_and_await_agent_with_key(
                 &self.component,
                 &self.worker,
@@ -169,8 +181,7 @@ impl Agents {
                 ),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("the result of add_after_http did not arrive"))??
+        .await??
         .into_typed::<String>()
     }
 
@@ -438,14 +449,9 @@ fn finished_of(
 /// The indexes of every `AgentInvocationSettled` of `invocation`.
 fn settled_of(oplog: &[PublicOplogEntryWithIndex], invocation: &InvocationId) -> Vec<OplogIndex> {
     oplog
+        .invocation(invocation)
+        .settled
         .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationSettled(params)
-                    if params.invocation_id == *invocation
-            )
-        })
         .map(|entry| entry.oplog_index)
         .collect()
 }
@@ -543,17 +549,20 @@ async fn await_method_start(
     agent_id: &OwnedAgentId,
     method: &str,
 ) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
-        if !method_starts(&oplog, method).is_empty() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("{agent_id} did not start {method}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    poll_until(
+        RESULT_WAIT,
+        Duration::from_millis(100),
+        format!("{agent_id} to start {method}"),
+        || async {
+            let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            Ok(if method_starts(&oplog, method).is_empty() {
+                Err("no start".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 #[test]
@@ -649,11 +658,7 @@ async fn a_restart_before_the_result_continues_the_method(
         )
         .await?;
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Suspended,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let oplog = executor
         .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
@@ -671,8 +676,7 @@ async fn a_restart_before_the_result_continues_the_method(
         "the method's wait for its release is open before the restart"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     agents.complete(&executor, &release).await?;
     let result = executor
         .invoke_and_await_agent_with_key(
@@ -719,18 +723,13 @@ async fn a_restart_after_the_result_completes_the_pending_background_work(
         .await?;
     assert_eq!(result, "returned");
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Suspended,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     agents
         .assert_unsettled_after_result(&executor, "add_after_release", "promise", false)
         .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     agents.complete(&executor, &release).await?;
     assert_eq!(
         agents.completions(&executor).await?,
@@ -770,9 +769,12 @@ fn never_suspending() -> TestExecutorOverrides {
 /// interrupt.
 fn assert_failed_by_interrupt(queued: Result<anyhow::Result<u64>, tokio::time::error::Elapsed>) {
     match queued {
-        Ok(Err(error)) => assert!(
-            format!("{error:#}").contains("Interrupted via the Golem API"),
-            "the interrupt fails the invocation queued behind the drain: {error:#}"
+        Ok(Err(error)) => assert_worker_error!(
+            error,
+            WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Interrupt(_)
+            },
+            "the interrupt fails the invocation queued behind the drain"
         ),
         other => panic!("the interrupt fails the invocation queued behind the drain: {other:?}"),
     }
@@ -819,15 +821,17 @@ async fn a_restart_while_the_drain_waits_recovers_the_agent_by_itself(
         )
         .await?;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, never_suspending()).await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !executor.worker_is_loaded(&owned_agent_id).await {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the restarted executor does not recover the draining agent"))?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the restarted executor does not recover the draining agent",
+        async {
+            while !executor.worker_is_loaded(&owned_agent_id).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await?;
     agents.complete(&executor, &release).await?;
     agents.await_settled(&executor, "add_after_release").await?;
     assert_eq!(agents.total(&executor).await?, 6);
@@ -952,18 +956,13 @@ async fn a_restart_inside_a_background_call_completes_it_once(
     agents.complete(&executor, &release).await?;
     await_method_start(&executor, &agents.tally_id, "add_when_released").await?;
     executor
-        .wait_for_status(
-            &agents.tally_id,
-            AgentStatus::Suspended,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.tally_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     agents
         .assert_unsettled_after_result(&executor, "add_after_release", "rpc", true)
         .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     agents.complete(&executor, &tally_release).await?;
     assert_eq!(
         agents.completions(&executor).await?,
@@ -1013,8 +1012,7 @@ async fn a_restart_after_the_background_work_ended_repeats_nothing(
         .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
         .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         agents.completions(&executor).await?,
         1,
@@ -1060,9 +1058,6 @@ async fn a_trap_after_the_result_keeps_the_result(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        InvocationLifecycleState, InvocationSummary,
-    };
     fn state_of(summary: &InvocationSummary) -> InvocationLifecycleState {
         InvocationLifecycleState::try_from(summary.state).unwrap()
     }
@@ -1082,11 +1077,7 @@ async fn a_trap_after_the_result_keeps_the_result(
     assert_eq!(first.background_failure(), None);
     assert_eq!(first.into_typed::<String>()?, "returned");
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Suspended,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let oplog = executor
         .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
@@ -1109,15 +1100,10 @@ async fn a_trap_after_the_result_keeps_the_result(
         .expect("the draining invocation");
     assert_eq!(state_of(&draining), InvocationLifecycleState::Completed);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     agents.complete(&executor, &release).await?;
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Failed,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Failed, SETTLE_TIMEOUT)
         .await?;
 
     let oplog = executor
@@ -1204,8 +1190,7 @@ async fn a_trap_after_the_result_keeps_the_result(
         "the agent stays failed with the trap of its background work: {error:#}"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_background_failed(
         agents.trap_after_release(&executor, &key, &release).await?,
         "after a reconstruction",
@@ -1278,11 +1263,7 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
     interrupted?;
     assert_failed_by_interrupt(queued);
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Interrupted,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Interrupted, SETTLE_TIMEOUT)
         .await?;
     agents
         .assert_result_kept(&executor, "add_after_release")
@@ -1295,8 +1276,7 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
         "the same key returns the recorded success after the interrupt"
     );
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, never_suspending()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         agents
             .add_after_release(&executor, &key, &release, None, 7)
@@ -1566,11 +1546,7 @@ async fn an_interrupt_while_the_drain_waits_to_retry_fails_the_queued_invocation
     interrupted?;
     assert_failed_by_interrupt(queued);
     executor
-        .wait_for_status(
-            &agents.worker_id,
-            AgentStatus::Interrupted,
-            Duration::from_secs(30),
-        )
+        .wait_for_status(&agents.worker_id, AgentStatus::Interrupted, SETTLE_TIMEOUT)
         .await?;
     assert_eq!(
         server.connections.load(Ordering::SeqCst),
@@ -1748,8 +1724,9 @@ async fn a_method_that_deadlocks_before_its_return_fails(
         .await?;
     let agents = Agents::new(&executor, component, &context, "deadlock").await?;
 
-    let result = tokio::time::timeout(
+    let result = within(
         Duration::from_secs(120),
+        "the deadlocked method neither failed nor returned",
         executor.invoke_and_await_agent(
             &agents.component,
             &agents.worker,
@@ -1757,8 +1734,7 @@ async fn a_method_that_deadlocks_before_its_return_fails(
             data_value!(),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the deadlocked method neither failed nor returned"))?;
+    .await?;
     let error = result.expect_err("the deadlocked method fails");
     assert!(
         format!("{error:#}").contains("deadlock detected"),
@@ -1792,8 +1768,9 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
         .await?;
     let agents = Agents::new(&executor, component, &context, "guest-waiter").await?;
     let invoke = async |executor: &TestWorkerExecutor, method: &str| {
-        tokio::time::timeout(
+        within(
             RESULT_WAIT,
+            format!("{method} did not return within {RESULT_WAIT:?}"),
             executor.invoke_and_await_agent(
                 &agents.component,
                 &agents.worker,
@@ -1801,8 +1778,7 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
                 data_value!(),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("{method} did not return within {RESULT_WAIT:?}"))?
+        .await?
     };
 
     assert_eq!(
@@ -1892,8 +1868,7 @@ async fn background_work_waiting_on_guest_state_settles_at_idle(
          {woke_settled}, timer ends at {timer_ends:?}"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
         agents.completions(&executor).await?,
         1,
@@ -1961,8 +1936,9 @@ async fn a_dropped_call_replays_before_the_result(
         None
     };
 
-    let result = tokio::time::timeout(
+    let result = within(
         RESULT_WAIT,
+        "the result of drop_unfinished_wait did not arrive",
         executor.invoke_and_await_agent(
             &agents.component,
             &agents.worker,
@@ -1970,8 +1946,7 @@ async fn a_dropped_call_replays_before_the_result(
             data_value!(release.clone(), background.clone()),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the result of drop_unfinished_wait did not arrive"))??
+    .await??
     .into_typed::<String>()?;
     assert_eq!(result, "timed out");
 
@@ -1998,16 +1973,16 @@ async fn a_dropped_call_replays_before_the_result(
         assert_each_settled_once(&executor, &agents.worker_id).await?;
     }
 
-    drop(executor);
-    let executor = start(deps, context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     if let Some(background) = &background {
         agents.complete(&executor, background).await?;
     }
-    let completions = tokio::time::timeout(RESULT_WAIT, agents.completions(&executor))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("the agent did not replay drop_unfinished_wait within {RESULT_WAIT:?}")
-        })??;
+    let completions = within(
+        RESULT_WAIT,
+        format!("the agent did not replay drop_unfinished_wait within {RESULT_WAIT:?}"),
+        agents.completions(&executor),
+    )
+    .await??;
     assert_eq!(completions, u64::from(with_background_work));
 
     assert_each_settled_once(&executor, &agents.worker_id).await?;
@@ -2242,12 +2217,10 @@ async fn a_restart_before_the_next_start_settles_each_invocation_once(
         .gate_next_invocation_started_append(&agents.tally_id.agent_id)
         .await;
     agents.complete(&executor, &release).await?;
-    tokio::time::timeout(RESULT_WAIT, started.entered()).await?;
+    within(RESULT_WAIT, "the started gate", started.entered()).await?;
     let writes_before_restart = executor.oplog_commit_writes(&agents.tally_id.agent_id);
     started.abort();
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(agents.total(&executor).await?, 3);
     let oplog = executor
         .get_oplog(&agents.tally_id, OplogIndex::INITIAL)

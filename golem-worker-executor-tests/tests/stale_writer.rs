@@ -21,7 +21,10 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, ShardEpoch};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor::services::oplog::OplogError;
@@ -153,7 +156,7 @@ async fn stale_writer_takeover(
             .await
         }
     }));
-    tokio::time::timeout(Duration::from_secs(30), success.entered()).await?;
+    within(SETTLE_TIMEOUT, "the success gate", success.entered()).await?;
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 
     // Acceptance returns only after the queued mutation is committed. It has not run yet.
@@ -180,21 +183,29 @@ async fn stale_writer_takeover(
     let epoch = ShardEpoch(1);
     take_agent_oplog_over_at_epoch(deps, &context, &owned, epoch.0).await?;
     success.release();
-    let answer = tokio::time::timeout(Duration::from_secs(30), &mut waiter).await??;
+    let answer = within(SETTLE_TIMEOUT, "the waiting invocation", &mut waiter).await??;
     let error = answer.expect_err("a fenced completion must never publish success to its waiter");
-    let error = format!("{error:#}");
-    assert!(
-        error.contains("ShardingNotReady") || error.contains("Sharding not ready"),
-        "{error}"
-    );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while old.worker_is_cached(&owned).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    assert_worker_error!(error, WorkerExecutorError::ShardingNotReady);
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the agent to leave the cache",
+        || async {
+            Ok(if old.worker_is_cached(&owned).await {
+                Err("not yet".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     worker.join_interrupt_establishment().await?;
-    tokio::time::timeout(Duration::from_secs(30), worker.wait_for_unload_cleanup()).await??;
+    within(
+        SETTLE_TIMEOUT,
+        "the unload cleanup",
+        worker.wait_for_unload_cleanup(),
+    )
+    .await??;
     assert!(
         !old.worker_is_cached(&owned).await,
         "the stale generation must retire"
@@ -252,19 +263,22 @@ async fn stale_writer_takeover(
 
     // Read storage without activating the worker. Assignment recovery itself must discover
     // and finish the accepted queue; a fresh invocation must not be what rescues it.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if new.stored_oplog(&worker_id).await.iter().any(|entry| {
-                matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. }
+    within(
+        SETTLE_TIMEOUT,
+        "the new epoch owner did not recover the accepted queue",
+        async {
+            loop {
+                if new.stored_oplog(&worker_id).await.iter().any(|entry| {
+                    matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. }
                     if *invocation_id == queued_id)
-            }) {
-                break;
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("the new epoch owner did not recover the accepted queue"))?;
+        },
+    )
+    .await?;
 
     // Observe accepted work before retrying its keys: retries must not hide a lost queue.
     let count = new

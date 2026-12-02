@@ -41,6 +41,7 @@
 //! `build-concurrent-runtime-events-component` cargo-make task.
 
 use std::sync::{Arc, Mutex};
+use tokio::sync::{oneshot, watch};
 
 use test_r::test;
 use wasmtime::component::{Accessor, Component, Linker};
@@ -423,8 +424,6 @@ async fn end_is_recorded_before_guest_observes_completion() {
 /// third run, in the order their host calls complete.
 #[test]
 async fn exports_started_in_separate_event_loop_runs_overlap_and_finish_later() {
-    use tokio::sync::{oneshot, watch};
-
     let engine = engine();
     let component = fixture_component(&engine);
 

@@ -13,13 +13,17 @@
 // limitations under the License.
 
 use crate::Tracing;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{OplogErrorKind, OplogIndex, PublicOplogEntry};
 use golem_common::model::retry_policy::RetryPolicyState;
 use golem_common::model::{
     AgentStatus, NamedRetryPolicy, Predicate, PredicateValue, RetryConfig, RetryPolicy,
 };
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -312,19 +316,23 @@ async fn interrupt_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.interrupt(&worker_id)).await??;
+    within(
+        Duration::from_secs(5),
+        "the interrupt",
+        executor.interrupt(&worker_id),
+    )
+    .await??;
 
     executor
         .wait_for_status(&worker_id, AgentStatus::Interrupted, Duration::from_secs(5))
         .await?;
 
-    let result = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Interrupted via the Golem API")
+    let result = within(Duration::from_secs(5), "the invocation", invocation).await??;
+    assert_worker_error!(
+        result.expect_err("the interrupt fails the invocation"),
+        WorkerExecutorError::Interrupted {
+            kind: InterruptKind::Interrupt(_)
+        }
     );
 
     Ok(())
@@ -479,12 +487,17 @@ async fn delete_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.delete_worker(&worker_id)).await??;
+    within(
+        Duration::from_secs(5),
+        "the delete",
+        executor.delete_worker(&worker_id),
+    )
+    .await??;
 
     let metadata = executor.get_worker_metadata(&worker_id).await;
     assert!(metadata.is_err());
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
+    let _ = within(Duration::from_secs(5), "the invocation", invocation).await??;
 
     Ok(())
 }

@@ -17,11 +17,17 @@ use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    CreateWorkerRequest, create_worker_response,
+};
+use golem_common::model::account::AccountId;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::{HasActiveAgents, HasOplog};
 use golem_worker_executor::worker::EvictionClass;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit_and_overrides,
@@ -235,13 +241,16 @@ async fn lifecycle_interrupt_is_handled_after_permit_before_reconstruction_finis
             golem_common::model::Timestamp::now_utc(),
         ))
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while old.primary().is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("suspended worker did not unload"))?;
+    within(
+        Duration::from_secs(10),
+        "suspended worker did not unload",
+        async {
+            while old.primary().is_loaded().await {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
 
     gate.arm();
     let invocation = tokio::spawn({
@@ -333,17 +342,20 @@ async fn ordinary_interrupt_completes_only_after_owner_retirement(
         });
         // A pending client can still be queued. The owner fence proves this request arrived
         // while the old execution is held, before success can make the agent idle.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while old.entity_metadata().accepting_entities {
-                assert!(
-                    !interrupt.is_finished(),
-                    "interrupt completed before fencing the old owner"
-                );
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("interrupt request did not fence the old owner"))?;
+        within(
+            Duration::from_secs(10),
+            "interrupt request did not fence the old owner",
+            async {
+                while old.entity_metadata().accepting_entities {
+                    assert!(
+                        !interrupt.is_finished(),
+                        "interrupt completed before fencing the old owner"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await?;
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut interrupt)
                 .await
@@ -717,13 +729,16 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
 }
 
 async fn wait_until(message: &str, mut condition: impl AsyncFnMut() -> bool) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !condition().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    within(
+        Duration::from_secs(10),
+        format!("timed out waiting for {message}"),
+        async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
     .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for {message}"))
 }
 
 /// `ShardId::from_agent_id` divides by the shard count, so a push carrying zero would abort this
@@ -1130,10 +1145,6 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1164,9 +1175,12 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
         };
         async move { client.prepare_worker(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered())
-        .await
-        .map_err(|_| anyhow::anyhow!("creation never reached the initialization enqueue"))?;
+    within(
+        Duration::from_secs(20),
+        "creation never reached the initialization enqueue",
+        gate.entered(),
+    )
+    .await?;
 
     let mut client = executor.client.clone();
     let revoked = client
@@ -1184,7 +1198,7 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     ));
 
     drop(gate);
-    let created = tokio::time::timeout(Duration::from_secs(20), creation).await??;
+    let created = within(Duration::from_secs(20), "the creation", creation).await??;
     assert!(
         matches!(
             created?.into_inner().result,
@@ -1214,12 +1228,6 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_common::model::account::AccountId;
-    use golem_worker_executor_test_utils::callers;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1258,9 +1266,12 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
         };
         async move { client.prepare_worker(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered())
-        .await
-        .map_err(|_| anyhow::anyhow!("creation never reached the initialization enqueue"))?;
+    within(
+        Duration::from_secs(20),
+        "creation never reached the initialization enqueue",
+        gate.entered(),
+    )
+    .await?;
 
     let mut client = executor.client.clone();
     let revoked = client
@@ -1277,7 +1288,7 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
         Some(revoke_shards_response::Result::Success(_))
     ));
     drop(gate);
-    let created = tokio::time::timeout(Duration::from_secs(20), creation).await??;
+    let created = within(Duration::from_secs(20), "the creation", creation).await??;
     assert!(matches!(
         created?.into_inner().result,
         Some(create_worker_response::Result::Success(_))

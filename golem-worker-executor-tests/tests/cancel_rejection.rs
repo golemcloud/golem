@@ -19,6 +19,9 @@
 // `store_invocation_failure` with the rejection trap.
 
 use crate::Tracing;
+use golem_common::model::oplog::PublicOplogEntry;
+use golem_test_framework::dsl::within;
+use golem_worker_executor_test_utils::Teardown;
 
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
@@ -62,8 +65,6 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::PublicOplogEntry;
-
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides::default();
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
@@ -123,9 +124,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
         "rejection must not commit a scheduled pending entry"
     );
     drop(worker);
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let value = executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?
@@ -284,9 +283,7 @@ async fn late_rejection_after_cancel(
         "warm lookup after a late rejection"
     );
     drop(worker);
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?;
@@ -460,9 +457,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         "after eviction"
     );
     drop(worker);
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?;
@@ -612,9 +607,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         "lookup of the key after the withdrawn duplicate: {lookup:?}"
     );
     drop(worker);
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?;
@@ -672,15 +665,19 @@ async fn cancel_decides_before_reading_recent_results(
         .await
         .unwrap()
         .primary();
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while !counter_worker
-            .get_last_known_status()
-            .await
-            .is_executing(&running)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
+    within(
+        std::time::Duration::from_secs(60),
+        "the agent status",
+        async {
+            while !counter_worker
+                .get_last_known_status()
+                .await
+                .is_executing(&running)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        },
+    )
     .await?;
     counter_worker
         .add_and_commit_oplog(OplogEntry::error(

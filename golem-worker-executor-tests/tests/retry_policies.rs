@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use golem_common::model::AgentStatus;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
@@ -21,6 +22,8 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -456,10 +459,6 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let effects = Arc::new(AtomicUsize::new(0));
     let observed = effects.clone();
     let router = axum::Router::new().route(
