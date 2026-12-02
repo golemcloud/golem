@@ -34,6 +34,7 @@ use golem_common::model::oplog::{PublicAgentInvocation, PublicEntityInvocationOp
 use golem_test_framework::dsl::poll_until;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::callers;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use test_r::test;
 
@@ -313,6 +314,93 @@ fn tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, Invocati
         .collect()
 }
 
+/// Checks the settled history of an agent whose invocations overlap. `OplogShape` splits the
+/// oplog at each `AgentInvocationStarted`, which holds only when invocations do not overlap, so
+/// this check attributes each entry by position instead:
+///
+/// - no invocation has two `AgentInvocationFinished` entries;
+/// - every `Start` has exactly one terminal (`End` or `Cancelled`);
+/// - a `Start` that belongs to an invocation, through its invocation anchor or its parent
+///   `Start`, and its terminal come before the boundary of that invocation. The boundary is the
+///   last `AgentInvocationFinished`, `AgentInvocationFailed` or `AgentInvocationSettled` that
+///   follows the invocation as the most recent `AgentInvocationStarted`.
+fn assert_overlapping_history_settled(oplog: &[PublicOplogEntryWithIndex]) {
+    let mut finished = BTreeSet::new();
+    let mut current = None;
+    let mut boundaries = BTreeMap::new();
+    let mut roots = BTreeMap::new();
+    let mut starts = BTreeMap::new();
+    let mut terminals = BTreeMap::new();
+    for entry in oplog {
+        let index = entry.oplog_index;
+        match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(_) => {
+                current = Some(index);
+                roots.insert(index, index);
+            }
+            PublicOplogEntry::AgentInvocationFinished(params) => {
+                assert!(
+                    finished.insert(params.invocation_id),
+                    "duplicate Finished for {}",
+                    params.invocation_id
+                );
+                boundaries.insert(current.expect("Finished has an invocation Start"), index);
+            }
+            PublicOplogEntry::AgentInvocationFailed(_) => {
+                boundaries.insert(current.expect("Failed has an invocation Start"), index);
+            }
+            PublicOplogEntry::AgentInvocationSettled(_) => {
+                boundaries.insert(current.expect("Settled has an invocation Start"), index);
+            }
+            PublicOplogEntry::Start(params) => {
+                let root = params
+                    .invocation_id
+                    .and_then(|id| roots.get(&id.anchor).copied())
+                    .or_else(|| {
+                        params
+                            .parent_start_index
+                            .and_then(|parent| roots.get(&parent).copied())
+                    });
+                if let Some(root) = root {
+                    roots.insert(index, root);
+                }
+                starts.insert(index, root);
+            }
+            PublicOplogEntry::End(params) => {
+                assert!(
+                    terminals.insert(params.start_index, index).is_none(),
+                    "duplicate terminal for Start {}",
+                    params.start_index
+                );
+            }
+            PublicOplogEntry::Cancelled(params) => {
+                assert!(
+                    terminals.insert(params.start_index, index).is_none(),
+                    "duplicate terminal for Start {}",
+                    params.start_index
+                );
+            }
+            _ => {}
+        }
+    }
+    for (start, root) in starts {
+        let terminal = terminals.get(&start);
+        assert!(terminal.is_some(), "unexpected open Start at {start}");
+        if let Some(boundary) = root.and_then(|root| boundaries.get(&root)) {
+            assert!(
+                start < *boundary,
+                "positional Start {start} after invocation terminal {boundary}"
+            );
+            if let Some(terminal) = terminal {
+                assert!(
+                    *terminal < *boundary,
+                    "terminal {terminal} for positional Start {start} after invocation terminal {boundary}"
+                );
+            }
+        }
+    }
+}
+
 /// Checks the terminal of each external-tool invocation: one `AgentInvocationFinished` and no
 /// `AgentInvocationSettled`, and no entry of a tool's body after its terminal. The public oplog
 /// links a tool's root entity `Start` to its invocation only by position, so the body check
@@ -337,7 +425,7 @@ fn assert_tool_terminals(oplog: &[PublicOplogEntryWithIndex]) {
         );
         terminals.push(*finished);
     }
-    let mut body_ends = std::collections::BTreeMap::<OplogIndex, OplogIndex>::new();
+    let mut body_ends = BTreeMap::<OplogIndex, OplogIndex>::new();
     for entry in oplog {
         if let PublicOplogEntryAttribution::Entity(context) = &entry.attribution {
             let root = context.ancestors.first().unwrap_or(&context.invocation);
@@ -614,7 +702,7 @@ async fn a_tool_and_a_method_in_flight_survive_a_restart(
         "completed replay sends nothing"
     );
     let oplog = fixture.oplog(&owner).await?;
-    OplogShape::of(&oplog).assert_settled();
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }
@@ -712,7 +800,7 @@ async fn overlapping_hosted_tools_share_the_agents_files_across_a_restart(
     );
     assert_eq!(first_server.arrival_count(), 1);
     assert_eq!(second_server.arrival_count(), 1);
-    OplogShape::of(&fixture.oplog(&owner).await?).assert_settled();
+    assert_overlapping_history_settled(&fixture.oplog(&owner).await?);
     Ok(())
 }
 
@@ -966,7 +1054,7 @@ async fn a_streaming_tool_and_a_method_survive_a_restart_mid_stream(
         "completed replay records no second stream terminal"
     );
     assert_eq!(tool_starts(&oplog).len(), 1, "the tool started once");
-    OplogShape::of(&oplog).assert_settled();
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }
@@ -1040,7 +1128,7 @@ async fn a_tool_and_a_method_in_flight_resume_after_an_interrupt(
         "one resend of the method's GET"
     );
     let oplog = fixture.oplog(&owner).await?;
-    OplogShape::of(&oplog).assert_settled();
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }

@@ -98,7 +98,7 @@ pub(crate) async fn start_scenario(
         .store()
         .await?;
 
-    for agent_type in [CALLER, CALLEE, NO_AUTHORITY] {
+    for agent_type in [CALLER, CALLEE, NO_AUTHORITY, OVERLAP] {
         registry.add_card(initial_card(&component, agent_type)?);
     }
 
