@@ -76,6 +76,10 @@ use tracing::{Instrument, debug};
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
 );
@@ -103,6 +107,7 @@ mod initial_files;
 mod initializer;
 mod manual;
 mod snapshot_assisted;
+mod snapshot_decline;
 mod snapshot_recovery;
 
 /// The wasm names of the revisions of the update-test component.

@@ -1,0 +1,12 @@
+manifestVersion: 2.0.0
+app: snapshot-decline
+includes:
+  - ../golem-test-components-common.yaml
+components:
+  snapshot:decline:
+    dir: "."
+    templates: rust, rust-test-component
+environments:
+  local:
+    server: local
+    componentPresets: release

@@ -2876,6 +2876,7 @@ fn charge_card(order: &amp;Order) -&gt; Result&lt;Receipt, PaymentError&gt; {
 
 <h3>When may a snapshot be taken?</h3>
 <p>Automatic snapshots are taken only at a <em>safe boundary</em>. <code>SnapshotBoundaryConditions::blocker</code> reports the first blocking condition in precedence order; a request at an unsafe boundary is rejected with that reason and never partially taken. The in-flight live-call counter includes permits held by open transaction protocols; no generic active-scope stack is needed.</p>
+<p id="snapshot-declines"><strong>A declined save is not a trap.</strong> The guest's <code>save</code> returns <code>result&lt;snapshot, string&gt;</code>. An <code>err(message)</code> logs a warning with the agent and message and increments the label-free <code>golem_agent_snapshot_declined_total</code>. An automatic decline writes no snapshot and continues on the same instance; the next due point tries again, and an older usable snapshot stays usable. A manual update instead writes one <code>FailedUpdate</code> with the message and keeps the source revision. Traps and host errors still reconstruct the instance on the automatic path. Automatic updates select an existing usable snapshot or replay; they do not request a fresh source save.</p>
 
 <div class="widget" id="snap-widget">
   <h4>Snapshot boundary checker <span class="pill js-only">interactive</span></h4>
@@ -3461,7 +3462,7 @@ Fork input:   [A, B] ── cut ── [X, Y]
       var el = $(sb[i][0]);
       if (el && el.checked) return setResult(sbRes, 'bad', 'Blocked: <code>' + sb[i][1] + '</code>', '<p>' + sb[i][2] + ' Reported as the first blocker in precedence order (' + (i + 1) + ' of ' + sb.length + '); the snapshot request is rejected and nothing is written.</p>');
     }
-    setResult(sbRes, 'ok', 'Safe boundary \u2014 snapshot may be taken', '<p><code>SnapshotBoundaryConditions::blocker</code> returns <code>None</code>. The guest\u2019s <code>save-snapshot</code> export runs, the blob is stored and a <code>Snapshot</code> hint records the index and component revision; later reconstructions may start there.</p>');
+    setResult(sbRes, 'ok', 'Safe boundary \u2014 snapshot may be taken', '<p><code>SnapshotBoundaryConditions::blocker</code> returns <code>None</code>. The guest\u2019s <code>save-snapshot</code> export runs. An <code>ok(snapshot)</code> stores the blob and a <code>Snapshot</code> hint; later reconstructions may start there. An <code>err(message)</code> skips this snapshot without restarting and retries at the next due point.</p>');
   }
   sb.forEach(function (x) { var el = $(x[0]); if (el) el.addEventListener('change', snapshot); });
   snapshot();
