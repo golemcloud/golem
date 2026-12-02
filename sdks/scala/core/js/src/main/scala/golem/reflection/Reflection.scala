@@ -84,6 +84,7 @@ final class AgentType private[reflection] (
   val description: String,
   val sourceLanguage: String,
   val mode: AgentMode,
+  val serial: Boolean,
   val constructorInput: SchemaRef,
   val methods: List[AgentMethod],
   val config: List[ReflectedConfigDeclaration]
@@ -199,6 +200,7 @@ object Reflection {
           raw.description,
           raw.sourceLanguage,
           mode,
+          raw.serial,
           inputRef(decoded, raw.constructor.inputSchema),
           methods,
           raw.config.toList.map { declaration =>

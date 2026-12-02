@@ -58,6 +58,32 @@
     "char": { "kind": "char", "value": {} },
     "string": { "kind": "string", "value": {} },
     "variant": { "kind": "ref", "value": { "id": "Delivery" } },
+    "unit-variant": { "kind": "variant", "value": { "cases": [
+      { "name": "disabled" },
+      { "name": "enabled" }
+    ] } },
+    "payload-variant": { "kind": "variant", "value": { "cases": [
+      { "name": "none" },
+      { "name": "scalar", "payload": { "kind": "s32", "value": {} } },
+      { "name": "record", "payload": { "kind": "record", "value": { "fields": [
+        { "name": "value", "body": { "kind": "s32", "value": {} } }
+      ] } } },
+      { "name": "emptyRecord", "payload": { "kind": "record", "value": { "fields": [] } } },
+      { "name": "emptyTuple", "payload": { "kind": "tuple", "value": { "elements": [] } } },
+      { "name": "tuple", "payload": { "kind": "tuple", "value": { "elements": [
+        { "kind": "s32", "value": {} }
+      ] } } },
+      { "name": "pair", "payload": { "kind": "tuple", "value": { "elements": [
+        { "kind": "s32", "value": {} }, { "kind": "string", "value": {} }
+      ] } } },
+      { "name": "other", "payload": { "kind": "s32", "value": {} } }
+    ] } },
+    "nested-union": { "kind": "union", "value": { "spec": { "branches": [
+      { "tag": "mail", "body": { "kind": "record", "value": { "fields": [
+        { "name": "kind", "body": { "kind": "string", "value": {} } },
+        { "name": "delivery", "body": { "kind": "ref", "value": { "id": "Delivery" } } }
+      ] } }, "discriminator": { "rule": "field-equals", "value": { "fieldName": "kind", "literal": "mail" } } }
+    ] } } },
     "record-union": { "kind": "ref", "value": { "id": "DeliveryUnion" } },
     "enum": { "kind": "enum", "value": { "cases": ["disabled", "enabled"] } },
     "flags": { "kind": "flags", "value": { "flags": ["read", "write", "execute"] } },
@@ -123,6 +149,16 @@
     { "id": "char/unicode", "type": "char", "json": "中", "yaml": "中", "wire": { "kind": "char", "value": "中" } },
     { "id": "string/yaml-boolean-looking", "type": "string", "json": "true", "yaml": "'true'", "wire": { "kind": "string", "value": "true" } },
     { "id": "string/empty", "type": "string", "json": "", "yaml": "''", "wire": { "kind": "string", "value": "" } },
+    { "id": "unit-variant/second", "type": "unit-variant", "json": "enabled", "yaml": "enabled", "wire": { "kind": "variant", "value": { "case": 1 } } },
+    { "id": "payload-variant/none", "type": "payload-variant", "json": "none", "yaml": "'none'", "wire": { "kind": "variant", "value": { "case": 0 } } },
+    { "id": "payload-variant/scalar", "type": "payload-variant", "json": { "scalar": 3 }, "yaml": "scalar: 3", "wire": { "kind": "variant", "value": { "case": 1, "payload": { "kind": "s32", "value": 3 } } } },
+    { "id": "payload-variant/record", "type": "payload-variant", "json": { "record": { "value": 5 } }, "yaml": "record:\n  value: 5", "wire": { "kind": "variant", "value": { "case": 2, "payload": { "kind": "record", "value": { "fields": [{ "kind": "s32", "value": 5 }] } } } } },
+    { "id": "payload-variant/empty-record", "type": "payload-variant", "json": { "emptyRecord": {} }, "yaml": "emptyRecord: {}", "wire": { "kind": "variant", "value": { "case": 3, "payload": { "kind": "record", "value": { "fields": [] } } } } },
+    { "id": "payload-variant/empty-tuple", "type": "payload-variant", "json": { "emptyTuple": [] }, "yaml": "emptyTuple: []", "wire": { "kind": "variant", "value": { "case": 4, "payload": { "kind": "tuple", "value": { "elements": [] } } } } },
+    { "id": "payload-variant/tuple", "type": "payload-variant", "json": { "tuple": [7] }, "yaml": "tuple: [7]", "wire": { "kind": "variant", "value": { "case": 5, "payload": { "kind": "tuple", "value": { "elements": [{ "kind": "s32", "value": 7 }] } } } } },
+    { "id": "payload-variant/pair", "type": "payload-variant", "json": { "pair": [-2, "retained"] }, "yaml": "pair: [-2, retained]", "wire": { "kind": "variant", "value": { "case": 6, "payload": { "kind": "tuple", "value": { "elements": [{ "kind": "s32", "value": -2 }, { "kind": "string", "value": "retained" }] } } } } },
+    { "id": "payload-variant/other", "type": "payload-variant", "json": { "other": 3 }, "yaml": "other: 3", "wire": { "kind": "variant", "value": { "case": 7, "payload": { "kind": "s32", "value": 3 } } } },
+    { "id": "nested-union/variant", "type": "nested-union", "json": { "kind": "mail", "delivery": { "retry": 13 } }, "yaml": "kind: mail\ndelivery:\n  retry: 13", "wire": { "kind": "union", "value": { "tag": "mail", "body": { "kind": "record", "value": { "fields": [{ "kind": "string", "value": "mail" }, { "kind": "variant", "value": { "case": 2, "payload": { "kind": "u32", "value": 13 } } }] } } } } },
     { "id": "variant/unit", "type": "variant", "json": "disabled", "yaml": "disabled", "wire": { "kind": "variant", "value": { "case": 0 } } },
     { "id": "variant/record", "type": "variant", "json": { "mail": { "address": "ops@example.test" } }, "yaml": "mail:\n  address: ops@example.test", "wire": { "kind": "variant", "value": { "case": 1, "payload": { "kind": "record", "value": { "fields": [{ "kind": "string", "value": "ops@example.test" }] } } } } },
     { "id": "variant/zero", "type": "variant", "json": { "retry": 0 }, "yaml": "retry: 0", "wire": { "kind": "variant", "value": { "case": 2, "payload": { "kind": "u32", "value": 0 } } } },
@@ -164,6 +200,11 @@
     ] } } }
   ],
   "errors": [
+    { "id": "payload-variant/scalar-as-record", "type": "payload-variant", "json": { "scalar": { "value": 3 } }, "yaml": "scalar:\n  value: 3" },
+    { "id": "payload-variant/record-as-scalar", "type": "payload-variant", "json": { "record": 5 }, "yaml": "record: 5" },
+    { "id": "payload-variant/missing-empty-payload", "type": "payload-variant", "json": "emptyTuple", "yaml": "emptyTuple" },
+    { "id": "payload-variant/tuple-as-scalar", "type": "payload-variant", "json": { "tuple": 7 }, "yaml": "tuple: 7" },
+    { "id": "payload-variant/unit-as-empty-record", "type": "payload-variant", "json": { "none": {} }, "yaml": "'none': {}" },
     { "id": "variant/union-form", "type": "variant", "json": { "kind": "mail", "address": "ops@example.test" }, "yaml": "kind: mail\naddress: ops@example.test" },
     { "id": "variant/unknown-case", "type": "variant", "json": { "sms": "hello" }, "yaml": "sms: hello" },
     { "id": "variant/multiple-cases", "type": "variant", "json": { "mail": { "address": "ops@example.test" }, "retry": 3 }, "yaml": "mail:\n  address: ops@example.test\nretry: 3" },

@@ -29,6 +29,18 @@ note: if you're trying to build a new `std::string::String` consider using one o
       std::string::String::from_utf8
       and $N others
  --> $RUST/alloc/src/string.rs
+  |
+  |     pub const fn new() -> String {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn with_capacity(capacity: usize) -> String {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn try_with_capacity(capacity: usize) -> Result<String, TryReserveError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = note: this error originates in the derive macro `PoemSchema` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0599]: no variant, associated function, or constant named `__golem_poem_object_schema` found for enum `Composed` in the current scope

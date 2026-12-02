@@ -97,13 +97,14 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("AgentTypeEncoderV2Spec")(
-      test("top-level scalar JS shape: typeName/description/mode/sourceLanguage") {
+      test("top-level scalar JS shape: typeName/description/mode/serial/sourceLanguage") {
         val at = AgentTypeEncoderV2.encode(baseRequest())
         assertTrue(
           at.typeName == "MyAgent",
           at.kind == "regular",
           at.description == "an agent",
           at.mode == "durable",
+          at.serial,
           at.sourceLanguage == "scala",
           at.methods.length == 0,
           at.dependencies.length == 0,

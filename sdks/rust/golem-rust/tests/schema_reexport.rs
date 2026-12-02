@@ -325,7 +325,8 @@ mod schema_type_conformance {
     };
     use golem_rust::schema::render::{from_untrusted_json_value, to_json_value};
     use golem_rust::schema::validation::{is_equivalent_cross_graph, validate_value};
-    use golem_rust::{SchemaGraph, SchemaType};
+    use golem_rust::schema::wit::direct::{self, FromWire, IntoWire, WireSchema};
+    use golem_rust::{SchemaGraph, SchemaType, SchemaValue};
     use serde::Deserialize;
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
@@ -366,6 +367,39 @@ mod schema_type_conformance {
     enum Enabled {
         Disabled,
         Enabled,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(kind = "variant", rename_all = "camelCase")]
+    enum UnitVariant {
+        Disabled,
+        Enabled,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    enum PayloadVariant {
+        None,
+        Scalar(i32),
+        Record { value: i32 },
+        EmptyRecord {},
+        EmptyTuple(()),
+        Tuple((i32,)),
+        Pair(i32, String),
+        Other(i32),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct NestedMail {
+        kind: String,
+        delivery: Delivery,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum NestedUnion {
+        #[schema(field_equals(field = "kind", literal = "mail"))]
+        Mail(NestedMail),
     }
 
     #[derive(Debug, PartialEq, Schema)]
@@ -445,6 +479,7 @@ mod schema_type_conformance {
         defs: Vec<golem_rust::schema::SchemaTypeDef>,
         types: BTreeMap<String, SchemaType>,
         values: Vec<Case>,
+        errors: Vec<ErrorCase>,
     }
 
     #[derive(Deserialize)]
@@ -453,9 +488,44 @@ mod schema_type_conformance {
         #[serde(rename = "type")]
         type_name: String,
         json: Value,
+        wire: Value,
     }
 
-    fn check<T: IntoSchema + FromSchema + std::fmt::Debug + PartialEq>(
+    #[derive(Deserialize)]
+    struct ErrorCase {
+        id: String,
+        #[serde(rename = "type")]
+        type_name: String,
+        json: Value,
+    }
+
+    fn structural_value(mut wire: Value) -> SchemaValue {
+        // REST quotes wide integers; SchemaValue's internal serde form uses numbers.
+        fn restore_integers(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    if matches!(
+                        fields.get("kind").and_then(Value::as_str),
+                        Some("s64" | "u64")
+                    ) {
+                        fields.insert(
+                            "value".into(),
+                            serde_json::from_str(fields["value"].as_str().unwrap()).unwrap(),
+                        );
+                    }
+                    fields.values_mut().for_each(restore_integers);
+                }
+                Value::Array(values) => values.iter_mut().for_each(restore_integers),
+                _ => {}
+            }
+        }
+        restore_integers(&mut wire);
+        serde_json::from_value(wire).unwrap()
+    }
+
+    fn check<
+        T: IntoSchema + FromSchema + WireSchema + IntoWire + FromWire + std::fmt::Debug + PartialEq,
+    >(
         corpus: &Corpus,
         id: &str,
         native: T,
@@ -472,7 +542,32 @@ mod schema_type_conformance {
             is_equivalent_cross_graph(&graph, &graph.root, &expected_graph, &expected_graph.root),
             "{id}: native schema differs from the common contract"
         );
+        let direct_graph = golem_rust::decode_schema_graph(&direct::schema::<T>()).unwrap();
+        assert!(
+            is_equivalent_cross_graph(
+                &direct_graph,
+                &direct_graph.root,
+                &expected_graph,
+                &expected_graph.root
+            ),
+            "{id}: direct WIT schema differs from the common contract"
+        );
+        let expected_value = structural_value(case.wire.clone());
         let encoded = native.to_value();
+        assert_eq!(
+            encoded, expected_value,
+            "{id}: independently specified value"
+        );
+        assert_eq!(
+            golem_rust::decode_schema_value(direct::encode(&native).unwrap()).unwrap(),
+            expected_value,
+            "{id}: direct WIT encoding"
+        );
+        assert_eq!(
+            direct::decode::<T>(golem_rust::encode_schema_value(&expected_value).unwrap()).unwrap(),
+            native,
+            "{id}: direct WIT decoding"
+        );
         validate_value(&graph, &graph.root, &encoded).unwrap();
         assert_eq!(
             to_json_value(&graph, &graph.root, &encoded).unwrap(),
@@ -486,6 +581,17 @@ mod schema_type_conformance {
             native,
             "{id}: native value"
         );
+        for error in corpus
+            .errors
+            .iter()
+            .filter(|error| error.type_name == case.type_name)
+        {
+            assert!(
+                from_untrusted_json_value(&graph, &graph.root, &error.json).is_err(),
+                "{}: accepted invalid corpus value",
+                error.id
+            );
+        }
 
         let typed = golem_rust::TypedSchemaValue::new(graph, encoded);
         let wire = encode_typed_schema_value(&typed).unwrap();
@@ -556,6 +662,34 @@ mod schema_type_conformance {
             })
         );
         case!("enum/second", Enabled::Enabled);
+        case!("unit-variant/second", UnitVariant::Enabled);
+        case!("payload-variant/none", PayloadVariant::None);
+        case!("payload-variant/scalar", PayloadVariant::Scalar(3));
+        case!(
+            "payload-variant/record",
+            PayloadVariant::Record { value: 5 }
+        );
+        case!(
+            "payload-variant/empty-record",
+            PayloadVariant::EmptyRecord {}
+        );
+        case!(
+            "payload-variant/empty-tuple",
+            PayloadVariant::EmptyTuple(())
+        );
+        case!("payload-variant/tuple", PayloadVariant::Tuple((7,)));
+        case!(
+            "payload-variant/pair",
+            PayloadVariant::Pair(-2, "retained".into())
+        );
+        case!("payload-variant/other", PayloadVariant::Other(3));
+        case!(
+            "nested-union/variant",
+            NestedUnion::Mail(NestedMail {
+                kind: "mail".into(),
+                delivery: Delivery::Retry(13),
+            })
+        );
         case!(
             "tuple/absent-first-slot",
             (None::<u32>, String::from("retained"))

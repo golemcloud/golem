@@ -423,14 +423,14 @@ impl ConfigSchema {
                         field.path.join(".")
                     )));
                 }
-                validate_value(&self.graph, &field.value_type, default).map_err(|errors| {
+                validate_value(&self.graph, &field.value_type, default).map_err(|_| {
                     origin.error(format!(
-                        "invalid static code default at {}: {errors:?}",
+                        "invalid static code default at {}",
                         field.path.join(".")
                     ))
                 })?;
                 let value = to_json_value(&self.graph, &field.value_type, default)
-                    .map_err(|error| origin.error(format!("invalid canonical default: {error}")))?;
+                    .map_err(|_| origin.error("invalid canonical default"))?;
                 self.descriptor_json(&field.value_type, value, false, origin, None)?;
             }
         }

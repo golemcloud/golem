@@ -51,8 +51,8 @@ use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
     ComponentPackageMetadata, ComponentRevision, ComponentUpdate, ConfigBindingDto,
     InitialAgentFile, InstalledPlugin, PluginInstallation, PluginInstallationAction,
-    ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
-    ToolProvisionConfigUpdate,
+    PluginInstallationId, ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate,
+    ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
@@ -468,11 +468,7 @@ impl ComponentWriteService {
                 wasm,
             )
             .await?;
-        record_component_uploaded(
-            &auth.actor_account_id().to_string(),
-            &environment_id.to_string(),
-            component_size,
-        );
+        record_component_uploaded(component_size);
 
         let record = ComponentRevisionRecord::creation(
             component_id,
@@ -669,14 +665,30 @@ impl ComponentWriteService {
                     auth,
                 )?;
             cards_to_create.push(card_record);
+            let mut plugins = resolve_plugins_for_creation(
+                &config.plugin_installations,
+                &grants,
+                auth.access_account_id(),
+            )?;
+            for plugin in &mut plugins {
+                if let Some(previous) =
+                    final_component_provision_config
+                        .plugins
+                        .iter()
+                        .find(|previous| {
+                            previous.installation_name == plugin.installation_name
+                                && previous.environment_plugin_grant_id
+                                    == plugin.environment_plugin_grant_id
+                        })
+                {
+                    plugin.installation_id = previous.installation_id;
+                    plugin.installed_by = previous.installed_by;
+                }
+            }
             final_component_provision_config = ComponentProvisionConfig {
                 initial_permissions,
                 env: config.env,
-                plugins: resolve_plugins_for_creation(
-                    &config.plugin_installations,
-                    &grants,
-                    auth.access_account_id(),
-                )?,
+                plugins,
                 files: resolve_component_files_for_creation(&config.files, &uploaded_files)?,
             };
         }
@@ -883,11 +895,7 @@ impl ComponentWriteService {
                 .await?;
             component.wasm_hash = wasm_hash;
             component.object_store_key.clone_from(&staged.object_key);
-            record_component_uploaded(
-                &auth.actor_account_id().to_string(),
-                &environment_id.to_string(),
-                new_wasm_bytes,
-            );
+            record_component_uploaded(new_wasm_bytes);
             Some(staged)
         } else {
             None
@@ -1082,34 +1090,23 @@ impl ComponentWriteService {
                 PluginInstallationAction::Uninstall(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
-                    updated.swap_remove(plugin_index);
+                    updated.remove(plugin_index);
                 }
                 PluginInstallationAction::Update(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
                     // Currently it's ok to update a plugin even if it was removed from the enviroment / deleted.
                     // Fetch the environment_grant_here if you want to restrict that.
-
-                    if let Some(new_priority) = inner.new_priority {
-                        // ensure the plugin priority is not already used
-                        if updated.iter().any(|p| p.priority == new_priority) {
-                            return Err(ComponentError::ConflictingPluginPriority(new_priority));
-                        };
-                    };
 
                     let plugin = updated.get_mut(plugin_index).unwrap();
 
@@ -1125,17 +1122,17 @@ impl ComponentWriteService {
                     // its installer, whatever account changes the priority or the parameters.
                 }
                 PluginInstallationAction::Install(inner) => {
-                    // ensure the plugin priority and environment_plugin_grant_id is not already used
-                    if updated.iter().any(|p| p.priority == inner.priority) {
-                        return Err(ComponentError::ConflictingPluginPriority(inner.priority));
-                    };
-
+                    if inner.installation_name.trim().is_empty() {
+                        return Err(ComponentError::InvalidComponentConfig(
+                            "Plugin installation name must not be blank".to_string(),
+                        ));
+                    }
                     if updated
                         .iter()
-                        .any(|p| p.environment_plugin_grant_id == inner.environment_plugin_grant_id)
+                        .any(|p| p.installation_name == inner.installation_name)
                     {
-                        return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                            inner.environment_plugin_grant_id,
+                        return Err(ComponentError::ConflictingPluginInstallationName(
+                            inner.installation_name,
                         ));
                     };
 
@@ -1156,6 +1153,8 @@ impl ComponentWriteService {
                         })?;
 
                     updated.push(InstalledPlugin {
+                        installation_id: PluginInstallationId::new(),
+                        installation_name: inner.installation_name,
                         environment_plugin_grant_id: environment_plugin_grant.id,
                         parameters: inner.parameters,
                         priority: inner.priority,
@@ -1184,6 +1183,7 @@ impl ComponentWriteService {
             return Err(ComponentError::ConflictingPluginPriority(*priority));
         }
 
+        updated.sort_by_key(|p| p.priority);
         Ok(updated)
     }
 
@@ -1883,6 +1883,11 @@ fn resolve_plugins_for_creation(
     let mut result: Vec<InstalledPlugin> = Vec::new();
 
     for plugin_installation in plugin_installations {
+        if plugin_installation.installation_name.trim().is_empty() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "Plugin installation name must not be blank".to_string(),
+            ));
+        }
         // ensure the plugin priority is not already used within this agent type
         if result
             .iter()
@@ -1893,11 +1898,12 @@ fn resolve_plugins_for_creation(
             ));
         };
 
-        if result.iter().any(|p| {
-            p.environment_plugin_grant_id == plugin_installation.environment_plugin_grant_id
-        }) {
-            return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                plugin_installation.environment_plugin_grant_id,
+        if result
+            .iter()
+            .any(|p| p.installation_name == plugin_installation.installation_name)
+        {
+            return Err(ComponentError::ConflictingPluginInstallationName(
+                plugin_installation.installation_name.clone(),
             ));
         };
 
@@ -1909,6 +1915,8 @@ fn resolve_plugins_for_creation(
             ))?;
 
         result.push(InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: plugin_installation.installation_name.clone(),
             environment_plugin_grant_id: grant.id,
             parameters: plugin_installation.parameters.clone(),
             priority: plugin_installation.priority,
@@ -1921,6 +1929,7 @@ fn resolve_plugins_for_creation(
         });
     }
 
+    result.sort_by_key(|p| p.priority);
     Ok(result)
 }
 
@@ -2476,6 +2485,7 @@ mod tests {
             type_name: AgentTypeName("Owner".into()),
             description: String::new(),
             source_language: String::new(),
+            serial: true,
             schema: SchemaGraph::empty(),
             constructor: AgentConstructorSchema {
                 name: None,

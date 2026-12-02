@@ -110,10 +110,11 @@ pub(super) fn caller(
         completed,
         usize::from(asynchronous && completed),
     )?;
-    ensure!(!entries.iter().any(|entry| matches!(
-        entry.entry,
-        PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-    )));
+    ensure!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    );
     Ok(Some(Call { start, target_key }))
 }
 

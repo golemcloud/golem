@@ -166,7 +166,7 @@ pub(super) fn operation_start(
             ),
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => anyhow::bail!("invented terminal: {entry:?}"),
+            | PublicOplogEntry::Revert(_) => anyhow::bail!("invented terminal: {entry:?}"),
             _ => {}
         }
     }

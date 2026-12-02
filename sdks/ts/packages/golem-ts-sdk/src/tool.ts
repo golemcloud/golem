@@ -63,6 +63,7 @@ import {
   type ToolHelpProjection,
   ExtendedToolType,
   codecValue,
+  compileToolSchema,
   emptyDoc,
   emptyGlobals,
   emptyPositionals,
@@ -91,7 +92,6 @@ import {
   ToolMiddlewareRegistry,
 } from './internal/registry/toolMiddlewareRegistry';
 import { closeAsyncIterable, isAsyncIterable } from './internal/tool/asyncIterable';
-import { compileSchema } from './schema/adapter';
 import {
   directSchemaValueFromWit,
   relinquishSchemaValueCapabilities,
@@ -1190,7 +1190,7 @@ export class BodyBuilder<
     Stdout,
     Stderr
   > {
-    const codec = compileSchema(schema);
+    const codec = compileToolSchema(schema, `positional ${name}`);
     if (hasOwn(options, 'default')) assertNotLiveValue(options?.default);
     const defaultValue = hasOwn(options, 'default')
       ? codecValue(codec, options?.default)
@@ -1235,7 +1235,7 @@ export class BodyBuilder<
           name,
           doc: normalizeDoc(options.doc),
           valueName: options.valueName,
-          itemCodec: compileSchema(schema),
+          itemCodec: compileToolSchema(schema, `tail ${name}`),
           min: options.min ?? 0,
           max: options.max,
           separator: options.separator,
@@ -1322,7 +1322,7 @@ export class BodyBuilder<
     schema: Schema & RejectLiveValues<[SchemaOutput<Schema>]>,
     options: ReturnsOptions = {},
   ): BodyBuilder<Args, SuccessOutput<Schema>, Errors, Stdin, Stdout, Stderr> {
-    const codec = compileSchema(schema);
+    const codec = compileToolSchema(schema, 'result');
     let result: ExtendedResultSpec | undefined;
     if (codec.isUnit) {
       if (options.formatters !== undefined || options.defaultFormatter !== undefined) {
@@ -1366,7 +1366,9 @@ export class BodyBuilder<
       doc: normalizeDoc(options.doc),
       kind: options.kind === 'usage' ? 'usage-error' : 'runtime-error',
       exitCode: options.exitCode,
-      payloadCodec: options.payload ? compileSchema(options.payload) : undefined,
+      payloadCodec: options.payload
+        ? compileToolSchema(options.payload, `error ${name}`)
+        : undefined,
     };
     return this.next({ ...this.value, errors: [...this.value.errors, errorCase] });
   }
@@ -1708,7 +1710,7 @@ export class CommandBuilder<
           parameterCodec:
             options.parameterSchema === undefined
               ? emptyMiddlewareParameterCodec
-              : compileSchema(options.parameterSchema),
+              : compileToolSchema(options.parameterSchema, `middleware ${options.name} parameters`),
           presented,
           expected,
           runtime: bindToolImplementation(presented, options.implementation, []),
@@ -1826,7 +1828,7 @@ export function universalToolMiddleware<
         parameterCodec:
           options.parameterSchema === undefined
             ? emptyMiddlewareParameterCodec
-            : compileSchema(options.parameterSchema),
+            : compileToolSchema(options.parameterSchema, `middleware ${options.name} parameters`),
         invoke: options.invoke,
       };
     });
@@ -3023,7 +3025,7 @@ function buildOption<Schema extends StandardSchemaV1>(
     readonly duplicateKeyPolicy?: DuplicateKeyPolicy;
   } = {},
 ): ExtendedOptionSpec {
-  const codec = compileSchema(schema);
+  const codec = compileToolSchema(schema, `option --${name}`);
   if (hasOwn(options, 'default')) assertNotLiveValue(options.default);
   const shape = buildOptionShape(codec, options);
   const collectedCodec = shape.tag === 'repeatable-list' ? listCodec(codec) : codec;

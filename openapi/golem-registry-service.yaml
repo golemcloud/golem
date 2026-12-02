@@ -12717,6 +12717,11 @@ components:
           $ref: '#/components/schemas/SchemaGraph'
         secretValue:
           $ref: '#/components/schemas/ExternalSchemaValue'
+        destinations:
+          type: array
+          default: []
+          items:
+            type: string
     AgentSecretDto:
       type: object
       title: AgentSecretDto
@@ -12726,6 +12731,8 @@ components:
       - path
       - revision
       - secretType
+      - hasValue
+      - destinations
       properties:
         id:
           type: string
@@ -12743,8 +12750,12 @@ components:
           format: uint64
         secretType:
           $ref: '#/components/schemas/SchemaGraph'
-        secretValue:
-          $ref: '#/components/schemas/ExternalSchemaValue'
+        hasValue:
+          type: boolean
+        destinations:
+          type: array
+          items:
+            type: string
     AgentSecretUpdate:
       type: object
       title: AgentSecretUpdate
@@ -12755,7 +12766,14 @@ components:
           type: integer
           format: uint64
         secretValue:
-          $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          default: null
+          allOf:
+          - $ref: '#/components/schemas/OptionalFieldUpdate_ExternalSchemaValue'
+          - default: null
+        destinations:
+          type: array
+          items:
+            type: string
     AgentTypeInitialPermissions:
       type: object
       title: AgentTypeInitialPermissions
@@ -12905,6 +12923,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
       properties:
         type_name:
@@ -12929,6 +12948,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:
@@ -14320,6 +14341,11 @@ components:
           type: string
         layerDigest:
           type: string
+        toolGuestNames:
+          type: object
+          default: {}
+          additionalProperties:
+            type: string
     ComponentProvisionConfig:
       type: object
       title: ComponentProvisionConfig
@@ -16384,6 +16410,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - uuid
           value:
             type: string
@@ -17337,6 +17374,8 @@ components:
       type: object
       title: InstalledPlugin
       required:
+      - installationId
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
@@ -17345,6 +17384,11 @@ components:
       - pluginVersion
       - installedBy
       properties:
+        installationId:
+          type: string
+          format: uuid
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -18930,10 +18974,13 @@ components:
       type: object
       title: PluginInstallation
       required:
+      - installationName
       - environmentPluginGrantId
       - priority
       - parameters
       properties:
+        installationName:
+          type: string
         environmentPluginGrantId:
           type: string
           format: uuid
@@ -19000,12 +19047,10 @@ components:
       type: object
       title: PluginInstallationUpdate
       required:
-      - environmentPluginGrantId
+      - installationName
       properties:
-        environmentPluginGrantId:
+        installationName:
           type: string
-          format: uuid
-          description: EnvironmentPluginGrantId to identify the plugin to update
         newPriority:
           type: integer
           format: int32
@@ -19096,12 +19141,10 @@ components:
       type: object
       title: PluginUninstallation
       required:
-      - environmentPluginGrantId
+      - installationName
       properties:
-        environmentPluginGrantId:
+        installationName:
           type: string
-          format: uuid
-          description: EnvironmentPluginGrantId to identify the plugin to update
     PolymorphicCard:
       type: object
       title: PolymorphicCard
@@ -19870,6 +19913,22 @@ components:
       - type: object
         required:
         - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
+      - type: object
+        required:
+        - tag
         - value
         properties:
           tag:
@@ -20420,6 +20479,20 @@ components:
             type: string
             enum:
             - uuid
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
           value:
             type: object
             properties:
@@ -20986,6 +21059,17 @@ components:
           value:
             type: string
             format: uuid
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
+          value:
+            type: string
       - type: object
         required:
         - kind

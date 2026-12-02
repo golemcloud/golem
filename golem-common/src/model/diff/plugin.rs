@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallation {
+    pub installation_name: String,
     pub priority: i32,
     pub name: String,
     pub version: String,
@@ -31,11 +32,13 @@ impl Diffable for PluginInstallation {
     type DiffResult = PluginInstallationDiff;
 
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
+        let grant_changed = new.grant_id != current.grant_id;
         let priority_changed = new.priority != current.priority;
         let parameters_changed = new.parameters != current.parameters;
 
-        Ok(if priority_changed || parameters_changed {
+        Ok(if grant_changed || priority_changed || parameters_changed {
             Some(PluginInstallationDiff {
+                grant_changed,
                 priority_changed,
                 parameters_changed,
             })
@@ -48,6 +51,7 @@ impl Diffable for PluginInstallation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallationDiff {
+    pub grant_changed: bool,
     pub priority_changed: bool,
     pub parameters_changed: bool,
 }

@@ -23,6 +23,7 @@
 //     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -62,7 +63,7 @@ func Send(request *wasi_http_0_3_0_types.Request) witTypes.Result[*wasi_http_0_3
 
 		result0 = witTypes.Ok[*wasi_http_0_3_0_types.Response, wasi_http_0_3_0_types.ErrorCode](wasi_http_0_3_0_types.ResponseFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 8))))))
 	case 1:
-		result := wasm_lift_1_t1337(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result := wasm_lift_1_t1341(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result0 = witTypes.Err[*wasi_http_0_3_0_types.Response, wasi_http_0_3_0_types.ErrorCode](result)
 	default:
@@ -74,7 +75,7 @@ func Send(request *wasi_http_0_3_0_types.Request) witTypes.Result[*wasi_http_0_3
 }
 
 //go:noinline
-func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
+func wasm_lift_1_t1341(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 	var variant wasi_http_0_3_0_types.ErrorCode
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -82,7 +83,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 		variant = wasi_http_0_3_0_types.MakeErrorCodeDnsTimeout()
 
 	case 1:
-		result := wasm_lift_1_t1330(unsafe.Add(unsafe.Pointer(src), 8))
+		result := wasm_lift_1_t1334(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = wasi_http_0_3_0_types.MakeErrorCodeDnsError(result)
 
@@ -135,7 +136,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 		variant = wasi_http_0_3_0_types.MakeErrorCodeTlsCertificateError()
 
 	case 14:
-		result0 := wasm_lift_1_t1332(unsafe.Add(unsafe.Pointer(src), 8))
+		result0 := wasm_lift_1_t1336(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = wasi_http_0_3_0_types.MakeErrorCodeTlsAlertReceived(result0)
 
@@ -196,7 +197,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 
 			option3 = witTypes.None[wasi_http_0_3_0_types.FieldSizePayload]()
 		case 1:
-			result2 := wasm_lift_1_t1334(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))
+			result2 := wasm_lift_1_t1338(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))
 
 			option3 = witTypes.Some[wasi_http_0_3_0_types.FieldSizePayload](result2)
 		default:
@@ -221,7 +222,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpRequestTrailerSectionSize(option4)
 
 	case 24:
-		result5 := wasm_lift_1_t1334(unsafe.Add(unsafe.Pointer(src), 8))
+		result5 := wasm_lift_1_t1338(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpRequestTrailerSize(result5)
 
@@ -245,7 +246,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpResponseHeaderSectionSize(option6)
 
 	case 27:
-		result7 := wasm_lift_1_t1334(unsafe.Add(unsafe.Pointer(src), 8))
+		result7 := wasm_lift_1_t1338(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpResponseHeaderSize(result7)
 
@@ -280,7 +281,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpResponseTrailerSectionSize(option9)
 
 	case 30:
-		result10 := wasm_lift_1_t1334(unsafe.Add(unsafe.Pointer(src), 8))
+		result10 := wasm_lift_1_t1338(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = wasi_http_0_3_0_types.MakeErrorCodeHttpResponseTrailerSize(result10)
 
@@ -360,7 +361,7 @@ func wasm_lift_1_t1337(src unsafe.Pointer) wasi_http_0_3_0_types.ErrorCode {
 }
 
 //go:noinline
-func wasm_lift_1_t1330(src unsafe.Pointer) wasi_http_0_3_0_types.DnsErrorPayload {
+func wasm_lift_1_t1334(src unsafe.Pointer) wasi_http_0_3_0_types.DnsErrorPayload {
 	var option witTypes.Option[string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -389,7 +390,7 @@ func wasm_lift_1_t1330(src unsafe.Pointer) wasi_http_0_3_0_types.DnsErrorPayload
 }
 
 //go:noinline
-func wasm_lift_1_t1332(src unsafe.Pointer) wasi_http_0_3_0_types.TlsAlertReceivedPayload {
+func wasm_lift_1_t1336(src unsafe.Pointer) wasi_http_0_3_0_types.TlsAlertReceivedPayload {
 	var option witTypes.Option[uint8]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -418,7 +419,7 @@ func wasm_lift_1_t1332(src unsafe.Pointer) wasi_http_0_3_0_types.TlsAlertReceive
 }
 
 //go:noinline
-func wasm_lift_1_t1334(src unsafe.Pointer) wasi_http_0_3_0_types.FieldSizePayload {
+func wasm_lift_1_t1338(src unsafe.Pointer) wasi_http_0_3_0_types.FieldSizePayload {
 	var option witTypes.Option[string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:

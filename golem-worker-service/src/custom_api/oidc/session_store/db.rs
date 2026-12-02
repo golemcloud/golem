@@ -90,6 +90,14 @@ impl<P> Drop for DbSessionStore<P> {
 /// A pool for a SQLite database that holds the session store tables, with the session store
 /// migrations applied.
 pub async fn migrated_sqlite_pool(config: &DbSqliteConfig) -> anyhow::Result<SqlitePool> {
+    if let Some(parent) = std::path::Path::new(&config.database)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && !config.database.starts_with("file:"))
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .context("Failed to create the SQLite session store directory")?;
+    }
     let migrations = IncludedMigrationsDir::new(&DB_MIGRATIONS);
     golem_service_base::db::sqlite::migrate(config, migrations.sqlite_migrations())
         .await
@@ -138,7 +146,7 @@ fn decode_record<R: desert_rust::BinaryDeserializer>(
     bytes: &[u8],
     name: &str,
 ) -> Result<R, SessionStoreError> {
-    golem_common::serialization::deserialize(bytes)
+    golem_common::serialization::decode(bytes)
         .map_err(|e| SessionStoreError::InternalError(anyhow!("{name} deserialization error: {e}")))
 }
 
