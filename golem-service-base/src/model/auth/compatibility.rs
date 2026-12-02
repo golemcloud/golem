@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::audit::{AuditContext, DecisionAudit};
+use super::surface::Surface;
 use super::{AuthCtx, AuthorizationError, Authorizer};
 use async_trait::async_trait;
 use golem_common::model::account::AccountId;
@@ -159,18 +161,25 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
 /// A denial is the error that today's checks give, so the response stays the same.
 /// `AuthCtx::System` skips the decision, as today. Every call site that has moved to `decide` in
 /// the worker service and the registry decides through this function.
+///
+/// The decision is audited: its record names `surface`, and an allowed operation whose record
+/// cannot be written fails with [`AuthorizationError::AuditUnavailable`] and must not run.
 pub async fn decide_with_todays_checks(
     auth: &AuthCtx,
     request: AuthorizationRequest,
     checks: Vec<PartChecks>,
+    audit: &DecisionAudit,
+    surface: Surface,
 ) -> Result<Grantors, AuthorizationError> {
     if auth.is_system() {
         return Ok(Grantors::default());
     }
-    let authorizer = CompatibilityAuthorizer::new(auth, checks);
-    match authorizer.decide(&request).await {
-        Decision::Allow(grantors) => Ok(grantors),
-        Decision::Deny(_) => Err(authorizer.todays_error(&request)),
+    let authorizer = audit.authorizer(CompatibilityAuthorizer::new(auth, checks));
+    let context = AuditContext::for_request(auth, surface);
+    match authorizer.decide(&request, &context).await {
+        Ok(Decision::Allow(grantors)) => Ok(grantors),
+        Ok(Decision::Deny(_)) => Err(authorizer.inner().todays_error(&request)),
+        Err(unavailable) => Err(AuthorizationError::AuditUnavailable(unavailable)),
     }
 }
 

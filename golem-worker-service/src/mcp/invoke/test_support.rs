@@ -634,6 +634,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         agent_id: &AgentId,
         _: EnvironmentId,
+        _: bool,
         _: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         self.metadata_reads.lock().unwrap().push(*agent_id);
@@ -646,6 +647,7 @@ impl WorkerClient for RecordingWorkerClient {
                 state_oplog_index: metadata.last_oplog_index,
                 metadata,
                 component_id: self.component_id,
+                retained_start: None,
             })
             .ok_or(WorkerServiceError::AgentNotFound(*agent_id))
     }
@@ -692,7 +694,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn get_oplog(
         &self,
         _: &AgentId,
-        _: OplogIndex,
+        _: Option<OplogIndex>,
         _: Option<OplogCursor>,
         _: u64,
         _: Option<crate::service::worker::OplogRangeRead>,
@@ -1242,6 +1244,7 @@ impl InvocationHarness {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],
+            a2a: None,
         };
         Self::with_agent_type(
             invocation_output,
@@ -1375,6 +1378,7 @@ impl InvocationHarness {
                     Duration::from_secs(60),
                 )),
                 "https://golem.test".parse().unwrap(),
+                crate::service::worker::test_audit::test_audit(),
             )),
             component_id,
             environment_id,

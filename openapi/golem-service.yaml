@@ -136,6 +136,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -233,6 +246,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -332,6 +358,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -442,6 +481,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -539,6 +591,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -642,6 +707,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -808,6 +886,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -935,6 +1026,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1040,6 +1144,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1140,6 +1257,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1246,6 +1376,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1356,6 +1499,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1466,6 +1622,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1570,6 +1739,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1676,6 +1858,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -1769,6 +1964,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
   /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/agents:
     get:
       tags:
@@ -1915,6 +2123,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2021,6 +2242,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2116,6 +2350,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2213,6 +2460,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2332,6 +2592,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2455,6 +2728,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2566,6 +2852,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2652,6 +2951,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2741,6 +3053,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -2893,6 +3218,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3022,6 +3360,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3110,6 +3461,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3203,6 +3567,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3264,6 +3641,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3333,6 +3723,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3410,6 +3813,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3495,6 +3911,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3559,6 +3988,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3628,6 +4070,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3706,6 +4161,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -3774,6 +4242,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3852,6 +4333,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -3940,6 +4434,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4022,6 +4529,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4095,6 +4615,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4179,6 +4712,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4254,6 +4800,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4318,6 +4877,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4397,6 +4969,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4461,6 +5046,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4551,6 +5149,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4627,6 +5238,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4693,6 +5317,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4768,6 +5405,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4852,6 +5502,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -4917,6 +5580,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -4991,6 +5667,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5073,6 +5762,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5139,6 +5841,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5214,6 +5929,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5296,6 +6024,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5361,6 +6102,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5438,6 +6192,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5508,6 +6275,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5612,6 +6392,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5678,6 +6471,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5751,6 +6557,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5817,6 +6636,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -5909,6 +6741,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -5983,6 +6828,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6063,6 +6921,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6155,6 +7026,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -6220,6 +7104,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6293,6 +7190,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6383,6 +7293,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -6457,6 +7380,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6540,6 +7476,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -6606,6 +7555,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6681,6 +7643,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6763,6 +7738,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -6832,6 +7820,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -6892,6 +7893,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -6977,6 +7991,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7043,6 +8070,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7122,6 +8162,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7192,6 +8245,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7253,6 +8319,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7323,6 +8402,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7398,6 +8490,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7478,6 +8583,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7544,6 +8662,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7619,6 +8750,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7689,6 +8833,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7755,6 +8912,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7830,6 +9000,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -7910,6 +9093,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -7976,6 +9172,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8051,6 +9260,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -8117,6 +9339,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8202,6 +9437,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -8268,6 +9516,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8343,6 +9604,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8425,6 +9699,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -8490,6 +9777,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8563,6 +9863,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8641,6 +9954,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -8706,6 +10032,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8782,6 +10121,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -8863,6 +10215,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -8934,6 +10299,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9016,6 +10394,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9090,6 +10481,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9180,6 +10584,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9254,6 +10671,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9344,6 +10774,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9418,6 +10861,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9508,6 +10964,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9574,6 +11043,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9653,6 +11135,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9718,6 +11213,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9795,6 +11303,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -9865,6 +11386,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -9947,6 +11481,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -10021,6 +11568,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10113,6 +11673,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -10189,6 +11762,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10278,6 +11864,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
   /v1/login/oauth2/web/authorize:
     post:
       tags:
@@ -10346,6 +11945,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10436,6 +12048,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
   /v1/login/oauth2/web/poll:
     get:
       tags:
@@ -10512,6 +12137,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
   /v1/me/token:
     get:
       tags:
@@ -10566,6 +12204,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10651,6 +12302,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -10717,6 +12381,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10792,6 +12469,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -10874,6 +12564,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -10939,6 +12642,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11012,6 +12728,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11090,6 +12819,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11164,6 +12906,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11256,6 +13011,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11336,6 +13104,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11406,6 +13187,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11484,6 +13278,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11558,6 +13365,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11628,6 +13448,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11715,6 +13548,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11812,6 +13658,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -11895,6 +13754,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -11985,6 +13857,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12055,6 +13940,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12151,6 +14049,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12242,6 +14153,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12308,6 +14232,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12387,6 +14324,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12457,6 +14407,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12522,6 +14485,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12603,6 +14579,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12673,6 +14662,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12755,6 +14757,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -12821,6 +14836,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12896,6 +14924,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -12982,6 +15023,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13075,6 +15129,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13140,6 +15207,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13212,6 +15292,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13270,6 +15363,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13324,6 +15430,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13394,6 +15513,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13469,6 +15601,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13551,6 +15696,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13616,6 +15774,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13693,6 +15864,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13763,6 +15947,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13845,6 +16042,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -13911,6 +16121,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -13986,6 +16209,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14068,6 +16304,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14133,6 +16382,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14214,6 +16476,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14288,6 +16563,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14355,6 +16643,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14433,6 +16734,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14506,6 +16820,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14601,6 +16928,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14692,6 +17032,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14758,6 +17111,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14833,6 +17199,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -14915,6 +17294,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -14980,6 +17372,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -15061,6 +17466,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15135,6 +17553,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15204,6 +17635,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15269,6 +17713,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -15343,6 +17800,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15408,6 +17878,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -15480,6 +17963,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15545,6 +18041,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -15619,6 +18128,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15684,6 +18206,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -15756,6 +18291,19 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
       security:
       - Cookie: []
       - Token: []
@@ -15821,6 +18369,19 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '500':
           description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
           content:
             application/json; charset=utf-8:
               schema:
@@ -25961,6 +28522,57 @@ components:
       required:
       - timestamp
       - observation
+    A2aDetails:
+      title: A2aDetails
+      description: The A2A handler declaration of an agent type.
+      type: object
+      properties:
+        handler:
+          description: Name of the method that handles A2A messages.
+          type: string
+        accepts:
+          description: Media types the handler accepts. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        produces:
+          description: Media types the handler produces. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        skills:
+          default: []
+          type: array
+          items:
+            $ref: '#/components/schemas/A2aSkill'
+      required:
+      - handler
+    A2aSkill:
+      title: A2aSkill
+      description: One skill listed on the agent type's A2A Agent Card.
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          default: []
+          type: array
+          items:
+            type: string
+        examples:
+          default: []
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - name
     Account:
       title: Account
       type: object
@@ -26833,6 +29445,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+        a2a:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/A2aDetails'
+          - nullable: true
       required:
       - type_name
       - kind

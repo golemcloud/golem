@@ -25,13 +25,17 @@ use golem_common::model::caller::Caller;
 use golem_common::schema::FALLBACK_OUTPUT_FIELD_NAME;
 use golem_common::schema::agent::OutputSchema;
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::multimodal::multimodal_variant_cases;
+use golem_common::schema::multimodal::{
+    BinaryPartContent, StandardPart, is_standard_multimodal_schema_type, multimodal_variant_cases,
+    standard_multimodal_from_value,
+};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::{
     BinaryValuePayload, SchemaValue, TextValuePayload, VariantValuePayload,
 };
 use golem_common::schema::unstructured::{UnstructuredOutput, decode_unstructured_output};
 use golem_schema::schema::render::json_value::to_json_value_redacted;
+use golem_service_base::model::auth::surface::Surface;
 use rmcp::ErrorData;
 use rmcp::model::{
     CallToolResult, ContentBlock, EmbeddedResource, JsonObject, Resource, ResourceContents,
@@ -111,6 +115,7 @@ pub async fn invoke_tool(
                 &request_key,
                 &mcp_tool.method.name,
                 &auth_ctx,
+                Surface::Mcp,
             )
             .await?;
         worker_service
@@ -183,6 +188,16 @@ pub fn map_agent_response_to_tool_result(
         // Unit output carries no value.
         return Ok(CallToolResult::success(vec![]));
     };
+
+    if is_standard_multimodal_schema_type(graph, ty).map_err(internal_error)? {
+        let parts = standard_multimodal_from_value(&agent_response).map_err(internal_error)?;
+        return Ok(CallToolResult::success(
+            parts
+                .into_iter()
+                .map(standard_part_to_tool_content)
+                .collect(),
+        ));
+    }
 
     // Multimodal output: `list<variant<… Role::Multimodal>>`.
     if let Some(cases) = multimodal_variant_cases(graph, ty).map_err(internal_error)? {
@@ -325,45 +340,85 @@ fn value_to_tool_content(value: &SchemaValue) -> Option<ToolResult> {
         SchemaValue::Text(TextValuePayload { text, .. }) => {
             Some(ToolResult::Content(ContentBlock::text(text.clone())))
         }
-        SchemaValue::Binary(BinaryValuePayload { bytes, mime_type }) => Some(
+        SchemaValue::Binary(BinaryValuePayload { bytes, mime_type }) => Some(ToolResult::Content(
             binary_to_tool_content(bytes, mime_type.as_deref().unwrap_or("")),
-        ),
+        )),
         _ => None,
     }
 }
 
-fn binary_to_tool_content(data: &[u8], mime_type: &str) -> ToolResult {
+/// Render a standard part into an MCP content block: text as text, inline
+/// image and audio bytes as image and audio content, other inline bytes as a
+/// blob, a URL as a resource link, and data as its JSON text.
+fn standard_part_to_tool_content(part: StandardPart) -> ContentBlock {
+    match part {
+        StandardPart::Text { text, .. } => ContentBlock::text(text),
+        StandardPart::Binary {
+            content: BinaryPartContent::Inline(bytes),
+            annotations,
+        } => {
+            let blob = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            match annotations.media_type {
+                Some(media_type) if media_type.starts_with("image/") => {
+                    ContentBlock::image(blob, media_type)
+                }
+                Some(media_type) if media_type.starts_with("audio/") => {
+                    ContentBlock::audio(blob, media_type)
+                }
+                media_type => ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: media_type,
+                        blob,
+                        meta: None,
+                    },
+                )),
+            }
+        }
+        StandardPart::Binary {
+            content: BinaryPartContent::Url(url),
+            annotations,
+        } => {
+            let mut resource = Resource::new(url.clone(), annotations.filename.unwrap_or(url));
+            resource.mime_type = annotations.media_type;
+            ContentBlock::resource_link(resource)
+        }
+        StandardPart::Data { data, .. } => ContentBlock::text(data),
+    }
+}
+
+fn binary_to_tool_content(data: &[u8], mime_type: &str) -> ContentBlock {
     match mime_type {
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            ToolResult::Content(ContentBlock::image(b64, mime_type.to_string()))
+            ContentBlock::image(b64, mime_type.to_string())
         }
 
         "audio/mpeg" | "audio/wav" | "audio/ogg" => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            ToolResult::Content(ContentBlock::audio(b64, mime_type.to_string()))
+            ContentBlock::audio(b64, mime_type.to_string())
         }
 
         "text/plain" | "text/csv" | "application/pdf" => {
             let data_str = String::from_utf8_lossy(data).to_string();
-            ToolResult::Content(ContentBlock::Resource(EmbeddedResource::new(
+            ContentBlock::Resource(EmbeddedResource::new(
                 ResourceContents::TextResourceContents {
                     uri: "data:".to_string(),
                     mime_type: Some(mime_type.to_string()),
                     text: data_str,
                     meta: None,
                 },
-            )))
+            ))
         }
 
-        _ => ToolResult::Content(ContentBlock::Resource(EmbeddedResource::new(
+        _ => ContentBlock::Resource(EmbeddedResource::new(
             ResourceContents::BlobResourceContents {
                 uri: "data:".to_string(),
                 mime_type: Some(mime_type.to_string()),
                 blob: base64::engine::general_purpose::STANDARD.encode(data),
                 meta: None,
             },
-        ))),
+        )),
     }
 }
 
@@ -688,6 +743,78 @@ mod tests {
             &contents[1],
             &ContentBlock::image("AQID", "image/png".to_string())
         );
+    }
+
+    #[test]
+    fn standard_multimodal_response_maps_each_part_kind_to_content() {
+        use golem_common::schema::multimodal::{
+            PartAnnotations, standard_multimodal_schema_type, standard_multimodal_value,
+        };
+        let media = |media_type: &str| PartAnnotations {
+            media_type: Some(media_type.to_string()),
+            ..Default::default()
+        };
+        let output = OutputSchema::Single(Box::new(standard_multimodal_schema_type()));
+        let response = standard_multimodal_value(&[
+            StandardPart::Text {
+                text: "a photo".to_string(),
+                annotations: Default::default(),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![1, 2, 3]),
+                annotations: media("image/png"),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![4, 5]),
+                annotations: Default::default(),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![0x25, 0xff]),
+                annotations: media("application/pdf"),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Url("https://example.com/r.pdf".to_string()),
+                annotations: PartAnnotations {
+                    media_type: Some("application/pdf".to_string()),
+                    filename: Some("r.pdf".to_string()),
+                    metadata: None,
+                },
+            },
+            StandardPart::Data {
+                data: r#"{"a":1}"#.to_string(),
+                annotations: media("application/json"),
+            },
+        ]);
+        let result = map_agent_response_to_tool_result(&graph(), &output, response).unwrap();
+
+        let mut link = Resource::new("https://example.com/r.pdf", "r.pdf");
+        link.mime_type = Some("application/pdf".to_string());
+        assert_eq!(
+            result.content,
+            vec![
+                ContentBlock::text("a photo"),
+                ContentBlock::image("AQID", "image/png".to_string()),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: None,
+                        blob: "BAU=".to_string(),
+                        meta: None,
+                    }
+                )),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: Some("application/pdf".to_string()),
+                        blob: "Jf8=".to_string(),
+                        meta: None,
+                    }
+                )),
+                ContentBlock::resource_link(link),
+                ContentBlock::text(r#"{"a":1}"#),
+            ]
+        );
+        assert_eq!(result.structured_content, None);
     }
 
     #[test]

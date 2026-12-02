@@ -44,7 +44,9 @@ import {
   schemaValueToWit,
   typedSchemaValueToWit,
   v,
+  validateSchemaRoot,
 } from '../src/internal/schema-model';
+import { Multimodal, TaskUpdate } from '../src/newTypes/multimodalAdvanced';
 import { PermissionCard, PolymorphicPermissionCard } from '../src/host/permissions';
 import { PrincipalRef } from '../src/caller';
 import {
@@ -488,6 +490,75 @@ describe('schema markers', () => {
       { tag: 'image', value: { tag: 'url', val: 'https://img' } },
     ];
     expect(codec.fromValue(codec.toValue(value))).toEqual(value);
+  });
+
+  it('round-trips every standard multimodal part kind through WIT', () => {
+    const codec = compileSchema(s.multimodal());
+    expect(codec.graph.root.metadata.role).toMatchObject({ tag: 'standard-multimodal' });
+    expect(validateSchemaRoot(codec.graph, codec.graph.root)).toEqual([]);
+    const value: Multimodal = [
+      Multimodal.text('hello'),
+      Multimodal.text('# Title', { mediaType: 'text/markdown', filename: 'a.md' }),
+      Multimodal.binary(new Uint8Array([0, 255, 7]), 'image/png', { filename: 'p.png' }),
+      Multimodal.url('https://example.com/r.pdf', { mediaType: 'application/pdf' }),
+      Multimodal.data({ pages: 3, tags: ['x'], nested: { ok: true } }),
+      Multimodal.text('with metadata', { metadata: {} }),
+      Multimodal.data(null, { metadata: { source: 'a2a', score: 0.5 } }),
+    ];
+    const wire = schemaValueFromWit(schemaValueToWit(codec.toValue(value)));
+    expect(codec.fromValue(wire)).toEqual(value);
+    // An empty metadata map stays apart from an absent one.
+    expect(codec.fromValue(wire)[5]).toHaveProperty('metadata', {});
+    expect(codec.fromValue(wire)[0]).not.toHaveProperty('metadata');
+  });
+
+  it('keeps a `__proto__` metadata key as an own key', () => {
+    const codec = compileSchema(s.multimodal());
+    const metadata = JSON.parse('{"__proto__":{"isAdmin":true},"source":"crm"}');
+    const wire = schemaValueFromWit(
+      schemaValueToWit(codec.toValue([Multimodal.text('x', { metadata })])),
+    );
+    const decoded = codec.fromValue(wire)[0].metadata!;
+    expect(Object.keys(decoded)).toEqual(['__proto__', 'source']);
+    expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+    expect((decoded as { isAdmin?: unknown }).isAdmin).toBeUndefined();
+  });
+
+  it('rejects a standard multimodal value with a malformed part', async () => {
+    const schema = s.multimodal();
+    const bad = [
+      [{ tag: 'text' }],
+      [{ tag: 'binary', content: { tag: 'inline', val: 'not bytes' } }],
+      [{ tag: 'binary', content: { tag: 'url', val: 1 } }],
+      [{ tag: 'data', data: () => 1 }],
+      [{ tag: 'image', text: 'x' }],
+      [{ tag: 'text', text: 'x', metadata: [] }],
+      'text',
+    ];
+    for (const value of bad) {
+      const result = await schema['~standard'].validate(value);
+      expect(result.issues, JSON.stringify(String(value))).toBeDefined();
+    }
+    const good = await schema['~standard'].validate([Multimodal.url('https://x')]);
+    expect(good.issues).toBeUndefined();
+  });
+
+  it('round-trips task updates with every append and last combination', () => {
+    const codec = compileSchema(s.taskUpdate());
+    expect(codec.graph.root.metadata.role).toMatchObject({ tag: 'task-update' });
+    expect(validateSchemaRoot(codec.graph, codec.graph.root)).toEqual([]);
+    const updates: TaskUpdate[] = [
+      TaskUpdate.progress([Multimodal.text('step 1')]),
+      TaskUpdate.artifact('a', [Multimodal.text('x')]),
+      TaskUpdate.artifact('b', [Multimodal.data(1)], { append: true }),
+      TaskUpdate.artifact('c', [], { last: true }),
+      TaskUpdate.artifact('d', [Multimodal.url('https://y')], { append: true, last: true }),
+    ];
+    expect(updates[1]).toMatchObject({ append: false, last: false });
+    for (const update of updates) {
+      const wire = schemaValueFromWit(schemaValueToWit(codec.toValue(update)));
+      expect(codec.fromValue(wire)).toEqual(update);
+    }
   });
 });
 

@@ -833,6 +833,7 @@ async fn cancelled_authentication_does_not_block_other_account_invalidation() {
                 account_roles: Default::default(),
                 effective_surface: Default::default(),
                 delegation_surface: None,
+                authenticated_by: None,
             }),
         );
     }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod audit;
 mod compatibility;
 #[cfg(test)]
 mod compatibility_tests;
@@ -29,7 +30,7 @@ use golem_common::SafeDisplay;
 use golem_common::base_model::api::error_code::AUTH_UNAUTHORIZED;
 use golem_common::base_model::error::ErrorBody;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::auth::{AccountRole, TokenSecret};
+use golem_common::model::auth::{AccountRole, TokenId, TokenSecret};
 use golem_common::model::authority::{AuthorizationRequest, Decision, Scope, Target};
 use golem_common::model::card::{
     CardAlgebraError, DelegationSurface, EffectiveSurface, PermissionTarget,
@@ -204,6 +205,20 @@ pub enum AuthorizationError {
     },
     #[error("The action {0} requires an auth context with cards")]
     AuthContextHasNoCards(String),
+    #[error("The audit record of this operation cannot be written; retry after {} seconds", .0.retry_after.as_secs())]
+    AuditUnavailable(audit::AuditUnavailable),
+}
+
+impl AuthorizationError {
+    /// `hidden()` for a denial that the caller answers as something else, such as "not found".
+    /// An allowed operation whose audit record cannot be written is not a denial: it stays this
+    /// error, so that the client gets a retryable answer.
+    pub fn hide_denial<E: From<AuthorizationError>>(self, hidden: impl FnOnce() -> E) -> E {
+        match self {
+            Self::AuditUnavailable(_) => self.into(),
+            _ => hidden(),
+        }
+    }
 }
 
 /// No message names the owner, an account or the resource of a permission target (5.3 Rule 21),
@@ -222,6 +237,8 @@ pub struct UserAuthCtx {
     pub account_roles: BTreeSet<AccountRole>,
     pub effective_surface: EffectiveSurface,
     pub delegation_surface: Option<DelegationSurface>,
+    /// The token that authenticated the request, when a token did.
+    pub authenticated_by: Option<TokenId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -247,6 +264,8 @@ pub struct AdminImpersonationAuthCtx {
     pub target_account_plan_id: PlanId,
     pub effective_surface: EffectiveSurface,
     pub delegation_surface: Option<DelegationSurface>,
+    /// The token that authenticated the request, when a token did.
+    pub authenticated_by: Option<TokenId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -358,6 +377,7 @@ impl AuthCtx {
             target_account_plan_id,
             effective_surface,
             delegation_surface: None,
+            authenticated_by: None,
         })
     }
 
@@ -425,6 +445,15 @@ impl AuthCtx {
             Self::User(user) => &user.account_roles,
             Self::Agent(_) => &EMPTY_ACCOUNT_ROLES,
             Self::AdminImpersonation(ctx) => &ctx.target_account_roles,
+        }
+    }
+
+    /// The token that authenticated the request, when a token did.
+    pub fn authenticated_by(&self) -> Option<TokenId> {
+        match self {
+            Self::System | Self::Agent(_) => None,
+            Self::User(user) => user.authenticated_by,
+            Self::AdminImpersonation(ctx) => ctx.authenticated_by,
         }
     }
 
@@ -509,6 +538,7 @@ mod invocation_scope_tests {
             account_roles: BTreeSet::new(),
             effective_surface: surface.clone(),
             delegation_surface: None,
+            authenticated_by: None,
         });
         let agent = AuthCtx::agent_with_effective_surface(account, email.clone(), surface.clone());
         let admin = AuthCtx::admin_impersonation(
@@ -899,7 +929,7 @@ mod protobuf {
     };
     use applying::Apply;
     use golem_common::model::account::AccountEmail;
-    use golem_common::model::auth::AccountRole;
+    use golem_common::model::auth::{AccountRole, TokenId};
     use golem_common::model::card::{
         CardId, DelegationSurface, EffectiveSurface, GrantSurface, PermissionTarget,
     };
@@ -1021,6 +1051,7 @@ mod protobuf {
                 account_plan_id: value.plan_id.ok_or("missing plan id")?.try_into()?,
                 effective_surface,
                 delegation_surface: deserialize_delegation_surface(value.delegation_surface)?,
+                authenticated_by: value.authenticated_by.map(|id| TokenId(id.into())),
             })
         }
     }
@@ -1038,6 +1069,7 @@ mod protobuf {
                     .collect(),
                 effective_surface: Some(serialize_effective_surface(value.effective_surface)),
                 delegation_surface: serialize_delegation_surface(value.delegation_surface),
+                authenticated_by: value.authenticated_by.map(|id| id.0.into()),
             }
         }
     }
@@ -1108,6 +1140,7 @@ mod protobuf {
                     .try_into()?,
                 effective_surface,
                 delegation_surface: deserialize_delegation_surface(value.delegation_surface)?,
+                authenticated_by: value.authenticated_by.map(|id| TokenId(id.into())),
             })
         }
     }
@@ -1128,6 +1161,7 @@ mod protobuf {
                 target_account_plan_id: Some(value.target_account_plan_id.into()),
                 effective_surface: Some(serialize_effective_surface(value.effective_surface)),
                 delegation_surface: serialize_delegation_surface(value.delegation_surface),
+                authenticated_by: value.authenticated_by.map(|id| id.0.into()),
             }
         }
     }

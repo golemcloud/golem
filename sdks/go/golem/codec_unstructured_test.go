@@ -46,7 +46,7 @@ var _ = DefineVariant[Figure](WrappedCase[Caption]("Caption"), Case[Chart]("Char
 type Content struct {
 	Summary UnstructuredText[enOrDe]
 	Photo   UnstructuredBinary[images]
-	Media   Multimodal
+	Media   MultimodalOf[Modality]
 	Figures MultimodalOf[Figure]
 }
 
@@ -54,7 +54,7 @@ func TestUnstructuredValuesRoundTrip(t *testing.T) {
 	assertRoundTrip(t, "inline", Content{
 		Summary: UnstructuredText[enOrDe]{Text: "hallo", Language: "de"},
 		Photo:   UnstructuredBinary[images]{Data: []byte{1, 2}, MimeType: "image/png"},
-		Media: Multimodal{
+		Media: MultimodalOf[Modality]{
 			TextModality{Value: UnstructuredText[AnyLanguage]{Text: "hi"}},
 			BinaryModality{Value: UnstructuredBinary[AnyMimeType]{URL: "https://example.com/a.bin"}},
 		},
@@ -63,7 +63,7 @@ func TestUnstructuredValuesRoundTrip(t *testing.T) {
 	assertRoundTrip(t, "by url", Content{
 		Summary: UnstructuredText[enOrDe]{URL: "https://example.com/s.txt"},
 		Photo:   UnstructuredBinary[images]{URL: "https://example.com/p.png"},
-		Media:   Multimodal{},
+		Media:   MultimodalOf[Modality]{},
 		Figures: MultimodalOf[Figure]{},
 	})
 }

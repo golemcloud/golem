@@ -369,6 +369,18 @@ fn native_json_clients_compile_in_both_modes(env: &GoEnv) {
     }
 }
 
+#[test]
+fn a2a_handler_clients_compile_in_both_modes(env: &GoEnv) {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("go");
+    for generated in [
+        GeneratedGo::guest(env, agent.clone()),
+        GeneratedGo::external(env, agent),
+    ] {
+        generated.assert_gofmt_clean(env);
+        generated.run(env, &["vet", "./..."]);
+    }
+}
+
 #[test_dep(tagged_as = "go_guest_kitchen_sink")]
 fn go_guest_kitchen_sink(env: &GoEnv) -> GeneratedGo {
     GeneratedGo::guest(env, kitchen_sink_agent())
@@ -1799,14 +1811,19 @@ fn go_clients_spell_unstructured_and_multimodal_content(env: &GoEnv) {
         for expected in [
             "values.UnstructuredText[LanguagesEnDe]",
             "values.UnstructuredBinary[values.AnyMimeType]",
-            "values.Multimodal",
-            "values.MultimodalOf[",
+            "values.MultimodalOf[values.Modality]",
         ] {
             assert!(
                 client.contains(expected),
                 "missing {expected} in:\n{client}"
             );
         }
+        assert!(
+            client
+                .match_indices("values.MultimodalOf[")
+                .any(|(at, _)| !client[at..].starts_with("values.MultimodalOf[values.Modality]")),
+            "missing the custom multimodal in:\n{client}"
+        );
         let types = generated.read("types.go");
         assert!(types.contains("type LanguagesEnDe struct{}"), "{types}");
         assert!(types.contains("Caption"), "{types}");

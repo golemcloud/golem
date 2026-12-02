@@ -2568,6 +2568,7 @@ fn minimal_agent_type(type_name: &str) -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
@@ -2839,6 +2840,24 @@ fn native_json_clients_compile_in_both_modes() {
         let package_dir = Utf8Path::from_path(dir.path()).unwrap();
         RustBridgeGenerator::new_with_mode(
             crate::bridge_gen::fixtures::json_agent("rust"),
+            package_dir,
+            true,
+            mode,
+        )
+        .unwrap()
+        .generate()
+        .unwrap();
+        cargo_check(package_dir);
+    }
+}
+
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    for mode in [RustBridgeMode::ExternalRest, RustBridgeMode::GuestWasmRpc] {
+        let dir = TempDir::new().unwrap();
+        let package_dir = Utf8Path::from_path(dir.path()).unwrap();
+        RustBridgeGenerator::new_with_mode(
+            crate::bridge_gen::fixtures::a2a_handler_agent("rust"),
             package_dir,
             true,
             mode,
