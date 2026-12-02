@@ -519,8 +519,8 @@ async fn an_agent_of_another_environment_keeps_running_through_the_deletion(
     Ok(())
 }
 
-/// The agent that [`delete_the_environment_of_a_running_agent`] leaves in storage.
-struct InterruptedAgent {
+/// An agent that a stopped executor leaves in storage, and the length of its oplog then.
+struct StoredAgent {
     agent: OwnedAgentId,
     oplog_length: usize,
 }
@@ -533,7 +533,7 @@ async fn delete_the_environment_of_a_running_agent(
     host_api_tests: &PrecompiledComponent,
     registry: Arc<Registry>,
     name: &str,
-) -> anyhow::Result<InterruptedAgent> {
+) -> anyhow::Result<StoredAgent> {
     let fixture = start_fixture(deps, context, host_api_tests, registry).await?;
     let agent = fixture
         .executor
@@ -567,7 +567,7 @@ async fn delete_the_environment_of_a_running_agent(
         "the retirement records the running agent as interrupted, got {:?}",
         oplog.last()
     );
-    Ok(InterruptedAgent {
+    Ok(StoredAgent {
         agent,
         oplog_length: oplog.len(),
     })
@@ -631,6 +631,103 @@ async fn an_agent_skipped_by_recovery_runs_after_the_restore(
     assert!(
         after_restore,
         "no marker of the deletion outlives the restore"
+    );
+    Ok(())
+}
+
+/// Stops the executor while a call of the agent runs. The environment is not deleted yet, so the
+/// agent stays in the recovery index with the status `Running`.
+async fn stop_the_executor_of_a_running_agent(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    host_api_tests: &PrecompiledComponent,
+    registry: Arc<Registry>,
+    name: &str,
+) -> anyhow::Result<StoredAgent> {
+    let fixture = start_fixture(deps, context, host_api_tests, registry).await?;
+    let agent = fixture
+        .executor
+        .start_agent(&fixture.component.id, agent_key!("Clock", name))
+        .await?;
+    let call = tokio::spawn({
+        let executor = fixture.executor.clone();
+        let component = fixture.component.clone();
+        let key = agent_key!("Clock", name);
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &key, "sleep_p3", data_value!(LONG_SLEEP_SECS))
+                .await
+        }
+    });
+    fixture
+        .executor
+        .wait_for_status(&agent, AgentStatus::Running, STATUS_TIMEOUT)
+        .await?;
+    // The call holds a clone of the executor. The executor stops when the last clone is dropped.
+    call.abort();
+    let _ = call.await;
+    let oplog_length = fixture.oplog(&agent).await.len();
+    drop(fixture);
+    Ok(StoredAgent {
+        agent,
+        oplog_length,
+    })
+}
+
+/// Starts an executor while the environment of the agent is deleted. Its recovery skips the
+/// agent and leaves the agent's oplog as it is. Then the executor stops.
+async fn restart_while_the_environment_is_deleted(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    host_api_tests: &PrecompiledComponent,
+    registry: Arc<Registry>,
+    stored: &StoredAgent,
+) -> anyhow::Result<()> {
+    let fixture = start_fixture(deps, context, host_api_tests, registry).await?;
+    assert!(!fixture.executor.worker_is_loaded(&stored.agent).await);
+    assert_eq!(
+        fixture.oplog(&stored.agent).await.len(),
+        stored.oplog_length,
+        "recovery must not write to the oplog of an agent of a deleted environment"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn an_agent_skipped_by_recovery_resumes_at_the_next_recovery_after_the_restore(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let registry = Arc::new(Registry::default());
+    let stored = stop_the_executor_of_a_running_agent(
+        deps,
+        &context,
+        host_api_tests,
+        registry.clone(),
+        "deleted-environment-recovery-resume",
+    )
+    .await?;
+    let environment_id = context.default_environment_id;
+    registry.delete(environment_id);
+    restart_while_the_environment_is_deleted(
+        deps,
+        &context,
+        host_api_tests,
+        registry.clone(),
+        &stored,
+    )
+    .await?;
+
+    registry.restore(environment_id);
+    let fixture = start_fixture(deps, &context, host_api_tests, registry).await?;
+
+    assert!(
+        fixture.executor.worker_is_loaded(&stored.agent).await,
+        "the recovery after the restore resumes the agent, so its member stayed in the index"
     );
     Ok(())
 }

@@ -811,8 +811,15 @@ async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kep
         .invalidate_all_metadata_for_environment(environment_id)
         .await;
     gate.release.notify_one();
-    let _ = lookup.await.unwrap();
+    let in_flight = lookup.await.unwrap();
 
+    assert!(
+        matches!(
+            in_flight,
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        ),
+        "the lookup that was in flight asks the registry again, got {in_flight:?}"
+    );
     assert!(matches!(
         service.get_metadata(component_id, Some(revision)).await,
         Err(WorkerExecutorError::ComponentNotFound { .. })
