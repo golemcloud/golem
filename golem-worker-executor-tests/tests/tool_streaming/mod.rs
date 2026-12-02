@@ -86,9 +86,7 @@ use golem_common::serialization::serialize;
 use golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache;
 use golem_common::{
     data_value,
-    model::{
-        AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId, RetryConfig,
-    },
+    model::{AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId},
 };
 use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -135,30 +133,35 @@ use wasmtime::component::Component;
 mod attachment_cost_contract;
 mod builtin_tools_and_generated_clients;
 mod caller_chains;
-mod chunk_f_policy_acceptance;
-mod chunk_m_stream_deltas;
 mod completed_reconstruction;
 mod dropped_waits;
 mod durable_entity_blob;
+mod effect_stream_middleware;
 mod external_tool_stdio;
 mod file_locks;
+mod generated_client_matrix;
+mod generated_client_resources;
 mod git_clocks_and_web_fetch;
-mod gol40_k1_audit_acceptance;
 mod held_http_crash_recovery;
 mod hosted_owner_replay;
 mod live_cancellation_open_calls;
-mod matrix_client_resource_acceptance;
-mod matrix_conformance;
-mod middleware_acceptance;
 mod middleware_and_native;
-mod moonbit_exports;
-mod moonbit_sdk_rows_acceptance;
+mod middleware_approval;
+mod middleware_audit;
+mod middleware_fanout;
+mod middleware_output_and_native;
+mod middleware_rate_limit;
+mod middleware_reconstruction;
+mod middleware_secret_policy;
+mod moonbit_sdk_tool_clients;
+mod moonbit_tool_guest_exports;
+mod native_config_policy;
 mod node_tool_processes;
 mod path_policy_acceptance;
 mod python_sidecar;
 mod rdbms_drop;
 mod retention_storage;
-mod rust_sdk_gol40_conformance;
+mod rust_sdk_tool_clients;
 mod sdk_child_process_tools;
 mod single_store_probe;
 mod snapshot_attachments;

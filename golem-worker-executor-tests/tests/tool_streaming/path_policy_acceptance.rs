@@ -13,100 +13,196 @@
 // limitations under the License.
 
 use super::support::{
-    audit_middleware_parameters, filesystem_cursor_none, filesystem_optional_line,
-    filesystem_tool_input, install_middleware_chain, invoke_filesystem_tool,
-    invoke_filesystem_tool_success,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, agent_type_owner,
+    audit_middleware_parameters, extracted_metadata, filesystem_cursor_none,
+    filesystem_optional_line, filesystem_tool_input, install_middleware_chain,
+    invoke_filesystem_tool, invoke_filesystem_tool_success,
 };
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use crate::agent::invoke_and_await_agent_by_id;
+use crate::fork::start_with_local_resume_and;
+use golem_common::model::AgentId;
+use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::component::ComponentDto;
+use golem_common::schema::tool::Tool;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor::worker::EvictionClass;
+use std::sync::Mutex;
 use test_r::test;
-
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("filesystem_tools")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("audit_middleware")]
-    PrecompiledComponent
-);
 
 const PATH_POLICY_NAME: &str = "path-policy";
 
-#[derive(Clone, Default)]
+/// How long the test waits between two checks while a path-policy owner unloads.
+const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// The audit sink of the audit middleware: it keeps every committed audit record. Dropping it
+/// stops the server.
 struct PathPolicyAuditSink {
-    committed: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    url: String,
+    committed: Arc<Mutex<Vec<serde_json::Value>>>,
+    _server: LocalHttpServer,
 }
 
-async fn start_path_policy_audit_sink() -> (String, PathPolicyAuditSink, tokio::task::JoinHandle<()>)
-{
-    async fn commit(
-        State(state): State<PathPolicyAuditSink>,
-        axum::Json(record): axum::Json<serde_json::Value>,
-    ) -> axum::http::StatusCode {
-        state.committed.lock().unwrap().push(record);
-        axum::http::StatusCode::NO_CONTENT
-    }
+impl PathPolicyAuditSink {
+    async fn start() -> anyhow::Result<Self> {
+        async fn commit(
+            State(committed): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+            axum::Json(record): axum::Json<serde_json::Value>,
+        ) -> axum::http::StatusCode {
+            committed.lock().unwrap().push(record);
+            axum::http::StatusCode::NO_CONTENT
+        }
 
-    let state = PathPolicyAuditSink::default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/records", listener.local_addr().unwrap());
-    let task_state = state.clone();
-    let task = tokio::spawn(async move {
-        axum::serve(
-            listener,
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let server = LocalHttpServer::serve(
             Router::new()
                 .route("/records", post(commit))
-                .with_state(task_state),
+                .with_state(committed.clone()),
         )
-        .await
-        .expect("serve path-policy audit sink");
-    });
-    (url, state, task)
+        .await?;
+        Ok(Self {
+            url: server.url("/records"),
+            committed,
+            _server: server,
+        })
+    }
+
+    fn committed_count(&self) -> usize {
+        self.committed.lock().unwrap().len()
+    }
 }
 
-async fn extract_path_policy_metadata(
-    deps: &WorkerExecutorTestDependencies,
-    filesystem_tools: &PrecompiledComponent,
-    audit: &PrecompiledComponent,
-) -> anyhow::Result<(
-    golem_common::model::agent::extraction::ExtractedComponentMetadata,
-    golem_common::model::agent::extraction::ExtractedComponentMetadata,
-)> {
-    let filesystem_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", filesystem_tools.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    if !filesystem_metadata
-        .tool_middlewares
-        .iter()
-        .any(|definition| definition.name == PATH_POLICY_NAME)
-    {
-        anyhow::bail!(
-            "GOL-605 dependency missing: component '{}' does not export universal middleware '{}@0.1.0'",
-            filesystem_tools.wasm_name,
-            PATH_POLICY_NAME
-        );
+/// The metadata of the filesystem tools, which export the path-policy middleware, and of the
+/// audit middleware, and the audit sink.
+struct PathPolicySetup {
+    filesystem_metadata: ExtractedComponentMetadata,
+    audit_metadata: ExtractedComponentMetadata,
+    audit_sink: PathPolicyAuditSink,
+}
+
+/// The stored filesystem tools and audit middleware components.
+struct PathPolicyComponents {
+    filesystem: ComponentDto,
+    audit: ComponentDto,
+}
+
+impl PathPolicySetup {
+    /// Extracts the metadata, failing when the filesystem tools do not export the path-policy
+    /// middleware, then starts the audit sink.
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        filesystem_tools: &PrecompiledComponent,
+        audit: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let filesystem_metadata = extracted_metadata(deps, &filesystem_tools.wasm_name).await?;
+        if !filesystem_metadata
+            .tool_middlewares
+            .iter()
+            .any(|definition| definition.name == PATH_POLICY_NAME)
+        {
+            anyhow::bail!(
+                "GOL-605 dependency missing: component '{}' does not export universal middleware '{}@0.1.0'",
+                filesystem_tools.wasm_name,
+                PATH_POLICY_NAME
+            );
+        }
+        let audit_metadata = extracted_metadata(deps, &audit.wasm_name).await?;
+        let audit_sink = PathPolicyAuditSink::start().await?;
+        Ok(Self {
+            filesystem_metadata,
+            audit_metadata,
+            audit_sink,
+        })
     }
-    let audit_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", audit.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    Ok((filesystem_metadata, audit_metadata))
+
+    /// The filesystem tools, bound to [`CALLER_AGENT_TYPE`].
+    fn deployment(
+        &self,
+        account_id: AccountId,
+        components: &PathPolicyComponents,
+    ) -> ToolDeploymentState {
+        ToolDeployment::new(account_id, &components.filesystem)
+            .tools(self.filesystem_metadata.tools.clone())
+            .bound_to(CALLER_AGENT_TYPE)
+            .build()
+    }
+
+    /// Installs on `deployment` the chain `audit -> path-policy` of `tool_name` for
+    /// [`CALLER_AGENT_TYPE`], with filesystem access for the path policy and the tool.
+    fn install_chain(
+        &self,
+        deployment: &mut ToolDeploymentState,
+        components: &PathPolicyComponents,
+        tool_name: &str,
+        base: &str,
+        allowed_root: &str,
+    ) {
+        let agent_type = AgentTypeName(CALLER_AGENT_TYPE.to_string());
+        let tool_name = ToolName::try_from(tool_name).unwrap();
+        let audit_definitions = &self.audit_metadata.tool_middlewares;
+        let filesystem_middlewares = &self.filesystem_metadata.tool_middlewares;
+        let audit = audit_definitions
+            .iter()
+            .find(|definition| definition.name == "audit")
+            .expect("shipped audit middleware metadata");
+        let path_policy = filesystem_middlewares
+            .iter()
+            .find(|definition| definition.name == PATH_POLICY_NAME)
+            .expect("GOL-605 path-policy middleware metadata");
+
+        install_middleware_chain(
+            deployment,
+            &agent_type,
+            &tool_name,
+            &components.audit,
+            audit_definitions,
+            vec![(
+                audit.name.as_str(),
+                audit_middleware_parameters(audit, "path-policy-acceptance", &self.audit_sink.url),
+            )],
+        );
+        let owner = agent_type_owner(CALLER_AGENT_TYPE);
+        let audit_occurrence = deployment
+            .tool_middleware_chains
+            .get_mut(&owner)
+            .unwrap()
+            .remove(&tool_name)
+            .unwrap()
+            .occurrences
+            .into_iter()
+            .next()
+            .unwrap();
+
+        install_middleware_chain(
+            deployment,
+            &agent_type,
+            &tool_name,
+            &components.filesystem,
+            filesystem_middlewares,
+            vec![(
+                path_policy.name.as_str(),
+                path_policy_parameters(path_policy, base, allowed_root),
+            )],
+        );
+        let chain = deployment
+            .tool_middleware_chains
+            .get_mut(&owner)
+            .unwrap()
+            .get_mut(&tool_name)
+            .unwrap();
+        chain.occurrences[0].filesystem_access = ToolFilesystemAccess::Allowed;
+        chain.occurrences.insert(0, audit_occurrence);
+        deployment
+            .tool_bindings
+            .get_mut(&owner)
+            .unwrap()
+            .get_mut(&tool_name)
+            .unwrap()
+            .filesystem_access = ToolFilesystemAccess::Allowed;
+    }
 }
 
 fn path_policy_parameters(
@@ -135,82 +231,6 @@ fn path_policy_parameters(
             ],
         },
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_audit_path_policy_chain(
-    deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
-    tool_name: &str,
-    audit_component: &golem_common::model::component::ComponentDto,
-    audit_definitions: &[ToolMiddleware],
-    audit_sink_url: &str,
-    filesystem_component: &golem_common::model::component::ComponentDto,
-    filesystem_middlewares: &[ToolMiddleware],
-    base: &str,
-    allowed_root: &str,
-) {
-    let tool_name = ToolName::try_from(tool_name).unwrap();
-    let audit = audit_definitions
-        .iter()
-        .find(|definition| definition.name == "audit")
-        .expect("shipped audit middleware metadata");
-    let path_policy = filesystem_middlewares
-        .iter()
-        .find(|definition| definition.name == PATH_POLICY_NAME)
-        .expect("GOL-605 path-policy middleware metadata");
-
-    install_middleware_chain(
-        deployment,
-        agent_type,
-        &tool_name,
-        audit_component,
-        audit_definitions,
-        vec![(
-            audit.name.as_str(),
-            audit_middleware_parameters(audit, "path-policy-acceptance", audit_sink_url),
-        )],
-    );
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
-    let audit_occurrence = deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .remove(&tool_name)
-        .unwrap()
-        .occurrences
-        .into_iter()
-        .next()
-        .unwrap();
-
-    install_middleware_chain(
-        deployment,
-        agent_type,
-        &tool_name,
-        filesystem_component,
-        filesystem_middlewares,
-        vec![(
-            path_policy.name.as_str(),
-            path_policy_parameters(path_policy, base, allowed_root),
-        )],
-    );
-    let chain = deployment
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap();
-    chain.occurrences[0].filesystem_access = ToolFilesystemAccess::Allowed;
-    chain.occurrences.insert(0, audit_occurrence);
-    deployment
-        .tool_bindings
-        .get_mut(&owner)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .filesystem_access = ToolFilesystemAccess::Allowed;
 }
 
 fn write_input(path: &str, content: &str) -> TypedSchemaValue {
@@ -287,9 +307,7 @@ fn assert_path_policy_denied(
     Ok(())
 }
 
-fn filesystem_definitions(
-    metadata: &golem_common::model::agent::extraction::ExtractedComponentMetadata,
-) -> BTreeMap<ToolName, golem_common::schema::tool::Tool> {
+fn filesystem_definitions(metadata: &ExtractedComponentMetadata) -> BTreeMap<ToolName, Tool> {
     metadata
         .tools
         .iter()
@@ -375,25 +393,26 @@ async fn named_fork_replays_guest_tool_calls_with_path_policy_at_incomplete_star
     .await
 }
 
-async fn exercise_named_fork_tool_replay(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    caller: &PrecompiledComponent,
-    filesystem_tools: &PrecompiledComponent,
-    audit: &PrecompiledComponent,
+/// A caller agent type whose `write-file` and `read-file` tools run through the path policy,
+/// behind the audit middleware when `audited`, on an executor whose fork activation stays local.
+struct NamedForkOwner {
+    setup: PathPolicySetup,
+    context: TestContext,
+    environment_state: Arc<TestEnvironmentStateService>,
     audited: bool,
-    incomplete: bool,
-) -> anyhow::Result<()> {
-    use crate::agent::invoke_and_await_agent_by_id;
-    use crate::fork::start_with_local_resume_and;
-    use golem_worker_executor::services::golem_config::SnapshotPolicy;
+    executor: TestWorkerExecutor,
+    caller_component: ComponentDto,
+    /// How many audit records one tool call commits.
+    audit_calls_per_tool: usize,
+}
 
-    let (filesystem_metadata, audit_metadata) =
-        extract_path_policy_metadata(deps, filesystem_tools, audit).await?;
-    let (audit_sink_url, audit_sink, audit_sink_task) = start_path_policy_audit_sink().await;
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = || TestExecutorOverrides {
+/// The overrides of every start of the named-fork executor. Without the audit middleware, every
+/// payload is offloaded.
+fn named_fork_overrides(
+    environment_state: &Arc<TestEnvironmentStateService>,
+    audited: bool,
+) -> TestExecutorOverrides {
+    TestExecutorOverrides {
         environment_state_service: Some(environment_state.clone()),
         configure: Some(Arc::new(move |config| {
             config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
@@ -402,85 +421,149 @@ async fn exercise_named_fork_tool_replay(
             }
         })),
         ..Default::default()
-    };
-    let executor = start_with_local_resume_and(deps, &context, overrides()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let filesystem_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let mut deployment = ToolDeployment::new(context.account_id, &filesystem_component)
-        .tools(filesystem_metadata.tools.clone())
-        .bound_to(agent_type.0.as_str())
-        .build();
-    for tool_name in ["write-file", "read-file"] {
-        install_audit_path_policy_chain(
-            &mut deployment,
-            &agent_type,
-            tool_name,
-            &audit_component,
-            &audit_metadata.tool_middlewares,
-            &audit_sink_url,
-            &filesystem_component,
-            &filesystem_metadata.tool_middlewares,
-            "/workspace",
-            "allowed",
-        );
-        if !audited {
-            deployment
-                .tool_middleware_chains
-                .get_mut(&ToolBindingOwner::AgentType {
-                    agent_type_name: agent_type.clone(),
-                })
-                .unwrap()
-                .get_mut(&ToolName::try_from(tool_name).unwrap())
-                .unwrap()
-                .occurrences
-                .remove(0);
-        }
     }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
-    let parent_name = agent_key!("ToolStreamingCaller", "fork-parent");
-    let parent = executor
-        .start_agent(&caller_component.id, parent_name.clone())
+}
+
+impl NamedForkOwner {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        caller: &PrecompiledComponent,
+        filesystem_tools: &PrecompiledComponent,
+        audit: &PrecompiledComponent,
+        audited: bool,
+    ) -> anyhow::Result<Self> {
+        let setup = PathPolicySetup::start(deps, filesystem_tools, audit).await?;
+        let context = TestContext::new(last_unique_id);
+        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        let executor = start_with_local_resume_and(
+            deps,
+            &context,
+            named_fork_overrides(&environment_state, audited),
+        )
         .await?;
-    let content = "parent checkpoint bytes";
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .store()
+            .await?;
+        let components = PathPolicyComponents {
+            filesystem: executor
+                .component_dep(&context.default_environment_id, filesystem_tools)
+                .store()
+                .await?,
+            audit: executor
+                .component_dep(&context.default_environment_id, audit)
+                .store()
+                .await?,
+        };
+        let mut deployment = setup.deployment(context.account_id, &components);
+        for tool_name in ["write-file", "read-file"] {
+            setup.install_chain(
+                &mut deployment,
+                &components,
+                tool_name,
+                "/workspace",
+                "allowed",
+            );
+            if !audited {
+                deployment
+                    .tool_middleware_chains
+                    .get_mut(&agent_type_owner(CALLER_AGENT_TYPE))
+                    .unwrap()
+                    .get_mut(&ToolName::try_from(tool_name).unwrap())
+                    .unwrap()
+                    .occurrences
+                    .remove(0);
+            }
+        }
+        environment_state.set_tool_deployment(
+            context.default_environment_id,
+            caller_component.id,
+            caller_component.revision,
+            Some(deployment),
+        );
+        Ok(Self {
+            setup,
+            context,
+            environment_state,
+            audited,
+            executor,
+            caller_component,
+            audit_calls_per_tool: usize::from(audited),
+        })
+    }
+
+    fn audit_records(&self) -> usize {
+        self.setup.audit_sink.committed_count()
+    }
+
+    async fn read_state(&self, agent: &OwnedAgentId) -> anyhow::Result<Result<String, String>> {
+        invoke_and_await_agent_by_id(
+            &self.executor,
+            &self.caller_component,
+            agent,
+            None,
+            "filesystem_policy_read",
+            data_value!("allowed/state.txt".to_string()),
+        )
+        .await?
+        .into_typed()
+    }
+}
+
+/// The parent and the audit records of its first call.
+struct ForkParent {
+    parent: OwnedAgentId,
+    original_audit_records: Vec<serde_json::Value>,
+}
+
+const PARENT_CONTENT: &str = "parent checkpoint bytes";
+const CHILD_CONTENT: &str = "child-only edit";
+
+/// The parent writes and reads its state through the tool chain.
+async fn the_parent_writes_through_the_chain(owner: &NamedForkOwner) -> anyhow::Result<ForkParent> {
+    let executor = &owner.executor;
+    let parent_name = agent_key!(CALLER_AGENT_TYPE, "fork-parent");
+    let parent = executor
+        .start_agent(&owner.caller_component.id, parent_name.clone())
+        .await?;
     let evidence: Result<Vec<String>, String> = executor
         .invoke_and_await_agent(
-            &caller_component,
+            &owner.caller_component,
             &parent_name,
             "filesystem_policy_write_read",
-            data_value!("allowed/state.txt".to_string(), content.to_string()),
+            data_value!("allowed/state.txt".to_string(), PARENT_CONTENT.to_string()),
         )
         .await?
         .into_typed()?;
     assert_eq!(
         evidence.map_err(anyhow::Error::msg)?,
-        vec!["created", "23", content, "1", "1", "none"]
+        vec!["created", "23", PARENT_CONTENT, "1", "1", "none"]
     );
-    let audit_calls_per_tool = usize::from(audited);
-    assert_eq!(
-        audit_sink.committed.lock().unwrap().len(),
-        2 * audit_calls_per_tool
-    );
-    let original_audit_records = audit_sink.committed.lock().unwrap().clone();
-    let history = executor.get_oplog(&parent, OplogIndex::INITIAL).await?;
+    assert_eq!(owner.audit_records(), 2 * owner.audit_calls_per_tool);
+    let original_audit_records = owner.setup.audit_sink.committed.lock().unwrap().clone();
+    Ok(ForkParent {
+        parent,
+        original_audit_records,
+    })
+}
+
+/// The child forked at the cut replays the copied tool calls without repeating their audit
+/// effects, and its own edit does not reach the parent.
+async fn the_fork_replays_the_tool_calls(
+    owner: &NamedForkOwner,
+    parent: &ForkParent,
+    incomplete: bool,
+) -> anyhow::Result<OwnedAgentId> {
+    let executor = &owner.executor;
+    let parent = &parent.parent;
+    let history = executor.get_oplog(parent, OplogIndex::INITIAL).await?;
     let cut = if incomplete {
-        history.iter().find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke"))
-            .expect("first entity Start").oplog_index
+        history
+            .starts_of(ENTITY_INVOKE_FN)
+            .first()
+            .expect("first entity Start")
+            .oplog_index
     } else {
         history
             .last()
@@ -493,7 +576,7 @@ async fn exercise_named_fork_tool_replay(
             .any(|entry| matches!(entry.entry, PublicOplogEntry::Start(_)))
     );
 
-    let child = executor.fork_worker(&parent, cut).await?;
+    let child = executor.fork_worker(parent, cut).await?;
     let copied = executor.get_oplog(&child, OplogIndex::INITIAL).await?;
     for entry in history.iter().filter(|entry| entry.oplog_index <= cut) {
         if let PublicOplogEntry::Start(start) = &entry.entry {
@@ -506,104 +589,82 @@ async fn exercise_named_fork_tool_replay(
             };
             assert_eq!(copied_start.function_name, start.function_name);
             assert_eq!(copied_start.parent_start_index, start.parent_start_index);
-            if start.function_name == "golem::entity::invoke" {
+            if start.function_name == ENTITY_INVOKE_FN {
                 assert_eq!(copied_start.request, start.request);
             }
         }
     }
-    let restored: Result<String, String> = invoke_and_await_agent_by_id(
-        &executor,
-        &caller_component,
-        &child,
-        None,
-        "filesystem_policy_read",
-        data_value!("allowed/state.txt".to_string()),
-    )
-    .await?
-    .into_typed()?;
-    assert_eq!(restored.map_err(anyhow::Error::msg)?, content);
+    let restored = owner.read_state(&child).await?;
+    assert_eq!(restored.map_err(anyhow::Error::msg)?, PARENT_CONTENT);
     assert_eq!(
         executor
             .get_file_contents(&child, "/workspace/allowed/state.txt")
             .await?,
-        content.as_bytes()
+        PARENT_CONTENT.as_bytes()
     );
     assert_eq!(
-        audit_sink.committed.lock().unwrap().len(),
-        3 * audit_calls_per_tool,
+        owner.audit_records(),
+        3 * owner.audit_calls_per_tool,
         "completed replay must not repeat audit HTTP effects"
     );
 
     let edited: Result<Vec<String>, String> = invoke_and_await_agent_by_id(
-        &executor,
-        &caller_component,
+        executor,
+        &owner.caller_component,
         &child,
         None,
         "filesystem_policy_write_read",
-        data_value!(
-            "allowed/state.txt".to_string(),
-            "child-only edit".to_string()
-        ),
+        data_value!("allowed/state.txt".to_string(), CHILD_CONTENT.to_string()),
     )
     .await?
     .into_typed()?;
     assert_eq!(
         edited.map_err(anyhow::Error::msg)?,
-        vec!["replaced", "15", "child-only edit", "1", "1", "none"]
+        vec!["replaced", "15", CHILD_CONTENT, "1", "1", "none"]
     );
     assert_eq!(
         executor
-            .get_file_contents(&parent, "/workspace/allowed/state.txt")
+            .get_file_contents(parent, "/workspace/allowed/state.txt")
             .await?,
-        content.as_bytes()
+        PARENT_CONTENT.as_bytes()
     );
-    assert_eq!(
-        audit_sink.committed.lock().unwrap().len(),
-        5 * audit_calls_per_tool
-    );
-    drop(executor);
+    assert_eq!(owner.audit_records(), 5 * owner.audit_calls_per_tool);
+    Ok(child)
+}
 
-    let executor = start_with_local_resume_and(deps, &context, overrides()).await?;
-    let recovered: Result<String, String> = invoke_and_await_agent_by_id(
-        &executor,
-        &caller_component,
-        &child,
-        None,
-        "filesystem_policy_read",
-        data_value!("allowed/state.txt".to_string()),
-    )
-    .await?
-    .into_typed()?;
-    assert_eq!(recovered.map_err(anyhow::Error::msg)?, "child-only edit");
+/// After the restart, the child keeps its edit without repeating recorded audit effects, a fork
+/// of the child inherits it, and every audit record names its owner.
+async fn the_child_edit_survives_the_restart_and_a_second_fork(
+    owner: &NamedForkOwner,
+    parent: ForkParent,
+    child: OwnedAgentId,
+) -> anyhow::Result<()> {
+    let executor = &owner.executor;
+    let recovered = owner.read_state(&child).await?;
+    assert_eq!(recovered.map_err(anyhow::Error::msg)?, CHILD_CONTENT);
     assert_eq!(
-        audit_sink.committed.lock().unwrap().len(),
-        6 * audit_calls_per_tool,
+        owner.audit_records(),
+        6 * owner.audit_calls_per_tool,
         "restart must not repeat recorded audit effects"
     );
     let child_history = executor.get_oplog(&child, OplogIndex::INITIAL).await?;
     let grandchild = executor
         .fork_worker(&child, child_history.last().unwrap().oplog_index)
         .await?;
-    let inherited: Result<String, String> = invoke_and_await_agent_by_id(
-        &executor,
-        &caller_component,
-        &grandchild,
-        None,
-        "filesystem_policy_read",
-        data_value!("allowed/state.txt".to_string()),
-    )
-    .await?
-    .into_typed()?;
-    assert_eq!(inherited.map_err(anyhow::Error::msg)?, "child-only edit");
-    let records = audit_sink.committed.lock().unwrap();
-    assert_eq!(records.len(), 7 * audit_calls_per_tool);
+    let inherited = owner.read_state(&grandchild).await?;
+    assert_eq!(inherited.map_err(anyhow::Error::msg)?, CHILD_CONTENT);
+    let records = owner.setup.audit_sink.committed.lock().unwrap();
+    assert_eq!(records.len(), 7 * owner.audit_calls_per_tool);
     assert_eq!(
-        &records[..original_audit_records.len()],
-        original_audit_records.as_slice()
+        &records[..parent.original_audit_records.len()],
+        parent.original_audit_records.as_slice()
     );
-    if audited {
+    if owner.audited {
         for record in &records[..2] {
-            assert_eq!(record["owner"]["agentId"], parent.agent_id.to_string());
+            assert_eq!(
+                record["owner"]["agentId"],
+                parent.parent.agent_id.to_string()
+            );
         }
         for record in &records[2..6] {
             assert_eq!(record["owner"]["agentId"], child.agent_id.to_string());
@@ -613,43 +674,81 @@ async fn exercise_named_fork_tool_replay(
             grandchild.agent_id.to_string()
         );
     }
-    drop(records);
-    audit_sink_task.abort();
     Ok(())
 }
 
+async fn exercise_named_fork_tool_replay(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    caller: &PrecompiledComponent,
+    filesystem_tools: &PrecompiledComponent,
+    audit: &PrecompiledComponent,
+    audited: bool,
+    incomplete: bool,
+) -> anyhow::Result<()> {
+    let mut owner = NamedForkOwner::start(
+        last_unique_id,
+        deps,
+        caller,
+        filesystem_tools,
+        audit,
+        audited,
+    )
+    .await?;
+    let parent = the_parent_writes_through_the_chain(&owner).await?;
+    let child = the_fork_replays_the_tool_calls(&owner, &parent, incomplete).await?;
+
+    drop(owner.executor);
+    owner.executor = start_with_local_resume_and(
+        deps,
+        &owner.context,
+        named_fork_overrides(&owner.environment_state, owner.audited),
+    )
+    .await?;
+
+    the_child_edit_survives_the_restart_and_a_second_fork(&owner, parent, child).await
+}
+
+/// Waits until the owner is idle and loaded-idle, stops it once its sidecars are disposable,
+/// and retires it, so that its next call reconstructs it.
 async fn unload_path_policy_owner(
     executor: &TestWorkerExecutor,
-    environment_id: golem_common::model::environment::EnvironmentId,
-    worker_id: &golem_common::model::AgentId,
+    environment_id: EnvironmentId,
+    worker_id: &AgentId,
 ) -> anyhow::Result<()> {
     executor
         .wait_for_status(
             &OwnedAgentId::new(environment_id, worker_id),
             AgentStatus::Idle,
-            std::time::Duration::from_secs(30),
+            SETTLE_TIMEOUT,
         )
         .await?;
     let owner = OwnedAgentId::new(environment_id, worker_id);
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while executor.worker_eviction_class(&owner).await
-            != Some(golem_worker_executor::worker::EvictionClass::LoadedIdle)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("path-policy owner did not become loaded-idle"))?;
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if executor.stop_worker_if_idle(&owner).await? {
-                return Ok::<(), anyhow::Error>(());
+    let what = "path-policy owner to become loaded-idle";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        poll_until(SETTLE_TIMEOUT, UNLOAD_POLL_INTERVAL, what, || async {
+            match executor.worker_eviction_class(&owner).await {
+                Some(EvictionClass::LoadedIdle) => Ok(Ok(())),
+                class => Ok(Err(format!("eviction class: {class:?}"))),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("path-policy owner sidecars did not become disposable"))??;
+        }),
+    )
+    .await??;
+    let what = "path-policy owner sidecars to become disposable";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        poll_until(SETTLE_TIMEOUT, UNLOAD_POLL_INTERVAL, what, || async {
+            if executor.stop_worker_if_idle(&owner).await? {
+                Ok(Ok(()))
+            } else {
+                Ok(Err("not stopped".to_string()))
+            }
+        }),
+    )
+    .await??;
     executor.retire_unloaded_worker(&owner).await?;
     assert!(!executor.worker_is_cached(&owner).await);
     Ok(())
@@ -666,68 +765,43 @@ async fn path_1_audit_path_policy_real_file_tool_allows_and_denies(
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (filesystem_metadata, audit_metadata) =
-        extract_path_policy_metadata(deps, filesystem_tools, audit).await?;
-    let (audit_sink_url, audit_sink, audit_sink_task) = start_path_policy_audit_sink().await;
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let filesystem_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let mut deployment = ToolDeployment::new(context.account_id, &filesystem_component)
-        .tools(filesystem_metadata.tools.clone())
-        .bound_to(agent_type.0.as_str())
-        .build();
-    install_audit_path_policy_chain(
+    let setup = PathPolicySetup::start(deps, filesystem_tools, audit).await?;
+    let fixture =
+        ToolCallerFixture::start(deps, last_unique_id, caller, Default::default()).await?;
+    let components = PathPolicyComponents {
+        filesystem: fixture
+            .store_provider(deps, filesystem_tools)
+            .await?
+            .component,
+        audit: fixture
+            .executor
+            .component_dep(&fixture.context.default_environment_id, audit)
+            .store()
+            .await?,
+    };
+    let mut deployment = setup.deployment(fixture.context.account_id, &components);
+    setup.install_chain(
         &mut deployment,
-        &agent_type,
+        &components,
         "write-file",
-        &audit_component,
-        &audit_metadata.tool_middlewares,
-        &audit_sink_url,
-        &filesystem_component,
-        &filesystem_metadata.tool_middlewares,
         "/workspace",
         "allowed",
     );
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    fixture.deploy(deployment);
+    let executor = &fixture.executor;
 
     let worker_id = executor
         .start_agent(
-            &caller_component.id,
-            agent_key!("ToolStreamingCaller", "path-1-audit-policy"),
+            &fixture.caller.id,
+            agent_key!(CALLER_AGENT_TYPE, "path-1-audit-policy"),
         )
         .await?;
     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let caller = callers::account(context.account_id);
-    let definitions = filesystem_definitions(&filesystem_metadata);
+    let caller = callers::account(fixture.context.account_id);
+    let definitions = filesystem_definitions(&setup.filesystem_metadata);
     let allowed_content = "allowed-content-must-not-enter-audit";
     let allowed = invoke_filesystem_tool_success(
-        &executor,
+        executor,
         &worker_id.agent_id,
         fingerprint,
         caller.clone(),
@@ -754,7 +828,7 @@ async fn path_1_audit_path_policy_real_file_tool_allows_and_denies(
 
     let denied_path = "denied/result.txt";
     let denied = invoke_filesystem_tool(
-        &executor,
+        executor,
         &worker_id.agent_id,
         fingerprint,
         caller,
@@ -772,7 +846,7 @@ async fn path_1_audit_path_policy_real_file_tool_allows_and_denies(
         "denied invocation must produce zero leaf filesystem effects"
     );
 
-    let records = audit_sink.committed.lock().unwrap();
+    let records = setup.audit_sink.committed.lock().unwrap();
     assert_eq!(records.len(), 2);
     assert!(
         records
@@ -786,9 +860,18 @@ async fn path_1_audit_path_policy_real_file_tool_allows_and_denies(
     let serialized = serde_json::to_string(&*records)?;
     assert!(!serialized.contains(allowed_content));
     assert!(!serialized.contains("denied-content-must-not-be-written"));
-    drop(records);
-    audit_sink_task.abort();
     Ok(())
+}
+
+/// An owner of [`path_2_two_owner_roots_remain_isolated_after_reconstruction`], with its own
+/// caller component and path-policy base.
+struct PathOwner {
+    environment_id: EnvironmentId,
+    worker_id: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    caller: Caller,
+    base: String,
+    content: String,
 }
 
 #[test]
@@ -802,30 +885,26 @@ async fn path_2_two_owner_roots_remain_isolated_after_reconstruction(
     #[tagged_as("audit_middleware")] audit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (filesystem_metadata, audit_metadata) =
-        extract_path_policy_metadata(deps, filesystem_tools, audit).await?;
-    let (audit_sink_url, audit_sink, audit_sink_task) = start_path_policy_audit_sink().await;
+    let setup = PathPolicySetup::start(deps, filesystem_tools, audit).await?;
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
-    let definitions = filesystem_definitions(&filesystem_metadata);
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let filesystem_component = executor
-        .component_dep(&context.default_environment_id, filesystem_tools)
-        .store()
-        .await?;
-    let audit_component = executor
-        .component_dep(&context.default_environment_id, audit)
-        .store()
-        .await?;
+    let definitions = filesystem_definitions(&setup.filesystem_metadata);
+    let components = PathPolicyComponents {
+        filesystem: executor
+            .component_dep(&context.default_environment_id, filesystem_tools)
+            .store()
+            .await?,
+        audit: executor
+            .component_dep(&context.default_environment_id, audit)
+            .store()
+            .await?,
+    };
     let mut owners = Vec::new();
     for (owner_name, base, content) in [
         ("path-owner-a", "/workspace/owner-a", "owner-a-content"),
@@ -838,23 +917,9 @@ async fn path_2_two_owner_roots_remain_isolated_after_reconstruction(
             .unique()
             .store()
             .await?;
-        let mut deployment = ToolDeployment::new(context.account_id, &filesystem_component)
-            .tools(filesystem_metadata.tools.clone())
-            .bound_to(agent_type.0.as_str())
-            .build();
+        let mut deployment = setup.deployment(context.account_id, &components);
         for tool_name in ["write-file", "read-file"] {
-            install_audit_path_policy_chain(
-                &mut deployment,
-                &agent_type,
-                tool_name,
-                &audit_component,
-                &audit_metadata.tool_middlewares,
-                &audit_sink_url,
-                &filesystem_component,
-                &filesystem_metadata.tool_middlewares,
-                base,
-                "durable",
-            );
+            setup.install_chain(&mut deployment, &components, tool_name, base, "durable");
         }
         environment_state.set_tool_deployment(
             context.default_environment_id,
@@ -865,7 +930,7 @@ async fn path_2_two_owner_roots_remain_isolated_after_reconstruction(
         let worker_id = executor
             .start_agent(
                 &caller_component.id,
-                agent_key!("ToolStreamingCaller", owner_name),
+                agent_key!(CALLER_AGENT_TYPE, owner_name),
             )
             .await?;
         let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
@@ -880,40 +945,38 @@ async fn path_2_two_owner_roots_remain_isolated_after_reconstruction(
             write_input("durable/state.txt", content),
         )
         .await?;
-        owners.push((
-            context.default_environment_id,
+        owners.push(PathOwner {
+            environment_id: context.default_environment_id,
             worker_id,
             fingerprint,
             caller,
-            owner_name.to_string(),
-            base.to_string(),
-            content.to_string(),
-        ));
+            base: base.to_string(),
+            content: content.to_string(),
+        });
     }
 
     for reconstruction_pass in [false, true] {
         for index in [1_usize, 0_usize] {
-            let (_environment_id, worker_id, fingerprint, caller, _owner_name, base, content) =
-                &owners[index];
+            let owner = &owners[index];
             let own = invoke_filesystem_tool_success(
                 &executor,
-                &worker_id.agent_id,
-                *fingerprint,
-                caller.clone(),
+                &owner.worker_id.agent_id,
+                owner.fingerprint,
+                owner.caller.clone(),
                 &definitions,
                 "read-file",
                 read_input("durable/state.txt"),
             )
             .await?;
-            assert_read_content(own, content);
+            assert_read_content(own, &owner.content);
 
-            let other_base = &owners[1 - index].5;
+            let other_base = &owners[1 - index].base;
             let other_path = format!("{other_base}/durable/state.txt");
             let denied = invoke_filesystem_tool(
                 &executor,
-                &worker_id.agent_id,
-                *fingerprint,
-                caller.clone(),
+                &owner.worker_id.agent_id,
+                owner.fingerprint,
+                owner.caller.clone(),
                 &definitions,
                 "read-file",
                 read_input(&other_path),
@@ -922,45 +985,53 @@ async fn path_2_two_owner_roots_remain_isolated_after_reconstruction(
             assert_path_policy_denied(denied, 0, &other_path)?;
             assert_eq!(
                 executor
-                    .get_file_contents(worker_id, &format!("{base}/durable/state.txt"))
+                    .get_file_contents(
+                        &owner.worker_id,
+                        &format!("{}/durable/state.txt", owner.base)
+                    )
                     .await?,
-                content.as_bytes()
+                owner.content.as_bytes()
             );
         }
         if !reconstruction_pass {
-            for (environment_id, worker_id, ..) in &owners {
-                unload_path_policy_owner(&executor, *environment_id, &worker_id.agent_id).await?;
+            for owner in &owners {
+                unload_path_policy_owner(
+                    &executor,
+                    owner.environment_id,
+                    &owner.worker_id.agent_id,
+                )
+                .await?;
             }
         }
     }
 
-    for (environment_id, worker_id, fingerprint, ..) in &owners {
-        let metadata = executor.get_worker_metadata(worker_id).await?;
-        assert_eq!(metadata.environment_id, *environment_id);
-        assert_eq!(metadata.fingerprint, *fingerprint);
-        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    for owner in &owners {
+        let metadata = executor.get_worker_metadata(&owner.worker_id).await?;
+        assert_eq!(metadata.environment_id, owner.environment_id);
+        assert_eq!(metadata.fingerprint, owner.fingerprint);
+        let oplog = executor
+            .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
+            .await?;
         assert!(
             oplog.iter().any(|entry| {
                 matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
             })
         );
     }
-    let records = audit_sink.committed.lock().unwrap();
+    let records = setup.audit_sink.committed.lock().unwrap();
     assert_eq!(records.len(), 10);
-    for (_, worker_id, _, _, _, base, content) in &owners {
+    for owner in &owners {
         assert_eq!(
             records
                 .iter()
-                .filter(|record| record["owner"]["agentId"] == worker_id.agent_id.to_string())
+                .filter(|record| record["owner"]["agentId"] == owner.worker_id.agent_id.to_string())
                 .count(),
             5,
             "Audit must attribute every allowed and denied outcome to its durable owner"
         );
         let serialized = serde_json::to_string(&*records)?;
-        assert!(!serialized.contains(base));
-        assert!(!serialized.contains(content));
+        assert!(!serialized.contains(&owner.base));
+        assert!(!serialized.contains(&owner.content));
     }
-    drop(records);
-    audit_sink_task.abort();
     Ok(())
 }

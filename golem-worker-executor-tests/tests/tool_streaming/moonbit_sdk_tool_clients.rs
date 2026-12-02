@@ -6,10 +6,24 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::support::MoonBitDualOutputEvidence;
+use super::support::{
+    MoonBitDualOutputEvidence, agent_caller_text, environment_string_secret, extracted_metadata,
+    wait_for_no_active_tool_work,
+};
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_test_framework::dsl::GATE_TIMEOUT;
 use test_r::{test, timeout};
+
+/// The issuer of the users who call the MoonBit agents.
+const USER_ISSUER: &str = "https://moonbit-sdk-acceptance.test";
+/// The agent type of the MoonBit caller with the matrix-core and terminal methods.
+const MATRIX_AGENT_TYPE: &str = "MoonBitToolStreamingCaller";
+/// The agent type of the MoonBit caller with the resource methods.
+const RESOURCE_AGENT_TYPE: &str = "MoonBitResourceToolStreamingCaller";
+/// The agent type of the MoonBit lifecycle caller.
+const LIFECYCLE_AGENT_TYPE: &str = "MoonBitLifecycleGol40Caller";
 
 #[derive(Debug, FromSchema, PartialEq)]
 struct MoonBitMatrixObservation {
@@ -67,50 +81,106 @@ struct MoonBitLifecycleObservation {
     result_terminal: String,
 }
 
-fn moonbit_principal(subject: &str) -> golem_common::model::caller::Caller {
-    callers::user_with_claims("https://moonbit-sdk-acceptance.test", subject, "{}")
+/// A MoonBit caller agent on its own executor, whose component has its own tools bound to the
+/// agent type.
+struct MoonBitAgent {
+    context: TestContext,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
 }
 
-async fn assert_moonbit_owner_resources_clean(
-    executor: &TestWorkerExecutor,
-    owned_agent_id: &OwnedAgentId,
-    scenario: &str,
-) -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if executor
-                .active_entity_metadata(owned_agent_id)
-                .await
-                .is_none_or(|active| {
-                    active.tool_operations.operations.is_empty()
-                        && active.lane.active_invocation_count == 0
-                        && active.slots.iter().all(|slot| slot.invocations.is_empty())
-                })
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
+impl MoonBitAgent {
+    /// Starts an executor over a fresh environment state service, which holds the environment
+    /// secret `secret` when `secret` is set, stores `component`, deploys its tools bound to
+    /// `agent_type`, and starts the agent `name`.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        component: &PrecompiledComponent,
+        agent_type: &str,
+        name: &str,
+        secret: bool,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        if secret {
+            environment_state.set_agent_secret(environment_string_secret(
+                context.default_environment_id,
+                "secret",
+                "matrix-secret-value",
+            ));
         }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for {scenario} cleanup"))?;
-    Ok(())
-}
-
-async fn assert_moonbit_owner_clean(
-    executor: &TestWorkerExecutor,
-    owned_agent_id: &OwnedAgentId,
-    scenario: &str,
-) -> anyhow::Result<()> {
-    assert_moonbit_owner_resources_clean(executor, owned_agent_id, scenario).await?;
-    executor
-        .wait_for_status(
-            owned_agent_id,
-            AgentStatus::Idle,
-            std::time::Duration::from_secs(10),
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides::default().with_environment_state(&environment_state),
         )
         .await?;
-    Ok(())
+        let stored_component = executor
+            .component_dep(&context.default_environment_id, component)
+            .store()
+            .await?;
+        let tools = extracted_metadata(deps, &component.wasm_name).await?.tools;
+        environment_state.set_tool_deployment(
+            context.default_environment_id,
+            stored_component.id,
+            stored_component.revision,
+            Some(
+                ToolDeployment::new(context.account_id, &stored_component)
+                    .tools(tools)
+                    .bound_to(agent_type)
+                    .build(),
+            ),
+        );
+        let agent_id = agent_key!(agent_type, name);
+        let worker_id = executor
+            .start_agent(&stored_component.id, agent_id.clone())
+            .await?;
+        Ok(Self {
+            context,
+            executor,
+            component: stored_component,
+            agent_id,
+            worker_id,
+        })
+    }
+
+    /// What a MoonBit provider reports as its caller when the user `subject` calls this agent
+    /// and the agent calls the provider: the user as the original caller and the agent as the
+    /// immediate one.
+    async fn caller_text(&self, subject: &str) -> anyhow::Result<String> {
+        Ok(format!(
+            "{}|{}",
+            callers::user_text(USER_ISSUER, subject),
+            agent_caller_text(
+                &self.executor,
+                &self.worker_id,
+                &self.agent_id.agent_type,
+                self.context.default_environment_id,
+            )
+            .await?
+        ))
+    }
+
+    /// Waits until the agent holds no tool work and is idle again. `scenario` names the wait.
+    async fn assert_clean(&self, scenario: &str) -> anyhow::Result<()> {
+        wait_for_no_active_tool_work(
+            &self.executor,
+            &self.worker_id,
+            &format!("{scenario} cleanup"),
+        )
+        .await?;
+        self.executor
+            .wait_for_status(&self.worker_id, AgentStatus::Idle, GATE_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+}
+
+fn moonbit_principal(subject: &str) -> Caller {
+    callers::user_with_claims(USER_ISSUER, subject, "{}")
 }
 
 #[test]
@@ -122,64 +192,23 @@ async fn moonbit_generated_and_definition_owned_proxy_match_nested_error_princip
     #[tagged_as("tool_streaming_moonbit")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    environment_state.set_agent_secret(AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
-    let executor = start_with_overrides(
+    let agent = MoonBitAgent::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        component,
+        MATRIX_AGENT_TYPE,
+        "moonbit-sdk-core",
+        true,
     )
     .await?;
-    let stored_component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let path = deps
-        .component_directory
-        .join(format!("{}.wasm", component.wasm_name));
-    let tools = extract_component_metadata(&path, false, true).await?.tools;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        stored_component.id,
-        stored_component.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &stored_component)
-                .tools(tools)
-                .bound_to("MoonBitToolStreamingCaller")
-                .build(),
-        ),
-    );
-
-    let agent_id = agent_key!("MoonBitToolStreamingCaller", "moonbit-sdk-core");
-    let worker_id = executor
-        .start_agent(&stored_component.id, agent_id.clone())
-        .await?;
-    let owned_agent_id = worker_id.clone();
-    let owner_agent_id = worker_id.agent_id.to_string();
+    let owner_agent_id = agent.worker_id.agent_id.to_string();
 
     for subject in ["proxy-caller-a", "proxy-caller-b"] {
-        let observation: MoonBitMatrixObservation = executor
+        let observation: MoonBitMatrixObservation = agent
+            .executor
             .invoke_and_await_agent_as_caller(
-                &stored_component,
-                &agent_id,
+                &agent.component,
+                &agent.agent_id,
                 moonbit_principal(subject),
                 "matrix_core_observation",
                 data_value!(),
@@ -191,27 +220,27 @@ async fn moonbit_generated_and_definition_owned_proxy_match_nested_error_princip
         assert_eq!(observation.normalized_source, "MATRIX.SAMPLE");
         assert_eq!(observation.weighted_size, 108);
         assert_eq!(observation.label_summary, "south|east|north");
-        assert_eq!(
-            observation.principal,
-            moonbit_caller_text(&executor, &context, &agent_id, &worker_id, subject).await?
-        );
+        assert_eq!(observation.principal, agent.caller_text(subject).await?);
         assert_eq!(observation.owner_agent_id, owner_agent_id);
         assert_eq!(observation.error_field, "request.source");
         assert_eq!(observation.error_reason, "unsupported source");
         assert!(!observation.error_retryable);
-        let definition_observation: MoonBitMatrixObservation = executor
+        let definition_observation: MoonBitMatrixObservation = agent
+            .executor
             .invoke_and_await_agent_as_caller(
-                &stored_component,
-                &agent_id,
+                &agent.component,
+                &agent.agent_id,
                 moonbit_principal(subject),
                 "matrix_core_definition_observation",
                 data_value!(),
             )
             .await?
             .into_typed()?;
-        assert_eq!(definition_observation, observation);
-        assert_moonbit_owner_clean(&executor, &owned_agent_id, "MoonBit generated matrix-core")
-            .await?;
+        assert_eq!(
+            definition_observation, observation,
+            "the definition-owned proxy observes what the generated proxy observes"
+        );
+        agent.assert_clean("MoonBit generated matrix-core").await?;
     }
 
     Ok(())
@@ -226,46 +255,20 @@ async fn moonbit_reflected_and_generated_runtime_match_success_error_principal_a
     #[tagged_as("tool_streaming_moonbit")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let agent = MoonBitAgent::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        component,
+        MATRIX_AGENT_TYPE,
+        "moonbit-reflection",
+        false,
     )
     .await?;
-    let stored_component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let path = deps
-        .component_directory
-        .join(format!("{}.wasm", component.wasm_name));
-    let tools = extract_component_metadata(&path, false, true).await?.tools;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        stored_component.id,
-        stored_component.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &stored_component)
-                .tools(tools)
-                .bound_to("MoonBitToolStreamingCaller")
-                .build(),
-        ),
-    );
-
-    let agent_id = agent_key!("MoonBitToolStreamingCaller", "moonbit-reflection");
-    let worker_id = executor
-        .start_agent(&stored_component.id, agent_id.clone())
-        .await?;
-    let owned_agent_id = worker_id.clone();
-    let observation: MoonBitMatrixReflectionObservation = executor
+    let observation: MoonBitMatrixReflectionObservation = agent
+        .executor
         .invoke_and_await_agent_as_caller(
-            &stored_component,
-            &agent_id,
+            &agent.component,
+            &agent.agent_id,
             moonbit_principal("reflection-caller"),
             "matrix_core_reflection_observation",
             data_value!(),
@@ -276,18 +279,11 @@ async fn moonbit_reflected_and_generated_runtime_match_success_error_principal_a
     assert_eq!(observation.generated_provider, "moonbit");
     assert_eq!(
         observation.generated_principal,
-        moonbit_caller_text(
-            &executor,
-            &context,
-            &agent_id,
-            &worker_id,
-            "reflection-caller"
-        )
-        .await?
+        agent.caller_text("reflection-caller").await?
     );
     assert_eq!(
         observation.generated_owner_agent_id,
-        worker_id.agent_id.to_string()
+        agent.worker_id.agent_id.to_string()
     );
     let reflected: serde_json::Value = serde_json::from_str(&observation.reflected_json)?;
     assert_eq!(reflected["provider"], "moonbit");
@@ -304,33 +300,9 @@ async fn moonbit_reflected_and_generated_runtime_match_success_error_principal_a
     assert_eq!(observation.reflected_error_field, "request.source");
     assert_eq!(observation.reflected_error_reason, "unsupported source");
     assert!(!observation.reflected_error_retryable);
-    assert_moonbit_owner_clean(&executor, &owned_agent_id, "MoonBit reflected matrix-core").await?;
+    agent.assert_clean("MoonBit reflected matrix-core").await?;
 
     Ok(())
-}
-
-/// What a MoonBit provider reports as its caller when the user `subject` calls the agent
-/// `worker_id` (with the key `agent_id`) and the agent calls the provider: the user as the
-/// original caller and the agent as the immediate one.
-async fn moonbit_caller_text(
-    executor: &TestWorkerExecutor,
-    context: &TestContext,
-    agent_id: &golem_common::model::agent::ParsedAgentKey,
-    worker_id: &OwnedAgentId,
-    subject: &str,
-) -> anyhow::Result<String> {
-    let agent = callers::agent_in(
-        worker_id.agent_id,
-        agent_id.agent_type.clone(),
-        executor.get_worker_metadata(worker_id).await?.fingerprint,
-        context.default_environment_id,
-    )
-    .immediate;
-    Ok(format!(
-        "{}|{}",
-        callers::user_text("https://moonbit-sdk-acceptance.test", subject),
-        callers::principal_text(&agent)
-    ))
 }
 
 async fn check_moonbit_resource_observation(
@@ -341,87 +313,37 @@ async fn check_moonbit_resource_observation(
     method: &str,
     check: impl FnOnce(&MoonBitResourceObservation, &str, &str),
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    environment_state.set_agent_secret(AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
-    let executor = start_with_overrides(
+    let agent = MoonBitAgent::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        component,
+        RESOURCE_AGENT_TYPE,
+        "moonbit-sdk-resources",
+        true,
     )
     .await?;
-    let stored_component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let path = deps
-        .component_directory
-        .join(format!("{}.wasm", component.wasm_name));
-    let tools = extract_component_metadata(&path, false, true).await?.tools;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        stored_component.id,
-        stored_component.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &stored_component)
-                .tools(tools)
-                .bound_to("MoonBitResourceToolStreamingCaller")
-                .build(),
-        ),
-    );
-
-    let agent_id = agent_key!(
-        "MoonBitResourceToolStreamingCaller",
-        "moonbit-sdk-resources"
-    );
-    let worker_id = executor
-        .start_agent(&stored_component.id, agent_id.clone())
-        .await?;
-    let owned_agent_id = worker_id.clone();
-    let owner_agent_id = worker_id.agent_id.to_string();
-    let observation: MoonBitResourceObservation = executor
+    let owner_agent_id = agent.worker_id.agent_id.to_string();
+    let observation: MoonBitResourceObservation = agent
+        .executor
         .invoke_and_await_agent_as_caller(
-            &stored_component,
-            &agent_id,
+            &agent.component,
+            &agent.agent_id,
             moonbit_principal("resource-caller"),
             method,
             data_value!(),
         )
         .await?
         .into_typed()?;
+    // The MoonBit SDK has no permission-card resources.
     assert!(!observation.permission_supported);
     assert_eq!(observation.permission_provider, "");
     assert!(!observation.permission_same_identity);
     assert!(!observation.permission_original_consumed);
     assert_eq!(observation.permission_principal, "");
     assert_eq!(observation.permission_owner_agent_id, "");
-    let principal = moonbit_caller_text(
-        &executor,
-        &context,
-        &agent_id,
-        &worker_id,
-        "resource-caller",
-    )
-    .await?;
+    let principal = agent.caller_text("resource-caller").await?;
     check(&observation, &owner_agent_id, &principal);
-    assert_moonbit_owner_clean(&executor, &owned_agent_id, scenario).await?;
+    agent.assert_clean(scenario).await?;
 
     Ok(())
 }
@@ -515,57 +437,15 @@ async fn check_moonbit_existing_terminal_case(
     component: &PrecompiledComponent,
     case: MoonBitExistingTerminalCase,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-    };
-    use golem_service_base::model::agent_secret::AgentSecret;
-
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    environment_state.set_agent_secret(AgentSecret {
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
-        destinations: vec![],
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("matrix-secret-value".to_string())),
-    });
-    let executor = start_with_overrides(
+    let agent = MoonBitAgent::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        component,
+        MATRIX_AGENT_TYPE,
+        "moonbit-sdk-terminals",
+        true,
     )
     .await?;
-    let stored_component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let path = deps
-        .component_directory
-        .join(format!("{}.wasm", component.wasm_name));
-    let tools = extract_component_metadata(&path, false, true).await?.tools;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        stored_component.id,
-        stored_component.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &stored_component)
-                .tools(tools)
-                .bound_to("MoonBitToolStreamingCaller")
-                .build(),
-        ),
-    );
-
-    let agent_id = agent_key!("MoonBitToolStreamingCaller", "moonbit-sdk-terminals");
-    let worker_id = executor
-        .start_agent(&stored_component.id, agent_id.clone())
-        .await?;
-    let owned_agent_id = worker_id.clone();
 
     let scenario = match case {
         MoonBitExistingTerminalCase::PartialSuccess => {
@@ -577,10 +457,11 @@ async fn check_moonbit_existing_terminal_case(
                     mime_type: None,
                 }),
             );
-            let bytes_read: u64 = executor
+            let bytes_read: u64 = agent
+                .executor
                 .invoke_and_await_agent(
-                    &stored_component,
-                    &agent_id,
+                    &agent.component,
+                    &agent.agent_id,
                     "marker_before_eof",
                     build_input_record(vec![payload_value])?,
                 )
@@ -590,10 +471,11 @@ async fn check_moonbit_existing_terminal_case(
             "MoonBit partial-byte success"
         }
         MoonBitExistingTerminalCase::PartialDeclaredError => {
-            let declared: String = executor
+            let declared: String = agent
+                .executor
                 .invoke_and_await_agent(
-                    &stored_component,
-                    &agent_id,
+                    &agent.component,
+                    &agent.agent_id,
                     "declared_error_completion",
                     data_value!(),
                 )
@@ -603,10 +485,11 @@ async fn check_moonbit_existing_terminal_case(
             "MoonBit partial-byte declared error"
         }
         MoonBitExistingTerminalCase::ExplicitFailure => {
-            let explicit_failure: String = executor
+            let explicit_failure: String = agent
+                .executor
                 .invoke_and_await_agent(
-                    &stored_component,
-                    &agent_id,
+                    &agent.component,
+                    &agent.agent_id,
                     "explicit_stdout_failure",
                     data_value!(),
                 )
@@ -616,10 +499,11 @@ async fn check_moonbit_existing_terminal_case(
             "MoonBit explicit stdout failure"
         }
         MoonBitExistingTerminalCase::DualOutput => {
-            let dual: MoonBitDualOutputEvidence = executor
+            let dual: MoonBitDualOutputEvidence = agent
+                .executor
                 .invoke_and_await_agent(
-                    &stored_component,
-                    &agent_id,
+                    &agent.component,
+                    &agent.agent_id,
                     "dual_output_declared_error",
                     data_value!(),
                 )
@@ -631,7 +515,7 @@ async fn check_moonbit_existing_terminal_case(
             "MoonBit dual-output declared error"
         }
     };
-    assert_moonbit_owner_clean(&executor, &owned_agent_id, scenario).await?;
+    agent.assert_clean(scenario).await?;
 
     Ok(())
 }
@@ -678,45 +562,19 @@ async fn check_moonbit_lifecycle_case(
     stream: &str,
     result: &str,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let executor = start_with_overrides(
+    let agent = MoonBitAgent::start(
+        last_unique_id,
         deps,
-        &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        component,
+        LIFECYCLE_AGENT_TYPE,
+        "runtime-tuples",
+        false,
     )
     .await?;
-    let stored_component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let path = deps
-        .component_directory
-        .join(format!("{}.wasm", component.wasm_name));
-    let tools = extract_component_metadata(&path, false, true).await?.tools;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        stored_component.id,
-        stored_component.revision,
-        Some(
-            ToolDeployment::new(context.account_id, &stored_component)
-                .tools(tools)
-                .bound_to("MoonBitLifecycleGol40Caller")
-                .build(),
-        ),
-    );
 
-    let agent_id = agent_key!("MoonBitLifecycleGol40Caller", "runtime-tuples");
-    let worker_id = executor
-        .start_agent(&stored_component.id, agent_id.clone())
-        .await?;
-    let owned_agent_id = worker_id.clone();
-
-    let response = executor
-        .invoke_and_await_agent(&stored_component, &agent_id, method, data_value!())
+    let response = agent
+        .executor
+        .invoke_and_await_agent(&agent.component, &agent.agent_id, method, data_value!())
         .await;
     let observation: MoonBitLifecycleObservation = response?.into_typed()?;
     assert_eq!(observation.bytes, bytes, "{method} bytes");
@@ -730,27 +588,22 @@ async fn check_moonbit_lifecycle_case(
         assert_eq!(observation.stream_terminal, stream, "{method} terminal");
     }
     assert_eq!(observation.result_terminal, result, "{method} result");
-    assert_moonbit_owner_clean(
-        &executor,
-        &owned_agent_id,
-        &format!("MoonBit lifecycle {method}"),
-    )
-    .await?;
+    agent
+        .assert_clean(&format!("MoonBit lifecycle {method}"))
+        .await?;
 
     if method == "exception" {
-        let subsequent: MoonBitLifecycleObservation = executor
-            .invoke_and_await_agent(&stored_component, &agent_id, "complete", data_value!())
+        let subsequent: MoonBitLifecycleObservation = agent
+            .executor
+            .invoke_and_await_agent(&agent.component, &agent.agent_id, "complete", data_value!())
             .await?
             .into_typed()?;
         assert_eq!(subsequent.bytes, b"complete:\x00\xff");
         assert_eq!(subsequent.stream_terminal, "finished");
         assert_eq!(subsequent.result_terminal, "ok:41");
-        assert_moonbit_owner_clean(
-            &executor,
-            &owned_agent_id,
-            "MoonBit lifecycle invocation after exception",
-        )
-        .await?;
+        agent
+            .assert_clean("MoonBit lifecycle invocation after exception")
+            .await?;
     }
 
     Ok(())

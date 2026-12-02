@@ -12,22 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! A nested middleware child that traps on its own while the primary waits on a silent TCP
+//! peer: the external caller learns of the trap, and the primary's waits stay open until the
+//! peer answers.
+
 use super::support::{
-    empty_middleware_parameters, install_middleware_chain_from_source, rust_provider_deployment,
-    start_with_agent_sockets,
+    ENTITY_INVOKE_FN, PROBE_TOOL, RustMiddleware, assert_no_error_entries, extracted_metadata,
+    fast_retry, rust_provider_deployment, start_with_agent_sockets,
 };
 use super::*;
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntryWithIndex};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::HasOplogService;
+use golem_worker_executor::worker::Worker;
+use golem_worker_executor_test_utils::TestWorkerCtx;
+use std::future::Future;
+use std::pin::Pin;
 use test_r::test;
+use tokio::io::AsyncWriteExt;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
+/// The agent type of the trapped leaf observer fixture.
+const OBSERVER_AGENT_TYPE: &str = "TrappedLeafObserver";
+/// The WASM file name of the trapped leaf observer fixture.
+const OBSERVER_WASM: &str = "golem_it_trapped_leaf_observer_release";
+/// The name under which the test stores the Rust middleware.
+const MIDDLEWARE_STORED_NAME: &str = "golem-it:tool-streaming-rust-middleware-early-return-failure";
+/// The middleware that returns early and whose nested child traps.
+const EARLY_RETURN_MIDDLEWARE: &str = "streaming-early-return";
+/// The crash checkpoint at which the nested child waits.
+const CHILD_CHECKPOINT: &str = "middleware-early-child";
+/// How often the test reads the oplog while it waits for the held schedule.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The held schedule: the middleware body's entity `Start` at `parent` has its `End`, the nested
+/// child's `Start` at `child` and the primary's two TCP receives at `primary_waits` are open.
+struct HeldSchedule {
+    parent: OplogIndex,
+    child: OplogIndex,
+    primary_waits: Vec<OplogIndex>,
+}
 
 #[test]
 #[tracing::instrument]
@@ -43,19 +66,8 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
     let executor = start_with_agent_sockets(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 1,
-                    min_delay: std::time::Duration::from_millis(1),
-                    max_delay: std::time::Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-            })),
-            ..Default::default()
-        },
+        TestExecutorOverrides::configured(|config| config.retry = fast_retry(1))
+            .with_environment_state(&environment_state),
     )
     .await?;
     let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -66,59 +78,29 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
         .store()
         .await?;
     let caller_component = executor
-        .component(
-            &context.default_environment_id,
-            "golem_it_trapped_leaf_observer_release",
-        )
+        .component(&context.default_environment_id, OBSERVER_WASM)
         .store()
         .await?;
-    let middleware_component = executor
-        .component(
-            &context.default_environment_id,
-            "golem_it_tool_streaming_rust_middleware_release",
-        )
-        .name("golem-it:tool-streaming-rust-middleware-early-return-failure")
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let middleware = RustMiddleware::store(
+        &executor,
+        &context.default_environment_id,
+        deps,
+        MIDDLEWARE_STORED_NAME,
     )
     .await?;
-    let middleware_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let early = middleware_metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "streaming-early-return")
-        .unwrap();
-    let agent_type = AgentTypeName("TrappedLeafObserver".to_string());
-    let tool_name = ToolName::try_from("middleware-probe").unwrap();
+    let provider_metadata = extracted_metadata(deps, &provider.wasm_name).await?;
     let mut deployment = rust_provider_deployment(
         context.account_id,
         &provider_component,
         provider_metadata.tools,
     )
-    .bound_to(agent_type.0.as_str())
+    .bound_to(OBSERVER_AGENT_TYPE)
     .build();
-    install_middleware_chain_from_source(
+    middleware.install_for(
         &mut deployment,
-        &agent_type,
-        &tool_name,
-        middleware_component.id,
-        middleware_component.revision,
-        "golem-it:tool-streaming-rust-middleware",
-        &middleware_metadata.tool_middlewares,
-        vec![(early.name.as_str(), empty_middleware_parameters(early))],
+        OBSERVER_AGENT_TYPE,
+        PROBE_TOOL,
+        &[EARLY_RETURN_MIDDLEWARE],
     );
     environment_state.set_tool_deployment(
         context.default_environment_id,
@@ -126,7 +108,7 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
         caller_component.revision,
         Some(deployment),
     );
-    let agent_id = agent_key!("TrappedLeafObserver", "silent-primary");
+    let agent_id = agent_key!(OBSERVER_AGENT_TYPE, "silent-primary");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -142,8 +124,7 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
             Vec::new(),
         )
         .await?;
-    let owned = worker_id.clone();
-    let worker = executor.active_agent(&owned).await.unwrap().primary();
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
     worker.await_ready_to_process_commands().await?;
 
     let invocation = executor.invoke_and_await_agent(
@@ -155,105 +136,30 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
     tokio::pin!(invocation);
     let mut silent_peer = tokio::select! {
         result = invocation.as_mut() => anyhow::bail!("invocation ended before the primary connected: {result:?}"),
-        accepted = tokio::time::timeout(std::time::Duration::from_secs(30), silent_listener.accept()) => accepted??.0,
+        accepted = within(SETTLE_TIMEOUT, "the primary's connection to the silent TCP peer", silent_listener.accept()) => accepted??.0,
     };
     let child_gate = tokio::select! {
         result = invocation.as_mut() => anyhow::bail!("invocation ended before the nested child gate: {result:?}"),
-        arrival = checkpoints.reach("middleware-early-child") => arrival?,
+        arrival = checkpoints.reach(CHILD_CHECKPOINT) => arrival?,
     };
-    let ready = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            // Flush accepted Starts so the held schedule can be inspected in storage.
-            executor.commit_oplog(&worker_id.agent_id).await?;
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            let parent = oplog.iter().find_map(|entry| {
-                matches!(&entry.attribution, PublicOplogEntryAttribution::Entity(entity)
-                    if entity.invocation.entity.kind == PublicAgentEntityKind::ToolMiddleware
-                        && entity.invocation.entity.name == "streaming-early-return"
-                        && entity.ancestors.is_empty())
-                .then_some(entry)
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(p)
-                    if p.function_name == "golem::entity::invoke"))
-                .map(|entry| entry.oplog_index)
-            });
-            let primary_waits = oplog.iter().filter_map(|entry| {
-                matches!(&entry.attribution, PublicOplogEntryAttribution::Agent(_))
-                    .then_some(entry)
-                    .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(p)
-                        if p.function_name == "sockets::types::tcp-socket::receive"
-                            || p.function_name == "sockets::types::tcp-socket::receive-chunk"))
-                    .map(|entry| entry.oplog_index)
-            }).collect::<Vec<_>>();
-            if let Some(parent) = parent {
-                let child = oplog.iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(p) if p.function_name == "golem::entity::invoke"
-                        && p.parent_start_index == Some(parent) => Some(entry.oplog_index),
-                    _ => None,
-                });
-                if let Some(child) = child
-                    && has_end(&oplog, parent)
-                    && primary_waits.len() == 2
-                {
-                    for start in primary_waits.iter().copied().chain([child]) {
-                        assert_incomplete(&oplog, start);
-                    }
-                    let operations = worker.owner_execution().tool_operation_metadata();
-                    assert_eq!(operations.operations.len(), 2);
-                    assert_eq!(operations.owner_failure, None);
-                    let tip = worker.oplog_service().get_last_index(&owned, AgentMode::Durable).await.unwrap();
-                    let committed = worker.oplog_service().read_exact(
-                        &owned, AgentMode::Durable, OplogIndex::INITIAL, tip.as_u64(),
-                    ).await.unwrap();
-                    for start in [parent, child].into_iter().chain(primary_waits.iter().copied()) {
-                        assert!(matches!(committed.get(&start), Some(OplogEntry::Start { .. })));
-                    }
-                    eprintln!("SILENT_PRIMARY_READY parent={parent:?} child={child:?} primary_waits={primary_waits:?} committed_tip={tip:?} operations={operations:#?}");
-                    break Ok::<_, anyhow::Error>((parent, child, primary_waits));
-                }
-            }
-            tokio::select! {
-                result = invocation.as_mut() => anyhow::bail!("invocation ended before accepted primary wait and nested child: {result:?}"),
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
-            }
-        }
-    }).await.map_err(|_| anyhow::anyhow!("primary silent receive / parent End / child Start schedule was not reached"))??;
-    let (parent, child, primary_waits) = ready;
+    let schedule = reach_held_schedule(&executor, &worker_id, &worker, &mut invocation).await?;
     child_gate
         .release()
         .expect("release independently trapping child");
-    let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            executor.commit_oplog(&worker_id.agent_id).await?;
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            if has_end(&oplog, child)
-                && worker.owner_execution().tool_operation_metadata().operations.is_empty()
-            {
-                break Ok::<_, anyhow::Error>(oplog);
-            }
-            tokio::select! {
-                result = invocation.as_mut() => anyhow::bail!("primary ended before isolated child settlement: {result:?}"),
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
-            }
-        }
-    }).await;
-    let oplog = match settled {
-        Ok(oplog) => oplog?,
-        Err(_) => {
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            anyhow::bail!(
-                "isolated child settlement stalled: child_end={} operations={:?} oplog={oplog:#?}",
-                has_end(&oplog, child),
-                worker.owner_execution().tool_operation_metadata()
-            );
-        }
-    };
+    let oplog =
+        settle_isolated_child(&executor, &worker_id, &worker, &mut invocation, &schedule).await?;
+
+    // The child trapped on its own: it has a trapped terminal, the parent keeps its End, the
+    // primary's waits stay open, and the primary invocation has not finished.
     let operations = worker.owner_execution().tool_operation_metadata();
     assert_eq!(operations.owner_failure, None);
     assert!(operations.operations.is_empty());
     let terminal = oplog
+        .call(schedule.child)
+        .ends
         .iter()
         .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) if end.start_index == child => end.response.as_ref(),
+            PublicOplogEntry::End(end) => end.response.as_ref(),
             _ => None,
         })
         .expect("isolated child has a durable terminal response");
@@ -263,50 +169,189 @@ async fn nested_leaf_trap_notifies_external_caller_while_primary_waits_on_silent
         SerializableEntityBodyExecution::Trapped
     );
     assert!(terminal.result.is_err());
-    assert!(has_end(&oplog, parent));
-    for start in &primary_waits {
+    assert!(has_end(&oplog, schedule.parent));
+    for start in &schedule.primary_waits {
         assert_incomplete(&oplog, *start);
     }
-    assert!(!oplog.iter().any(|entry| entry.oplog_index > parent
-        && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))));
     assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+        !oplog.iter().any(|entry| entry.oplog_index > schedule.parent
+            && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
     );
-    tokio::io::AsyncWriteExt::write_all(&mut silent_peer, &[1]).await?;
-    tokio::io::AsyncWriteExt::shutdown(&mut silent_peer).await?;
+    assert_no_error_entries(&oplog, "the oplog after the child settled");
+
+    // The silent peer answers, and the primary invocation finishes.
+    silent_peer.write_all(&[1]).await?;
+    silent_peer.shutdown().await?;
     invocation.await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    for start in primary_waits {
+    for start in schedule.primary_waits {
         assert!(has_end(&oplog, start));
     }
-    assert!(oplog.iter().any(|entry| entry.oplog_index > child
+    assert!(oplog.iter().any(|entry| entry.oplog_index > schedule.child
         && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))));
-    assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-    );
+    assert_no_error_entries(&oplog, "the oplog after the primary finished");
     drop(silent_peer);
     Ok(())
 }
 
+/// Waits until the middleware body has its `End` while its nested child and the primary's two
+/// TCP receives are open and committed, and two tool operations are active without an owner
+/// failure. Fails when the invocation ends first.
+async fn reach_held_schedule<F, T>(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    worker: &Worker<TestWorkerCtx>,
+    invocation: &mut Pin<&mut F>,
+) -> anyhow::Result<HeldSchedule>
+where
+    F: Future<Output = T>,
+    T: std::fmt::Debug,
+{
+    within(
+        SETTLE_TIMEOUT,
+        "the primary silent receive / parent End / child Start schedule",
+        async {
+            loop {
+                // Flush accepted Starts so the held schedule can be inspected in storage.
+                executor.commit_oplog(&worker_id.agent_id).await?;
+                let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                let parent = oplog
+                    .entity_starts(PublicAgentEntityKind::ToolMiddleware, EARLY_RETURN_MIDDLEWARE)
+                    .into_iter()
+                    .find(|entry| {
+                        matches!(&entry.attribution, PublicOplogEntryAttribution::Entity(entity)
+                            if entity.ancestors.is_empty())
+                    })
+                    .map(|entry| entry.oplog_index);
+                let primary_waits = oplog
+                    .iter()
+                    .filter(|entry| {
+                        matches!(&entry.attribution, PublicOplogEntryAttribution::Agent(_))
+                            && matches!(&entry.entry, PublicOplogEntry::Start(p)
+                                if p.function_name == "sockets::types::tcp-socket::receive"
+                                    || p.function_name == "sockets::types::tcp-socket::receive-chunk")
+                    })
+                    .map(|entry| entry.oplog_index)
+                    .collect::<Vec<_>>();
+                if let Some(parent) = parent {
+                    let child = oplog
+                        .starts_of(ENTITY_INVOKE_FN)
+                        .into_iter()
+                        .find(|entry| {
+                            matches!(&entry.entry, PublicOplogEntry::Start(p)
+                                if p.parent_start_index == Some(parent))
+                        })
+                        .map(|entry| entry.oplog_index);
+                    if let Some(child) = child
+                        && has_end(&oplog, parent)
+                        && primary_waits.len() == 2
+                    {
+                        for start in primary_waits.iter().copied().chain([child]) {
+                            assert_incomplete(&oplog, start);
+                        }
+                        let operations = worker.owner_execution().tool_operation_metadata();
+                        assert_eq!(operations.operations.len(), 2);
+                        assert_eq!(operations.owner_failure, None);
+                        let tip = worker
+                            .oplog_service()
+                            .get_last_index(worker_id, AgentMode::Durable)
+                            .await
+                            .unwrap();
+                        let committed = worker
+                            .oplog_service()
+                            .read_exact(
+                                worker_id,
+                                AgentMode::Durable,
+                                OplogIndex::INITIAL,
+                                tip.as_u64(),
+                            )
+                            .await
+                            .unwrap();
+                        for start in [parent, child]
+                            .into_iter()
+                            .chain(primary_waits.iter().copied())
+                        {
+                            assert!(matches!(committed.get(&start), Some(OplogEntry::Start { .. })));
+                        }
+                        eprintln!(
+                            "SILENT_PRIMARY_READY parent={parent:?} child={child:?} primary_waits={primary_waits:?} committed_tip={tip:?} operations={operations:#?}"
+                        );
+                        break Ok::<_, anyhow::Error>(HeldSchedule {
+                            parent,
+                            child,
+                            primary_waits,
+                        });
+                    }
+                }
+                tokio::select! {
+                    result = invocation.as_mut() => anyhow::bail!("invocation ended before accepted primary wait and nested child: {result:?}"),
+                    () = tokio::time::sleep(POLL_INTERVAL) => {},
+                }
+            }
+        },
+    )
+    .await?
+}
+
+/// Waits until the released child has its `End` and no tool operation is active, and returns
+/// the oplog. Fails when the invocation ends first; on a timeout, fails with the child's state.
+async fn settle_isolated_child<F, T>(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    worker: &Worker<TestWorkerCtx>,
+    invocation: &mut Pin<&mut F>,
+    schedule: &HeldSchedule,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>
+where
+    F: Future<Output = T>,
+    T: std::fmt::Debug,
+{
+    let child = schedule.child;
+    let settled = within(SETTLE_TIMEOUT, "the isolated child settlement", async {
+        loop {
+            executor.commit_oplog(&worker_id.agent_id).await?;
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            if has_end(&oplog, child)
+                && worker
+                    .owner_execution()
+                    .tool_operation_metadata()
+                    .operations
+                    .is_empty()
+            {
+                break Ok::<_, anyhow::Error>(oplog);
+            }
+            tokio::select! {
+                result = invocation.as_mut() => anyhow::bail!("primary ended before isolated child settlement: {result:?}"),
+                () = tokio::time::sleep(POLL_INTERVAL) => {},
+            }
+        }
+    })
+    .await;
+    match settled {
+        Ok(oplog) => oplog,
+        Err(_) => {
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            anyhow::bail!(
+                "isolated child settlement stalled: child_end={} operations={:?} oplog={oplog:#?}",
+                has_end(&oplog, child),
+                worker.owner_execution().tool_operation_metadata()
+            );
+        }
+    }
+}
+
 fn has_end(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> bool {
-    oplog
-        .iter()
-        .any(|entry| matches!(&entry.entry, PublicOplogEntry::End(p) if p.start_index == start))
+    !oplog.call(start).ends.is_empty()
 }
 
 fn assert_incomplete(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) {
+    let call = oplog.call(start);
     assert!(
-        !has_end(oplog, start),
+        call.ends.is_empty(),
         "unfinished Start {start:?} must not have End"
     );
     assert!(
-        !oplog.iter().any(
-            |entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(p) if p.start_index == start)
-        ),
+        call.cancellations.is_empty(),
         "unfinished Start {start:?} must not have Cancelled"
     );
 }

@@ -3841,8 +3841,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
     let executor = &fixture.executor;
 
     let mut checkpoints = CrashCheckpointServer::start().await?;
-    let (effect_port, mut effects, effect_server) =
-        middleware_acceptance::start_probe_effect_server().await;
+    let mut probe = support::ProbeEffectServer::start().await?;
 
     let cases = [
         (
@@ -3884,10 +3883,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
                 checkpoints
                     .agent_env("")
                     .into_iter()
-                    .chain([(
-                        "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                        effect_port.to_string(),
-                    )])
+                    .chain(probe.env())
                     .collect::<HashMap<_, _>>(),
                 Vec::new(),
             )
@@ -3902,7 +3898,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
         tokio::pin!(invocation);
 
         let effect = tokio::select! {
-            effect = effects.recv() => effect.expect("dual-output effect server remains available"),
+            effect = probe.effects.recv() => effect.expect("dual-output effect server remains available"),
             result = invocation.as_mut() => panic!("dual-output call settled before checkpoint: {result:?}"),
         };
         assert_eq!(effect, format!("dual-reconstruct-{checkpoint}"));
@@ -3958,7 +3954,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
         .await
         .map_err(|_| anyhow::anyhow!("dual-output replay metadata timed out at {checkpoint}: original stdout={original_stdout:?}, stderr={original_stderr:?}; replay={last_replayed_operation:?}"))?;
         assert_pending_for(
-            &mut Box::pin(effects.recv()),
+            &mut Box::pin(probe.effects.recv()),
             NO_CHECKPOINT_WINDOW,
             format!("replay repeated the external effect at {checkpoint}"),
         )
@@ -3972,7 +3968,7 @@ async fn dual_output_reconstruction_preserves_independent_history_and_effects(
     }
 
     drop(checkpoints);
-    effect_server.abort();
+    drop(probe);
     Ok(())
 }
 

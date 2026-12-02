@@ -1185,13 +1185,9 @@ async fn run_tool_trap_isolation_case(
     fixture.deploy(fixture.provider_deployment());
     let executor = &fixture.executor;
 
-    let (effect_port, mut effects, effect_server) =
-        middleware_acceptance::start_probe_effect_server().await;
+    let mut probe = support::ProbeEffectServer::start().await?;
     let agent_id = agent_key!(CALLER_AGENT_TYPE, "rust-trap");
-    let mut env = HashMap::from([(
-        "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-        effect_port.to_string(),
-    )]);
+    let mut env = probe.env();
     if allocation {
         env.insert("TOOL_TRAP_ALLOCATION".to_string(), "1".to_string());
     }
@@ -1282,7 +1278,10 @@ async fn run_tool_trap_isolation_case(
     assert!(result[2].starts_with("Rpc(RemoteInternal("), "{result:?}");
     assert_eq!(result[3], "partial-state");
     assert_eq!(result[4], "healthy");
-    assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
+    assert_eq!(
+        probe.effects.recv().await.as_deref(),
+        Some("permanent-tool-trap")
+    );
 
     let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let terminals = before
@@ -1341,7 +1340,7 @@ async fn run_tool_trap_isolation_case(
         b"partial-state".to_vec()
     );
     assert!(
-        effects.try_recv().is_err(),
+        probe.effects.try_recv().is_err(),
         "completed HTTP effect repeated during replay"
     );
     let repeated: Vec<String> = executor
@@ -1354,9 +1353,12 @@ async fn run_tool_trap_isolation_case(
         .await?
         .into_typed()?;
     assert_eq!(repeated, result);
-    assert_eq!(effects.recv().await.as_deref(), Some("permanent-tool-trap"));
+    assert_eq!(
+        probe.effects.recv().await.as_deref(),
+        Some("permanent-tool-trap")
+    );
     assert!(
-        effects.try_recv().is_err(),
+        probe.effects.try_recv().is_err(),
         "fresh body executes one HTTP effect"
     );
     let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1381,7 +1383,7 @@ async fn run_tool_trap_isolation_case(
     if let Some(active) = executor.active_entity_metadata(&worker_id).await {
         assert!(active.tool_operations.operations.is_empty());
     }
-    effect_server.abort();
+    drop(probe);
 
     Ok(())
 }
