@@ -291,11 +291,7 @@ fn schema_with_metadata(
   }
   if !metadata.examples.is_empty() {
     fields["examples"] = Json::array(
-      metadata.examples.map(text => {
-        @json.parse(text) catch {
-          _ => Json::string(text)
-        }
-      }),
+      metadata.examples.map(text => try! @json.parse(text)),
     )
   }
   match metadata.deprecated {

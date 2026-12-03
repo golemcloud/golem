@@ -1,5 +1,9 @@
 {
   "version": "1.0.0",
+  "metadataExamples": {
+    "valid": ["\"Ada\"", "{\"name\":\"Ada\"}", "null", "[true,42]"],
+    "invalid": ["Ada", "{\"name\":", "null true"]
+  },
   "schemaKinds": [
     "ref", "bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64",
     "f32", "f64", "char", "string", "record", "variant", "enum", "flags", "tuple",
