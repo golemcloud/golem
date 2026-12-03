@@ -57,6 +57,13 @@ const page = (body: SafeHtml, status = 200) =>
  */
 export const CHECKOUT_REUSE_MS = 60 * 60 * 1000
 
+/**
+ * How long the page asks the person to wait after the expiry of a settlement checkout that Polar
+ * still reports `open`. A job of Polar moves an `open` checkout after its expiry to `expired`
+ * every 15 minutes.
+ */
+export const EXPIRED_CHECKOUT_CLOSE_MS = 15 * 60 * 1000
+
 const errorPage = HttpServerResponse.text("An error occurred. Reload the page.", {
   status: 500,
   headers: securityHeaders
@@ -141,6 +148,9 @@ export const routes = HttpRouter.use((router) =>
     // The query parameter of the page while an earlier settlement checkout is open whose terms the
     // account no longer owes: when Polar stops taking its payment, in milliseconds since the epoch.
     const settlementOpenUntilParam = "settlement_open_until"
+    // The query parameter of the page while an earlier settlement checkout is past its expiry and
+    // Polar has not closed it yet: when the person can try again, in milliseconds since the epoch.
+    const settlementClosingUntilParam = "settlement_closing_until"
 
     // The settlement that the account can pay, from the subscriptions and unpaid orders in the
     // database, never from the request, and the IDs of the unpaid orders.
@@ -260,9 +270,12 @@ export const routes = HttpRouter.use((router) =>
         const paidOrderIds = (params.get(settlementOrdersParam) ?? "").split(",").filter((id) => id !== "")
         const settlementPending = debt !== undefined && paidOrderIds.some((id) => debt.unpaidOrderIds.includes(id))
         // A value out of the range of a date gives an invalid date, which the page cannot format.
-        const openUntil = new Date(Number(params.get(settlementOpenUntilParam) ?? Number.NaN))
-        const settlementOpenUntil =
-          !Number.isNaN(openUntil.getTime()) && openUntil.getTime() > Date.now() ? openUntil : undefined
+        const futureDate = (param: string) => {
+          const date = new Date(Number(params.get(param) ?? Number.NaN))
+          return !Number.isNaN(date.getTime()) && date.getTime() > Date.now() ? date : undefined
+        }
+        const settlementOpenUntil = futureDate(settlementOpenUntilParam)
+        const settlementClosingUntil = futureDate(settlementClosingUntilParam)
         const limits: AccountLimits | undefined =
           plan === "paid" || plan === "free" || plan === "default"
             ? yield* registry.getLimits(user.golemToken, user.golemAccountId).pipe(
@@ -291,6 +304,7 @@ export const routes = HttpRouter.use((router) =>
             planAfterSettlement: debt?.planAfterSettlement,
             settlementPending,
             settlementOpenUntil,
+            settlementClosingUntil,
             cliCommand,
             limits,
             monthlyPrices: config.monthlyPrices,
@@ -552,9 +566,9 @@ export const routes = HttpRouter.use((router) =>
               url.searchParams.set(settlementOrdersParam, orderIds.join(","))
               return url.href
             }
-            const openUntilUrl = (expiresAt: Date) => {
+            const waitUrl = (param: string, until: Date) => {
               const url = new URL(home)
-              url.searchParams.set(settlementOpenUntilParam, String(expiresAt.getTime()))
+              url.searchParams.set(param, String(until.getTime()))
               return url.href
             }
             // Polar has no API that closes a checkout, so a settlement checkout takes payments until
@@ -602,15 +616,19 @@ export const routes = HttpRouter.use((router) =>
                 }
                 // `read` keeps the order of `known`, by expiry.
                 const open = read.filter(({ session }) => session.status === "open")
-                const same = open.find(
+                // Polar takes no payment of a checkout past its expiry, but reports it `open` until
+                // its job closes it. The route neither sends the person to it nor starts a new
+                // checkout until then.
+                const live = open.filter(({ session }) => session.expiresAt.getTime() > now.getTime())
+                const same = live.find(
                   ({ checkout }) =>
                     checkout.currency === offer.currency &&
                     checkout.amount === offer.amount &&
                     checkout.orderIds.length === owedIds.length &&
                     owedIds.every((orderId) => checkout.orderIds.includes(orderId))
                 )
-                if (same === undefined && open.length > 0) {
-                  const stale = open.at(-1)!
+                if (same === undefined && live.length > 0) {
+                  const stale = live.at(-1)!
                   yield* Effect.logWarning("Refused a settlement while an earlier settlement checkout is open").pipe(
                     Effect.annotateLogs({
                       golemAccountId: accountId,
@@ -620,6 +638,9 @@ export const routes = HttpRouter.use((router) =>
                     })
                   )
                   return { openUntil: stale.session.expiresAt }
+                }
+                if (same === undefined && open.length > 0) {
+                  return { closingUntil: new Date(now.getTime() + EXPIRED_CHECKOUT_CLOSE_MS) }
                 }
                 let url: string
                 if (same !== undefined) {
@@ -667,7 +688,12 @@ export const routes = HttpRouter.use((router) =>
               return HttpServerResponse.redirect(pendingUrl(started.paid), { status: 303 })
             }
             if (started.openUntil !== undefined) {
-              return HttpServerResponse.redirect(openUntilUrl(started.openUntil), { status: 303 })
+              return HttpServerResponse.redirect(waitUrl(settlementOpenUntilParam, started.openUntil), { status: 303 })
+            }
+            if (started.closingUntil !== undefined) {
+              return HttpServerResponse.redirect(waitUrl(settlementClosingUntilParam, started.closingUntil), {
+                status: 303
+              })
             }
             const { url, orderIds, reasons } = started
             if (reasons === "deleted" || !reasons.includes("openSettlement")) {

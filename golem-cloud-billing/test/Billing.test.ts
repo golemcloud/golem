@@ -2259,6 +2259,44 @@ describe("Polar billing", () => {
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
     })
 
+    const waitsForExpiredCheckout = async (debtChanges: boolean) => {
+      {
+        const { jar, accountId } = await signedIn()
+        await unpaidAfterEnd(accountId)
+        await postSettle(jar)
+        if (debtChanges) {
+          await deliver("order.created", order(accountId, { ...lastOrder, id: "order_2" }))
+        }
+        // Polar takes no payment after the expiry, and its job has not closed the checkout yet.
+        upstreams.checkouts.get("polar_c_1")!.expiresAt = new Date(Date.now() - MINUTE)
+
+        const before = Date.now()
+        const response = await postSettle(jar)
+
+        const location = new URL(response.headers.get("location")!)
+        expect(`${location.origin}${location.pathname}`).toBe(`${baseUrl}/`)
+        const until = Number(location.searchParams.get("settlement_closing_until"))
+        expect(until).toBeGreaterThanOrEqual(before + 15 * MINUTE)
+        expect(until).toBeLessThanOrEqual(Date.now() + 15 * MINUTE)
+        expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+        const html = await page(jar, `${location.pathname}${location.search}`)
+        expect(html).toContain(
+          `An earlier checkout for paid overage has expired, and Polar has not closed it yet. Settle ${debtChanges ? "$6.90" : "$3.45"} here after ${longDateTime.format(new Date(until))} UTC.`
+        )
+        expect(html).not.toContain(`action="/billing/settle"`)
+
+        upstreams.checkouts.get("polar_c_1")!.status = "expired"
+        const later = await postSettle(jar)
+        expect(later.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_2"))
+      }
+    }
+
+    it("asks the person to wait while Polar reports an expired settlement checkout of the same debt open, and then starts a new one", () =>
+      waitsForExpiredCheckout(false))
+
+    it("asks the person to wait while Polar reports an expired settlement checkout of another debt open, and then starts a new one", () =>
+      waitsForExpiredCheckout(true))
+
     it("shows the page with a settlement_open_until out of the range of a date", async () => {
       const { jar, accountId } = await signedIn()
       await unpaidAfterEnd(accountId)
