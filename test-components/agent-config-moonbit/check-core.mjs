@@ -192,7 +192,7 @@ function guest(values, {deny = false, malformed = false} = {}) {
   instance = new WebAssembly.Instance(module, imports);
   const discover = instance.exports['golem:agent/guest@2.0.0#discover-agent-types']();
   assert.equal(byte(discover), 0);
-  const agents = list(discover + 4, 240, metadata);
+  const agents = list(discover + 4, 280, metadata);
   instance.exports['cabi_post_golem:agent/guest@2.0.0#discover-agent-types'](discover);
   function call(operation, name, input) {
     const tree = encode(['record', input.map((_, i) => [String(i), 'string'])], Object.fromEntries(input.map((v, i) => [i, v])), {});

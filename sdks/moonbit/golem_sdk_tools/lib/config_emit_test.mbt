@@ -38,6 +38,8 @@ test "config defaults are portable metadata and names agree across access paths"
     #|  slots : (Int?, Int?, String)
     #|  #derive.config(default="\"18446744073709551615\"")
     #|  limit : UInt64
+    #|  #derive.config(default="\"\\\\{placeholder}\"")
+    #|  template : String
     #|}
   let configs = @lib.parse_config_types([("config.mbt", source)]) catch {
     @lib.AgentParseError(message) => fail(message)
@@ -50,9 +52,16 @@ test "config defaults are portable metadata and names agree across access paths"
     configs[0].field_metadata["limit"].1,
     Some("\"18446744073709551615\""),
   )
+  assert_eq(
+    configs[0].field_metadata["template"].1,
+    Some("\"\\\\{placeholder}\""),
+  )
   let output = @formatter.impls_to_string(
     @lib.generate_config_field_impls(configs),
   )
+  let template_default =
+    #|default_value="\"\\\\{placeholder}\""
+  assert_eq(output.split(template_default).count(), 3)
   assert_true(output.contains("default_value=\"null\""))
   assert_true(output.contains("@config.wire_local_entry"))
   assert_true(output.contains("TypeTag[Settings]"))
