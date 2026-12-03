@@ -119,7 +119,6 @@ use crate::durable_host::schema_value_stream::contains_stream;
 use crate::durable_host::tool::operation::OwnerFailureWinner;
 use crate::durable_host::{
     agent_effective_surface_from_component_metadata, agent_monomorphization_context,
-    recover_stderr_logs,
 };
 use crate::filesystem::sandbox::{SandboxFilesystem, SandboxFilesystemAdapter};
 use crate::metrics::workers::AdmissionPhase;

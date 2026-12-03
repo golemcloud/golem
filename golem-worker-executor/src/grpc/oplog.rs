@@ -61,9 +61,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), None)?;
 
         let component_service = self.component_service();
+        let receipt = crate::services::oplog::OplogReadReceipt::default();
         let identity = self
             .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
+            .resolve_agent_identity_with_receipt(&owned_agent_id, &receipt)
             .await?
             .ok_or_else(|| {
                 WorkerExecutorError::invalid_request(format!(
@@ -78,7 +79,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .map_err(WorkerExecutorError::invalid_request)?;
         let retention = self
             .oplog_service()
-            .retention(&owned_agent_id, agent_mode)
+            .retention(
+                &owned_agent_id,
+                agent_mode,
+                receipt
+                    .attempt()
+                    .map(crate::services::oplog::OplogReadContext::Attempt),
+            )
             .await?;
         if let Some(to) = request.to_oplog_index {
             let allowance = oplog_range_allowance(
@@ -228,9 +235,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&request.query))?;
 
         let component_service = self.component_service();
+        let receipt = crate::services::oplog::OplogReadReceipt::default();
         let identity = self
             .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
+            .resolve_agent_identity_with_receipt(&owned_agent_id, &receipt)
             .await?
             .ok_or_else(|| {
                 WorkerExecutorError::invalid_request(format!(
@@ -243,7 +251,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let limits = self.oplog_query_limits(request.count)?;
         let retention = self
             .oplog_service()
-            .retention(&owned_agent_id, agent_mode)
+            .retention(
+                &owned_agent_id,
+                agent_mode,
+                receipt
+                    .attempt()
+                    .map(crate::services::oplog::OplogReadContext::Attempt),
+            )
             .await?;
         let (start, start_component_revision) = oplog_page_start(
             self.oplog_service(),

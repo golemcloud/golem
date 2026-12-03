@@ -322,6 +322,16 @@ impl SealService {
                 }
                 error => maintenance(error),
             })?;
+        crate::services::worker::cache::remove_cached_status(self.kv.as_ref(), id, fingerprint)
+            .await
+            .map_err(maintenance)?;
+        crate::services::stream_session_index::StreamSessionIndexService::clear_stored(
+            self.kv.as_ref(),
+            id,
+            fingerprint,
+        )
+        .await
+        .map_err(maintenance)?;
         self.delete_incarnation_chunks(id, mode, fingerprint)
             .await?;
         for record in records.iter().filter(|record| {

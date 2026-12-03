@@ -90,6 +90,8 @@ pub async fn seed(blobs: &dyn BlobStorage, id: &OwnedAgentId, mode: AgentMode) -
         completed_promises: Default::default(),
         pending_promises: Default::default(),
         rejected_periodic_snapshots: Default::default(),
+        durable_retention: None,
+        ephemeral_retention: None,
     };
     blobs
         .with("test", "seed_sealed_agent")

@@ -1056,6 +1056,7 @@ impl OplogService for ScriptedReadService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
         Ok(OplogRetention::FULL)
     }
@@ -1086,7 +1087,7 @@ impl OplogService for ScriptedReadService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
-        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         use crate::services::oplog::retention::test_oplog::{dated_entry, idx};
 

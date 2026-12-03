@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod cache;
 mod identity;
 mod running_workers;
 mod status;
@@ -72,6 +73,22 @@ pub enum SealAdmission {
     Admitted(Box<AgentMetadata>),
     NotEligible,
     WaitForIdle,
+}
+
+/// The source that supplied one metadata read, retained for its dependent reads.
+pub(crate) enum WorkerMetadataReadAuthority {
+    Automatic(crate::services::oplog::OplogReadReceipt),
+    Opened(Arc<dyn crate::services::oplog::Oplog>),
+}
+
+impl WorkerMetadataReadAuthority {
+    pub(crate) fn context(&self) -> Option<crate::services::oplog::OplogReadContext<'_>> {
+        use crate::services::oplog::OplogReadContext;
+        match self {
+            Self::Automatic(receipt) => receipt.attempt().map(OplogReadContext::Attempt),
+            Self::Opened(oplog) => Some(OplogReadContext::Opened(oplog.as_ref())),
+        }
+    }
 }
 
 /// Whether archive scheduling must retry storage or wait for an eligibility transition.
@@ -243,6 +260,15 @@ pub trait WorkerService: Send + Sync {
         _attempt: Option<&crate::services::oplog::OplogReadAttempt>,
     ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
         self.get(id).await
+    }
+
+    async fn get_with_authority(
+        &self,
+        id: &OwnedAgentId,
+        attempt: Option<&crate::services::oplog::OplogReadAttempt>,
+        _receipt: Option<&crate::services::oplog::OplogReadReceipt>,
+    ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
+        self.get_with_attempt(id, attempt).await
     }
 
     /// Enumerates the workers this executor must recover, per assigned shard.
@@ -475,6 +501,15 @@ pub trait WorkerService: Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError>;
+
+    /// Resolves identity and publishes the validated read authority when available.
+    async fn resolve_agent_identity_with_receipt(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        _receipt: &crate::services::oplog::OplogReadReceipt,
+    ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
+        self.resolve_agent_identity(owned_agent_id).await
+    }
 
     /// Writes the cached status *blob* for the worker (no `RunningWorkers` index maintenance).
     ///
@@ -760,7 +795,8 @@ impl DefaultWorkerService {
     ) -> Result<(), WorkerExecutorError> {
         let lock = self.invocation_result_index_lock(owned_agent_id);
         let _guard = lock.inner.lock().await;
-        self.remove_all_fields(
+        cache::remove_all_fields(
+            self.key_value_storage.as_ref(),
             owned_agent_id,
             Self::invocation_result_index_namespace(owned_agent_id, fingerprint),
             "invocation-result index",
@@ -786,36 +822,6 @@ impl DefaultWorkerService {
             .await
             .map(|_| ())
             .map_err(WorkerExecutorError::runtime)
-    }
-
-    async fn remove_all_fields(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        namespace: KeyValueStorageNamespace,
-        description: &str,
-    ) -> Result<(), WorkerExecutorError> {
-        let fields = self
-            .key_value_storage
-            .with("worker", "remove")
-            .keys(namespace.clone())
-            .await
-            .map_err(|err| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to list {description} fields for {owned_agent_id}: {err}"
-                ))
-            })?;
-        if !fields.is_empty() {
-            self.key_value_storage
-                .with("worker", "remove")
-                .del_many(namespace, fields.into())
-                .await
-                .map_err(|err| {
-                    WorkerExecutorError::runtime(format!(
-                        "failed to remove {description} for {owned_agent_id}: {err}"
-                    ))
-                })?;
-        }
-        Ok(())
     }
 }
 

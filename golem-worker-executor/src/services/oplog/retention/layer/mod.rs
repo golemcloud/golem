@@ -14,19 +14,23 @@
 
 //! The oplog layer that keeps reads at or after the retained start.
 //!
-//! The layer sits directly on the base oplog service, and it is the only layer that reads the
-//! retention record. Every read through the oplog stack goes through it, except the reads of a
-//! staged oplog: `create_staged` gives the handle of the inner service. The layers below it move
-//! entries between storage tiers with their own handles and do not see the retained start.
+//! The layer sits directly on the base oplog service. It reads the KV retention record first
+//! and delegates misses to the inner service using the read's authority. Every read through the
+//! oplog stack goes through it, except the reads of a staged oplog: `create_staged` gives the
+//! handle of the inner service. The layers below it move entries between storage tiers with
+//! their own handles and do not see the retained start.
 
-use super::{OplogRetention, read_oplog_retention, remove_oplog_retention};
+use super::{
+    OplogRetention, read_oplog_retention, read_optional_oplog_retention, remove_oplog_retention,
+};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
     CommitLevel, CreateStagedError, DurableStreamBatchBuilder, IndexedReservedStartBuilder,
     OpenContext, Oplog, OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError,
-    OplogLifecycleGuard, OplogService, OrderedOplogStart, RawDurableStreamSessionStatus,
-    RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, SealService, StagePublication,
-    StreamSessionIndexService, UnreadableOplog, WorkerTasks,
+    OplogLifecycleGuard, OplogReadContext, OplogReadObservation, OplogReadReceipt, OplogService,
+    OrderedOplogStart, RawDurableStreamSessionStatus, RawOplogPayloadDownloadError,
+    ReservedRawStartBuilder, ScanPage, SealService, StagePublication, StreamSessionIndexService,
+    UnreadableOplog, WorkerTasks,
 };
 use crate::storage::indexed::AgentObservationSink;
 use crate::storage::keyvalue::KeyValueStorage;
@@ -323,31 +327,64 @@ impl RetentionOplogService {
 
     /// Reads `n` entries from `idx` with `read`. A read of the `Create` entry alone and an empty
     /// read need the retained start only when they fail, so the usual identity read costs no
-    /// record lookup. Every other read loads the record once, before the read.
+    /// record lookup. Every other read checks KV before polling the source, then resolves a
+    /// miss through the authority selected by that read before exposing its result.
     async fn read_with_retention<Fut>(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: OplogReadObservation<'_>,
         read: Fut,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>
     where
         Fut: Future<Output = Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>>,
     {
         let agent_id = &owned_agent_id.agent_id;
-        if OplogRetention::read_needs_start(idx, n) {
-            let retention = self.retention(owned_agent_id, agent_mode).await?;
-            read_retained(retention, agent_id, idx, n, read).await
+        let needs_start = OplogRetention::read_needs_start(idx, n);
+        let stored = if needs_start {
+            read_optional_oplog_retention(
+                self.key_value_storage.as_ref(),
+                owned_agent_id,
+                agent_mode,
+            )
+            .await?
         } else {
-            match read.await {
-                Ok(entries) => Ok(entries),
-                // A failed read of the record keeps the error of the read, which is the cause.
-                Err(unreadable) => Err(match self.retention(owned_agent_id, agent_mode).await {
-                    Ok(retention) => retention.classify_unreadable(unreadable),
-                    Err(_) => unreadable,
-                }),
+            None
+        };
+        if let Some(retention) = stored {
+            return read_retained(retention, agent_id, idx, n, read).await;
+        }
+        let result = read.await;
+        if !needs_start && result.is_ok() {
+            return result;
+        }
+        let context = match observation {
+            OplogReadObservation::Indexed(sink) => Some(OplogReadContext::Observed(sink)),
+            OplogReadObservation::Automatic(receipt) => {
+                receipt.attempt().map(OplogReadContext::Attempt)
             }
+        };
+        if needs_start && context.is_none() && result.is_err() {
+            return result;
+        }
+        let retention = if needs_start {
+            self.inner
+                .retention(owned_agent_id, agent_mode, context)
+                .await
+        } else if context.is_none() {
+            read_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode).await
+        } else {
+            self.retention(owned_agent_id, agent_mode, context).await
+        };
+        match retention {
+            Ok(retention) => {
+                retention.check_agent_read(agent_id, idx, n)?;
+                result.map_err(|error| retention.classify_unreadable(error))
+            }
+            Err(_) if !needs_start && result.is_err() => result,
+            Err(error) => Err(error),
         }
     }
 }
@@ -522,7 +559,6 @@ impl OplogService for RetentionOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
-        let retention = self.retention(owned_agent_id, agent_mode).await?;
         let inner = self
             .inner
             .open(
@@ -535,6 +571,17 @@ impl OplogService for RetentionOplogService {
                 last_known_status,
                 execution_status,
                 shard_epoch,
+            )
+            .await?;
+        let retention = self
+            .retention(
+                owned_agent_id,
+                agent_mode,
+                context
+                    .construction_observation
+                    .as_deref()
+                    .map(OplogReadContext::Observed)
+                    .or_else(|| context.attempt.as_deref().map(OplogReadContext::Attempt)),
             )
             .await?;
         Ok(Arc::new(RetentionOplog::new(
@@ -557,6 +604,17 @@ impl OplogService for RetentionOplogService {
             .await
     }
 
+    async fn get_last_index_with_receipt(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        receipt: &OplogReadReceipt,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.inner
+            .get_last_index_with_receipt(owned_agent_id, agent_mode, receipt)
+            .await
+    }
+
     async fn try_get_last_index(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -572,8 +630,22 @@ impl OplogService for RetentionOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        context: Option<OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        read_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode).await
+        match read_optional_oplog_retention(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+        )
+        .await?
+        {
+            Some(retention) => Ok(retention),
+            None => {
+                self.inner
+                    .retention(owned_agent_id, agent_mode, context)
+                    .await
+            }
+        }
     }
 
     async fn assert_owning_epoch(
@@ -604,7 +676,7 @@ impl OplogService for RetentionOplogService {
                 expected_epoch,
             )
             .await?;
-        remove_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode)
+        remove_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id)
             .await
             .map_err(OplogError::Maintenance)
     }
@@ -615,15 +687,18 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        let receipt = OplogReadReceipt::default();
+        let observation = observation.unwrap_or(OplogReadObservation::Automatic(&receipt));
         self.read_with_retention(
             owned_agent_id,
             agent_mode,
             idx,
             n,
+            observation,
             self.inner
-                .read_exact(owned_agent_id, agent_mode, idx, n, observation),
+                .read_exact(owned_agent_id, agent_mode, idx, n, Some(observation)),
         )
         .await
     }
@@ -634,15 +709,18 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        let receipt = OplogReadReceipt::default();
+        let observation = observation.unwrap_or(OplogReadObservation::Automatic(&receipt));
         self.read_with_retention(
             owned_agent_id,
             agent_mode,
             idx,
             n,
+            observation,
             self.inner
-                .read_source(owned_agent_id, agent_mode, idx, n, observation),
+                .read_source(owned_agent_id, agent_mode, idx, n, Some(observation)),
         )
         .await
     }

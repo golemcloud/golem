@@ -5263,7 +5263,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     .await
     .unwrap();
     let retention = oplog_service
-        .retention(&owned_agent_id, AgentMode::Durable)
+        .retention(&owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap();
     let expired = WorkerExecutorError::oplog_expired(agent_id, retained_start);
@@ -5508,6 +5508,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
+            None,
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
@@ -5538,6 +5539,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
         oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
+        None,
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
@@ -5805,7 +5807,7 @@ impl RetainedAttribution {
     ) -> Vec<PublicOplogEntryAttribution> {
         let retention = self
             .oplog_service
-            .retention(&self.owned_agent_id, AgentMode::Durable)
+            .retention(&self.owned_agent_id, AgentMode::Durable, None)
             .await
             .unwrap();
         get_public_oplog_chunk(
@@ -6067,7 +6069,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
     retained.advance(retained_start).await;
     let retention = retained
         .oplog_service
-        .retention(&retained.owned_agent_id, AgentMode::Durable)
+        .retention(&retained.owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap();
 
@@ -6161,7 +6163,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
     );
     let retention = retained
         .oplog_service
-        .retention(&retained.owned_agent_id, AgentMode::Durable)
+        .retention(&retained.owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap();
     assert_eq!(
@@ -6246,6 +6248,7 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
             retained.oplog_service.clone(),
             &retained.owned_agent_id,
             AgentMode::Durable,
+            None,
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,

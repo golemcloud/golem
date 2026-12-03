@@ -99,6 +99,27 @@ pub mod sealed_reader;
 
 pub use seal::{AcquisitionReadOwnership, OplogReadAttempt, SealService};
 
+/// Authority input or output for one read. An indexed read is provisional, even when its
+/// observation is empty. An automatic receipt contains only the final, validated attempt.
+#[derive(Clone, Copy)]
+pub enum OplogReadObservation<'a> {
+    Indexed(&'a AgentObservationSink),
+    Automatic(&'a OplogReadReceipt),
+}
+
+#[derive(Default)]
+pub struct OplogReadReceipt(std::sync::OnceLock<Arc<OplogReadAttempt>>);
+
+impl OplogReadReceipt {
+    pub fn attempt(&self) -> Option<&OplogReadAttempt> {
+        self.0.get().map(Arc::as_ref)
+    }
+
+    pub(crate) fn publish(&self, attempt: Arc<OplogReadAttempt>) {
+        let _ = self.0.set(attempt);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum OplogReadContext<'a> {
     Attempt(&'a OplogReadAttempt),
@@ -107,6 +128,18 @@ pub enum OplogReadContext<'a> {
 }
 
 impl OplogReadContext<'_> {
+    pub async fn retention(
+        self,
+        service: &dyn OplogService,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+    ) -> Result<retention::OplogRetention, UnreadableOplog> {
+        match self {
+            Self::Opened(oplog) => Ok(oplog.retention()),
+            _ => service.retention(id, mode, Some(self)).await,
+        }
+    }
+
     pub async fn get_last_index(
         self,
         service: &dyn OplogService,
@@ -134,7 +167,13 @@ impl OplogReadContext<'_> {
             Self::Attempt(attempt) => attempt.read_exact(service, id, mode, idx, n).await,
             Self::Observed(observation) => {
                 service
-                    .read_exact(id, mode, idx, n, Some(observation))
+                    .read_exact(
+                        id,
+                        mode,
+                        idx,
+                        n,
+                        Some(OplogReadObservation::Indexed(observation)),
+                    )
                     .await
             }
             Self::Opened(oplog) => oplog.read_exact(idx, n).await,
@@ -433,6 +472,16 @@ pub trait OplogService: Debug + Send + Sync {
         observation: Option<&AgentObservationSink>,
     ) -> Result<OplogIndex, UnreadableOplog>;
 
+    /// Reads the tail and publishes the validated authority for subsequent reads.
+    async fn get_last_index_with_receipt(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        _receipt: &OplogReadReceipt,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(owned_agent_id, agent_mode, None).await
+    }
+
     /// The last index without panicking on a primary storage failure.
     async fn try_get_last_index(
         &self,
@@ -450,6 +499,7 @@ pub trait OplogService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        context: Option<OplogReadContext<'_>>,
     ) -> Result<retention::OplogRetention, UnreadableOplog>;
 
     /// Deletes the agent's oplog, in every layer. With `expected_epoch` - the epoch the caller's
@@ -487,7 +537,7 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>;
 
     /// Reads the part of the requested range physically present in this service.
@@ -500,7 +550,7 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.read_exact(owned_agent_id, agent_mode, idx, n, observation)
             .await

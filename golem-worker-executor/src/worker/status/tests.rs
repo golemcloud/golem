@@ -6965,6 +6965,7 @@ impl OplogService for TestCase {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
         Ok(OplogRetention::FULL)
     }
@@ -6986,7 +6987,7 @@ impl OplogService for TestCase {
         _agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let mut result = BTreeMap::new();
         let idx_u64: u64 = idx.into();

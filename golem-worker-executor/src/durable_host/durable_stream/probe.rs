@@ -343,9 +343,10 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         key: &StreamAttachmentKey,
     ) -> Result<Option<Vec<ConsumerJournalInspection>>, StreamStoreError> {
         let consumer = OwnedAgentId::new(key.consumer_environment_id, &key.consumer);
+        let metadata_receipt = crate::services::oplog::OplogReadReceipt::default();
         let Some(metadata) = self
             .worker_service
-            .get(&consumer)
+            .get_with_authority(&consumer, None, Some(&metadata_receipt))
             .await
             .map_err(|err| StreamStoreError::Oplog(err.to_string()))?
         else {
@@ -370,25 +371,46 @@ impl StreamAttachmentConsumerProbe for DbDirectStreamAttachmentConsumerProbe {
         if readers.is_empty() {
             return Ok(None);
         }
-        let current = self
-            .oplog_service
-            .get_last_index(&consumer, agent_mode, None)
-            .await?;
+        let receipt = crate::services::oplog::OplogReadReceipt::default();
+        let metadata_context = metadata_receipt
+            .attempt()
+            .map(crate::services::oplog::OplogReadContext::Attempt);
+        let current = match metadata_context {
+            Some(context) => {
+                context
+                    .get_last_index(self.oplog_service.as_ref(), &consumer, agent_mode)
+                    .await?
+            }
+            None => {
+                self.oplog_service
+                    .get_last_index_with_receipt(&consumer, agent_mode, &receipt)
+                    .await?
+            }
+        };
         if !current.is_defined() {
             return Ok(None);
         }
+        let reader = metadata_context.or_else(|| {
+            receipt
+                .attempt()
+                .map(crate::services::oplog::OplogReadContext::Attempt)
+        });
         // The journal of a reader starts at the record that introduced it. A reader introduced
         // below the retained start has records that the oplog does not keep, so it is expired.
-        let retention = self.oplog_service.retention(&consumer, agent_mode).await?;
+        let retention = self
+            .oplog_service
+            .retention(&consumer, agent_mode, reader)
+            .await?;
         readers.iter().try_for_each(|reader_id| {
             retention.check_agent_from(&key.consumer, reader_id.introducing_oplog_index)
         })?;
-        let lineage = StreamForkLineage::load_from_service(
+        let lineage = StreamForkLineage::load_from_service_with_reader(
             self.oplog_service.as_ref(),
             &consumer,
             agent_mode,
             key.expected_consumer_fingerprint,
             current,
+            reader,
         )
         .await
         .map_err(StreamStoreError::from)?;

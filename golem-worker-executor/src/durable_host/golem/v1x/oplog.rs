@@ -29,6 +29,7 @@ use crate::preview2::golem_api_1_x::oplog::HostSearchOplog;
 use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
+use crate::services::oplog::{OplogReadContext, OplogReadReceipt};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
@@ -327,10 +328,11 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
 ) -> Result<crate::model::public_oplog::PublicOplogChunk, String> {
+    let receipt = OplogReadReceipt::default();
     let identity = ctx
         .state
         .worker_service
-        .resolve_agent_identity(&entry.owned_agent_id)
+        .resolve_agent_identity_with_receipt(&entry.owned_agent_id, &receipt)
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
@@ -346,6 +348,7 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         ctx.state.oplog_service(),
         &entry.owned_agent_id,
         identity.agent_mode,
+        receipt.attempt().map(OplogReadContext::Attempt),
         identity.create_parameters().component_id,
         identity.create_parameters().owner_kind,
         identity.create_parameters().agent_type_name.as_ref(),
@@ -362,10 +365,11 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
 ) -> Result<crate::model::public_oplog::PublicOplogSearchResult, String> {
+    let receipt = OplogReadReceipt::default();
     let identity = ctx
         .state
         .worker_service
-        .resolve_agent_identity(&entry.owned_agent_id)
+        .resolve_agent_identity_with_receipt(&entry.owned_agent_id, &receipt)
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
@@ -381,6 +385,7 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         ctx.state.oplog_service(),
         &entry.owned_agent_id,
         identity.agent_mode,
+        receipt.attempt().map(OplogReadContext::Attempt),
         identity.create_parameters().component_id,
         identity.create_parameters().owner_kind,
         identity.create_parameters().agent_type_name.as_ref(),

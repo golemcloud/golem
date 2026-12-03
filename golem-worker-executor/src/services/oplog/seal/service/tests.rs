@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use test_r::test;
 
 mod deletion_tests;
+mod retention_tests;
 mod scan_tests;
 
 trait SealServiceTestExt {
@@ -802,6 +803,7 @@ async fn mode_addressed_records_list_only_the_requested_namespace() {
             seal.read_with_authority(
                 &missing,
                 mode,
+                None,
                 |observations| {
                     let missing = &missing;
                     let indexed = &f.indexed;
@@ -1487,6 +1489,7 @@ async fn release_during_indexed_reads_uses_the_frozen_history() {
 #[test_r::timeout("60s")]
 async fn same_epoch_release_and_unseal_retries_gapped_reads_and_bounds_churn() {
     use crate::services::oplog::tests::ReadCountingIndexedStorage;
+    use crate::services::oplog::{OplogReadObservation, OplogReadReceipt};
 
     for (initial_marker, exhaust_retries) in [(true, false), (false, false), (true, true)] {
         let storage = Arc::new(ReadCountingIndexedStorage::new());
@@ -1509,9 +1512,17 @@ async fn same_epoch_release_and_unseal_retries_gapped_reads_and_bounds_churn() {
         let (mut waiting, mut resume) =
             storage.pause_next_read(pending.state.primary_namespace(), false);
         let reader = tokio::spawn(async move {
-            service
-                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
-                .await
+            let receipt = OplogReadReceipt::default();
+            let result = service
+                .read_exact(
+                    &id,
+                    AgentMode::Durable,
+                    OplogIndex::INITIAL,
+                    9,
+                    Some(OplogReadObservation::Automatic(&receipt)),
+                )
+                .await;
+            (result, receipt)
         });
         let attempts = if exhaust_retries {
             seal.indexed_retry.max_attempts.max(1)
@@ -1535,11 +1546,25 @@ async fn same_epoch_release_and_unseal_retries_gapped_reads_and_bounds_churn() {
             (waiting, resume) = storage.pause_next_read(pending.state.primary_namespace(), false);
             finish_empty_read.send(()).unwrap();
         }
-        let result = reader.await.unwrap();
+        let (result, receipt) = reader.await.unwrap();
         if exhaust_retries {
             assert!(result.unwrap_err().is_transient());
+            assert!(receipt.attempt().is_none());
         } else {
             assert_eq!(result.unwrap(), f.original);
+            let attempt = receipt
+                .attempt()
+                .expect("the successful read publishes authority");
+            assert!(seal.validate_read_attempt(&f.id(), attempt).await.unwrap());
+            assert_eq!(
+                attempt.observation().first(),
+                Some(
+                    storage
+                        .observe_agent("test", "winning_receipt", &f.id())
+                        .await
+                        .unwrap()
+                )
+            );
         }
     }
 }
@@ -1590,6 +1615,8 @@ async fn record_lookup_revalidates_absence_before_using_the_frozen_last_index() 
 #[test]
 #[test_r::timeout("60s")]
 async fn frozen_read_failure_retries_only_when_authority_changed() {
+    use crate::services::oplog::{OplogReadObservation, OplogReadReceipt};
+
     for restore in [false, true] {
         let f = Fixture::new(Arc::new(InMemoryIndexedStorage::new())).await;
         let seal = f.service();
@@ -1610,9 +1637,17 @@ async fn frozen_read_failure_retries_only_when_authority_changed() {
                 level: 0,
             });
         let reader = tokio::spawn(async move {
-            service
-                .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 9, None)
-                .await
+            let receipt = OplogReadReceipt::default();
+            let result = service
+                .read_exact(
+                    &id,
+                    AgentMode::Durable,
+                    OplogIndex::INITIAL,
+                    9,
+                    Some(OplogReadObservation::Automatic(&receipt)),
+                )
+                .await;
+            (result, receipt)
         });
         waiting.await.unwrap();
         if restore {
@@ -1620,11 +1655,13 @@ async fn frozen_read_failure_retries_only_when_authority_changed() {
         }
         f.blobs.fail_next_read();
         resume.send(()).unwrap();
-        let result = reader.await.unwrap();
+        let (result, receipt) = reader.await.unwrap();
         if restore {
             assert_eq!(result.unwrap(), f.original);
+            assert!(receipt.attempt().unwrap().is_present());
         } else {
             assert!(result.is_err());
+            assert!(receipt.attempt().unwrap().record().is_some());
         }
     }
 }

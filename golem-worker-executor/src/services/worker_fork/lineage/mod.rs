@@ -41,6 +41,7 @@ enum LineageSource<'a> {
         service: &'a dyn OplogService,
         owner: &'a OwnedAgentId,
         mode: AgentMode,
+        reader: Option<crate::services::oplog::OplogReadContext<'a>>,
     },
 }
 
@@ -56,7 +57,8 @@ impl LineageSource<'_> {
                 service,
                 owner,
                 mode,
-            } => service.retention(owner, *mode).await,
+                reader,
+            } => service.retention(owner, *mode, *reader).await,
         }
     }
 
@@ -71,7 +73,15 @@ impl LineageSource<'_> {
                 service,
                 owner,
                 mode,
-            } => service.read_exact(owner, *mode, index, count, None).await,
+                reader,
+            } => match reader {
+                Some(reader) => {
+                    reader
+                        .read_exact(*service, owner, *mode, index, count)
+                        .await
+                }
+                None => service.read_exact(owner, *mode, index, count, None).await,
+            },
         }
         .map_err(|error| error.error)
     }
@@ -87,6 +97,7 @@ impl LineageSource<'_> {
                 service,
                 owner,
                 mode,
+                ..
             } => service.download_payload(owner, *mode, payload).await,
         }
         .map_err(|error| {
@@ -105,6 +116,7 @@ impl LineageSource<'_> {
                 service,
                 owner,
                 mode,
+                ..
             } => service.download_payload(owner, *mode, payload).await,
         }
         .map_err(|error| {
@@ -121,6 +133,17 @@ impl StreamForkLineage {
         from: OplogIndex,
         horizon: OplogIndex,
     ) -> Result<bool, UnreadableOplog> {
+        Self::suffix_contains_fork_cut_with_reader(service, owner, mode, from, horizon, None).await
+    }
+
+    pub async fn suffix_contains_fork_cut_with_reader(
+        service: &dyn OplogService,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
+        from: OplogIndex,
+        horizon: OplogIndex,
+        reader: Option<crate::services::oplog::OplogReadContext<'_>>,
+    ) -> Result<bool, UnreadableOplog> {
         let unreadable = |error| UnreadableOplog::new(&owner.agent_id, error);
         if from > horizon {
             return Ok(false);
@@ -129,6 +152,7 @@ impl StreamForkLineage {
             service,
             owner,
             mode,
+            reader,
         };
         let retention = source.retention().await?;
         let mut next = from;
@@ -208,14 +232,26 @@ impl StreamForkLineage {
         service: &dyn OplogService,
         owner: &OwnedAgentId,
         mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        horizon: OplogIndex,
+    ) -> Result<Self, UnreadableOplog> {
+        Self::load_from_service_with_reader(service, owner, mode, fingerprint, horizon, None).await
+    }
+
+    pub async fn load_from_service_with_reader(
+        service: &dyn OplogService,
+        owner: &OwnedAgentId,
+        mode: AgentMode,
         _fingerprint: AgentFingerprint,
         horizon: OplogIndex,
+        reader: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<Self, UnreadableOplog> {
         Self::load_from_source(
             LineageSource::Service {
                 service,
                 owner,
                 mode,
+                reader,
             },
             horizon,
             None,

@@ -64,6 +64,7 @@ pub async fn last_error_with_reader<T: HasOplogService + HasConfig>(
     }
 
     let service = this.oplog_service();
+    let receipt = crate::services::oplog::OplogReadReceipt::default();
     let last_index = match reader {
         Some(reader) => {
             reader
@@ -72,17 +73,19 @@ pub async fn last_error_with_reader<T: HasOplogService + HasConfig>(
         }
         None => {
             service
-                .get_last_index(owned_agent_id, agent_mode, None)
+                .get_last_index_with_receipt(owned_agent_id, agent_mode, &receipt)
                 .await
         }
     }?;
     if last_index == OplogIndex::NONE {
         return Ok(None);
     }
-    let retention = this
-        .oplog_service()
-        .retention(owned_agent_id, agent_mode)
-        .await?;
+    let reader = reader.or_else(|| {
+        receipt
+            .attempt()
+            .map(crate::services::oplog::OplogReadContext::Attempt)
+    });
+    let retention = read_retention(this, owned_agent_id, agent_mode, reader).await?;
 
     let mut first_error = None;
     let mut first_retry_from = OplogIndex::NONE;
@@ -189,6 +192,7 @@ pub async fn last_error_with_reader<T: HasOplogService + HasConfig>(
 
 /// Reads back oplog entries starting from `last_oplog_idx` and collects stderr logs, with a maximum
 /// number of entries, and at most until the beginning of the last invocation.
+#[cfg(test)]
 pub async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     this: &T,
     owned_agent_id: &OwnedAgentId,
@@ -196,6 +200,38 @@ pub async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
     last_oplog_idx: OplogIndex,
 ) -> String {
     recover_stderr_logs_with_reader(this, owned_agent_id, agent_mode, last_oplog_idx, None).await
+}
+
+impl crate::services::oplog::OplogReadContext<'_> {
+    pub(crate) async fn recover_stderr_logs<T: HasOplogService + HasConfig>(
+        self,
+        this: &T,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        last_oplog_idx: OplogIndex,
+    ) -> String {
+        recover_stderr_logs_with_reader(
+            this,
+            owned_agent_id,
+            agent_mode,
+            last_oplog_idx,
+            Some(self),
+        )
+        .await
+    }
+}
+
+async fn read_retention<T: HasOplogService>(
+    this: &T,
+    id: &OwnedAgentId,
+    mode: AgentMode,
+    reader: Option<crate::services::oplog::OplogReadContext<'_>>,
+) -> Result<OplogRetention, UnreadableOplog> {
+    let service = this.oplog_service();
+    match reader {
+        Some(reader) => reader.retention(service.as_ref(), id, mode).await,
+        None => service.retention(id, mode, None).await,
+    }
 }
 
 async fn read_error_range<T: HasOplogService>(
@@ -233,11 +269,7 @@ async fn recover_stderr_logs_with_reader<T: HasOplogService + HasConfig>(
     let mut current_stderr_entries_batch = Vec::new();
     let mut first_seen_invocation = None;
 
-    let Ok(retention) = this
-        .oplog_service()
-        .retention(owned_agent_id, agent_mode)
-        .await
-    else {
+    let Ok(retention) = read_retention(this, owned_agent_id, agent_mode, reader).await else {
         return String::new();
     };
 

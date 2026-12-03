@@ -404,6 +404,17 @@ impl OplogService for ForwardingOplogService {
             .await
     }
 
+    async fn get_last_index_with_receipt(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        receipt: &crate::services::oplog::OplogReadReceipt,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.inner
+            .get_last_index_with_receipt(owned_agent_id, agent_mode, receipt)
+            .await
+    }
+
     async fn try_get_last_index(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -430,8 +441,11 @@ impl OplogService for ForwardingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        self.inner.retention(owned_agent_id, agent_mode).await
+        self.inner
+            .retention(owned_agent_id, agent_mode, context)
+            .await
     }
 
     async fn delete(
@@ -459,7 +473,7 @@ impl OplogService for ForwardingOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
             .read_exact(owned_agent_id, agent_mode, idx, n, observation)
@@ -472,7 +486,7 @@ impl OplogService for ForwardingOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
             .read_source(owned_agent_id, agent_mode, idx, n, observation)

@@ -88,6 +88,15 @@ impl DefaultWorkerService {
         &self,
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
+        self.resolve_agent_identity_publishing_authority(owned_agent_id, None)
+            .await
+    }
+
+    pub(super) async fn resolve_agent_identity_publishing_authority(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        receipt: Option<&crate::services::oplog::OplogReadReceipt>,
+    ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         if let Some(seal) = self
             .oplog_service
             .seal_service()
@@ -97,6 +106,7 @@ impl DefaultWorkerService {
                 .read_with_authority(
                     owned_agent_id,
                     None,
+                    receipt,
                     |observation| async move {
                         self.resolve_present_agent_identity(owned_agent_id, Some(&observation))
                             .await
@@ -277,44 +287,6 @@ impl DefaultWorkerService {
             .await
     }
 
-    pub(super) async fn remove_cached_agent_mode_if_fingerprint(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError> {
-        let namespace = KeyValueStorageNamespace::Worker {
-            owned_agent_id: owned_agent_id.clone(),
-        };
-        let key = Self::agent_mode_key(owned_agent_id);
-        let current = self
-            .key_value_storage
-            .with_entity("worker", "remove_cached_agent_mode", "agent_mode")
-            .get_raw(namespace.clone(), &key)
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
-        let Some(current) = current else {
-            return Ok(());
-        };
-        let matches = decode::<CachedAgentMode>(&current)
-            .ok()
-            .is_some_and(|cached| cached.fingerprint == fingerprint);
-        if matches {
-            self.key_value_storage
-                .with_entity("worker", "remove_cached_agent_mode", "agent_mode")
-                .compare_and_mutate_many_raw(
-                    namespace,
-                    &key,
-                    Some(&current),
-                    &[],
-                    &[&key],
-                    DERIVED_CACHE_EXPIRY,
-                )
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
-        }
-        Ok(())
-    }
-
     async fn read_agent_identity_in_mode(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -329,7 +301,9 @@ impl DefaultWorkerService {
                         agent_mode,
                         OplogIndex::INITIAL,
                         1,
-                        Some(observation),
+                        Some(crate::services::oplog::OplogReadObservation::Indexed(
+                            observation,
+                        )),
                     )
                     .await?
             }

@@ -334,6 +334,7 @@ impl OplogService for FrozenIndexSource {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
         self.validate(id, mode)?;
         Ok(self.oplog.retention())
@@ -373,7 +374,7 @@ impl OplogService for FrozenIndexSource {
         mode: AgentMode,
         start: OplogIndex,
         count: u64,
-        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.validate(id, mode)?;
         if count > 0
@@ -1184,7 +1185,7 @@ impl StreamSessionIndexService {
         join_or_park_at_runtime_shutdown(spawn_with_activity(async move {
             let lock = this.index_lock(&id);
             let _guard = lock.inner.lock().await;
-            this.clear_inner(&id, fingerprint).await
+            Self::clear_stored(this.kv.as_ref(), &id, fingerprint).await
         }))
         .await
         .map_err(|err| format!("stream session index task failed: {err}"))?
@@ -1224,21 +1225,19 @@ impl StreamSessionIndexService {
         }
     }
 
-    async fn clear_inner(
-        &self,
+    pub async fn clear_stored(
+        kv: &(dyn KeyValueStorage + Send + Sync),
         id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
     ) -> Result<(), SessionError> {
         let namespace = Self::namespace(id, fingerprint);
         loop {
-            let expected = self
-                .kv
+            let expected = kv
                 .with_entity("stream_session_index", "snapshot_clear", "metadata")
                 .get_raw(namespace.clone(), METADATA_FIELD)
                 .await
                 .map_err(|error| unanswered_index_read(&namespace, error))?;
-            let mut keys = self
-                .kv
+            let mut keys = kv
                 .with("stream_session_index", "snapshot_clear")
                 .keys(namespace.clone())
                 .await
@@ -1250,8 +1249,7 @@ impl StreamSessionIndexService {
                 keys.push(METADATA_FIELD.into());
             }
             let deletions: Vec<_> = keys.iter().map(String::as_str).collect();
-            if self
-                .kv
+            if kv
                 .with_entity("stream_session_index", "clear", "metadata")
                 .compare_and_mutate_many_raw(
                     namespace.clone(),
@@ -1288,9 +1286,9 @@ impl StreamSessionIndexService {
         let payload_error = |index, error| {
             UnreadableOplog::of_payload(&id.agent_id, "stream index payload", index, error)
         };
-        // The index covers the retained oplog: the entries before its start are gone. The
-        // `Create` entry is kept below the start, and names the producer.
-        let retention = oplog.retention(id, mode).await?;
+        // A covered index needs no authority lookup. An expired range supplies the boundary
+        // from the same read attempt before the index skips its removed prefix.
+        let mut retention = OplogRetention::FULL;
         loop {
             let mut expected = self
                 .kv
@@ -1349,9 +1347,51 @@ impl StreamSessionIndexService {
             else {
                 return Ok(());
             };
-            let mut entries = oplog
-                .read_exact(id, mode, chunk.start, chunk.count, None)
+            let receipt = crate::services::oplog::OplogReadReceipt::default();
+            let mut entries = match oplog
+                .read_exact(
+                    id,
+                    mode,
+                    chunk.start,
+                    chunk.count,
+                    Some(crate::services::oplog::OplogReadObservation::Automatic(
+                        &receipt,
+                    )),
+                )
+                .await
+            {
+                Ok(entries) => entries,
+                Err(error) if matches!(error.error, OplogReadError::Expired { retained_start } if retained_start > retention.start()) =>
+                {
+                    let advanced = oplog
+                        .retention(
+                            id,
+                            mode,
+                            receipt
+                                .attempt()
+                                .map(crate::services::oplog::OplogReadContext::Attempt),
+                        )
+                        .await?;
+                    if advanced.start() <= retention.start() {
+                        return Err(error.into());
+                    }
+                    retention = advanced;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            retention = oplog
+                .retention(
+                    id,
+                    mode,
+                    receipt
+                        .attempt()
+                        .map(crate::services::oplog::OplogReadContext::Attempt),
+                )
                 .await?;
+            let reader = receipt
+                .attempt()
+                .map(crate::services::oplog::OplogReadContext::Attempt);
             if entries.is_empty() {
                 return Err(
                     format!("empty oplog range while indexing stream sessions for {id}").into(),
@@ -1407,12 +1447,13 @@ impl StreamSessionIndexService {
                     }
                     found
                 } else {
-                    StreamForkLineage::suffix_contains_fork_cut(
+                    StreamForkLineage::suffix_contains_fork_cut_with_reader(
                         oplog.as_ref(),
                         id,
                         mode,
                         metadata.lineage_discovered_through.next(),
                         horizon,
+                        reader,
                     )
                     .await?
                 };
@@ -1424,12 +1465,13 @@ impl StreamSessionIndexService {
                         StreamForkLineage::load_at_horizon(open.as_ref(), id, fingerprint, horizon)
                             .await?
                     } else {
-                        StreamForkLineage::load_from_service(
+                        StreamForkLineage::load_from_service_with_reader(
                             oplog.as_ref(),
                             id,
                             mode,
                             fingerprint,
                             horizon,
+                            reader,
                         )
                         .await?
                     };

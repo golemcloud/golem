@@ -234,7 +234,13 @@ impl OplogReadAttempt {
             return Ok(BTreeMap::new());
         }
         if self.source.get().is_none() || self.is_present() {
-            let read = service.read_source(id, mode, idx, n, Some(&self.observation));
+            let read = service.read_source(
+                id,
+                mode,
+                idx,
+                n,
+                Some(super::OplogReadObservation::Indexed(&self.observation)),
+            );
             let result = if let Some(claim) = self.take_pending_claim().await {
                 let (result, claim) = claim
                     .reconcile_observed_read(id, &self.observation, read)
@@ -258,6 +264,12 @@ impl OplogReadAttempt {
         else {
             return Ok(BTreeMap::new());
         };
+        if super::retention::OplogRetention::read_needs_start(idx, n) {
+            service
+                .retention(id, mode, Some(super::OplogReadContext::Attempt(self)))
+                .await?
+                .check_agent_read(&id.agent_id, idx, n)?;
+        }
         let result =
             super::sealed_reader::read_sealed_source(self.blobs.as_ref(), id, record, idx, n)
                 .await
@@ -282,7 +294,13 @@ impl OplogReadAttempt {
             if n == 0 {
                 return Ok(BTreeMap::new());
             }
-            let read = service.read_exact(id, mode, idx, n, Some(&self.observation));
+            let read = service.read_exact(
+                id,
+                mode,
+                idx,
+                n,
+                Some(super::OplogReadObservation::Indexed(&self.observation)),
+            );
             let result = if let Some(claim) = self.take_pending_claim().await {
                 let (result, claim) = claim
                     .reconcile_observed_read(id, &self.observation, read)
@@ -312,7 +330,18 @@ impl OplogReadAttempt {
             self.frozen_read_failed
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        result
+        match result {
+            Err(error) if !super::retention::OplogRetention::read_needs_start(idx, n) => Err(
+                match service
+                    .retention(id, mode, Some(super::OplogReadContext::Attempt(self)))
+                    .await
+                {
+                    Ok(retention) => retention.classify_unreadable(error),
+                    Err(_) => error,
+                },
+            ),
+            other => other,
+        }
     }
 
     pub fn record(&self) -> Option<&SealRecord> {
@@ -468,6 +497,18 @@ pub struct SealRecord {
     /// Only ephemeral agents move pending promises out of PostgreSQL.
     pub pending_promises: BTreeSet<OplogIndex>,
     pub rejected_periodic_snapshots: BTreeSet<OplogIndex>,
+    pub durable_retention: Option<super::retention::OplogRetention>,
+    pub ephemeral_retention: Option<super::retention::OplogRetention>,
+}
+
+impl SealRecord {
+    pub fn retention(&self, mode: AgentMode) -> super::retention::OplogRetention {
+        match mode {
+            AgentMode::Durable => self.durable_retention,
+            AgentMode::Ephemeral => self.ephemeral_retention,
+        }
+        .unwrap_or(super::retention::OplogRetention::FULL)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
@@ -749,6 +790,14 @@ pub async fn read_sealed_record(
             listed,
             "body identity or snapshot does not match key",
         ));
+    }
+    for retention in [body.durable_retention, body.ephemeral_retention]
+        .into_iter()
+        .flatten()
+    {
+        retention
+            .validate()
+            .map_err(|error| invalid_record(listed, error))?;
     }
     body.metadata.last_known_status.agent_mode = body.metadata.agent_mode;
     Ok(Box::new(body))

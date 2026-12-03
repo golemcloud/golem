@@ -1004,6 +1004,8 @@ async fn first_trimmed_seal_without_marker_does_not_merge_unidentified_moved_dat
             completed_promises: BTreeMap::from([(OplogIndex::from_u64(3), vec![99])]),
             pending_promises: BTreeSet::new(),
             rejected_periodic_snapshots: BTreeSet::from([OplogIndex::from_u64(8)]),
+            durable_retention: None,
+            ephemeral_retention: None,
         };
         put_seal(&f, &record, f.metadata.fingerprint, 5, 0).await;
         f.put_promise(4, Some(vec![4])).await;

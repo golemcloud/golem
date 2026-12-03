@@ -317,6 +317,8 @@ fn record(owned: &OwnedAgentId) -> SealRecord {
             OplogIndex::from_u64(2),
             OplogIndex::from_u64(8),
         ]),
+        durable_retention: None,
+        ephemeral_retention: None,
     }
 }
 

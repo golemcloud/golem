@@ -20,7 +20,8 @@ use super::{
     extract_owned_agent_id, golem, info_span, to_protobuf_resource_description,
 };
 use crate::model::public_oplog::with_expected_request;
-use crate::services::{HasAgentTypesService, HasComponentService, HasOplogService};
+use crate::services::worker::WorkerMetadataReadAuthority;
+use crate::services::{HasAgentTypesService, HasComponentService, HasConfig, HasOplogService};
 use golem_common::model::agent::{AgentKey, ParsedAgentKey};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::type_id::TypeId;
@@ -37,36 +38,70 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
 
-        let metadata = Worker::<Ctx>::get_latest_metadata(self, &owned_agent_id)
-            .await?
-            .ok_or(WorkerExecutorError::worker_not_found(
-                owned_agent_id.agent_id(),
-            ))?;
-
-        let retained_start = if request.include_retained_start {
-            Some(
-                self.oplog_service()
-                    .retention(&owned_agent_id, metadata.agent_mode)
+        let seal = self
+            .oplog_service()
+            .seal_service()
+            .filter(|seal| seal.enabled());
+        for _ in 0..self.config().indexed_storage_retry.max_attempts.max(1) {
+            let (metadata, authority) =
+                Worker::<Ctx>::get_latest_metadata_with_authority(self, &owned_agent_id)
                     .await?
-                    .start(),
-            )
-        } else {
-            None
-        };
-        let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
-            self,
-            &owned_agent_id,
-            metadata.agent_mode,
-            &metadata.last_known_status,
-            None,
-        )
-        .await?;
+                    .ok_or(WorkerExecutorError::worker_not_found(
+                        owned_agent_id.agent_id(),
+                    ))?;
 
-        let metadata = self.with_expected_requests(metadata).await;
-        Ok((
-            Self::create_proto_metadata(metadata, last_error_and_retry_count)?,
-            retained_start,
-        ))
+            let result = async {
+                let reader = authority.context();
+                let retained_start = if request.include_retained_start {
+                    let service = self.oplog_service();
+                    let retention = match reader {
+                        Some(reader) => {
+                            reader
+                                .retention(service.as_ref(), &owned_agent_id, metadata.agent_mode)
+                                .await?
+                        }
+                        None => {
+                            service
+                                .retention(&owned_agent_id, metadata.agent_mode, None)
+                                .await?
+                        }
+                    };
+                    Some(retention.start())
+                } else {
+                    None
+                };
+                let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
+                    self,
+                    &owned_agent_id,
+                    metadata.agent_mode,
+                    &metadata.last_known_status,
+                    reader,
+                )
+                .await?;
+                Ok::<_, WorkerExecutorError>((retained_start, last_error_and_retry_count))
+            }
+            .await;
+            // Retention and error history extend the metadata attempt. A changed source must
+            // not turn a recorded error into an empty tail or expose an obsolete read failure.
+            if let (Some(seal), WorkerMetadataReadAuthority::Automatic(receipt)) =
+                (&seal, &authority)
+                && let Some(attempt) = receipt.attempt()
+                && !seal.validate_read_attempt(&owned_agent_id, attempt).await?
+            {
+                continue;
+            }
+            let (retained_start, last_error_and_retry_count) = result?;
+            let metadata = self.with_expected_requests(metadata).await;
+            return Ok((
+                Self::create_proto_metadata(metadata, last_error_and_retry_count)?,
+                retained_start,
+            ));
+        }
+        Err(WorkerExecutorError::OplogUnavailable {
+            details: format!(
+                "Oplog authority changed repeatedly while reading metadata for {owned_agent_id}"
+            ),
+        })
     }
 
     /// Resolves a key to the current agent that owns it. It never creates an agent. An agent at

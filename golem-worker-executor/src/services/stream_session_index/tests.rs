@@ -265,6 +265,22 @@ async fn the_coverage_probe_of_an_exact_lookup_is_a_coverage_read() {
         .lookup_latest(&fixture.id, AgentMode::Durable, fixture.fingerprint, &key)
         .await
         .unwrap();
+    let indexed_reads = fixture.indexed.read_count();
+    fixture
+        .index
+        .catch_up(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            horizon,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.indexed.read_count(),
+        indexed_reads,
+        "covered catch-up must not read oplog data or authority"
+    );
     let counts = || {
         (
             fixture.faults.attempts(),
@@ -467,4 +483,195 @@ async fn an_exact_lookup_answers_its_horizon_when_coverage_becomes_corrupt_after
         .expect("the session is prepared at the horizon");
 
     assert_eq!(status.first_prepared, Some(horizon));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn stream_index_retention_clamps_catch_up_without_inventing_coverage_below_the_start() {
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry};
+    use golem_common::model::ShardEpoch;
+
+    let retained = RetainedOplog::new().await;
+    let create = retained.create_entry();
+    let OplogEntry::Create { parameters, .. } = &create else {
+        unreachable!()
+    };
+    let fingerprint = AgentFingerprint(parameters.instance_id);
+    let _handle = retained.create(create, ShardEpoch(1)).await;
+    let id = &retained.owned_agent_id;
+    let key = StreamSessionKey {
+        callee_environment_id: id.environment_id,
+        callee: id.agent_id,
+        callee_fingerprint: fingerprint,
+        idempotency_key: InvocationId(Uuid::from_u128(0x0016_28d0)),
+    };
+    retained
+        .add([
+            dated_entry(2),
+            dated_entry(3),
+            DurableStreamOplogRecord::Session(
+                None,
+                Box::new(StreamSessionRecord::Prepared(prepared(&key))),
+            )
+            .into_inline_entry(),
+        ])
+        .await;
+    retained.advance(4).await;
+    let source: Arc<dyn OplogService> = retained.service.clone();
+    let kv = retained.key_value_storage();
+    let index = StreamSessionIndexService::new(kv.clone(), Arc::downgrade(&source));
+    let namespace = StreamSessionIndexService::namespace(id, fingerprint);
+
+    index
+        .catch_up(id, AgentMode::Durable, fingerprint, OplogIndex::from_u64(3))
+        .await
+        .unwrap();
+    let rows = kv
+        .with_entity("test", "snapshot", "index")
+        .get_all_raw(namespace.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "no session row exists below the retained start"
+    );
+    let metadata = decode::<Metadata>(&rows[0].1).unwrap();
+    assert_eq!(metadata.covered_through, OplogIndex::NONE);
+
+    index
+        .catch_up(id, AgentMode::Durable, fingerprint, OplogIndex::from_u64(4))
+        .await
+        .unwrap();
+    let session = index
+        .lookup_persisted(
+            id,
+            AgentMode::Durable,
+            fingerprint,
+            OplogIndex::from_u64(4),
+            &key.idempotency_key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.first_prepared, Some(OplogIndex::from_u64(4)));
+    let metadata = kv
+        .with_entity("test", "read", "metadata")
+        .get_raw(namespace, METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode::<Metadata>(&metadata).unwrap().covered_through,
+        OplogIndex::from_u64(4)
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn an_unreadable_stream_range_does_not_publish_sessions_or_coverage() {
+    let fixture = fixture("index-unreadable-range").await;
+    let oplog = open_oplog(&fixture).await;
+    let key = session_key(&fixture, 0x0016_28d1);
+    let prepared = prepare_horizon(&fixture, &oplog, &key).await;
+    fixture
+        .indexed
+        .append(
+            "test",
+            "corrupt",
+            "entry",
+            IndexedStorageNamespace::OpLog {
+                owned_agent_id: fixture.id.clone(),
+                agent_mode: AgentMode::Durable,
+            },
+            &fixture.id.storage_key(),
+            u64::from(prepared.next()),
+            vec![0xff, 0xff, 0xff],
+            crate::storage::indexed::WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
+    fixture
+        .index
+        .catch_up(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            prepared.next(),
+        )
+        .await
+        .expect_err("a range containing an unreadable entry must not publish its prepared session");
+    let rows = fixture
+        .kv
+        .with_entity("test", "snapshot", "index")
+        .get_all_raw(StreamSessionIndexService::namespace(
+            &fixture.id,
+            fixture.fingerprint,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only initialized metadata may remain");
+    assert_eq!(
+        decode::<Metadata>(&rows[0].1).unwrap().covered_through,
+        OplogIndex::NONE
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_frozen_stream_index_publishes_only_to_its_scratch_storage() {
+    let fixture = fixture("index-frozen-scratch").await;
+    let oplog = open_oplog(&fixture).await;
+    let key = session_key(&fixture, 0x0016_28d2);
+    let horizon = prepare_horizon(&fixture, &oplog, &key).await;
+    let frozen = StreamSessionIndexService::new_frozen(
+        Arc::downgrade(&oplog),
+        fixture.id.clone(),
+        AgentMode::Durable,
+        fixture.fingerprint,
+        horizon,
+    );
+    frozen
+        .catch_up(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            horizon,
+        )
+        .await
+        .unwrap();
+    let session = frozen
+        .lookup_persisted(
+            &fixture.id,
+            AgentMode::Durable,
+            fixture.fingerprint,
+            horizon,
+            &key.idempotency_key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.first_prepared, Some(horizon));
+    let namespace = StreamSessionIndexService::namespace(&fixture.id, fixture.fingerprint);
+    assert!(
+        fixture
+            .kv
+            .with_entity("test", "snapshot", "index")
+            .get_all_raw(namespace.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a frozen catch-up must not initialize or publish the shared index"
+    );
+    let metadata = frozen
+        .kv
+        .with_entity("test", "read", "metadata")
+        .get_raw(namespace, METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode::<Metadata>(&metadata).unwrap().covered_through,
+        horizon
+    );
 }

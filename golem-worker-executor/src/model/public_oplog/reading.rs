@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::services::golem_config::ScanBudget;
+use crate::services::oplog::OplogReadContext;
 use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
 use golem_common::model::oplog::{OplogCursor, OplogScan, OplogScanAllowance};
 use golem_service_base::error::worker_executor::StaleCursorReason;
@@ -206,15 +207,24 @@ pub async fn get_public_oplog_entry(
     component_revision: Option<ComponentRevision>,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogEntryWithIndex, WorkerExecutorError> {
+    let receipt = crate::services::oplog::OplogReadReceipt::default();
     let last_index = oplog_service
-        .get_last_index(owned_agent_id, agent_mode, None)
+        .get_last_index_with_receipt(owned_agent_id, agent_mode, &receipt)
         .await?;
     if oplog_index < OplogIndex::INITIAL || oplog_index > last_index {
         return Err(WorkerExecutorError::invalid_request(format!(
             "agent {owned_agent_id} has no oplog entry at index {oplog_index}"
         )));
     }
-    let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
+    let retention = oplog_service
+        .retention(
+            owned_agent_id,
+            agent_mode,
+            receipt
+                .attempt()
+                .map(crate::services::oplog::OplogReadContext::Attempt),
+        )
+        .await?;
     retention.check_agent_read(&owned_agent_id.agent_id, oplog_index, 1)?;
     let component_revision = match component_revision {
         Some(component_revision) => component_revision,
@@ -1021,6 +1031,7 @@ pub async fn get_guest_oplog_chunk(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    reader: Option<OplogReadContext<'_>>,
     owner_component_id: ComponentId,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
@@ -1030,7 +1041,7 @@ pub async fn get_guest_oplog_chunk(
     claims: ClaimVisibility,
 ) -> Result<PublicOplogChunk, String> {
     let retention = oplog_service
-        .retention(owned_agent_id, agent_mode)
+        .retention(owned_agent_id, agent_mode, reader)
         .await
         .map_err(|error| error.to_string())?;
     let revision = match continued {
@@ -1076,6 +1087,7 @@ pub async fn search_guest_oplog(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    reader: Option<OplogReadContext<'_>>,
     owner_component_id: ComponentId,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
@@ -1089,7 +1101,7 @@ pub async fn search_guest_oplog(
 ) -> Result<PublicOplogSearchResult, String> {
     let query = Query::parse(query)?;
     let retention = oplog_service
-        .retention(owned_agent_id, agent_mode)
+        .retention(owned_agent_id, agent_mode, reader)
         .await
         .map_err(|error| error.to_string())?;
     let (start, revision) = guest_search_start(

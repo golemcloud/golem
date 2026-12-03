@@ -364,6 +364,46 @@ async fn list_agents(
     }
 }
 
+async fn metadata_with_retained_start(
+    executor: &TestWorkerExecutor,
+    id: &OwnedAgentId,
+) -> anyhow::Result<(AgentMetadataDto, u64)> {
+    let (metadata, retained_start) = metadata_endpoint(executor, id, true).await?;
+    Ok((
+        metadata,
+        retained_start.context("requested retained start")?,
+    ))
+}
+
+async fn metadata_endpoint(
+    executor: &TestWorkerExecutor,
+    id: &OwnedAgentId,
+    include_retained_start: bool,
+) -> anyhow::Result<(AgentMetadataDto, Option<u64>)> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        GetAgentMetadataRequest, get_agent_metadata_response,
+    };
+
+    let response = executor
+        .client
+        .clone()
+        .get_agent_metadata(GetAgentMetadataRequest {
+            agent_id: Some(id.agent_id.into()),
+            environment_id: Some(id.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            include_retained_start,
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(get_agent_metadata_response::Result::Success(metadata)) => Ok((
+            metadata.try_into().map_err(anyhow::Error::msg)?,
+            response.retained_start,
+        )),
+        other => anyhow::bail!("metadata endpoint failed: {other:?}"),
+    }
+}
+
 /// The observer never connects to the indexed database. Every statement in that database counts,
 /// including pool setup, locks and transaction utilities, regardless of its query text.
 async fn indexed_statement_calls(observer: &PgPool, database: &str) -> anyhow::Result<i64> {
@@ -1081,6 +1121,402 @@ async fn sealed_postgres_lifecycle_survives_restart(
         .collected(&[(ephemeral, AgentMode::Ephemeral)], None)
         .await?;
     stores.wait_counts([0; 6]).await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("5m")]
+async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::ShardId;
+    use golem_common::model::component::ComponentRevision;
+    use golem_common::model::oplog::{LogLevel, OplogEntry};
+    use golem_worker_executor::services::oplog::OplogOpenPurpose;
+    use golem_worker_executor::services::oplog::retention::OplogRetention;
+    use golem_worker_executor::services::{HasOplogService, HasWorkerService};
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+    use golem_worker_executor::storage::keyvalue::{
+        KeyValueStorage, KeyValueStorageError, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+    };
+
+    let stores = ArchiveStores::new(true).await?;
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let storage: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> =
+        Arc::new(Mutex::new(None));
+    let mut overrides = stores.overrides.clone();
+    let configure = overrides.configure.clone().unwrap();
+    overrides.configure = Some(Arc::new(move |config| {
+        configure(config);
+        config.max_in_function_retry_delay = Duration::ZERO;
+        config.retry.max_attempts = 1;
+    }));
+    overrides.wrap_key_value_storage = Some(Arc::new({
+        let storage = storage.clone();
+        let faults = faults.clone();
+        move |inner| {
+            *storage.lock().unwrap() = Some(inner.clone());
+            Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+        }
+    }));
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    stores.renew()?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host)
+        .store()
+        .await?;
+    let key = agent_key!("GolemHostApi", "sealed-retained-metadata");
+    let id = executor.start_agent(&component.id, key.clone()).await?;
+    let gate = faults.gate_next(
+        "create",
+        KeyValueStorageError::other("retained metadata promise failure"),
+    );
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &key, "create_promise", data_value!())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), gate.entered()).await?;
+    let log = |message: &str| {
+        OplogEntry::log(
+            None,
+            LogLevel::Stderr,
+            String::new(),
+            message.to_string(),
+            None,
+        )
+    };
+    let excluded = executor
+        .add_and_commit_oplog_entry(
+            &id.agent_id,
+            log("stderr below the retained metadata boundary"),
+        )
+        .await?;
+    let retained_start = executor
+        .add_and_commit_oplog_entry(
+            &id.agent_id,
+            log("stderr above the retained metadata boundary"),
+        )
+        .await?;
+    assert!(retained_start > excluded && excluded > OplogIndex::INITIAL);
+    let retention = OplogRetention::at_boundary(retained_start, ComponentRevision::new(17)?);
+    let ephemeral_retention = OplogRetention::at_boundary(excluded, ComponentRevision::new(9)?);
+    let kv = storage.lock().unwrap().clone().unwrap();
+    // force_oplog_retained_start writes SQLite. This fixture uses the same encoded record
+    // in its captured PostgreSQL storage instead of changing an unrelated SQLite database.
+    kv.with_entity("test", "retained_metadata", "oplog_retention")
+        .set(
+            KeyValueStorageNamespace::AgentOplogRetention {
+                owned_agent_id: id.clone(),
+            },
+            "Durable",
+            &retention,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    kv.with_entity("test", "retained_metadata", "oplog_retention")
+        .set(
+            KeyValueStorageNamespace::AgentOplogRetention {
+                owned_agent_id: id.clone(),
+            },
+            "Ephemeral",
+            &ephemeral_retention,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let status_before_failure = executor
+        .active_agents()
+        .try_get(&id)
+        .await
+        .context("the paused invocation keeps its worker cached")?
+        .get_latest_worker_metadata()
+        .await
+        .last_known_status;
+    assert!(status_before_failure.oplog_idx >= retained_start);
+    gate.release();
+    let failure = invocation
+        .await?
+        .expect_err("the injected promise failure must reach the caller");
+    assert!(format!("{failure:#}").contains("retained metadata promise failure"));
+    executor
+        .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+        .await?;
+    stores.sealed(&id, AgentMode::Durable).await?;
+    stores.wait_counts([0; 6]).await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+
+    // Keep the manual marked-present interval independent of the scheduler's archive tick.
+    let configure = overrides.configure.clone().unwrap();
+    overrides.configure = Some(Arc::new(move |config| {
+        configure(config);
+        config.oplog.archive_interval = Duration::from_secs(3600);
+    }));
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    stores.renew()?;
+    let check_metadata = |metadata: &AgentMetadataDto, start: u64| {
+        assert_eq!(start, retained_start.as_u64());
+        assert_eq!(metadata.status, AgentStatus::Failed);
+        let error = metadata
+            .last_error
+            .as_deref()
+            .expect("retained error must be reported");
+        assert!(
+            error.contains("retained metadata promise failure"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("stderr below the retained metadata boundary"),
+            "{error}"
+        );
+        assert!(!error.contains("OplogExpired"), "{error}");
+    };
+    let (sealed_metadata, start) = metadata_with_retained_start(&executor, &id).await?;
+    check_metadata(&sealed_metadata, start);
+    assert_eq!(executor.get_worker_metadata(&id).await?, sealed_metadata);
+    assert_eq!(
+        stores.counts().await?,
+        [0; 6],
+        "sealed metadata must not restore rows"
+    );
+
+    let service = executor.services().oplog_service();
+    let seal = service.seal_service().context("seal service is enabled")?;
+    let record = seal.record(&id).await?.context("sealed agent record")?;
+    assert_eq!(record.durable_retention, Some(retention));
+    assert_eq!(record.ephemeral_retention, Some(ephemeral_retention));
+    assert_eq!(
+        service.retention(&id, AgentMode::Durable, None).await?,
+        retention
+    );
+    let assignment = stores
+        .shard
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .current_assignment()?;
+    let epoch = assignment
+        .epoch_of(&ShardId::from_agent_id(
+            &id.agent_id,
+            assignment.number_of_shards,
+        ))
+        .context("agent shard is assigned")?;
+    seal.unseal_record(&id, epoch, &record, OplogOpenPurpose::Delete)
+        .await?;
+    let pending = seal
+        .prepare(record.metadata.clone(), epoch)
+        .await?
+        .context("restored history remains sealable")?;
+    seal.remove_moved_copies(&pending).await?;
+    let marked_counts = stores.counts().await?;
+    assert_eq!(
+        marked_counts[2], 0,
+        "cleanup removes the restored retention row"
+    );
+    assert!(
+        marked_counts[0] > 0,
+        "the marked-present manifests still exist"
+    );
+    let (marked_metadata, start) = metadata_with_retained_start(&executor, &id).await?;
+    check_metadata(&marked_metadata, start);
+    assert_eq!(marked_metadata, sealed_metadata);
+    let worker_service = executor.services().worker_service();
+    assert!(
+        kv.with_entity("test", "status_after_metadata", "status")
+            .get_raw(
+                KeyValueStorageNamespace::AgentStatus {
+                    owned_agent_id: id.clone(),
+                    fingerprint: record.metadata.fingerprint,
+                },
+                "core",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?
+            .is_some(),
+        "the owner's marked-present read publishes a status cache"
+    );
+    assert!(
+        kv.with("test", "retention_after_metadata")
+            .keys(KeyValueStorageNamespace::AgentOplogRetention {
+                owned_agent_id: id.clone(),
+            })
+            .await
+            .map_err(anyhow::Error::msg)?
+            .is_empty(),
+        "metadata must not recreate the retention row"
+    );
+    let after_metadata = stores.counts().await?;
+    assert!(after_metadata[2] > marked_counts[2]);
+    assert_eq!(
+        [&after_metadata[..2], &after_metadata[3..]],
+        [&marked_counts[..2], &marked_counts[3..]],
+        "marked-present reads only publish derived KV caches"
+    );
+    worker_service
+        .remove_cached_status(&id, record.metadata.fingerprint)
+        .await?;
+    golem_worker_executor::services::stream_session_index::StreamSessionIndexService::clear_stored(
+        kv.as_ref(),
+        &id,
+        record.metadata.fingerprint,
+    )
+    .await?;
+    assert!(seal.release(&pending).await?);
+    let released_counts = stores.counts().await?;
+    assert_eq!(&released_counts[..5], &[0; 5]);
+    let (resealed_metadata, start) = metadata_with_retained_start(&executor, &id).await?;
+    check_metadata(&resealed_metadata, start);
+    assert_eq!(resealed_metadata, sealed_metadata);
+    assert_eq!(
+        stores.counts().await?,
+        released_counts,
+        "resealed metadata must not restore rows"
+    );
+    let resealed = seal.record(&id).await?.context("resealed agent record")?;
+    assert_eq!(resealed.durable_retention, Some(retention));
+    assert_eq!(resealed.ephemeral_retention, Some(ephemeral_retention));
+
+    for include_retained_start in [false, true] {
+        for release_during_status_fold in [true, false] {
+            let scenario = format!(
+                "include_retained_start={include_retained_start}, release_during_status_fold={release_during_status_fold}"
+            );
+            let resealed = seal
+                .record(&id)
+                .await?
+                .with_context(|| format!("current sealed record before {scenario}"))?;
+            assert!(
+                !executor.worker_is_cached(&id).await,
+                "the endpoint must select persisted authority, not a resident actor"
+            );
+            seal.unseal_record(&id, epoch, &resealed, OplogOpenPurpose::Delete)
+                .await
+                .with_context(|| format!("unseal before {scenario}"))?;
+            let baseline = if release_during_status_fold {
+                // This is the real status before the failed host call, not a fabricated index.
+                // It forces a tail fold after WorkerService has returned its Present receipt.
+                assert!(
+                    status_before_failure.oplog_idx < resealed.metadata.last_known_status.oplog_idx
+                );
+                status_before_failure.clone()
+            } else {
+                // A current baseline needs no fold read. The first retention read is therefore
+                // in the endpoint, after get_latest_metadata_with_authority has returned.
+                resealed.metadata.last_known_status.clone()
+            };
+            executor
+                .services()
+                .worker_service()
+                .write_cached_status(&id, resealed.metadata.fingerprint, None, baseline)
+                .await
+                .with_context(|| format!("seed cached baseline for {scenario}"))?;
+            let (present_metadata, present_start) =
+                metadata_endpoint(&executor, &id, include_retained_start)
+                    .await
+                    .with_context(|| format!("read stable Present metadata for {scenario}"))?;
+            assert_eq!(
+                present_metadata, sealed_metadata,
+                "the same cached baseline must reconstruct correctly without movement"
+            );
+            assert_eq!(
+                present_start,
+                include_retained_start.then_some(retained_start.as_u64())
+            );
+            let cached_reads = faults.calls("read_cached_status");
+            let first_read = faults.gate_next_pass("read_retention");
+            let request = tokio::spawn({
+                let executor = executor.clone();
+                let id = id.clone();
+                async move { metadata_endpoint(&executor, &id, include_retained_start).await }
+            });
+            tokio::time::timeout(Duration::from_secs(20), first_read.entered())
+                .await
+                .context("waiting for the metadata request's dependent retention read")?;
+            assert_eq!(
+                faults.calls("read_cached_status"),
+                cached_reads + 1,
+                "identity selection must consume the seeded cached status exactly once"
+            );
+            let tail_read = if !release_during_status_fold && include_retained_start {
+                // Let the optional retained-start lookup finish before pausing the last-error
+                // tail. Arm its successor before releasing this gate, so there is no race.
+                let tail_read = faults.gate_next_pass("read_retention");
+                first_read.release();
+                tokio::time::timeout(Duration::from_secs(20), tail_read.entered())
+                    .await
+                    .context("waiting for last-error retention after the optional lookup")?;
+                Some(tail_read)
+            } else {
+                None
+            };
+            assert!(!request.is_finished());
+            let present_counts = stores.counts().await?;
+            assert!(present_counts[0] > 0, "the selected source is PG-present");
+            let pending = seal
+                .prepare(resealed.metadata.clone(), epoch)
+                .await
+                .with_context(|| format!("prepare reseal for {scenario}"))?
+                .context("the paused metadata source remains sealable")?;
+            worker_service
+                .remove_cached_status(&id, resealed.metadata.fingerprint)
+                .await
+                .with_context(|| format!("remove cached status for {scenario}"))?;
+            golem_worker_executor::services::stream_session_index::StreamSessionIndexService::clear_stored(
+                kv.as_ref(),
+                &id,
+                resealed.metadata.fingerprint,
+            )
+            .await
+            .with_context(|| format!("clear stream index for {scenario}"))?;
+            seal.remove_moved_copies(&pending)
+                .await
+                .with_context(|| format!("remove moved copies for {scenario}"))?;
+            assert!(
+                seal.release(&pending)
+                    .await
+                    .with_context(|| format!("release indexed rows for {scenario}"))?
+            );
+            let released_counts = stores.counts().await?;
+            assert_eq!(&released_counts[..5], &[0; 5]);
+            assert!(
+                !request.is_finished(),
+                "release must finish before the dependent read resumes"
+            );
+            tail_read.as_ref().unwrap_or(&first_read).release();
+            let (metadata, start) = tokio::time::timeout(Duration::from_secs(20), request)
+                .await
+                .with_context(|| format!("wait for metadata retry for {scenario}"))?
+                .with_context(|| format!("join metadata request for {scenario}"))?
+                .with_context(|| format!("read metadata after release for {scenario}"))?;
+            assert_eq!(
+                start,
+                include_retained_start.then_some(retained_start.as_u64())
+            );
+            check_metadata(&metadata, retained_start.as_u64());
+            assert_eq!(
+                metadata, sealed_metadata,
+                "release during status_fold={release_during_status_fold}, include_retained_start={include_retained_start} must preserve sealed metadata and its recorded error"
+            );
+            assert_eq!(
+                stores.counts().await?,
+                released_counts,
+                "metadata retries must not restore per-agent rows"
+            );
+        }
+    }
     executor.shutdown_and_wait_for_invocation_loops().await?;
     Ok(())
 }

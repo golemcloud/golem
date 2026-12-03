@@ -66,6 +66,7 @@ struct IndexTestOplogService {
     churn_authority:
         std::sync::OnceLock<Arc<crate::storage::indexed::memory::InMemoryIndexedStorage>>,
     reads: StdMutex<Vec<(OplogIndex, u64)>>,
+    retention_reads: AtomicUsize,
     delete_attempts: AtomicUsize,
     pause_next_read: AtomicBool,
     released_read_behavior: AtomicUsize,
@@ -82,6 +83,7 @@ impl IndexTestOplogService {
             archive: std::sync::OnceLock::new(),
             churn_authority: std::sync::OnceLock::new(),
             reads: StdMutex::new(Vec::new()),
+            retention_reads: AtomicUsize::new(0),
             delete_attempts: AtomicUsize::new(0),
             pause_next_read: AtomicBool::new(false),
             released_read_behavior: AtomicUsize::new(0),
@@ -138,9 +140,11 @@ impl OplogService for IndexTestOplogService {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let Some((archive, observation)) = self.archive.get().zip(observation) else {
+        let Some((archive, crate::services::oplog::OplogReadObservation::Indexed(observation))) =
+            self.archive.get().zip(observation)
+        else {
             return self.read_exact(id, mode, idx, n, None).await;
         };
         // Both sides of the fault gate read the actual manifest and chunks. In particular,
@@ -286,7 +290,9 @@ impl OplogService for IndexTestOplogService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
+        self.retention_reads.fetch_add(1, Ordering::Relaxed);
         Ok(OplogRetention::FULL)
     }
 
@@ -308,7 +314,7 @@ impl OplogService for IndexTestOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if let Some(observation) = observation
             && self.archive.get().is_some()
@@ -344,6 +350,14 @@ impl OplogService for IndexTestOplogService {
                         crate::services::oplog::OplogReadSource::Primary,
                         "released during read",
                     ),
+                ));
+            }
+            3 => {
+                return Err(UnreadableOplog::new(
+                    &_owned_agent_id.agent_id,
+                    crate::services::oplog::OplogReadError::Expired {
+                        retained_start: OplogIndex::from_u64(4),
+                    },
                 ));
             }
             _ => {}
@@ -794,6 +808,8 @@ impl ColdSealFixture {
             completed_promises: Default::default(),
             pending_promises: Default::default(),
             rejected_periodic_snapshots: Default::default(),
+            durable_retention: None,
+            ephemeral_retention: None,
         };
         let config = crate::services::golem_config::OplogConfig {
             blob_storage_layers: blob_layers,
@@ -1185,6 +1201,52 @@ async fn cold_reads_keep_presence_authoritative_without_publishing_caches() {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn an_owners_cold_metadata_read_publishes_a_reusable_status_cache() {
+    for marked in [false, true] {
+        let fixture = ColdSealFixture::with_live_shard_lease().await;
+        if marked {
+            fixture.publish_record().await;
+            fixture.install_generation().await;
+        }
+        let first = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
+        let cached = fixture
+            .service
+            .read_cached_status(&fixture.id(), fixture.record.metadata.fingerprint)
+            .await
+            .unwrap();
+        assert_eq!(cached, first.last_known_status);
+        assert!(cached.is_some());
+        let writes = fixture.faults.calls("update_status");
+        let second = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
+        assert_eq!(second.last_known_status, first.last_known_status);
+        assert_eq!(fixture.faults.calls("update_status"), writes);
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn marked_present_metadata_folds_the_suffix_after_the_moved_status_boundary() {
+    let mut fixture = ColdSealFixture::new().await;
+    fixture.record.metadata.last_known_status.oplog_idx = OplogIndex::INITIAL;
+    fixture.record.metadata.last_known_status.status = AgentStatus::Idle;
+    fixture.publish_record().await;
+    fixture.install_generation().await;
+    let status = fixture
+        .service
+        .get(&fixture.id())
+        .await
+        .unwrap()
+        .unwrap()
+        .last_known_status
+        .unwrap();
+    assert_eq!(status.oplog_idx, OplogIndex::from_u64(2));
+    assert_eq!(status.status, AgentStatus::Suspended);
+    assert_eq!(status.total_linear_memory_size, 9876);
+    fixture.assert_no_cold_caches().await;
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sealing() {
     use crate::storage::indexed::IndexedStorage;
     use crate::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
@@ -1207,8 +1269,15 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
         (1, None, true),
     ];
     for (blob_layers, indexed, enabled) in cases {
-        let fixture =
-            ColdSealFixture::with_seal_storage(blob_layers, indexed, Some(blobs.clone())).await;
+        let shard = Arc::new(ShardServiceDefault::new());
+        shard.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(1))]));
+        let fixture = ColdSealFixture::with_seal_storage_and_shard(
+            blob_layers,
+            indexed,
+            Some(blobs.clone()),
+            shard,
+        )
+        .await;
         assert_eq!(fixture.oplog.seal.get().unwrap().enabled(), enabled);
         assert_eq!(
             fixture
@@ -1266,8 +1335,11 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
                     .is_some()
             );
         } else {
-            assert_eq!(fixture.cold_cache_mutations(), mutations);
-            fixture.assert_no_cold_caches().await;
+            assert_eq!(
+                fixture.faults.calls("write_cached_agent_mode"),
+                mutations[0]
+            );
+            assert!(fixture.faults.calls("update_status") > mutations[2]);
         }
     }
 }
@@ -1363,7 +1435,10 @@ async fn cold_reads_retry_the_whole_read_after_release_and_same_epoch_restoratio
     use crate::storage::indexed::IndexedStorage;
     for metadata_read in [false, true] {
         for behavior in [1, 2] {
-            let fixture = ColdSealFixture::new().await;
+            let mut fixture = ColdSealFixture::new().await;
+            // A Present retry folds the archived Suspend after the moved baseline.
+            fixture.record.metadata.last_known_status.oplog_idx = OplogIndex::INITIAL;
+            fixture.record.metadata.last_known_status.status = AgentStatus::Idle;
             fixture.install_generation().await;
             let before = fixture
                 .indexed
@@ -1376,10 +1451,10 @@ async fn cold_reads_retry_the_whole_read_after_release_and_same_epoch_restoratio
             let reader = tokio::spawn(async move {
                 if metadata_read {
                     let result = service.get(&id).await?.unwrap();
-                    assert_ne!(
-                        result.last_known_status.unwrap().total_linear_memory_size,
-                        9876
-                    );
+                    let status = result.last_known_status.unwrap();
+                    assert_eq!(status.total_linear_memory_size, 9876);
+                    assert_eq!(status.oplog_idx, OplogIndex::from_u64(2));
+                    assert_eq!(status.status, AgentStatus::Suspended);
                     Ok(result.initial_worker_metadata.fingerprint)
                 } else {
                     service
@@ -1417,40 +1492,49 @@ async fn cold_reads_retry_the_whole_read_after_release_and_same_epoch_restoratio
 #[test]
 #[test_r::timeout("10s")]
 async fn cold_reads_keep_resident_fingerprint_without_publishing_caches() {
-    let mut fixture = ColdSealFixture::new().await;
-    let actual = fixture.record.metadata.fingerprint;
-    fixture.record.metadata.fingerprint = AgentFingerprint::new();
-    fixture.publish_record().await;
-    let mutations = fixture.cold_cache_mutations();
-    assert_eq!(
-        fixture
-            .service
-            .resolve_agent_identity(&fixture.id())
-            .await
-            .unwrap()
-            .unwrap()
-            .fingerprint,
-        actual
-    );
-    let result = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
-    assert_eq!(result.initial_worker_metadata.fingerprint, actual);
-    assert_eq!(fixture.cold_cache_mutations(), mutations);
-    assert!(
-        fixture
-            .service
-            .read_cached_status(&fixture.id(), actual)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        fixture
-            .service
-            .read_cached_agent_mode(&fixture.id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    for marked in [false, true] {
+        let mut fixture = ColdSealFixture::new().await;
+        let actual = fixture.record.metadata.fingerprint;
+        if marked {
+            fixture.install_generation().await;
+        }
+        fixture.record.metadata.fingerprint = AgentFingerprint::new();
+        fixture.publish_record().await;
+        let mutations = fixture.cold_cache_mutations();
+        assert_eq!(
+            fixture
+                .service
+                .resolve_agent_identity(&fixture.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            actual
+        );
+        let result = fixture.service.get(&fixture.id()).await.unwrap().unwrap();
+        assert_eq!(result.initial_worker_metadata.fingerprint, actual);
+        assert_ne!(
+            result.last_known_status.unwrap().total_linear_memory_size,
+            9876
+        );
+        assert_eq!(fixture.cold_cache_mutations(), mutations);
+        assert!(
+            fixture
+                .service
+                .read_cached_status(&fixture.id(), actual)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fixture
+                .service
+                .read_cached_agent_mode(&fixture.id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -1734,13 +1818,13 @@ async fn rejected_periodic_snapshots_are_exact_indexes_and_incarnation_scoped() 
         expected
     );
 
-    service
-        .remove_split_status(
-            &owned_agent_id,
-            DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
-        )
-        .await
-        .unwrap();
+    cache::remove_split_status(
+        service.key_value_storage.as_ref(),
+        &owned_agent_id,
+        DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         service
             .get_rejected_periodic_snapshots(&owned_agent_id, first)
@@ -1797,9 +1881,11 @@ async fn unreadable_status_cache_is_refolded_and_replaced() {
     let storage = Arc::new(InMemoryKeyValueStorage::new());
     let owned_agent_id = test_owned_agent_id("unreadable-status-cache");
     let fingerprint = AgentFingerprint::new();
+    let shard = Arc::new(ShardServiceDefault::new());
+    shard.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(1))]));
     let service = DefaultWorkerService::new(
         storage.clone(),
-        Arc::new(ShardServiceDefault::new()),
+        shard,
         Arc::new(IndexTestOplogService::new(BTreeMap::from([
             (
                 OplogIndex::INITIAL,
@@ -2655,6 +2741,7 @@ async fn invocation_result_index_ahead_of_status_is_not_reset() {
         .await
         .unwrap();
     oplog.clear_reads();
+    let retention_reads = oplog.retention_reads.load(Ordering::Relaxed);
 
     let stale = invocation_status(2, 2, &[], 0, DeletedRegions::new());
     service
@@ -2668,6 +2755,10 @@ async fn invocation_result_index_ahead_of_status_is_not_reset() {
         .unwrap();
 
     assert!(oplog.read_starts().is_empty());
+    assert_eq!(
+        oplog.retention_reads.load(Ordering::Relaxed),
+        retention_reads
+    );
     assert_eq!(
         invocation_index_metadata(&service, &owned_agent_id)
             .await
@@ -3360,10 +3451,13 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
             fingerprint: second,
         }]
     );
-    service
-        .remove_cached_agent_mode_if_fingerprint(&owned_agent_id, second)
-        .await
-        .unwrap();
+    cache::remove_cached_agent_mode_if_fingerprint(
+        service.key_value_storage.as_ref(),
+        &owned_agent_id,
+        second,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         service
             .read_cached_agent_mode(&owned_agent_id)
@@ -3657,6 +3751,7 @@ impl OplogService for FakeOplogService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
         Ok(OplogRetention::FULL)
     }
@@ -3685,7 +3780,7 @@ impl OplogService for FakeOplogService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
-        _observation: Option<&AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if self.corrupt_after_create.contains(owned_agent_id) {
             return Err(UnreadableOplog {
@@ -3705,7 +3800,7 @@ impl OplogService for FakeOplogService {
         agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
-        _observation: Option<&AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if self.unreadable_after_first_read.contains(owned_agent_id)
             && self.reads.fetch_add(1, Ordering::Relaxed) > 0
@@ -4863,7 +4958,10 @@ async fn invocation_result_index_catches_up_from_the_stored_retained_start() {
     use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry};
     use golem_common::model::ShardEpoch;
 
-    let oplog = RetainedOplog::new().await;
+    let indexed = Arc::new(crate::storage::indexed::memory::InMemoryIndexedStorage::new());
+    let oplog =
+        RetainedOplog::with_storage(indexed.clone(), Arc::new(InMemoryKeyValueStorage::new()))
+            .await;
     let _handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
     let key = idempotency_key("retained");
     let mut entries = BTreeMap::new();
@@ -4882,10 +4980,41 @@ async fn invocation_result_index_catches_up_from_the_stored_retained_start() {
         Arc::new(ShardServiceDefault::new()),
         oplog.service.clone(),
         Arc::new(IndexTestComponentService),
-        Arc::new(GolemConfig::default()),
+        Arc::new({
+            let mut config = GolemConfig::default();
+            config.invocation_results.physical_index_catch_up_chunk_size = 1;
+            config
+        }),
     );
     let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
     let fingerprint = invocation_index_fingerprint();
+    let below_retained_start = invocation_status(3, 0, &[], 0, DeletedRegions::new());
+    service
+        .catch_up_invocation_result_index(
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            fingerprint,
+            &below_retained_start,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        invocation_index_metadata(&service, &oplog.owned_agent_id)
+            .await
+            .covered_through,
+        OplogIndex::INITIAL,
+        "Create is readable, but the expired gap must not fabricate coverage through the horizon"
+    );
+    let rows = service
+        .key_value_storage
+        .with_entity("test", "snapshot", "index")
+        .get_all_raw(DefaultWorkerService::invocation_result_index_namespace(
+            &oplog.owned_agent_id,
+            fingerprint,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only coverage of Create may be published");
     service
         .catch_up_invocation_result_index(
             &oplog.owned_agent_id,
@@ -4903,6 +5032,70 @@ async fn invocation_result_index_catches_up_from_the_stored_retained_start() {
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(5))
     );
+    assert_eq!(
+        invocation_index_metadata(&service, &oplog.owned_agent_id)
+            .await
+            .covered_through,
+        OplogIndex::from_u64(5)
+    );
+    let indexed_reads = indexed.read_count();
+    service
+        .catch_up_invocation_result_index(
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            fingerprint,
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(indexed.read_count(), indexed_reads);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn invocation_result_index_read_failures_do_not_publish_results_or_coverage() {
+    for behavior in [2, 3] {
+        let key = idempotency_key("unreadable");
+        let (service, oplog, owned_agent_id) = index_test_service(invocation_entries(&[key]));
+        // The expired source reports a boundary, but its retention lookup returns FULL.
+        // Retrying that same range would succeed on this fake and fabricate coverage.
+        oplog
+            .released_read_behavior
+            .store(behavior, Ordering::Release);
+        let status = invocation_status(3, 0, &[], 0, DeletedRegions::new());
+        let error = service
+            .catch_up_invocation_result_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+            .expect_err("an unreadable range must not become indexed coverage");
+        if behavior == 3 {
+            assert!(
+                error.to_string().to_lowercase().contains("expired"),
+                "{error}"
+            );
+        }
+        assert_eq!(oplog.read_starts(), vec![OplogIndex::INITIAL]);
+        assert_eq!(
+            invocation_index_metadata(&service, &owned_agent_id)
+                .await
+                .covered_through,
+            OplogIndex::NONE
+        );
+        let rows = service
+            .key_value_storage
+            .with_entity("test", "snapshot", "index")
+            .get_all_raw(DefaultWorkerService::invocation_result_index_namespace(
+                &owned_agent_id,
+                invocation_index_fingerprint(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "only initialized metadata may remain");
+    }
 }
 
 #[test]

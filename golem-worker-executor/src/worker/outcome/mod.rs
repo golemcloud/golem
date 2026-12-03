@@ -286,13 +286,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     {
                         Ok(false)
                     } else {
-                        let stderr = recover_stderr_logs(
-                            self,
-                            &self.owned_agent_id,
-                            self.agent_mode(),
-                            index,
-                        )
-                        .await;
+                        let stderr =
+                            crate::services::oplog::OplogReadContext::Opened(self.oplog.as_ref())
+                                .recover_stderr_logs(
+                                    self,
+                                    &self.owned_agent_id,
+                                    self.agent_mode(),
+                                    index,
+                                )
+                                .await;
                         Err(WorkerExecutorError::worker_creation_failed(
                             self.agent_id(),
                             error.to_string(&stderr),
@@ -390,7 +392,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &self.owned_agent_id,
             self.agent_mode(),
             &latest_status,
-            None,
+            Some(crate::services::oplog::OplogReadContext::Opened(
+                self.oplog.as_ref(),
+            )),
         )
         .await
         .map(|previous| previous.map(|error| error.retry_from))
@@ -1477,15 +1481,19 @@ impl InvocationResult {
                     })
                 }
                 OplogEntry::AgentInvocationFailed { error, .. } => {
-                    let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                    let oplog = services.oplog();
+                    let stderr = crate::services::oplog::OplogReadContext::Opened(oplog.as_ref())
+                        .recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx)
+                        .await;
                     Err(FailedInvocationResult::Method { error, stderr })
                 }
                 OplogEntry::Error {
                     error, retry_from, ..
                 } => {
-                    let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                    let oplog = services.oplog();
+                    let stderr = crate::services::oplog::OplogReadContext::Opened(oplog.as_ref())
+                        .recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx)
+                        .await;
                     Err(FailedInvocationResult::Trap {
                         trap_type: TrapType::Error {
                             error,
@@ -1531,8 +1539,10 @@ async fn read_background_failure<
 ) -> Result<BackgroundFailure, UnreadableOplog> {
     match services.oplog().read(failure_idx).await? {
         OplogEntry::Error { error, .. } => {
-            let stderr =
-                recover_stderr_logs(services, owned_agent_id, agent_mode, failure_idx).await;
+            let oplog = services.oplog();
+            let stderr = crate::services::oplog::OplogReadContext::Opened(oplog.as_ref())
+                .recover_stderr_logs(services, owned_agent_id, agent_mode, failure_idx)
+                .await;
             Ok(BackgroundFailure::Trapped { error, stderr })
         }
         OplogEntry::Exited { .. } => Ok(BackgroundFailure::Exited),

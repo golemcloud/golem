@@ -96,11 +96,20 @@ impl WorkerService for DefaultWorkerService {
         self.get_with_attempt(owned_agent_id, None).await
     }
 
-    #[tracing::instrument(name = "worker_metadata.get", level = "debug", skip_all)]
     async fn get_with_attempt(
         &self,
         owned_agent_id: &OwnedAgentId,
         attempt: Option<&crate::services::oplog::OplogReadAttempt>,
+    ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
+        self.get_with_authority(owned_agent_id, attempt, None).await
+    }
+
+    #[tracing::instrument(name = "worker_metadata.get", level = "debug", skip_all)]
+    async fn get_with_authority(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        attempt: Option<&crate::services::oplog::OplogReadAttempt>,
+        receipt: Option<&crate::services::oplog::OplogReadReceipt>,
     ) -> Result<Option<GetWorkerMetadataResult>, WorkerExecutorError> {
         let lifecycle_gate = self.lifecycle_gate(&owned_agent_id.agent_id);
         let _lifecycle_guard = lifecycle_gate.gate.read().await;
@@ -251,11 +260,28 @@ impl WorkerService for DefaultWorkerService {
                                         last_known_status: None,
                                     }));
                                 }
+                                let moved_status = match (&seal, read_context) {
+                                    (
+                                        Some(seal),
+                                        Some(crate::services::oplog::OplogReadContext::Observed(
+                                            observation,
+                                        )),
+                                    ) => {
+                                        seal.moved_status_for_observation(
+                                            owned_agent_id,
+                                            agent_mode,
+                                            fingerprint,
+                                            observation,
+                                        )
+                                        .await?
+                                    }
+                                    _ => None,
+                                };
                                 let last_known_status = calculate_last_known_status_with_checkpoint_reader(
                             self,
                             owned_agent_id,
                             agent_mode,
-                            None,
+                            moved_status,
                             read_context,
                             || async {
                                 // The checkpoint is only a fold baseline: a read failure here
@@ -293,9 +319,13 @@ impl WorkerService for DefaultWorkerService {
                                     }
                                 };
 
-                                // Enabled sealing leaves cache publication to the live status actor:
-                                // a cold reader's dispatched writes could outlive seal cleanup.
-                                if seal.is_none() {
+                                // The lifecycle gate excludes local cleanup. A shard handoff can
+                                // still overlap this write; the next transition removes its cache.
+                                if self
+                                    .shard_service
+                                    .check_worker(&owned_agent_id.agent_id)
+                                    .is_ok()
+                                {
                                     if agent_mode != AgentMode::Ephemeral {
                                         self.clear_invocation_result_index(
                                             owned_agent_id,
@@ -349,6 +379,7 @@ impl WorkerService for DefaultWorkerService {
                 .read_with_authority(
                     owned_agent_id,
                     None,
+                    receipt,
                     |observation| {
                         let present = &present;
                         async move {
@@ -490,7 +521,8 @@ impl WorkerService for DefaultWorkerService {
         // another incarnation reaches. An in-process retry removes them; after a crash they stay
         // orphaned. Ordinary promise completion checks and writes under the lifecycle gate this
         // holds (`run_excluding_removal`), so no completion on this executor adds a row after it.
-        self.remove_all_fields(
+        cache::remove_all_fields(
+            self.key_value_storage.as_ref(),
             owned_agent_id,
             crate::services::promise::promise_namespace_of(owned_agent_id, fingerprint),
             "promises",
@@ -607,23 +639,12 @@ impl WorkerService for DefaultWorkerService {
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
     ) -> Result<(), WorkerExecutorError> {
-        record_worker_call("remove_cached_status");
         // The result index is part of the status cache. Besides deletion, the cached status is
         // removed when the oplog is fully archived, so that an archived agent keeps nothing in
         // primary storage; the index goes with it and is rebuilt from the oplog on next access.
-        self.clear_invocation_result_index(owned_agent_id, fingerprint)
-            .await?;
-        self.remove_split_status(
-            owned_agent_id,
-            Self::status_namespace(owned_agent_id, fingerprint),
-        )
-        .await?;
-        self.remove_split_status(
-            owned_agent_id,
-            Self::checkpoint_namespace(owned_agent_id, fingerprint),
-        )
-        .await?;
-        self.remove_cached_agent_mode_if_fingerprint(owned_agent_id, fingerprint)
+        let lock = self.invocation_result_index_lock(owned_agent_id);
+        let _guard = lock.inner.lock().await;
+        cache::remove_cached_status(self.key_value_storage.as_ref(), owned_agent_id, fingerprint)
             .await
     }
 
@@ -772,11 +793,9 @@ impl WorkerService for DefaultWorkerService {
             let namespace =
                 Self::invocation_result_index_namespace(owned_agent_id, fingerprint);
             let status_generation = status.invocation_results.revert_generation();
-            // The index covers the retained oplog: the entries before its start are gone.
-            let retention = self
-                .oplog_service
-                .retention(owned_agent_id, agent_mode)
-                .await?;
+            // Covered indexes need no oplog read. A range read supplies authority and reports
+            // an expired prefix before catch-up moves its cursor past that prefix.
+            let mut retention = crate::services::oplog::retention::OplogRetention::FULL;
             'reload: loop {
                 let observed_metadata = self
                     .key_value_storage
@@ -889,10 +908,24 @@ impl WorkerService for DefaultWorkerService {
                         .physical_index_catch_up_chunk_size,
                 ) {
                     let start = chunk.start;
-                    let entries = self
+                    let receipt = crate::services::oplog::OplogReadReceipt::default();
+                    let entries = match self
                         .oplog_service
-                        .read_exact(owned_agent_id, agent_mode, start, chunk.count, None)
-                        .await?;
+                        .read_exact(owned_agent_id, agent_mode, start, chunk.count,
+                            Some(crate::services::oplog::OplogReadObservation::Automatic(&receipt)))
+                        .await {
+                        Ok(entries) => entries,
+                        Err(error) if matches!(error.error, crate::services::oplog::OplogReadError::Expired { retained_start } if retained_start > retention.start()) => {
+                            let advanced = self.oplog_service.retention(owned_agent_id, agent_mode,
+                                receipt.attempt().map(crate::services::oplog::OplogReadContext::Attempt)).await?;
+                            if advanced.start() <= retention.start() {
+                                return Err(error.into());
+                            }
+                            retention = advanced;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     if entries.is_empty() {
                         return Err(WorkerExecutorError::runtime(format!(
                             "failed to advance invocation result index for {owned_agent_id}: oplog range starting at {start} was empty"
@@ -1143,6 +1176,18 @@ impl WorkerService for DefaultWorkerService {
         let _lifecycle_guard = lifecycle_gate.gate.read().await;
         record_worker_call("resolve_agent_identity");
         self.resolve_agent_identity_with_authority(owned_agent_id)
+            .await
+    }
+
+    async fn resolve_agent_identity_with_receipt(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        receipt: &crate::services::oplog::OplogReadReceipt,
+    ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
+        let lifecycle_gate = self.lifecycle_gate(&owned_agent_id.agent_id);
+        let _lifecycle_guard = lifecycle_gate.gate.read().await;
+        record_worker_call("resolve_agent_identity");
+        self.resolve_agent_identity_publishing_authority(owned_agent_id, Some(receipt))
             .await
     }
 

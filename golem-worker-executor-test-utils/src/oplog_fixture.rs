@@ -26,8 +26,9 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
-    OpenContext, Oplog, OplogError, OplogLifecycleGuard, OplogService,
-    RawOplogPayloadDownloadError, ScanPage, StagePublication, UnreadableOplog,
+    OpenContext, Oplog, OplogError, OplogLifecycleGuard, OplogReadContext, OplogReadObservation,
+    OplogReadReceipt, OplogService, RawOplogPayloadDownloadError, ScanPage, StagePublication,
+    UnreadableOplog,
 };
 use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
 use golem_worker_executor::storage::indexed::AgentObservationSink;
@@ -247,12 +248,26 @@ impl OplogService for OplogFixtureService {
         self.inner.try_get_last_index(id, mode, observation).await
     }
 
+    async fn get_last_index_with_receipt(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        receipt: &OplogReadReceipt,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.inner
+            .get_last_index_with_receipt(id, mode, receipt)
+            .await
+    }
+
     async fn retention(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        context: Option<OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        self.inner.retention(owned_agent_id, agent_mode).await
+        self.inner
+            .retention(owned_agent_id, agent_mode, context)
+            .await
     }
 
     async fn delete(
@@ -293,7 +308,7 @@ impl OplogService for OplogFixtureService {
         mode: AgentMode,
         index: OplogIndex,
         count: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.deps.record_oplog_call(id, "service_read_exact");
         self.inner
@@ -307,7 +322,7 @@ impl OplogService for OplogFixtureService {
         mode: AgentMode,
         index: OplogIndex,
         count: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.inner
             .read_source(id, mode, index, count, observation)

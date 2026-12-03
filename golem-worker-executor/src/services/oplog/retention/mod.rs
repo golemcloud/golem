@@ -129,6 +129,16 @@ impl OplogRetention {
         self.revision_before_start
     }
 
+    pub(crate) fn validate(self) -> Result<Self, &'static str> {
+        if self.start() < OplogIndex::INITIAL {
+            Err("the record has a retained start of 0")
+        } else if self.start() == OplogIndex::INITIAL && self != Self::FULL {
+            Err("the record has an invalid boundary revision")
+        } else {
+            Ok(self)
+        }
+    }
+
     /// `index`, or the retained start when `index` is below it.
     pub fn clamp(self, index: OplogIndex) -> OplogIndex {
         index.max(self.retained_start)
@@ -230,7 +240,7 @@ impl OplogRetention {
     /// retained start given as [`OplogReadError::Expired`]. A gap that ends at or after the start
     /// stays a gap, because entries that the oplog keeps are missing. Every other error stays as
     /// it is.
-    fn classify_unreadable(self, unreadable: UnreadableOplog) -> UnreadableOplog {
+    pub(crate) fn classify_unreadable(self, unreadable: UnreadableOplog) -> UnreadableOplog {
         let error = match unreadable.error {
             OplogReadError::Gap { end, .. } if end < self.retained_start => self.expired(),
             other => other,
@@ -302,20 +312,71 @@ async fn load(
                 OplogReadError::corruption(SOURCE, format!("undecodable record: {error}")),
             )
         })?;
-        if retention.retained_start < OplogIndex::INITIAL {
-            return Err(UnreadableOplog::new(
+        retention.validate().map_err(|error| {
+            UnreadableOplog::new(
                 &owned_agent_id.agent_id,
-                OplogReadError::corruption(SOURCE, "the record has a retained start of 0"),
-            ));
-        }
-        if retention.start() == OplogIndex::INITIAL && retention != OplogRetention::FULL {
-            return Err(UnreadableOplog::new(
-                &owned_agent_id.agent_id,
-                OplogReadError::corruption(SOURCE, "the record has an invalid boundary revision"),
-            ));
-        }
+                OplogReadError::corruption(SOURCE, error),
+            )
+        })?;
         Ok((retention, Some(bytes)))
     })
+}
+
+pub(crate) async fn read_optional_oplog_retention(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Result<Option<OplogRetention>, UnreadableOplog> {
+    let (retention, stored) = load(storage, owned_agent_id, agent_mode).await?;
+    Ok(stored.map(|_| retention))
+}
+
+pub(crate) async fn restore_oplog_retention(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+) -> Result<(), String> {
+    let encoded = serialize(&retention)?;
+    let field = field(agent_mode);
+    storage
+        .compare_and_set_many(
+            SVC_NAME,
+            "restore_retention",
+            ENTITY_NAME,
+            namespace(owned_agent_id),
+            field,
+            None,
+            &[],
+            &[(field, &encoded)],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn remove_oplog_retention_copy(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+) -> Result<(), String> {
+    let encoded = serialize(&retention)?;
+    let field = field(agent_mode);
+    storage
+        .compare_and_set_many(
+            SVC_NAME,
+            "remove_retention_copy",
+            ENTITY_NAME,
+            namespace(owned_agent_id),
+            field,
+            Some(&encoded),
+            &[field],
+            &[],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The retention of the oplog of the agent in `agent_mode`.
@@ -331,6 +392,8 @@ pub async fn read_oplog_retention(
 /// The source must still contain the entries before `to`. Each attempt folds the revision changes
 /// below `to` from the boundary it read. The compare-and-set writes the new start and revision
 /// together. If the record changed, the next attempt starts from the new boundary.
+/// The caller must hold the lifecycle guard of an owned open oplog, unsealing first. A cut
+/// must not overlap publication of a seal record or removal of its operational KV copies.
 pub async fn advance_oplog_retention(
     storage: &(dyn KeyValueStorage + Send + Sync),
     oplog: &dyn OplogService,
@@ -410,18 +473,20 @@ async fn try_advance_oplog_retention(
     Ok(written.then_some(advanced))
 }
 
-/// Removes the retention record of the oplog of the agent in `agent_mode`.
+/// Removes both mode fields after logical agent deletion succeeds.
 pub(crate) async fn remove_oplog_retention(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
-    agent_mode: AgentMode,
 ) -> Result<(), String> {
     storage
-        .del(
+        .del_many(
             SVC_NAME,
             "remove_retention",
             namespace(owned_agent_id),
-            field(agent_mode),
+            std::sync::Arc::from([
+                field(AgentMode::Durable).to_string(),
+                field(AgentMode::Ephemeral).to_string(),
+            ]),
         )
         .await
         .map_err(|error| error.to_string())

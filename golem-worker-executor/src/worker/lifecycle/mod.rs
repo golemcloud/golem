@@ -563,10 +563,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let agent_mode = identity.agent_mode;
 
         let oplog_service = deps.oplog_service();
+        let receipt = crate::services::oplog::OplogReadReceipt::default();
         let last_index = oplog_service
-            .get_last_index(owned_agent_id, agent_mode, None)
+            .get_last_index_with_receipt(owned_agent_id, agent_mode, &receipt)
             .await?;
-        let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
+        let retention = oplog_service
+            .retention(
+                owned_agent_id,
+                agent_mode,
+                receipt
+                    .attempt()
+                    .map(crate::services::oplog::OplogReadContext::Attempt),
+            )
+            .await?;
         let read = |index: OplogIndex| {
             let oplog_service = oplog_service.clone();
             async move {

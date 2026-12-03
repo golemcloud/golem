@@ -858,6 +858,7 @@ impl OplogService for PrimaryOplogService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
         Ok(OplogRetention::FULL)
     }
@@ -922,7 +923,7 @@ impl OplogService for PrimaryOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         if n == 0 && observation.is_none() {
             return Ok(BTreeMap::new());
@@ -940,7 +941,7 @@ impl OplogService for PrimaryOplogService {
         agent_mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-        observation: Option<&AgentObservationSink>,
+        observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         record_oplog_call("read");
         let Some(end) = checked_range_end(idx, n)
@@ -949,7 +950,9 @@ impl OplogService for PrimaryOplogService {
             return Ok(BTreeMap::new());
         };
 
-        if let Some(observation) = observation {
+        if let Some(crate::services::oplog::OplogReadObservation::Indexed(observation)) =
+            observation
+        {
             let key = Self::oplog_key(owned_agent_id);
             return Ok(super::reader::read_persisted_oplog_entries_observed(
                 self.indexed_storage.clone(),

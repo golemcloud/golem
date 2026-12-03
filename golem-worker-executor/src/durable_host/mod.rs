@@ -50,7 +50,9 @@ use authorization::context::{
 use authorization::context::{
     component_baseline_effective_surface_from_wallet, live_scope_root_cards_from_states,
 };
-pub(crate) use error_history::{last_error, recover_stderr_logs};
+pub(crate) use error_history::last_error;
+#[cfg(test)]
+pub(crate) use error_history::last_error_with_reader;
 #[cfg(test)]
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;

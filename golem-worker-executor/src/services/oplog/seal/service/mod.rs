@@ -15,10 +15,14 @@
 use super::*;
 use crate::services::golem_config::{OplogConfig, OplogSealMode};
 use crate::services::oplog::epoch::retry_storage_op_fenceable;
+use crate::services::oplog::retention::{
+    OplogRetention, read_optional_oplog_retention, remove_oplog_retention_copy,
+    restore_oplog_retention,
+};
 use crate::services::oplog::sealed_reader::read_sealed;
 use crate::services::oplog::{
     CreateStagedError, DeletionOutcome, OplogError, OplogFence, OplogLifecycleGuard,
-    OplogOpenPurpose,
+    OplogOpenPurpose, OplogReadError, OplogReadReceipt, OplogReadSource, UnreadableOplog,
 };
 use crate::services::promise::{RedisPromiseState, promise_index_from_key, promise_namespace_of};
 use crate::services::scheduler::SchedulerService;
@@ -59,6 +63,7 @@ pub struct PendingSeal {
     key: SealRecordKey,
     listed_records: Vec<ListedSealRecord>,
     rejected_snapshot_copy: Option<Bytes>,
+    retention_copies: [Option<OplogRetention>; 2],
 }
 
 /// Shared storage boundary for sealed oplogs and their moved data. The scheduler is weak:
@@ -229,6 +234,7 @@ impl SealService {
         self.read_with_authority(
             id,
             mode,
+            None,
             |observations| async move {
                 self.indexed
                     .last_id_observed(
@@ -367,13 +373,49 @@ impl SealService {
         fingerprint: AgentFingerprint,
         attempt: &OplogReadAttempt,
     ) -> Result<BTreeSet<OplogIndex>, WorkerExecutorError> {
+        Ok(self
+            .moved_record_for_attempt(id, attempt)
+            .await?
+            .filter(|record| record.metadata.fingerprint == fingerprint)
+            .map_or_else(BTreeSet::new, |record| {
+                record.rejected_periodic_snapshots.clone()
+            }))
+    }
+
+    pub async fn moved_status_for_observation(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<golem_common::model::AgentStatusRecord>, WorkerExecutorError> {
+        if !observation.is_stable() {
+            return Err(OplogReadAttempt::invalidated());
+        }
+        let marker = observation.first().and_then(|observed| match mode {
+            AgentMode::Durable => observed.durable_marker,
+            AgentMode::Ephemeral => observed.ephemeral_marker,
+        });
+        if marker.is_none_or(|marker| marker.fingerprint != fingerprint) {
+            return Ok(None);
+        }
+        let records = list_records(self.blobs.as_ref(), id, mode, "moved_status").await?;
+        Ok(self
+            .record_for_fingerprint(id, mode, fingerprint, &records)
+            .await?
+            .filter(|record| {
+                record.metadata.fingerprint == fingerprint && record.metadata.agent_mode == mode
+            })
+            .map(|record| record.metadata.last_known_status))
+    }
+
+    async fn moved_record_for_attempt<'a>(
+        &self,
+        id: &OwnedAgentId,
+        attempt: &'a OplogReadAttempt,
+    ) -> Result<Option<&'a SealRecord>, WorkerExecutorError> {
         let Some(ReadSelection::Present(present)) = attempt.source.get() else {
-            return Ok(attempt
-                .record()
-                .filter(|record| record.metadata.fingerprint == fingerprint)
-                .map_or_else(BTreeSet::new, |record| {
-                    record.rejected_periodic_snapshots.clone()
-                }));
+            return Ok(attempt.record());
         };
         let moved = present
             .moved
@@ -398,7 +440,10 @@ impl SealService {
                 };
                 for mode in [AgentMode::Durable, AgentMode::Ephemeral]
                     .into_iter()
-                    .filter(|mode| attempt.mode.is_none_or(|known| known == *mode))
+                    .filter(|mode| match mode {
+                        AgentMode::Durable => observation.durable_marker.is_some(),
+                        AgentMode::Ephemeral => observation.ephemeral_marker.is_some(),
+                    })
                 {
                     let records =
                         list_records(self.blobs.as_ref(), id, mode, "read_attempt").await?;
@@ -412,17 +457,83 @@ impl SealService {
                 Ok::<_, WorkerExecutorError>(None)
             })
             .await?;
-        Ok(moved
-            .as_deref()
-            .filter(|record| record.metadata.fingerprint == fingerprint)
-            .map_or_else(BTreeSet::new, |record| {
-                record.rejected_periodic_snapshots.clone()
-            }))
+        Ok(moved.as_deref())
+    }
+
+    pub async fn retention_for_attempt(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        attempt: &OplogReadAttempt,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        let result = async {
+            attempt.selected_source()?;
+            let record = self.moved_record_for_attempt(id, attempt).await?;
+            attempt.selected_source()?;
+            Ok::<_, WorkerExecutorError>(record)
+        }
+        .await;
+        result
+            .map(|record| record.map_or(OplogRetention::FULL, |record| record.retention(mode)))
+            .map_err(|error| {
+                UnreadableOplog::new(
+                    &id.agent_id,
+                    match error {
+                        WorkerExecutorError::OplogReadInvalidated
+                        | WorkerExecutorError::OplogUnavailable { .. }
+                        | WorkerExecutorError::RecoveryRequired { .. } => {
+                            OplogReadError::source_unavailable(
+                                OplogReadSource::Other("retention authority"),
+                                error.to_string(),
+                            )
+                        }
+                        _ => OplogReadError::source_failure(
+                            OplogReadSource::Other("retention authority"),
+                            error.to_string(),
+                        ),
+                    },
+                )
+            })
+    }
+
+    pub async fn retention_for_observation(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        if !self.enabled() {
+            return Ok(OplogRetention::FULL);
+        }
+        let attempt = self.read_attempt(id, None, false, ReadOwnership::ReadOnly);
+        if let Some(first) = observation.first() {
+            attempt.observation.observe(first);
+            if !first.has_data {
+                // An indexed read is provisional: its owning attempt selects sealed authority.
+                return Ok(OplogRetention::FULL);
+            }
+        } else {
+            return Ok(OplogRetention::FULL);
+        }
+        if !observation.is_stable() {
+            return Err(UnreadableOplog::new(
+                &id.agent_id,
+                OplogReadError::source_unavailable(
+                    OplogReadSource::Other("retention authority"),
+                    "Oplog authority changed during retention lookup",
+                ),
+            ));
+        }
+        let _ = attempt
+            .source
+            .set(ReadSelection::Present(PresentReadSelection::default()));
+        self.retention_for_attempt(id, mode, &attempt).await
     }
 
     pub async fn state(&self, id: &OwnedAgentId) -> Result<AgentSealState, OplogArchiveError> {
         self.read_with_authority(
             id,
+            None,
             None,
             |observation| async move {
                 observation.observe(self.observe(id).await?);
@@ -451,6 +562,7 @@ impl SealService {
         &self,
         id: &OwnedAgentId,
         mode: Option<AgentMode>,
+        receipt: Option<&OplogReadReceipt>,
         mut present: R,
         mut sealed: S,
         mut absent: A,
@@ -469,27 +581,35 @@ impl SealService {
             return present(Arc::new(AgentObservationSink::new())).await;
         }
         for _ in 0..self.indexed_retry.max_attempts.max(1) {
-            let attempt = self.read_attempt(id, mode, false, ReadOwnership::ReadOnly);
+            let attempt = Arc::new(self.read_attempt(id, mode, false, ReadOwnership::ReadOnly));
             let result = present(attempt.observation.clone()).await;
             if attempt.observation.first().is_none() {
                 return result;
             }
-            let record = match attempt.select_after_read(Some(self), false).await {
-                Ok(ReadSelection::Present(_)) => return result,
-                Ok(ReadSelection::Absent) => return absent(),
-                Ok(ReadSelection::Sealed(record)) => record,
+            let selection = match attempt.select_after_read(Some(self), false).await {
+                Ok(selection) => selection,
                 Err(AuthoritySelectionError::Changed(_)) => continue,
                 Err(AuthoritySelectionError::Storage(error)) => return Err(map_error(error)),
             };
-            let nonce = record.writer_nonce;
-            let result = sealed(record).await;
-            if result.is_err()
-                && !attempt
-                    .confirm_frozen_record(self, nonce)
-                    .await
-                    .map_err(&map_error)?
-            {
-                continue;
+            let result = match &selection {
+                ReadSelection::Present(_) => result,
+                ReadSelection::Absent => absent(),
+                ReadSelection::Sealed(record) => {
+                    let result = sealed(record.clone()).await;
+                    if result.is_err()
+                        && !attempt
+                            .confirm_frozen_record(self, record.writer_nonce)
+                            .await
+                            .map_err(&map_error)?
+                    {
+                        continue;
+                    }
+                    result
+                }
+            };
+            let _ = attempt.source.set(selection);
+            if let Some(receipt) = receipt {
+                receipt.publish(attempt);
             }
             return result;
         }
@@ -783,7 +903,32 @@ impl SealService {
         .await
         .map_err(|error| Self::indexed_error(id, error))?
         {
-            UnsealAgentResult::Unsealed | UnsealAgentResult::AlreadyPresent => Ok(()),
+            UnsealAgentResult::Unsealed | UnsealAgentResult::AlreadyPresent => {
+                crate::services::worker::cache::remove_cached_status(
+                    self.kv.as_ref(),
+                    id,
+                    record.metadata.fingerprint,
+                )
+                .await?;
+                crate::services::stream_session_index::StreamSessionIndexService::clear_stored(
+                    self.kv.as_ref(),
+                    id,
+                    record.metadata.fingerprint,
+                )
+                .await
+                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+                for (mode, retention) in [
+                    (AgentMode::Durable, record.durable_retention),
+                    (AgentMode::Ephemeral, record.ephemeral_retention),
+                ] {
+                    if let Some(retention) = retention {
+                        restore_oplog_retention(self.kv.as_ref(), id, mode, retention)
+                            .await
+                            .map_err(WorkerExecutorError::runtime)?;
+                    }
+                }
+                Ok(())
+            }
             UnsealAgentResult::Expired => Err(WorkerExecutorError::ShardingNotReady),
         }
     }
@@ -893,6 +1038,17 @@ impl SealService {
         let completed_promises = previous
             .as_ref()
             .map_or_else(BTreeMap::new, |record| record.completed_promises.clone());
+        let retention_copies = [
+            read_optional_oplog_retention(self.kv.as_ref(), &id, AgentMode::Durable).await?,
+            read_optional_oplog_retention(self.kv.as_ref(), &id, AgentMode::Ephemeral).await?,
+        ];
+        let merge_retention = |current: Option<OplogRetention>,
+                               previous: Option<OplogRetention>| {
+            current
+                .into_iter()
+                .chain(previous)
+                .max_by_key(|retention| retention.start())
+        };
         let mut record = SealRecord {
             writer_nonce: Uuid::new_v4(),
             writer_epoch: epoch,
@@ -902,6 +1058,18 @@ impl SealService {
             pending_promises: previous
                 .as_ref()
                 .map_or_else(BTreeSet::new, |record| record.pending_promises.clone()),
+            durable_retention: merge_retention(
+                retention_copies[0],
+                previous
+                    .as_ref()
+                    .and_then(|record| record.durable_retention),
+            ),
+            ephemeral_retention: merge_retention(
+                retention_copies[1],
+                previous
+                    .as_ref()
+                    .and_then(|record| record.ephemeral_retention),
+            ),
             rejected_periodic_snapshots: previous
                 .map_or_else(BTreeSet::new, |record| record.rejected_periodic_snapshots),
         };
@@ -937,6 +1105,7 @@ impl SealService {
             key,
             listed_records,
             rejected_snapshot_copy,
+            retention_copies,
         }))
     }
 
@@ -1109,6 +1278,16 @@ impl SealService {
     ) -> Result<(), WorkerExecutorError> {
         let record = &pending.record;
         let id = record.metadata.owned_agent_id();
+        for (mode, copy) in [AgentMode::Durable, AgentMode::Ephemeral]
+            .into_iter()
+            .zip(pending.retention_copies)
+        {
+            if let Some(copy) = copy {
+                remove_oplog_retention_copy(self.kv.as_ref(), &id, mode, copy)
+                    .await
+                    .map_err(WorkerExecutorError::runtime)?;
+            }
+        }
         let namespace = promise_namespace_of(&id, record.metadata.fingerprint);
         for index in record
             .completed_promises

@@ -20,6 +20,7 @@ use golem_common::model::InvocationId;
 
 use crate::services::active_agents::existing::ExistingWorkerReadiness;
 use crate::services::oplog::{OpenContext, OplogOpenPurpose, OplogReadAttempt, SealService};
+use crate::services::worker::WorkerMetadataReadAuthority;
 use crate::worker::state_actor::{InvocationAppendOutcome, StoredAppend};
 use crate::worker::*;
 
@@ -655,6 +656,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         deps: &T,
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<AgentMetadata>, WorkerExecutorError> {
+        Ok(
+            Self::get_latest_metadata_with_authority(deps, owned_agent_id)
+                .await?
+                .map(|(metadata, _)| metadata),
+        )
+    }
+
+    pub(crate) async fn get_latest_metadata_with_authority<T: HasAll<Ctx>>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+    ) -> Result<Option<(AgentMetadata, WorkerMetadataReadAuthority)>, WorkerExecutorError> {
         let _retired_lifecycle =
             if let Some(worker) = deps.active_agents().try_get(owned_agent_id).await {
                 if worker
@@ -666,7 +678,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Some(status) = worker.state_actor.observe_repaired_status().await? {
                     let mut metadata = worker.get_initial_worker_metadata();
                     metadata.last_known_status = status.as_ref().clone();
-                    return Ok(Some(metadata));
+                    return Ok(Some((
+                        metadata,
+                        WorkerMetadataReadAuthority::Opened(worker.oplog()),
+                    )));
                 }
 
                 // A failed deletion can leave a cached worker whose actors have already stopped.
@@ -688,37 +703,64 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 None
             };
-        if let Some(GetWorkerMetadataResult {
-            mut initial_worker_metadata,
-            last_known_status,
-        }) = deps.worker_service().get(owned_agent_id).await?
-        {
-            // update with latest data from oplog
-            let agent_mode = initial_worker_metadata.agent_mode;
-            // `Ok(None)` means the oplog is gone - a delete raced this read - and the agent is
-            // reported as absent. A status that cannot be *recomputed* is a different thing and
-            // is propagated: every caller treats absence as "not here", and reporting a storage
-            // outage that way turns it into a not-found, or into validation against the deployed
-            // component revision for an agent that is pinned to an older one.
-            let Some(last_known_status) = calculate_last_known_status_with_checkpoint(
-                deps,
-                owned_agent_id,
-                initial_worker_metadata.fingerprint,
-                agent_mode,
+        let seal = deps
+            .oplog_service()
+            .seal_service()
+            .filter(|seal| seal.enabled());
+        for _ in 0..deps.config().indexed_storage_retry.max_attempts.max(1) {
+            let receipt = crate::services::oplog::OplogReadReceipt::default();
+            let Some(GetWorkerMetadataResult {
+                mut initial_worker_metadata,
                 last_known_status,
-            )
-            .await
-            .map_err(WorkerExecutorError::from)?
+            }) = deps
+                .worker_service()
+                .get_with_authority(owned_agent_id, None, Some(&receipt))
+                .await?
             else {
                 return Ok(None);
             };
-
+            let agent_mode = initial_worker_metadata.agent_mode;
+            let status = if let Some(attempt) = receipt.attempt() {
+                crate::worker::status::calculate_last_known_status_with_checkpoint_attempt(
+                    deps,
+                    owned_agent_id,
+                    initial_worker_metadata.fingerprint,
+                    agent_mode,
+                    last_known_status,
+                    attempt,
+                )
+                .await
+            } else {
+                calculate_last_known_status_with_checkpoint(
+                    deps,
+                    owned_agent_id,
+                    initial_worker_metadata.fingerprint,
+                    agent_mode,
+                    last_known_status,
+                )
+                .await
+            };
+            // Dependent reads can invalidate an earlier metadata selection, including a read
+            // that reports absence or fails against a frozen source that has since moved.
+            if let (Some(seal), Some(attempt)) = (&seal, receipt.attempt())
+                && !seal.validate_read_attempt(owned_agent_id, attempt).await?
+            {
+                continue;
+            }
+            let Some(last_known_status) = status.map_err(WorkerExecutorError::from)? else {
+                return Ok(None);
+            };
             initial_worker_metadata.last_known_status = last_known_status;
-
-            Ok(Some(initial_worker_metadata))
-        } else {
-            Ok(None)
+            return Ok(Some((
+                initial_worker_metadata,
+                WorkerMetadataReadAuthority::Automatic(receipt),
+            )));
         }
+        Err(WorkerExecutorError::OplogUnavailable {
+            details: format!(
+                "Oplog authority changed repeatedly while reading metadata for {owned_agent_id}"
+            ),
+        })
     }
     pub(crate) fn unresolved<T: HasAll<Ctx>>(
         deps: &T,

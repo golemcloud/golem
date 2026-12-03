@@ -329,7 +329,7 @@ impl RetainedOplog {
     pub async fn advance_in(&self, agent_mode: AgentMode, to: u64) -> OplogRetention {
         let current = self
             .service
-            .retention(&self.owned_agent_id, agent_mode)
+            .retention(&self.owned_agent_id, agent_mode, None)
             .await
             .unwrap();
         store_retention_fixture(
@@ -343,7 +343,7 @@ impl RetainedOplog {
 
     pub async fn start(&self) -> OplogIndex {
         self.service
-            .retention(&self.owned_agent_id, AgentMode::Durable)
+            .retention(&self.owned_agent_id, AgentMode::Durable, None)
             .await
             .unwrap()
             .start()
@@ -808,8 +808,9 @@ impl OplogService for RecordingOplogService {
         &self,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _context: Option<crate::services::oplog::OplogReadContext<'_>>,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        unreachable!()
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -853,7 +854,7 @@ impl OplogService for RecordingOplogService {
         _agent_mode: AgentMode,
         _idx: OplogIndex,
         _n: u64,
-        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         unreachable!()
     }
@@ -864,7 +865,7 @@ impl OplogService for RecordingOplogService {
         agent_mode: AgentMode,
         start: OplogIndex,
         n: u64,
-        _observation: Option<&crate::storage::indexed::AgentObservationSink>,
+        _observation: Option<crate::services::oplog::OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.record(format!(
             "read_source({owned_agent_id}, {agent_mode:?}, {start}, {n})"

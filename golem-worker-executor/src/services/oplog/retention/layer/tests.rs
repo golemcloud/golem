@@ -56,7 +56,11 @@ async fn each_agent_mode_keeps_its_own_start_through_a_reopen() {
         oplog.open_in(AgentMode::Durable).await.retention().start(),
         idx(4)
     );
-    let stored = |agent_mode| oplog.service.retention(&oplog.owned_agent_id, agent_mode);
+    let stored = |agent_mode| {
+        oplog
+            .service
+            .retention(&oplog.owned_agent_id, agent_mode, None)
+    };
     assert_eq!(stored(AgentMode::Ephemeral).await.unwrap().start(), idx(6));
     assert_eq!(stored(AgentMode::Durable).await.unwrap().start(), idx(4));
 }
@@ -242,6 +246,7 @@ async fn a_refused_delete_keeps_the_retained_start_and_a_delete_removes_it() {
     handle.add_and_commit(dated_entry(2)).await.unwrap();
     drop(handle);
     oplog.advance(2).await;
+    oplog.advance_in(AgentMode::Ephemeral, 7).await;
 
     let refused = oplog.delete(Some(ShardEpoch(4))).await;
     assert!(matches!(refused, Err(OplogError::Fenced(_))), "{refused:?}");
@@ -249,6 +254,16 @@ async fn a_refused_delete_keeps_the_retained_start_and_a_delete_removes_it() {
         oplog.start().await,
         idx(2),
         "a refused delete keeps the start"
+    );
+    assert_eq!(
+        oplog
+            .service
+            .retention(&oplog.owned_agent_id, AgentMode::Ephemeral, None)
+            .await
+            .unwrap()
+            .start(),
+        idx(7),
+        "a refused delete keeps the other mode's pair"
     );
     assert!(
         oplog
@@ -260,6 +275,15 @@ async fn a_refused_delete_keeps_the_retained_start_and_a_delete_removes_it() {
 
     oplog.delete(Some(ShardEpoch(5))).await.unwrap();
     assert_eq!(oplog.start().await, OplogIndex::INITIAL);
+    assert_eq!(
+        oplog
+            .service
+            .retention(&oplog.owned_agent_id, AgentMode::Ephemeral, None)
+            .await
+            .unwrap(),
+        OplogRetention::FULL,
+        "logical deletion removes both restored mode pairs"
+    );
     assert!(
         !oplog
             .service
@@ -707,7 +731,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
         .await
         .unwrap();
     assert_eq!(
-        service.retention(&owner, durable).await.unwrap(),
+        service.retention(&owner, durable, None).await.unwrap(),
         OplogRetention::FULL,
         "the delete removed the record after the inner delete"
     );

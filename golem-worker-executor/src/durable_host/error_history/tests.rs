@@ -62,7 +62,7 @@ impl Retained {
 }
 
 fn unavailable() -> KeyValueStorageError {
-    KeyValueStorageError::Other("the retention record does not read".to_string())
+    KeyValueStorageError::Transient("the retention record does not read".to_string())
 }
 
 fn error(index: u64, retry_from: u64) -> OplogEntry {

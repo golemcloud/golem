@@ -2614,7 +2614,7 @@ async fn the_forwarding_and_the_rate_limited_services_give_the_retention_of_the_
         let owned_agent_id = oplog.owned_agent_id.clone();
         async move {
             service
-                .retention(&owned_agent_id, AgentMode::Durable)
+                .retention(&owned_agent_id, AgentMode::Durable, None)
                 .await
                 .map_err(|error| error.to_string())
         }
