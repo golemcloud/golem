@@ -90,7 +90,7 @@ impl McpAgentCapability {
             let McpToolSchema {
                 input_schema,
                 output_schema,
-            } = get_mcp_tool_schema(&schema_graph, constructor, method);
+            } = get_mcp_tool_schema(&schema_graph, constructor, method)?;
 
             let mut tool = Tool::new(
                 Cow::from(get_tool_name(agent_type_name, method)),
