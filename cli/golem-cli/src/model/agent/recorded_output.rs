@@ -149,8 +149,13 @@ impl AgentLogEntryView {
             let text = event.render_text(&options);
             return vec![(event, text)];
         }
-        self.message
-            .lines()
+        let mut lines = self.message.lines().collect::<Vec<_>>();
+        if lines.is_empty() && self.kind == AgentLogEntryKind::Log {
+            // A log record shows its time, level and context also without a message.
+            lines.push("");
+        }
+        lines
+            .into_iter()
             .map(|line| {
                 let event = event(line);
                 let text = event.render_text(&options);
@@ -279,5 +284,22 @@ mod tests {
             Some(8),
             "the read goes on while the next page starts at or before its end"
         );
+    }
+
+    #[test]
+    fn a_log_record_without_a_message_shows_one_line() {
+        let entry = AgentLogEntryView {
+            oplog_index: 5,
+            timestamp: Timestamp::now_utc(),
+            kind: AgentLogEntryKind::Log,
+            invocation_id: None,
+            level: "ERROR".to_string(),
+            context: "alarm".to_string(),
+            message: String::new(),
+            size: None,
+        };
+        let lines = entry.text_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1.contains("alarm"), "{lines:?}");
     }
 }
