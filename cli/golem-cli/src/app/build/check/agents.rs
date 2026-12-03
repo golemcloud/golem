@@ -114,7 +114,8 @@ mod tests {
 
     #[test]
     fn language_common_templates_include_expected_agents_sections() {
-        let repo = AppTemplateRepo::get(false).unwrap();
+        // Dev mode also loads the Python templates, which are dev-only.
+        let repo = AppTemplateRepo::get(true).unwrap();
 
         for language in [
             GuestLanguage::TypeScript,
@@ -122,6 +123,7 @@ mod tests {
             GuestLanguage::Rust,
             GuestLanguage::MoonBit,
             GuestLanguage::Go,
+            GuestLanguage::Python,
         ] {
             let source = repo
                 .common_template_file_contents(language, Path::new("AGENTS.md"))

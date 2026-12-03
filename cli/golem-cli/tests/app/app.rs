@@ -7499,20 +7499,23 @@ async fn build_check_does_not_require_typed_dependency_provider_metadata(_tracin
 #[test]
 async fn app_new_language_hints(_tracing: &Tracing) {
     let ctx = TestContext::new();
-    let outputs = ctx.cli([flag::YES, cmd::NEW, "dummy-app-name"]).await;
-    assert!(!outputs.success());
-    // Missing template is a usage error, so the help (with the languages) goes to stderr
-    assert!(outputs.stderr_contains("Available languages:"));
+    // The Python templates exist only in dev mode while the Python SDK wheel is unpublished.
+    for (dev_mode, hidden) in [(false, vec![GuestLanguage::Python]), (true, vec![])] {
+        let mut args = vec![flag::YES, cmd::NEW, "dummy-app-name"];
+        if dev_mode {
+            args.insert(0, flag::DEV_MODE);
+        }
+        let outputs = ctx.cli(args).await;
+        assert!(!outputs.success());
+        // Missing template is a usage error, so the help (with the languages) goes to stderr
+        assert!(outputs.stderr_contains("Available languages:"));
 
-    let languages_without_templates = GuestLanguage::iter()
-        .filter(|language| !outputs.stderr_contains(format!("- {language}")))
-        .collect::<Vec<_>>();
+        let languages_without_templates = GuestLanguage::iter()
+            .filter(|language| !outputs.stderr_contains(format!("- {language}")))
+            .collect::<Vec<_>>();
 
-    assert!(
-        languages_without_templates.is_empty(),
-        "{:?}",
-        languages_without_templates
-    );
+        assert_eq!(languages_without_templates, hidden, "dev_mode={dev_mode}");
+    }
 }
 
 #[test]

@@ -4212,6 +4212,7 @@ dependencies = [
  "golem-model-mock",
  "golem-native-tool",
  "golem-package",
+ "golem-python-assembler",
  "golem-schema",
  "golem-size-analysis",
  "heck",
