@@ -47,6 +47,10 @@ type conformanceCase struct {
 }
 
 type conformanceFile struct {
+	MetadataExamples struct {
+		Valid   []string `json:"valid"`
+		Invalid []string `json:"invalid"`
+	} `json:"metadataExamples"`
 	Version          string            `json:"version"`
 	SchemaKinds      []string          `json:"schemaKinds"`
 	RestrictionKinds []string          `json:"restrictionKinds"`
@@ -363,6 +367,36 @@ func sameSet(a, b []string) bool {
 
 func TestReflectionConformanceCorpus(t *testing.T) {
 	corpus := loadConformance(t)
+	for _, group := range []struct {
+		examples []string
+		accepted bool
+	}{{corpus.MetadataExamples.Valid, true}, {corpus.MetadataExamples.Invalid, false}} {
+		for _, example := range group.examples {
+			md := MetadataEnvelope{Examples: []string{example}}
+			for _, root := range []SchemaType{
+				{Body: StringType{}, Metadata: md},
+				typ(RecordType{Fields: []NamedField{{Name: "name", Body: typ(StringType{}), Metadata: md}}}),
+			} {
+				rendered, err := NewRef(SchemaGraph{Root: root}).ToJSONSchema(false)
+				if (err == nil) != group.accepted {
+					t.Fatalf("example %q: accepted=%v, error=%v", example, group.accepted, err)
+				}
+				if group.accepted {
+					target := rendered.(obj)
+					if props, ok := target["properties"].(obj); ok {
+						target = props["name"].(obj)
+					}
+					var expected any
+					if err := json.Unmarshal([]byte(example), &expected); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(target["examples"], []any{expected}) {
+						t.Fatalf("example %q rendered as %v", example, target["examples"])
+					}
+				}
+			}
+		}
+	}
 	if corpus.Version != "1.0.0" {
 		t.Fatalf("corpus version %s; this runner reads 1.0.0", corpus.Version)
 	}

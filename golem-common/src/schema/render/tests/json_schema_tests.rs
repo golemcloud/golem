@@ -39,7 +39,7 @@ fn json_compositions_accept_every_json_kind_and_keep_optional_fields_optional() 
             }],
             root: ty.clone(),
         };
-        let schema = to_json_schema(&graph, &ty);
+        let schema = to_json_schema(&graph, &ty).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
         for json in [
             json!({"b":[1,null,{"x":"y"}],"a":1.5}),
@@ -72,7 +72,7 @@ fn json_compositions_accept_every_json_kind_and_keep_optional_fields_optional() 
         },
     ]);
     let graph = SchemaGraph::anonymous(ty);
-    let schema = to_json_schema(&graph, &graph.root);
+    let schema = to_json_schema(&graph, &graph.root).unwrap();
     assert_eq!(schema["properties"]["required"], json!({}));
     assert_eq!(schema["properties"]["items"]["items"], json!({}));
     assert_eq!(schema["required"], json!(["required", "items"]));
@@ -81,7 +81,8 @@ fn json_compositions_accept_every_json_kind_and_keep_optional_fields_optional() 
     let value = from_json_value(&graph, &graph.root, &json).unwrap();
     let rendered = to_json_value(&graph, &graph.root, &value).unwrap();
     assert_eq!(rendered["required"], json!({"a":1}));
-    let openapi = golem_schema::schema::render::openapi::to_openapi_components(&graph, &graph.root);
+    let openapi =
+        golem_schema::schema::render::openapi::to_openapi_components(&graph, &graph.root).unwrap();
     assert_eq!(openapi["root"]["properties"], schema["properties"]);
 }
 
@@ -104,7 +105,7 @@ fn record_emits_object_with_properties() {
         },
     ]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("object"));
     let props = schema["properties"]
         .as_object()
@@ -135,7 +136,7 @@ fn record_option_field_is_not_required() {
         },
     ]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     let props = schema["properties"]
         .as_object()
         .expect("properties is object");
@@ -149,7 +150,7 @@ fn record_option_field_is_not_required() {
 fn primitive_integer_carries_min_max() {
     let ty = SchemaType::s8();
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("integer"));
     assert_eq!(schema["minimum"], json!(i8::MIN as i64));
     assert_eq!(schema["maximum"], json!(i8::MAX as i64));
@@ -159,7 +160,7 @@ fn primitive_integer_carries_min_max() {
 fn list_emits_array_with_items() {
     let ty = SchemaType::list(SchemaType::string());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("array"));
     assert_eq!(schema["items"]["type"], json!("string"));
 }
@@ -168,7 +169,7 @@ fn list_emits_array_with_items() {
 fn fixed_list_emits_min_max() {
     let ty = SchemaType::fixed_list(SchemaType::bool(), 3);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["minItems"], json!(3));
     assert_eq!(schema["maxItems"], json!(3));
 }
@@ -177,7 +178,7 @@ fn fixed_list_emits_min_max() {
 fn map_emits_array_of_pairs() {
     let ty = SchemaType::map(SchemaType::u32(), SchemaType::string());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("array"));
     assert_eq!(schema["items"]["type"], json!("array"));
     let prefix = schema["items"]["prefixItems"]
@@ -190,7 +191,7 @@ fn map_emits_array_of_pairs() {
 fn option_emits_one_of_null_and_inner() {
     let ty = SchemaType::option(SchemaType::bool());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     let one_of = schema["oneOf"].as_array().expect("oneOf is array");
     assert_eq!(one_of.len(), 2);
 }
@@ -210,7 +211,7 @@ fn variant_emits_one_of_with_const_or_object() {
         },
     ]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     let one_of = schema["oneOf"].as_array().expect("oneOf is array");
     assert_eq!(one_of.len(), 2);
     assert_eq!(one_of[0]["const"], json!("ready"));
@@ -250,7 +251,7 @@ fn union_with_field_equals_emits_discriminator() {
         ],
     });
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert!(
         schema.get("discriminator").is_some(),
         "expected discriminator"
@@ -262,7 +263,7 @@ fn union_with_field_equals_emits_discriminator() {
 fn enum_emits_string_enum() {
     let ty = SchemaType::r#enum(vec!["red".into(), "green".into(), "blue".into()]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("string"));
     let cases = schema["enum"].as_array().expect("enum is array");
     assert_eq!(cases.len(), 3);
@@ -272,7 +273,7 @@ fn enum_emits_string_enum() {
 fn flags_emits_array_of_string_enum() {
     let ty = SchemaType::flags(vec!["a".into(), "b".into()]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("array"));
     assert_eq!(schema["uniqueItems"], json!(true));
 }
@@ -281,7 +282,7 @@ fn flags_emits_array_of_string_enum() {
 fn secret_emits_canonical_object_shape() {
     let ty = SchemaType::secret(crate::schema::schema_type::SecretSpec::default());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("object"));
     assert_eq!(schema["properties"]["secretId"]["type"], json!("string"));
     assert_eq!(schema["properties"]["secretId"]["format"], json!("uuid"));
@@ -354,7 +355,7 @@ fn secret_emits_canonical_object_shape() {
 fn datetime_emits_date_time_format() {
     let ty = SchemaType::datetime();
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("string"));
     assert_eq!(schema["format"], json!("date-time"));
 }
@@ -369,7 +370,7 @@ fn path_emits_file_path_format() {
         allowed_extensions: None,
     });
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("string"));
     assert_eq!(schema["format"], json!("file-path"));
 }
@@ -379,7 +380,7 @@ fn url_emits_uri_format() {
     use crate::schema::schema_type::UrlRestrictions;
     let ty = SchemaType::url(UrlRestrictions::default());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("string"));
     assert_eq!(schema["format"], json!("uri"));
 }
@@ -387,7 +388,7 @@ fn url_emits_uri_format() {
 #[test]
 fn root_schema_carries_draft_2020_12_marker() {
     let graph = SchemaGraph::anonymous(SchemaType::bool());
-    let schema = to_json_schema(&graph, &graph.root);
+    let schema = to_json_schema(&graph, &graph.root).unwrap();
     assert_eq!(
         schema["$schema"],
         json!("https://json-schema.org/draft/2020-12/schema")
@@ -402,7 +403,7 @@ fn tuple_carries_min_items_equal_to_arity() {
         SchemaType::bool(),
     ]);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["minItems"], json!(3));
     assert_eq!(schema["items"], json!(false));
 }
@@ -427,7 +428,7 @@ fn type_id_with_slash_is_pointer_escaped() {
         }],
         root: SchemaType::ref_to(id),
     };
-    let schema = to_json_schema(&graph, &graph.root);
+    let schema = to_json_schema(&graph, &graph.root).unwrap();
     // Per RFC 6901 §4: the `$ref` pointer escapes `/` and `~` (`~1` /
     // `~0`), but the resolved `$defs` member name is the **raw** key.
     assert_eq!(schema["$ref"], json!("#/$defs/ns~1with~1slash"));
@@ -457,7 +458,7 @@ fn type_id_with_tilde_is_pointer_escaped() {
         }],
         root: SchemaType::ref_to(id),
     };
-    let schema = to_json_schema(&graph, &graph.root);
+    let schema = to_json_schema(&graph, &graph.root).unwrap();
     assert_eq!(schema["$ref"], json!("#/$defs/ns~0with~1slash"));
     assert!(schema["$defs"]["ns~with/slash"].is_object());
     let r = schema["$ref"].as_str().unwrap();
@@ -471,7 +472,7 @@ fn type_id_with_tilde_is_pointer_escaped() {
 fn binary_emits_canonical_object_shape() {
     let ty = SchemaType::binary(crate::schema::schema_type::BinaryRestrictions::default());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("object"));
     assert_eq!(schema["properties"]["bytes"]["type"], json!("string"));
     assert_eq!(
@@ -504,7 +505,7 @@ fn binary_min_max_bytes_are_converted_to_base64url_no_pad_encoded_length() {
         };
         let ty = SchemaType::binary(restrictions);
         let graph = SchemaGraph::anonymous(ty.clone());
-        let schema = to_json_schema(&graph, &ty);
+        let schema = to_json_schema(&graph, &ty).unwrap();
         assert_eq!(
             schema["properties"]["bytes"]["minLength"],
             json!(expected),
@@ -522,7 +523,7 @@ fn binary_min_max_bytes_are_converted_to_base64url_no_pad_encoded_length() {
 fn quota_token_emits_canonical_object_shape() {
     let ty = SchemaType::quota_token(crate::schema::schema_type::QuotaTokenSpec::default());
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     assert_eq!(schema["type"], json!("object"));
     assert_eq!(
         schema["properties"]["environmentId"]["format"],
@@ -586,7 +587,7 @@ fn union_emits_per_branch_defs() {
         ],
     });
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     let defs = schema["$defs"].as_object().expect("$defs object");
     // Two distinct per-branch defs must exist; their keys are content-
     // hash-derived, so look them up by following the discriminator
@@ -666,7 +667,7 @@ fn unions_sharing_branch_tag_do_not_collide_in_defs() {
         },
     ]);
     let graph = SchemaGraph::anonymous(root.clone());
-    let schema = to_json_schema(&graph, &root);
+    let schema = to_json_schema(&graph, &root).unwrap();
     let defs = schema["$defs"].as_object().expect("$defs object");
     // Exactly two synthesised branch defs, one per union, even though
     // both branches share the tag `"shared"`. The anonymous graph has
@@ -722,7 +723,7 @@ fn unions_with_structurally_identical_branches_dedupe() {
         },
     ]);
     let graph = SchemaGraph::anonymous(root.clone());
-    let schema = to_json_schema(&graph, &root);
+    let schema = to_json_schema(&graph, &root).unwrap();
     let defs = schema["$defs"].as_object().expect("$defs object");
     // Anonymous graph: every `$defs` entry is a synthesised branch def.
     let branch_keys: Vec<&String> = defs.keys().collect();
@@ -753,7 +754,7 @@ fn multimodal_variant_canonical_renders_inline_tagged_oneof() {
     ]);
     variant.metadata_mut().role = Some(crate::schema::metadata::Role::Multimodal);
     let graph = SchemaGraph::anonymous(variant.clone());
-    let schema = to_json_schema(&graph, &variant);
+    let schema = to_json_schema(&graph, &variant).unwrap();
 
     assert!(
         schema.get("discriminator").is_none(),
@@ -812,7 +813,7 @@ fn multimodal_variant_does_not_pollute_union_defs() {
         },
     ]);
     let graph = SchemaGraph::anonymous(root.clone());
-    let schema = to_json_schema(&graph, &root);
+    let schema = to_json_schema(&graph, &root).unwrap();
 
     // The normal union still resolves through `$defs` via `$ref`.
     let normal_ref = schema["properties"]["normal"]["oneOf"][0]["$ref"]
@@ -857,7 +858,7 @@ fn union_branch_def_keys_preserve_tag() {
         }],
     });
     let graph = SchemaGraph::anonymous(ty.clone());
-    let schema = to_json_schema(&graph, &ty);
+    let schema = to_json_schema(&graph, &ty).unwrap();
     let defs = schema["$defs"].as_object().expect("$defs object");
     assert!(
         defs.contains_key("ImageUrl"),
@@ -905,7 +906,7 @@ fn colliding_branch_tags_disambiguate_by_parent_field() {
         },
     ]);
     let graph = SchemaGraph::anonymous(root.clone());
-    let schema = to_json_schema(&graph, &root);
+    let schema = to_json_schema(&graph, &root).unwrap();
     let defs = schema["$defs"].as_object().expect("$defs object");
     let keys: std::collections::HashSet<&str> = defs.keys().map(String::as_str).collect();
     assert_eq!(
@@ -937,9 +938,11 @@ mod agent_entry_points {
             metadata: Default::default(),
         }]);
         let graph = SchemaGraph::anonymous(ty.clone());
-        let canonical = to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::CANONICAL);
+        let canonical =
+            to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::CANONICAL).unwrap();
         let without_marker =
-            to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+            to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .unwrap();
         assert!(canonical.get("$schema").is_some());
         assert!(
             without_marker.get("$schema").is_none(),
@@ -955,7 +958,8 @@ mod agent_entry_points {
         ]);
         let graph = SchemaGraph::empty();
         let doc =
-            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .unwrap();
         assert_eq!(doc["type"], json!("object"));
         assert_eq!(doc["additionalProperties"], json!(false));
         let props = doc["properties"].as_object().expect("properties object");
@@ -991,7 +995,8 @@ mod agent_entry_points {
         });
         let input = InputSchema::Parameters(vec![NamedField::user_supplied("user", user_ty)]);
         let doc =
-            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .unwrap();
         assert!(
             doc.get("$defs").and_then(|d| d.get("myapp.user")).is_some(),
             "named def must be attached at the document root: {doc}"
@@ -1028,7 +1033,8 @@ mod agent_entry_points {
         }]);
         let graph = SchemaGraph::empty();
         let doc =
-            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .unwrap();
         let parts = &doc["properties"]["parts"];
         assert_eq!(parts["type"], json!("array"));
         assert!(
@@ -1048,11 +1054,13 @@ mod agent_entry_points {
                 &OutputSchema::Unit,
                 JsonSchemaConfig::WITHOUT_DRAFT_MARKER
             )
+            .unwrap()
             .is_none()
         );
         let out = OutputSchema::Single(Box::new(SchemaType::u32()));
         let rendered =
             output_schema_to_json_schema(&graph, &out, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .expect("valid schema")
                 .expect("some schema");
         assert_eq!(rendered["type"], json!("integer"));
         assert!(rendered.get("$schema").is_none());
@@ -1085,7 +1093,8 @@ mod agent_entry_points {
             &SchemaGraph::empty(),
             &input,
             JsonSchemaConfig::WITHOUT_DRAFT_MARKER,
-        );
+        )
+        .unwrap();
         let properties = &doc["properties"]["capabilities"]["properties"];
 
         for name in ["secret", "quota", "card"] {
@@ -1121,6 +1130,7 @@ mod agent_entry_points {
             &OutputSchema::Single(Box::new(capabilities)),
             JsonSchemaConfig::WITHOUT_DRAFT_MARKER,
         )
+        .expect("valid schema")
         .expect("output schema");
         let properties = &doc["properties"];
 
@@ -1149,7 +1159,8 @@ mod agent_entry_points {
             regex: None,
         });
         let graph = SchemaGraph::anonymous(ty.clone());
-        let doc = to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+        let doc = to_json_schema_with_config(&graph, &ty, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+            .unwrap();
         assert_eq!(doc["type"], json!("object"));
         let props = doc["properties"].as_object().expect("properties");
         // Canonical Text shape: `{ text, language? }`.
@@ -1181,7 +1192,8 @@ mod agent_entry_points {
         )]);
         let graph = SchemaGraph::empty();
         let doc =
-            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+            input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+                .unwrap();
         let items = &doc["properties"]["parts"]["items"];
         let one_of = items["oneOf"].as_array().expect("oneOf array");
         assert_eq!(one_of.len(), 2);

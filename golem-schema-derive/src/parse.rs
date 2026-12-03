@@ -482,7 +482,12 @@ fn apply_type_meta(out: &mut TypeAttrs, meta: &NestedMeta) -> syn::Result<()> {
                 "named" => out.named = Some(value),
                 "doc" => out.doc = Some(value),
                 "alias" => out.alias.push(value),
-                "example" => out.example.push(value),
+                "example" => {
+                    serde_json::from_str::<serde_json::Value>(&value).map_err(|error| {
+                        syn::Error::new_spanned(&nv.value, format!("invalid JSON example: {error}"))
+                    })?;
+                    out.example.push(value);
+                }
                 "deprecated" => out.deprecated = Some(DeprecatedMarker::Message(value)),
                 "role" => out.role = Some(value),
                 "kind" => {
@@ -563,7 +568,12 @@ fn apply_item_meta(
                 "rename" => out.rename = Some(value),
                 "doc" => out.doc = Some(value),
                 "alias" => out.alias.push(value),
-                "example" => out.example.push(value),
+                "example" => {
+                    serde_json::from_str::<serde_json::Value>(&value).map_err(|error| {
+                        syn::Error::new_spanned(&nv.value, format!("invalid JSON example: {error}"))
+                    })?;
+                    out.example.push(value);
+                }
                 "deprecated" => out.deprecated = Some(DeprecatedMarker::Message(value)),
                 "source" => out.source = Some(value),
                 "kind" => out.source_kind = Some(value),
