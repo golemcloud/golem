@@ -214,6 +214,10 @@ impl ComponentService for RegistryComponentService {
             .invalidate_all_metadata_for_environment(environment_id)
             .await;
     }
+
+    async fn invalidate_all(&self) {
+        self.inner.invalidate_all().await;
+    }
 }
 
 struct Fixture {
@@ -282,6 +286,18 @@ impl Fixture {
         self.executor
             .active_agents()
             .unload_environment(environment_id)
+            .await;
+    }
+
+    /// Handles a `CursorExpired` event as the registry event handler does for the component
+    /// metadata and the agents: it invalidates all component metadata, and then it unloads the
+    /// agents whose environment is deleted. The handler also flushes the other caches and checks
+    /// the tracked cards again, which this method does not do.
+    async fn expire_the_cursor(&self) {
+        self.component_service.invalidate_all().await;
+        self.executor
+            .active_agents()
+            .unload_deleted_environments()
             .await;
     }
 
@@ -519,6 +535,73 @@ async fn an_agent_of_another_environment_keeps_running_through_the_deletion(
         fixture.oplog(&agent).await.len(),
         oplog_length,
         "the deletion of another environment must not interrupt the agent"
+    );
+    assert!(fixture.healthcheck(name).await?);
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn an_agent_whose_delete_event_is_missed_is_unloaded_when_the_cursor_expires(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let fixture = start_fixture(deps, &context, host_api_tests, Arc::default()).await?;
+    let name = "deleted-environment-missed-event";
+    let agent = fixture
+        .executor
+        .start_agent(&fixture.component.id, agent_key!("Clock", name))
+        .await?;
+    assert!(fixture.healthcheck(name).await?);
+    // The registry deletes the environment, and the executor gets no delete event.
+    fixture.registry.delete(fixture.component.environment_id);
+    assert!(fixture.is_cached(&agent).await);
+
+    fixture.expire_the_cursor().await;
+
+    // The unload awaits the first retirement, whose stop removes the agent.
+    assert!(
+        !fixture.is_cached(&agent).await,
+        "after the cursor expires, an agent of a deleted environment is not loaded"
+    );
+    assert!(!fixture.executor.worker_is_loaded(&agent).await);
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn an_agent_of_another_environment_keeps_running_when_the_cursor_expires(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let fixture = start_fixture(deps, &context, host_api_tests, Arc::default()).await?;
+    let name = "deleted-environment-cursor-other-environment";
+    let agent = fixture
+        .executor
+        .start_agent(&fixture.component.id, agent_key!("Clock", name))
+        .await?;
+    assert!(fixture.healthcheck(name).await?);
+    // The call settles after its caller gets the result, and the status stays `Running` until then.
+    fixture
+        .executor
+        .wait_for_status(&agent, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    let oplog_length = fixture.oplog(&agent).await.len();
+    fixture.registry.delete(EnvironmentId::new());
+
+    fixture.expire_the_cursor().await;
+
+    assert!(fixture.executor.worker_is_loaded(&agent).await);
+    assert_eq!(
+        fixture.oplog(&agent).await.len(),
+        oplog_length,
+        "the cursor recovery must not interrupt an agent of an environment that is not deleted"
     );
     assert!(fixture.healthcheck(name).await?);
     Ok(())

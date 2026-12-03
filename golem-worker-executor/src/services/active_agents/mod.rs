@@ -41,6 +41,7 @@ pub use component_charge::HeldComponentCharge;
 use component_charge::{ChargeSource, ComponentChargeGuard, ComponentChargeRegistry};
 pub use concurrent_agents_scheduler::{ConcurrentAgentPermit, ConcurrentAgentsScheduler};
 pub use concurrent_agents_semaphore::ConcurrentAgentsSemaphore;
+use futures::StreamExt;
 use memory_probe::{MemoryProbe, default_probe};
 use std::collections::HashMap;
 use std::future::Future;
@@ -925,6 +926,18 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 worker.retire_for_deleted_environment().await;
             }
         }
+    }
+
+    /// Interrupts and unloads every resolved worker whose component revision the registry does
+    /// not find. Called after a `CursorExpired` event, because the executor can have missed a
+    /// delete event then. The caller invalidates all component metadata first. Each worker looks
+    /// up its own revision and retires through [`Worker::retire_for_deleted_environment`].
+    pub async fn unload_deleted_environments(&self) {
+        futures::stream::iter(self.snapshot().await)
+            .for_each(|(_agent_id, worker)| async move {
+                worker.retire_if_environment_deleted().await;
+            })
+            .await;
     }
 
     /// Register an account with the per-account concurrent agent semaphore.

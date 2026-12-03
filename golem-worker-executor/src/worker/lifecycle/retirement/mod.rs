@@ -247,6 +247,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         instance: MutexGuard<'_, WorkerLifecycle>,
     ) {
+        if !self.revision_is_not_found().await {
+            return;
+        }
+        let (interrupt, reason) = deleted_environment_retirement();
+        self.record_retirement(interrupt, reason);
+        drop(instance);
+        self.retire_for_deleted_environment().await;
+    }
+    /// Retires this worker when the registry does not find its component revision. A missed
+    /// delete event left it loaded. Any other lookup result leaves it as it is.
+    pub(crate) async fn retire_if_environment_deleted(self: &Arc<Self>) {
+        if self.revision_is_not_found().await {
+            self.retire_for_deleted_environment().await;
+        }
+    }
+    /// Looks up the component revision of this worker, and tells whether the registry does not
+    /// find it, per [`revision_is_not_found`].
+    async fn revision_is_not_found(&self) -> bool {
         let metadata = &self.initial_worker_metadata;
         let lookup = self
             .component_service()
@@ -255,13 +273,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Some(metadata.last_known_status.component_revision),
             )
             .await;
-        if !revision_is_not_found(&lookup) {
-            return;
-        }
-        let (interrupt, reason) = deleted_environment_retirement();
-        self.record_retirement(interrupt, reason);
-        drop(instance);
-        self.retire_for_deleted_environment().await;
+        revision_is_not_found(&lookup)
     }
     /// Reads the state that [`must_retry`] decides on, and logs the decision after a failed try.
     async fn must_retry_deleted_environment_retirement(
