@@ -19,6 +19,6 @@ The shape does not specify the stores. Each result records the state stores, the
 
 ## Workloads and bounds
 
-Each ceiling measures one workload agent and records its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
+Each ceiling states the workload agent and its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
 
 Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The default bounds are 32 running invocations and 1,024 pending invocations per agent. Each result records the bounds that were in effect for the run, even if they differ from the defaults.

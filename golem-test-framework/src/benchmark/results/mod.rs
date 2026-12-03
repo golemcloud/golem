@@ -967,11 +967,24 @@ fn resolve_sockets_enabled(benchmark_override: Option<&str>, native: Option<&str
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RpcRoute {
     DirectBetweenExecutors,
     ThroughWorkerService,
+}
+
+impl<'de> Deserialize<'de> for RpcRoute {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "direct_between_executors" => Ok(Self::DirectBetweenExecutors),
+            "through_worker_service" => Ok(Self::ThroughWorkerService),
+            route => Err(D::Error::unknown_variant(
+                route,
+                &["direct_between_executors", "through_worker_service"],
+            )),
+        }
+    }
 }
 
 /// Optional fields used by ceiling measurements in the same result record.
@@ -1134,9 +1147,13 @@ impl BenchmarkSuiteResult {
             );
             Ok(())
         })?;
+        let limiting_component = ceiling.limiting_component.as_deref();
         ensure!(
-            (ceiling.limiting_component.as_deref().map(str::trim) == Some("none"))
-                == is_lower_bound,
+            if is_lower_bound {
+                limiting_component == Some("none")
+            } else {
+                limiting_component.map(str::trim) != Some("none")
+            },
             "ceiling.limiting_component must be 'none' for a lower bound and name the limit for a measured value"
         );
         ensure!(ceiling.rpc_route.is_some(), "missing ceiling.rpc_route");

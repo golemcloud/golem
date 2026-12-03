@@ -138,10 +138,18 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
     assert_ceiling_error(json.clone(), "ceiling.value and ceiling.lower_bound");
 
     json["results"][0]["ceiling"]["value"] = serde_json::Value::Null;
-    assert_ceiling_error(json.clone(), "ceiling.top_load");
     json["results"][0]["ceiling"]["top_load"] = 200.0.into();
     assert_ceiling_error(json.clone(), "ceiling.limiting_component");
+    json["results"][0]["ceiling"]["limiting_component"] = " none ".into();
+    assert_ceiling_error(json.clone(), "ceiling.limiting_component");
     json["results"][0]["ceiling"]["limiting_component"] = "none".into();
+    let top_load = json["results"][0]["ceiling"]
+        .as_object_mut()
+        .unwrap()
+        .remove("top_load")
+        .unwrap();
+    assert_ceiling_error(json.clone(), "ceiling.top_load");
+    json["results"][0]["ceiling"]["top_load"] = top_load;
     json["results"][0]["ceiling"]["lower_bound"] = (-1.0).into();
     assert_ceiling_error(json.clone(), "ceiling.lower_bound");
     json["results"][0]["ceiling"]["lower_bound"] = 180.0.into();
@@ -150,6 +158,7 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
     let ceiling = suite.validate_ceiling(0).unwrap();
     assert_eq!(ceiling.lower_bound, Some(180.0));
     assert_eq!(ceiling.top_load, Some(200.0));
+    assert_eq!(ceiling.limiting_component.as_deref(), Some("none"));
     assert_eq!(ceiling.value, None);
     assert_eq!(
         serde_json::to_value(ceiling).unwrap()["per_agent_disk_bytes"],
@@ -159,6 +168,8 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
     json["results"][0]["ceiling"]["lower_bound"] = serde_json::Value::Null;
     assert_ceiling_error(json.clone(), "ceiling.value and ceiling.lower_bound");
     json["results"][0]["ceiling"]["value"] = 140.0.into();
+    assert_ceiling_error(json.clone(), "ceiling.limiting_component");
+    json["results"][0]["ceiling"]["limiting_component"] = " none ".into();
     assert_ceiling_error(json, "ceiling.limiting_component");
 }
 
@@ -232,7 +243,17 @@ fn selected_ceiling_route_does_not_change_series_identity() {
     );
     assert_eq!(through.results[0].series_key, through.results[1].series_key);
     json["results"][0]["ceiling"]["rpc_route"] = "direct".into();
-    assert!(serde_json::from_value::<BenchmarkSuiteResult>(json).is_err());
+    assert!(serde_json::from_value::<BenchmarkSuiteResult>(json.clone()).is_err());
+
+    json["results"][0]["ceiling"]["rpc_route"] = serde_json::Value::Null;
+    assert_ceiling_error(json.clone(), "ceiling.rpc_route");
+
+    json["results"][0]["ceiling"]["rpc_route"] =
+        serde_json::json!({"direct_between_executors": null});
+    let text_rejects_object =
+        serde_json::from_str::<BenchmarkSuiteResult>(&json.to_string()).is_err();
+    let value_rejects_object = serde_json::from_value::<BenchmarkSuiteResult>(json).is_err();
+    assert_eq!((text_rejects_object, value_rejects_object), (true, true));
 }
 
 #[test]
