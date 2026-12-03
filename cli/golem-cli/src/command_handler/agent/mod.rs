@@ -1214,6 +1214,7 @@ impl AgentCommandHandler {
         let environment_id = agent_id_match.environment.environment_id;
 
         let mut cursor = Option::<OplogCursor>::None;
+        let mut end = None;
         let mut had_entries = false;
         loop {
             let page = self
@@ -1230,13 +1231,13 @@ impl AgentCommandHandler {
                 )
                 .await
                 .map_service_error()?;
-            for entry in page.entries {
-                if let Some(entry) = AgentLogEntryView::from_page_entry(entry) {
-                    had_entries = true;
-                    self.ctx.log_handler().log_output(entry)?;
-                }
+            let end = *end.get_or_insert(page.last_index);
+            let (entries, next) = AgentLogEntryView::page_up_to(page.entries, page.next, end);
+            for entry in entries {
+                had_entries = true;
+                self.ctx.log_handler().log_output(entry)?;
             }
-            match page.next {
+            match next {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
