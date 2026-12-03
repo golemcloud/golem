@@ -417,7 +417,7 @@ these is true, and removes it when none is:
 | `openCheckout` | a checkout of the paid product is `open`, and no subscription links it |
 | `paidCheckout` | Polar took the payment of a checkout (`confirmed` or `succeeded`), and no subscription links it |
 | `openSettlement` | a settlement checkout is `open` |
-| `paidSettlement` | Polar took the payment of a settlement checkout (`confirmed`), and the webhook of its settlement order has not come |
+| `paidSettlement` | Polar took the payment of a settlement checkout (`confirmed` or `succeeded`), and the app has not handled the webhook of its settlement order |
 
 A checkout is unfinished from its creation until a subscription webhook links it
 (`checkout_id`), or until Polar reports it `expired` or `failed`. A settlement checkout is
@@ -433,10 +433,11 @@ expiry, and then every 5 minutes until Polar reports a final status: `succeeded`
 can lag, so an `open` checkout after its expiry can be one that the person paid just before it.
 No status follows a final status, so a replica that lags never reports one too early, and the app
 keeps a final status that it recorded. A checkout that Polar reports `confirmed` or `succeeded`
-keeps the account held until its subscription comes, with no time limit. The checkouts of the
-settlement product hold
-nothing: the account owes paid overage while the page offers them, and a payment of a settlement
-for orders that the account no longer owes logs a warning for an operator.
+keeps the account held until its subscription comes, with no time limit. A settlement checkout
+that Polar reports `confirmed` or `succeeded` keeps the account held, and sends each click of
+`POST /billing/settle` to the payment notice, until the app handles the webhook of its settlement
+order, also with no time limit. A payment of a settlement for orders that the account no longer
+owes logs a warning for an operator.
 
 A usage event that no order bills yet is not held, and is not sent yet, or was sent after the
 newest order of the account while the latest subscription of the account can still create an

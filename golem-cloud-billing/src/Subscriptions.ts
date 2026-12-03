@@ -264,13 +264,11 @@ export interface SubscriptionsShape {
     readonly expiresAt: Date
   }) => Effect.Effect<void, SubscriptionsError>
   /**
-   * The settlement checkouts of the account that are `open` or `confirmed`, or `succeeded` within
-   * `succeededSince` and not handled, by expiry.
+   * The unfinished settlement checkouts of the account (`open`, `confirmed`, or `succeeded` and not
+   * handled), by expiry. A paid checkout stays unfinished with no time limit, so that the route
+   * never starts a second checkout of orders that Polar has a payment for.
    */
-  readonly settlementCheckouts: (
-    accountId: string,
-    succeededSince: Date
-  ) => Effect.Effect<ReadonlyArray<SettlementCheckout>, SubscriptionsError>
+  readonly settlementCheckouts: (accountId: string) => Effect.Effect<ReadonlyArray<SettlementCheckout>, SubscriptionsError>
   /**
    * Records that the webhook of a settlement order of the account came from the settlement checkout
    * `checkoutId`: Polar has its payment, and the app handles it. The checkout is `succeeded` and
@@ -285,7 +283,7 @@ export interface SubscriptionsShape {
    * Polar can still take its payment, or has taken it and the app has not recorded the subscription
    * that it started. It is finished when a subscription webhook links it (`linkCheckout`), or when
    * Polar reports it `expired` or `failed`. A settlement checkout is unfinished while it is `open`
-   * or `confirmed`; the webhook of its settlement order handles it (`markSettlementCheckoutHandled`).
+   * or `confirmed`, or `succeeded` and not handled; the webhook of its settlement order handles it (`markSettlementCheckoutHandled`).
    */
   readonly unfinishedCheckouts: (accountId: string) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
   /** Links the checkout of the account to the subscription that it started, which finishes it. */
@@ -558,8 +556,12 @@ const failure = (error: unknown) =>
 const unfinished = (alias: string) =>
   `${alias}.subscription_id IS NULL AND ${alias}.status IN ('open', 'confirmed', 'succeeded')`
 
-/** The condition of an unfinished settlement checkout in `settlement_checkouts`. */
-const unfinishedSettlement = (alias: string) => `${alias}.status IN ('open', 'confirmed')`
+/**
+ * The condition of an unfinished settlement checkout in `settlement_checkouts`: Polar can take its
+ * payment, or has it and the webhook of its settlement order has not been handled.
+ */
+const unfinishedSettlement = (alias: string) =>
+  `(${alias}.status IN ('open', 'confirmed') OR (${alias}.status = 'succeeded' AND ${alias}.handled_at IS NULL))`
 
 interface CheckoutRow {
   readonly checkout_id: string
@@ -832,15 +834,13 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
         [checkout.checkoutId, checkout.accountId, checkout.orderIds, checkout.currency, checkout.amount, checkout.expiresAt]
       ).pipe(Effect.asVoid)
 
-    const settlementCheckouts = (accountId: string, succeededSince: Date) =>
+    const settlementCheckouts = (accountId: string) =>
       query<SettlementCheckoutRow>(
         `SELECT ${settlementCheckoutColumns}, currency, amount::int AS amount, handled_at IS NOT NULL AS handled
            FROM settlement_checkouts c
-          WHERE c.account_id = $1
-            AND (${unfinishedSettlement("c")}
-                 OR (c.status = 'succeeded' AND c.handled_at IS NULL AND c.created_at >= $2))
+          WHERE c.account_id = $1 AND ${unfinishedSettlement("c")}
           ORDER BY c.expires_at`,
-        [accountId, succeededSince]
+        [accountId]
       ).pipe(Effect.map((result) => result.rows.map(fromSettlementCheckoutRow)))
 
     const markSettlementCheckoutHandled = (accountId: string, checkoutId: string) =>
@@ -874,7 +874,7 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
             AND (c.read_at IS NULL OR c.read_at <= $2)
          UNION ALL
          SELECT ${settlementCheckoutColumns} FROM settlement_checkouts c
-          WHERE ${unfinishedSettlement("c")} AND c.expires_at <= $1
+          WHERE c.status IN ('open', 'confirmed') AND c.expires_at <= $1
             AND (c.read_at IS NULL OR c.read_at <= $2)
           ORDER BY expires_at`,
         [now, readAfter]

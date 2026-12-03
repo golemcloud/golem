@@ -57,13 +57,6 @@ const page = (body: SafeHtml, status = 200) =>
  */
 export const CHECKOUT_REUSE_MS = 60 * 60 * 1000
 
-/**
- * How long a settlement checkout that Polar reports `succeeded` sends a click to the payment
- * notice while the webhook of its settlement order has not come, so while the app has not handled
- * it.
- */
-export const SETTLEMENT_CHECKOUT_LOOKBACK_MS = 2 * 24 * 60 * 60 * 1000
-
 const errorPage = HttpServerResponse.text("An error occurred. Reload the page.", {
   status: 500,
   headers: securityHeaders
@@ -588,10 +581,7 @@ export const routes = HttpRouter.use((router) =>
                   return { refused: true as const }
                 }
                 const owedIds = offer.orders.map((order) => order.orderId)
-                const known = yield* subscriptions.settlementCheckouts(
-                  accountId,
-                  new Date(now.getTime() - SETTLEMENT_CHECKOUT_LOOKBACK_MS)
-                )
+                const known = yield* subscriptions.settlementCheckouts(accountId)
                 const read = yield* Effect.forEach(
                   known.filter((checkout) => checkout.status !== "succeeded"),
                   (checkout) =>
