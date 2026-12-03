@@ -5,6 +5,26 @@ use golem_common::model::card::{
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
 
+pub(super) fn calculate_invocations_since_snapshot(
+    mut completed: u64,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> u64 {
+    for (index, entry) in entries {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
+        }
+        match entry {
+            OplogEntry::Snapshot { .. } => completed = 0,
+            OplogEntry::AgentInvocationFinished { .. } => {
+                completed = completed.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    completed
+}
+
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,

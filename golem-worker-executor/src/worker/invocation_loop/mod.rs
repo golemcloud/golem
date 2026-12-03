@@ -610,8 +610,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             let mut unloaded_interrupt = None;
             let mut cleanup_ephemeral_worker = false;
 
-            let mut invocations_since_snapshot = 0;
-
             if let Some(interrupt) = self.pending_interrupt().await {
                 let kind = interrupt.kind;
                 let decision = interrupt.retry_decision();
@@ -636,28 +634,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
                 final_unload_request = Some(interrupt.unload_request);
                 final_decision = Some(decision);
-            }
-
-            if final_decision.is_none() {
-                match self.invocations_since_snapshot().await {
-                    Ok(count) => invocations_since_snapshot = count,
-                    Err(_) if self.parent.retired_for_lost_shard() => {
-                        final_decision = Some(RetryDecision::None);
-                    }
-                    Err(error) => {
-                        self.parent.record_recovery_failure(&error).await;
-                        final_decision = Some(
-                            if matches!(error, WorkerExecutorError::OplogFailed { .. }) {
-                                RetryDecision::None
-                            } else {
-                                RetryDecision::Delayed(
-                                    self.parent.next_infrastructure_recovery_delay(),
-                                )
-                            },
-                        );
-                        recovery_failure = Some(error);
-                    }
-                }
             }
 
             if final_decision.is_none() {
@@ -693,7 +669,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
                         last_periodic_attempt: &mut self.last_periodic_attempt,
                         last_state_change,
-                        invocations_since_snapshot: &mut invocations_since_snapshot,
                         idle_snapshot_task: None,
                         filesystem_turn_used: false,
                         permit_state: &mut self.permit_state,
@@ -1270,7 +1245,6 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     /// it: a periodic snapshot is needed only when it is after the automatic snapshot record that a
     /// start would select.
     last_state_change: Option<OplogIndex>,
-    invocations_since_snapshot: &'a mut u64,
     idle_snapshot_task: Option<JoinHandle<()>>,
     filesystem_turn_used: bool,
     /// Mutable reference to the concurrent-agent permit held by the outer

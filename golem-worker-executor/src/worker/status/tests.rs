@@ -3558,6 +3558,55 @@ async fn snapshot_tracking_with_revert() {
 }
 
 #[test]
+async fn invocation_snapshot_count_follows_retained_history() {
+    for (target, expected) in [(3, 2), (4, 1)] {
+        let keys = [
+            IdempotencyKey::fresh(),
+            IdempotencyKey::fresh(),
+            IdempotencyKey::fresh(),
+            IdempotencyKey::fresh(),
+        ];
+        let mut builder = TestCase::builder(0)
+            .agent_invocation_started("a", vec![], keys[0].clone())
+            .agent_invocation_finished(
+                AgentInvocationResult::AgentInitialization,
+                keys[0].clone(),
+                ComponentRevision::INITIAL,
+            )
+            .snapshot();
+        for key in &keys[1..3] {
+            builder = builder
+                .agent_invocation_started("a", vec![], key.clone())
+                .agent_invocation_finished(
+                    AgentInvocationResult::AgentInitialization,
+                    key.clone(),
+                    ComponentRevision::INITIAL,
+                );
+        }
+        let test_case = builder
+            .revert(OplogIndex::from_u64(target))
+            .agent_invocation_started("a", vec![], keys[3].clone())
+            .agent_invocation_finished(
+                AgentInvocationResult::AgentInitialization,
+                keys[3].clone(),
+                ComponentRevision::INITIAL,
+            )
+            .build();
+
+        assert_eq!(
+            test_case
+                .entries
+                .last()
+                .unwrap()
+                .expected_status
+                .invocations_since_snapshot,
+            expected
+        );
+        run_test_case(test_case).await;
+    }
+}
+
+#[test]
 async fn non_existing_oplog() {
     let environment_id = EnvironmentId::new();
     let owned_agent_id = OwnedAgentId::new(
@@ -4210,6 +4259,7 @@ impl TestCaseBuilder {
                     .insert(idempotency_key, status.oplog_idx);
                 status.current_idempotency_key = None;
                 status.status = AgentStatus::Idle;
+                status.invocations_since_snapshot += 1;
                 status
             },
         )
@@ -4325,6 +4375,7 @@ impl TestCaseBuilder {
                     component_revision: status.component_revision,
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                 });
+                status.invocations_since_snapshot = 0;
                 status
             },
         )
@@ -4416,6 +4467,7 @@ impl TestCaseBuilder {
             status.last_automatic_snapshot = old_status.last_automatic_snapshot;
             status.previous_usable_automatic_snapshot =
                 old_status.previous_usable_automatic_snapshot;
+            status.invocations_since_snapshot = old_status.invocations_since_snapshot;
 
             status
         })

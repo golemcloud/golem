@@ -869,6 +869,7 @@ fn sample_status() -> AgentStatusRecord {
         status: AgentStatus::Running,
         oplog_idx: OplogIndex::from_u64(42),
         component_revision: ComponentRevision::new(3).unwrap(),
+        invocations_since_snapshot: 7,
         ..AgentStatusRecord::default()
     };
     status

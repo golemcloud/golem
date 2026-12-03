@@ -2147,7 +2147,7 @@ supported"); an entity body's synchronous call into its owner must pass
 
 ## Snapshots and updates
 
-`EveryNInvocation` counts per agent, not per residency. At load, only this policy reads backwards from the oplog tail until the last surviving `Snapshot` or N `AgentInvocationFinished` entries. Constructors count; failed invocations do not. The counter then lives outside the resident loop and resets only after a save writes a `Snapshot`. A blocked or failed save retries after the next completed invocation, not in an idle loop. A trapped save reconstructs the Store before the next invocation. No status or oplog format changes are needed.
+`EveryNInvocation` counts per agent, not per residency. The status fold increments `AgentStatusRecord::invocations_since_snapshot` for each surviving `AgentInvocationFinished` and resets it at each surviving `Snapshot`. Constructors and returned method errors count; traps, failed manual updates and duplicate queue removal do not. Deleted history does not count, but history skipped during snapshot recovery does. The cached count and checkpoints are reconstructed from the oplog when unavailable, so loop rebuilds and executor restart preserve it. A blocked or failed save retries after the next completed invocation, not in an idle loop. A trapped save reconstructs the Store before the next invocation. The oplog format is unchanged.
 
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` created with `persisted: false`; `durability_is_suppressed`

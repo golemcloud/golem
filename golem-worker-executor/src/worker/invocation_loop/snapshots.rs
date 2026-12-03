@@ -1,49 +1,6 @@
 use super::*;
 
-// Match the compressed oplog archive's chunk and cache sizes for backward reads.
-const BACKWARD_OPLOG_SCAN_WINDOW: u64 = 4096;
-
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
-    /// Reconstructs only the suffix needed by the invocation-count policy. Deleted entries do
-    /// not count, but history skipped by snapshot recovery still does.
-    pub(super) async fn invocations_since_snapshot(&self) -> Result<u64, WorkerExecutorError> {
-        let SnapshotPolicy::EveryNInvocation { count } = self.parent.snapshot_policy() else {
-            return Ok(0);
-        };
-        let status = self.parent.get_last_known_status().await;
-        let oplog = self.parent.oplog();
-        let mut end = oplog.current_oplog_index().await;
-        let mut completed = 0;
-        while end >= OplogIndex::INITIAL {
-            let start = OplogIndex::from_u64(
-                end.as_u64()
-                    .saturating_sub(BACKWARD_OPLOG_SCAN_WINDOW - 1)
-                    .max(OplogIndex::INITIAL.as_u64()),
-            );
-            let entries = oplog
-                .read_exact(start, end.as_u64() - start.as_u64() + 1)
-                .await
-                .map_err(WorkerExecutorError::from)?;
-            for (index, entry) in entries.into_iter().rev() {
-                if status.deleted_regions.is_in_deleted_region(index) {
-                    continue;
-                }
-                match entry {
-                    OplogEntry::Snapshot { .. } => return Ok(completed),
-                    OplogEntry::AgentInvocationFinished { .. } => {
-                        completed += 1;
-                        if completed >= u64::from(*count) {
-                            return Ok(completed);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            end = start.previous();
-        }
-        Ok(completed)
-    }
-
     /// Waits, before this generation, with `mark`, ends for the automatic update at the head of
     /// the queue, for the upload of the record `name` that the update selects once confirmed, as
     /// [`Worker::confirm_filesystem_snapshot_before_an_update`] says. A requested retirement of
@@ -114,9 +71,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn on_external_invocation_completed(&mut self) -> bool {
         match self.parent.snapshot_policy() {
             SnapshotPolicy::EveryNInvocation { count } => {
-                *self.invocations_since_snapshot =
-                    self.invocations_since_snapshot.saturating_add(1);
-                if *self.invocations_since_snapshot >= u64::from(*count) {
+                let status = self.parent.get_last_known_status().await;
+                if status.invocations_since_snapshot >= u64::from(*count) {
                     self.inject_snapshot_as_next_action().await;
                     true
                 } else {

@@ -63,58 +63,59 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         &mut self,
         inner: HydratedInvocation,
         update_attempt_index: OplogIndex,
-    ) -> (CommandOutcome, bool) {
+    ) -> CommandOutcome {
         // Rechecked here as well as where the invocation was taken: hydrating it and waiting for
         // the store both leave room for the owner to start retiring in between.
         if self.parent.owner_retirement_requested.is_cancelled() {
-            return (CommandOutcome::BreakInnerLoop(RetryDecision::None), false);
+            return CommandOutcome::BreakInnerLoop(RetryDecision::None);
         }
-        if let AgentInvocation::ManualUpdate { target_revision } = inner.invocation {
-            return (
+        match inner.invocation {
+            AgentInvocation::ManualUpdate { target_revision } => {
                 self.manual_update(target_revision, update_attempt_index)
-                    .await,
-                false,
-            );
-        }
-        if let Some(idempotency_key) = inner.invocation.idempotency_key() {
-            let has_result = matches!(
-                self.parent.lookup_invocation_result(idempotency_key).await,
-                LookupResult::Complete(_) | LookupResult::Interrupted
-            );
-            if has_result {
-                debug!(
-                    "Skipping enqueued invocation with idempotency key {idempotency_key} as it already has a result"
-                );
-                // Retirement waits for this loop; stop awaiting an operation that may
-                // itself be waiting for retirement's stop to finish.
-                let outcome = match self
-                    .parent
-                    .owner_retirement_requested
-                    .run_until_cancelled(self.parent.cancel_invocation(idempotency_key.clone()))
                     .await
-                {
-                    Some(Ok(())) => CommandOutcome::Continue,
-                    None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
-                    Some(Err(error)) if self.parent.retire_if_shard_lost(&error) => {
-                        CommandOutcome::BreakInnerLoop(RetryDecision::None)
-                    }
-                    Some(Err(error)) => {
-                        warn!(
-                            agent_id = %self.owned_agent_id.agent_id,
-                            %error,
-                            "Failed to remove completed invocation from the pending queue"
+            }
+            _ => {
+                if let Some(idempotency_key) = inner.invocation.idempotency_key() {
+                    let has_result = matches!(
+                        self.parent.lookup_invocation_result(idempotency_key).await,
+                        LookupResult::Complete(_) | LookupResult::Interrupted
+                    );
+                    if !has_result {
+                        self.invoke_agent(inner).await
+                    } else {
+                        debug!(
+                            "Skipping enqueued invocation with idempotency key {idempotency_key} as it already has a result"
                         );
-                        CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
+                        // Retirement waits for this loop; stop awaiting an operation that may
+                        // itself be waiting for retirement's stop to finish.
+                        match self
+                            .parent
+                            .owner_retirement_requested
+                            .run_until_cancelled(
+                                self.parent.cancel_invocation(idempotency_key.clone()),
+                            )
+                            .await
+                        {
+                            Some(Ok(())) => CommandOutcome::Continue,
+                            None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
+                            Some(Err(error)) if self.parent.retire_if_shard_lost(&error) => {
+                                CommandOutcome::BreakInnerLoop(RetryDecision::None)
+                            }
+                            Some(Err(error)) => {
+                                warn!(
+                                    agent_id = %self.owned_agent_id.agent_id,
+                                    %error,
+                                    "Failed to remove completed invocation from the pending queue"
+                                );
+                                CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
+                            }
+                        }
                     }
-                };
-                return (outcome, false);
+                } else {
+                    self.invoke_agent(inner).await
+                }
             }
         }
-        let outcome = self.invoke_agent(inner).await;
-        // Only this completed export path records AgentInvocationFinished. Updates and
-        // removal of an already completed queued invocation can also return Continue.
-        let completed = matches!(outcome, CommandOutcome::Continue);
-        (outcome, completed)
     }
 
     /// Invokes an agent function on the worker
