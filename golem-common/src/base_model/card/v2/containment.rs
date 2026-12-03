@@ -138,14 +138,7 @@ impl Card {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> Result<Card, ContainmentError> {
-        if self.revoked_at.is_some()
-            || self
-                .bounds
-                .iter()
-                .any(|bound| matches!(bound, Bound::Time(end) if *end <= now))
-        {
-            return Err(ContainmentError::SourceEnded);
-        }
+        self.check_not_ended(now)?;
         let mut bounds = self.bounds.clone();
         let relative = request
             .expires_in
@@ -186,6 +179,74 @@ impl Card {
         };
         self.contains(&card, directory)?;
         Ok(card)
+    }
+
+    /// The child that installing this card gives the principal with `pair`: each grant whose
+    /// recipient admits the principal, with each owner placeholder replaced by the principal's
+    /// value and the principal's exact form as recipient. Every exception is kept with each
+    /// placeholder of its owner and its recipient replaced the same way, so the child answers
+    /// the principal as this card does and holds no placeholder. A placeholder with no value for
+    /// the principal refuses the child, also in an exception that removes nothing for it. This
+    /// card does not change. A revoked card, or one whose time bound has ended, gives no child.
+    pub fn narrow_for(
+        &self,
+        pair: &Pair,
+        id: CardId,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> Result<Card, ContainmentError> {
+        self.check_not_ended(now)?;
+        let holder = Holder::of_pair(pair, directory).ok_or(ContainmentError::NotAdmitted)?;
+        let grants = self
+            .grants
+            .iter()
+            .filter(|grant| recipient_admits(grant, &holder, directory))
+            .map(|grant| narrow_for_holder(grant, &holder))
+            .collect::<Result<Vec<_>, _>>()?;
+        if grants.is_empty() {
+            return Err(ContainmentError::NotAdmitted);
+        }
+        let except = self
+            .except
+            .iter()
+            .map(|except| {
+                let recipient = resolve_recipient(except.recipient(), &holder)
+                    .ok_or(ContainmentError::PlaceholderHasNoValue)?;
+                if &recipient == except.recipient()
+                    && resolve_owner(except.owner(), &holder).as_ref() == Some(except.owner())
+                {
+                    return Ok(except.clone());
+                }
+                resolve_for_holder(except, &holder, recipient)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(self.id.clone());
+        let card = Card {
+            id,
+            ancestors,
+            grants,
+            except,
+            conditions: self.conditions.clone(),
+            bounds: self.bounds.clone(),
+            token_permission: self.token_permission,
+            confinement: self.confinement.clone(),
+            revoked_at: None,
+        };
+        self.contains(&card, directory)?;
+        Ok(card)
+    }
+
+    fn check_not_ended(&self, now: Timestamp) -> Result<(), ContainmentError> {
+        if self.revoked_at.is_some()
+            || self
+                .bounds
+                .iter()
+                .any(|bound| matches!(bound, Bound::Time(end) if *end <= now))
+        {
+            return Err(ContainmentError::SourceEnded);
+        }
+        Ok(())
     }
 
     /// Whether `child` narrows this card: each child grant is split into one grant per verb that
@@ -268,11 +329,45 @@ impl Grant {
     /// place, and also one principal's value where `child` admits only that principal and this
     /// grant admits it.
     pub fn contains(&self, child: &Grant, directory: &dyn Directory) -> bool {
+        resource_contains(self.resource(), child.resource()) && self.reaches(child, directory)
+    }
+
+    /// [`Grant::contains`] without the resources: the class, the verb, the recipients and the
+    /// owner.
+    pub(super) fn reaches(&self, child: &Grant, directory: &dyn Directory) -> bool {
         self.class() == child.class()
             && verb_contains(self, child)
-            && resource_contains(self.resource(), child.resource())
             && recipient_covers(self, child, directory)
             && owner_contains(self, child, directory)
+    }
+
+    /// Whether this grant, used as an exception, may remove an operation that `child` allows,
+    /// whatever the resources. The verb `*` covers every verb of the class here, including the
+    /// verbs that a grant must name. The exception removes only for a principal that its
+    /// recipient may admit. Owner placeholders take the value of `child`'s single principal. An
+    /// owner or a recipient that the patterns cannot settle may remove the operation.
+    pub(super) fn may_remove(&self, child: &Grant, directory: &dyn Directory) -> bool {
+        if self.class() != child.class() || (self.verb().is_some() && !verb_contains(self, child)) {
+            return false;
+        }
+        let holder = single_holder(child, directory);
+        let admits = match (child.recipient(), &holder) {
+            // An authenticated principal that the patterns cannot place may be admitted.
+            (Recipient::Set(_), None) => true,
+            _ => recipient_may_admit(self, holder.as_ref(), directory),
+        };
+        if !admits {
+            return false;
+        }
+        let owner = holder
+            .as_ref()
+            .and_then(|holder| resolve_owner(self.owner(), holder))
+            .unwrap_or_else(|| self.owner().clone());
+        !owners_disjoint(
+            &scope(&owner, self.class(), &self.agent_fingerprints),
+            &scope(child.owner(), child.class(), &child.agent_fingerprints),
+            directory,
+        )
     }
 
     /// Whether this grant's recipient admits the principal with `pair`. A recipient that still
@@ -302,6 +397,13 @@ impl Grant {
         }
         Ok(narrowed)
     }
+}
+
+/// Whether the directory places the principal with `pair`. A principal of another issuer is
+/// always placed; a principal of this installation only when its subject parses and the
+/// directory knows it.
+pub(super) fn places(pair: &Pair, directory: &dyn Directory) -> bool {
+    Holder::of_pair(pair, directory).is_some()
 }
 
 /// One principal, with the trusted facts that matching needs.
@@ -517,6 +619,19 @@ fn holder_env() -> Env {
     }
 }
 
+/// The scope of the entity's owner, from the directory.
+fn entity_owner_scope(class: Class, id: &EntityIdText, directory: &dyn Directory) -> Option<Scope> {
+    Some(match directory.entity_owner(class, id)? {
+        EntityOwner::Account(path) => Scope::Account(Acct::Exact(path)),
+        EntityOwner::Environment(place) => Scope::Env(place_env(&place)),
+        EntityOwner::Agent {
+            agent_id,
+            fingerprint,
+        } => Scope::Agent(agent_id, Some(fingerprint)),
+        EntityOwner::Tool { place, tool_name } => Scope::Tool(place_env(&place), tool_name),
+    })
+}
+
 /// Whether `parent` covers `child`. In owner position an account covers the environments,
 /// agents, tools and entities in it; in recipient position an account selector matches account
 /// principals only.
@@ -530,19 +645,9 @@ fn scope_contains(
         if parent == child {
             return true;
         }
-        let owner = match directory.entity_owner(*class, id) {
-            Some(EntityOwner::Account(path)) => Scope::Account(Acct::Exact(path)),
-            Some(EntityOwner::Environment(place)) => Scope::Env(place_env(&place)),
-            Some(EntityOwner::Agent {
-                agent_id,
-                fingerprint,
-            }) => Scope::Agent(agent_id, Some(fingerprint)),
-            Some(EntityOwner::Tool { place, tool_name }) => {
-                Scope::Tool(place_env(&place), tool_name)
-            }
-            None => return false,
-        };
-        return position == Position::Owner && scope_contains(parent, &owner, position, directory);
+        return position == Position::Owner
+            && entity_owner_scope(*class, id, directory)
+                .is_some_and(|owner| scope_contains(parent, &owner, position, directory));
     }
     let agent_env = |id: &AgentId| {
         directory
@@ -590,7 +695,7 @@ fn verb_contains(parent: &Grant, child: &Grant) -> bool {
     }
 }
 
-fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
+pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
     use ResourcePattern as R;
     if wildcard_network_host(parent) && named_network_host(child) {
         // A wildcard host reaches public socket addresses only, and a named host also reaches
@@ -841,6 +946,42 @@ fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) ->
     }
 }
 
+/// Whether an exception's recipient may admit `holder`, or an anonymous caller when `holder` is
+/// `None`. `*` admits every caller, and a recipient that names principals admits no anonymous
+/// caller, as for grants. Each placeholder of a selector takes the principal's value first, and
+/// a selector with a placeholder that has no value for the principal does not admit it: such a
+/// selector names a kind of principal that the principal is not. An agent named by ID whose
+/// lifetime the exception does not record may admit the principal's agent.
+fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn Directory) -> bool {
+    let Recipient::Set(patterns) = except.recipient() else {
+        return true;
+    };
+    let Some(holder) = holder else {
+        return false;
+    };
+    patterns.iter().any(|pattern| {
+        let resolved;
+        let pattern = match pattern {
+            PrincipalPattern::Selector(selector) => match resolve_owner(selector, holder) {
+                Some(selector) => {
+                    resolved = PrincipalPattern::Selector(selector);
+                    &resolved
+                }
+                None => return false,
+            },
+            pair => pair,
+        };
+        pattern_admits(pattern, &except.agent_fingerprints, holder, directory)
+            || matches!(
+                (pattern, holder),
+                (
+                    PrincipalPattern::Selector(OwnerPattern::Agent(id)),
+                    Holder::Agent { agent_id, .. },
+                ) if id == agent_id && !except.agent_fingerprints.contains_key(id)
+            )
+    })
+}
+
 fn recipient_admits(grant: &Grant, holder: &Holder, directory: &dyn Directory) -> bool {
     match grant.recipient() {
         Recipient::Any => true,
@@ -850,7 +991,7 @@ fn recipient_admits(grant: &Grant, holder: &Holder, directory: &dyn Directory) -
     }
 }
 
-fn exact_environment(place: &EnvironmentPlace) -> EnvironmentPattern {
+pub(super) fn exact_environment(place: &EnvironmentPlace) -> EnvironmentPattern {
     EnvironmentPattern::Path {
         account: AccountPattern::Exact(place.account.clone()),
         application: Some(place.application.clone()),
@@ -1044,7 +1185,7 @@ fn may_overlap(a: &Grant, b: &Grant, directory: &dyn Directory) -> bool {
         )
 }
 
-fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
+pub(super) fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
     match (a, b) {
         (
             ResourcePattern::Filesystem(FilesystemResourcePattern::Path(a)),
@@ -1113,9 +1254,20 @@ fn path_contains(
     below[0]
 }
 
+/// Whether no account matches both patterns. An account that the holder decides may match
+/// anything.
+fn accts_disjoint(a: &Acct, b: &Acct) -> bool {
+    match (a, b) {
+        (Acct::Exact(x), Acct::Exact(y)) => x != y,
+        (Acct::Exact(x), Acct::Subtree(y)) | (Acct::Subtree(y), Acct::Exact(x)) => !y.contains(x),
+        (Acct::Subtree(x), Acct::Subtree(y)) => !x.contains(y) && !y.contains(x),
+        (Acct::Holder, _) | (_, Acct::Holder) => false,
+    }
+}
+
 fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
     let envs_disjoint = |a: &Env, b: &Env| {
-        matches!((&a.account, &b.account), (Acct::Exact(x), Acct::Exact(y)) if x != y)
+        accts_disjoint(&a.account, &b.account)
             || matches!((&a.application, &b.application), (Part::Name(x), Part::Name(y)) if x != y)
             || matches!((&a.environment, &b.environment), (Part::Name(x), Part::Name(y)) if x != y)
     };
@@ -1125,16 +1277,35 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
             .map(|place| place_env(&place.environment))
     };
     match (a, b) {
+        (Scope::Entity(_, x), Scope::Entity(_, y)) => x != y,
+        (Scope::Entity(class, id), other) | (other, Scope::Entity(class, id)) => {
+            entity_owner_scope(*class, id, directory)
+                .is_some_and(|owner| owners_disjoint(&owner, other, directory))
+        }
+        (Scope::Account(x), Scope::Account(y)) => accts_disjoint(x, y),
+        (Scope::Account(x), Scope::Env(e) | Scope::AgentType(e, _) | Scope::Tool(e, _))
+        | (Scope::Env(e) | Scope::AgentType(e, _) | Scope::Tool(e, _), Scope::Account(x)) => {
+            accts_disjoint(x, &e.account)
+        }
+        (Scope::Account(x), Scope::Agent(id, _)) | (Scope::Agent(id, _), Scope::Account(x)) => {
+            agent_env(id).is_some_and(|agent| accts_disjoint(x, &agent.account))
+        }
+        (Scope::Tool(..), Scope::Agent(..) | Scope::AgentType(..))
+        | (Scope::Agent(..) | Scope::AgentType(..), Scope::Tool(..)) => true,
         (Scope::Agent(x, _), Scope::Agent(y, _)) => x != y,
         (Scope::AgentType(e1, t1), Scope::AgentType(e2, t2)) => t1 != t2 || envs_disjoint(e1, e2),
         (Scope::Tool(e1, n1), Scope::Tool(e2, n2)) => n1 != n2 || envs_disjoint(e1, e2),
         (Scope::Env(e1), Scope::Env(e2) | Scope::AgentType(e2, _) | Scope::Tool(e2, _))
         | (Scope::AgentType(e1, _) | Scope::Tool(e1, _), Scope::Env(e2)) => envs_disjoint(e1, e2),
-        (Scope::Agent(id, _), Scope::Env(e) | Scope::AgentType(e, _))
-        | (Scope::Env(e) | Scope::AgentType(e, _), Scope::Agent(id, _)) => {
+        (Scope::Agent(id, _), Scope::Env(e)) | (Scope::Env(e), Scope::Agent(id, _)) => {
             agent_env(id).is_some_and(|agent| envs_disjoint(&agent, e))
         }
-        (Scope::Entity(_, x), Scope::Entity(_, y)) => x != y,
+        (Scope::Agent(id, _), Scope::AgentType(e, t))
+        | (Scope::AgentType(e, t), Scope::Agent(id, _)) => {
+            directory.agent(id).is_some_and(|place| {
+                place.agent_type != *t || envs_disjoint(&place_env(&place.environment), e)
+            })
+        }
         _ => false,
     }
 }

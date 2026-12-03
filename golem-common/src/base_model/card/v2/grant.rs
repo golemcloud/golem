@@ -24,6 +24,7 @@ use crate::base_model::card::{
     BlobResourcePattern, FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern,
     OplogResourcePattern, RdbmsResourcePattern, SecretResourcePattern, ToolResourcePattern,
 };
+use crate::base_model::domain_registration::Domain;
 use crate::base_model::{AgentFingerprint, AgentId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -158,6 +159,24 @@ fn plain_text(text: &str) -> bool {
         && !text.chars().any(|c| {
             c.is_control() || c.is_whitespace() || matches!(c, '@' | '[' | ']' | '{' | '}')
         })
+}
+
+/// Whether a resource of a domain class is in its one form: a domain under an account's
+/// wildcard registration for `account.domain-registration`, and the canonical spelling of a
+/// registered domain (lower case, no trailing dot, port kept), after an optional leading `*.`
+/// label, for `environment.domain-registration` and `domain`. Grants, exceptions and requests
+/// all use this form, so two spellings of one domain never meet.
+pub(super) fn domain_text_fits(class: Class, text: &str) -> bool {
+    match class {
+        Class::AccountDomainRegistration => is_domain(text),
+        Class::EnvironmentDomainRegistration | Class::Domain => {
+            let name = text.strip_prefix("*.").unwrap_or(text);
+            Domain(name.into())
+                .canonical()
+                .is_ok_and(|canonical| canonical.0 == name)
+        }
+        _ => true,
+    }
 }
 
 /// A domain under an account's wildcard registration: lowercase DNS labels, at least two of
@@ -321,9 +340,7 @@ impl ResourcePattern {
             }
             Self::Pair(_) => verb == Some(Verb::Card(CardVerb::Install)),
             Self::Card(_) => matches!(verb, Some(Verb::Card(CardVerb::Revoke | CardVerb::Inspect))),
-            Self::Text(text) => {
-                !selects_nothing && (class != Class::AccountDomainRegistration || is_domain(text))
-            }
+            Self::Text(text) => !selects_nothing && domain_text_fits(class, text),
             _ => !selects_nothing,
         }
     }

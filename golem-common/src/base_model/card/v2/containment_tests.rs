@@ -27,23 +27,23 @@ use std::time::Duration;
 use test_r::test;
 use uuid::Uuid;
 
-const GOLEM: &str = "https://golem.example";
-const PERSON: &str = r#"("https://login.acme.example","alice")"#;
-const DAY: u64 = 86_400_000;
-const NOW: u64 = 1_000 * DAY;
+pub(super) const GOLEM: &str = "https://golem.example";
+pub(super) const PERSON: &str = r#"("https://login.acme.example","alice")"#;
+pub(super) const DAY: u64 = 86_400_000;
+pub(super) const NOW: u64 = 1_000 * DAY;
 
-struct Agent {
-    id: AgentId,
-    fingerprint: AgentFingerprint,
-    environment: EnvironmentId,
-    agent_type: &'static str,
+pub(super) struct Agent {
+    pub(super) id: AgentId,
+    pub(super) fingerprint: AgentFingerprint,
+    pub(super) environment: EnvironmentId,
+    pub(super) agent_type: &'static str,
 }
 
-struct World {
-    accounts: Vec<(AccountId, &'static str)>,
-    environments: Vec<(EnvironmentId, &'static str, &'static str, &'static str)>,
-    agents: Vec<Agent>,
-    entities: Vec<(Class, String, EntityOwner)>,
+pub(super) struct World {
+    pub(super) accounts: Vec<(AccountId, &'static str)>,
+    pub(super) environments: Vec<(EnvironmentId, &'static str, &'static str, &'static str)>,
+    pub(super) agents: Vec<Agent>,
+    pub(super) entities: Vec<(Class, String, EntityOwner)>,
 }
 
 impl Directory for World {
@@ -85,14 +85,14 @@ impl Directory for World {
     }
 }
 
-const SHOP_PROD: usize = 0;
+pub(super) const SHOP_PROD: usize = 0;
 const SHOP_STAGING: usize = 1;
 const BILLING_PROD: usize = 2;
 const TEAM_SHOP_PROD: usize = 3;
 
 /// Agents: 0 is a Support agent and 1 a Worker in shop/prod, 2 a Support agent in a later
 /// shop/staging, 3 a Worker in billing/prod, 4 a Support agent of a child account's shop/prod.
-fn world() -> World {
+pub(super) fn world() -> World {
     let environment = |n: usize| EnvironmentId(Uuid::from_u128(100 + n as u128));
     let agent = |n: u128, environment: usize, agent_type| Agent {
         id: AgentId::from_parts(7, n),
@@ -156,12 +156,12 @@ fn world() -> World {
 }
 
 impl World {
-    fn id(&self, n: usize) -> String {
+    pub(super) fn id(&self, n: usize) -> String {
         self.agents[n].id.to_string()
     }
 
     /// The canonical ID of the promise that agent `n` created at oplog index `index`.
-    fn promise(&self, n: usize, index: u64) -> String {
+    pub(super) fn promise(&self, n: usize, index: u64) -> String {
         PromiseId {
             agent_id: self.agents[n].id,
             fingerprint: self.agents[n].fingerprint,
@@ -170,7 +170,7 @@ impl World {
         .to_string()
     }
 
-    fn agent_pair(&self, n: usize) -> Pair {
+    pub(super) fn agent_pair(&self, n: usize) -> Pair {
         let agent = &self.agents[n];
         Pair::new(
             GOLEM,
@@ -182,7 +182,7 @@ impl World {
         )
     }
 
-    fn account_pair(&self, n: usize) -> Pair {
+    pub(super) fn account_pair(&self, n: usize) -> Pair {
         Pair::new(
             GOLEM,
             GolemSubject::Account {
@@ -192,7 +192,7 @@ impl World {
         )
     }
 
-    fn tool_pair(&self, environment: usize, tool_name: &str) -> Pair {
+    pub(super) fn tool_pair(&self, environment: usize, tool_name: &str) -> Pair {
         Pair::new(
             GOLEM,
             GolemSubject::Tool {
@@ -204,7 +204,7 @@ impl World {
     }
 
     /// Parses a grant and records the current fingerprint of every agent that it names.
-    fn grant(&self, text: &str) -> Grant {
+    pub(super) fn grant(&self, text: &str) -> Grant {
         let mut grant: Grant = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
         for agent in &self.agents {
             if text.contains(&agent.id.to_string()) {
@@ -218,7 +218,7 @@ impl World {
         self.grant(parent).contains(&self.grant(child), self)
     }
 
-    fn card(&self, n: u128, grants: &[&str], except: &[&str]) -> Card {
+    pub(super) fn card(&self, n: u128, grants: &[&str], except: &[&str]) -> Card {
         Card {
             id: CardId::Stored(Uuid::from_u128(n)),
             ancestors: vec![],
@@ -241,7 +241,7 @@ impl World {
     }
 }
 
-fn at(millis: u64) -> Timestamp {
+pub(super) fn at(millis: u64) -> Timestamp {
     Timestamp::from(millis)
 }
 
@@ -255,7 +255,7 @@ fn ends(card: &Card) -> Vec<Timestamp> {
         .collect()
 }
 
-fn network(text: &str) -> SourceNetwork {
+pub(super) fn network(text: &str) -> SourceNetwork {
     text.parse().unwrap()
 }
 
