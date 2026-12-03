@@ -3,7 +3,7 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Spread the multi-component applications across chunks to balance compilation cost.
-rust_test_apps=("tool-streaming" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap")
+rust_test_apps=("tool-streaming" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
 effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
 scala_test_apps=("tool-streaming-scala" "fault-matrix-scala")
@@ -78,7 +78,7 @@ print_groups_json() {
   for ((i=1; i<=GO_CHUNKS; i++)); do
     printf ',{"name":"go-%d","needs-node":false,"needs-go":true}' "$i"
   done
-  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":false}]\n'
+  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":true,"needs-scala":true,"needs-go":true}]\n'
 }
 
 clean_only=false
@@ -249,6 +249,13 @@ if [ "$clean_only" = true ] && [ "$single_group" = false ]; then
   exit 0
 fi
 
+if [ "$clean_only" = false ] && [ "$check_only" = false ] &&
+  { [ "$single_group" = false ] || [[ "$group" == go || "$group" == go-* || "$group" == benchmarks ]]; }; then
+  # Git does not track the SDK's generated WIT bindings, and builds below skip the CLI check
+  # that refuses stale bindings. The generation uses the SDK's synchronized wit/ copy.
+  (cd "$REPO_ROOT" && cargo make --disable-check-for-updates --skip-tasks '^wit$' generate-sdk-go-bindings)
+fi
+
 build_rust_apps() {
   local apps=("$@")
   if [ "$clean_only" = true ]; then
@@ -367,6 +374,21 @@ build_node_apps() {
       echo "Cleaning $subdir..."
       rm -rf node_modules
       clean_current_app
+    fi
+
+    if [ "$subdir" = "benchmarks" ]; then
+      for sdk in scala moonbit go; do
+        manifest="benchmark-agent-$sdk/golem.yaml"
+        if should_clean; then
+          "$GOLEM_CLI" -A "$manifest" clean --yes
+        fi
+        if [ "$check_only" = true ]; then
+          "$GOLEM_CLI" -A "$manifest" build --step check --yes
+        elif [ "$clean_only" = false ]; then
+          "$GOLEM_CLI" -A "$manifest" --preset release build --yes --skip-check
+          "$GOLEM_CLI" -A "$manifest" --preset release exec copy
+        fi
+      done
     fi
 
     if [ "$check_only" = true ]; then

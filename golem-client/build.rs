@@ -502,6 +502,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::permission_share::PermissionShareUpdate",
             ),
             // login
+            ("OAuth2Login", "golem_common::model::login::OAuth2Login"),
             (
                 "OAuth2WebflowData",
                 "golem_common::model::login::OAuth2WebflowData",
@@ -611,6 +612,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::tool::SerializableToolError",
             ),
             // oplog
+            ("PublicCaller", "golem_common::model::caller::PublicCaller"),
             ("OplogCursor", "golem_common::model::oplog::OplogCursor"),
             ("OplogInclude", "golem_common::model::oplog::OplogInclude"),
             ("OplogScan", "golem_common::model::oplog::OplogScan"),

@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use crate::Tracing;
-use anyhow::anyhow;
-use golem_common::schema::SchemaValue;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::metrics::storage::{
@@ -22,7 +23,8 @@ use golem_worker_executor::metrics::storage::{
     STORAGE_TYPE_KV,
 };
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestWorkerExecutor,
+    WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
@@ -35,6 +37,42 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// A started `KeyValue` agent named `name` and its bucket, `{component id}-{name}-bucket`.
+struct KvAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    bucket: String,
+}
+
+impl KvAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
+        let agent_id = agent_key!("KeyValue", name);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let bucket = format!("{}-{name}-bucket", component.id);
+        Ok(Self {
+            executor,
+            component,
+            agent_id,
+            worker_id,
+            bucket,
+        })
+    }
+}
+
 #[test]
 #[tracing::instrument]
 async fn readwrite_get_returns_the_value_that_was_set(
@@ -43,28 +81,20 @@ async fn readwrite_get_returns_the_value_that_was_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-1").await?;
 
     executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "set",
-            data_value!(
-                format!("{}-key-value-service-1-bucket", component.id),
-                "key",
-                vec![1u8, 2u8, 3u8]
-            ),
+            data_value!(bucket.clone(), "key", vec![1u8, 2u8, 3u8]),
         )
         .await?;
 
@@ -73,25 +103,14 @@ async fn readwrite_get_returns_the_value_that_was_set(
             &component,
             &agent_id,
             "get",
-            data_value!(
-                format!("{}-key-value-service-1-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3),],
-            })),
-        }
-    );
+    assert_eq!(result, Some(vec![1u8, 2u8, 3u8]));
 
     Ok(())
 }
@@ -104,25 +123,22 @@ async fn readwrite_get_returns_the_value_that_was_set_using_async_body(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "key-value-service-async-body-1",
+    )
+    .await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-async-body-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-async-body-1-bucket", component.id);
     let value = vec![1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8];
-    let expected = SchemaValue::Option {
-        inner: Some(Box::new(SchemaValue::List {
-            elements: value.iter().map(|byte| SchemaValue::U8(*byte)).collect(),
-        })),
-    };
+    let expected = Some(value.clone());
 
     executor
         .invoke_and_await_agent(
@@ -141,8 +157,7 @@ async fn readwrite_get_returns_the_value_that_was_set_using_async_body(
             data_value!(bucket.clone(), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -156,8 +171,7 @@ async fn readwrite_get_returns_the_value_that_was_set_using_async_body(
     let result_after_crash = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!(bucket, "key"))
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -174,35 +188,27 @@ async fn readwrite_get_fails_if_the_value_was_not_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-2");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-2").await?;
 
     let result = executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "get",
-            data_value!(
-                format!("{}-key-value-service-2-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(result, SchemaValue::Option { inner: None });
+    assert_eq!(result, None);
 
     Ok(())
 }
@@ -215,28 +221,20 @@ async fn readwrite_set_replaces_the_value_if_it_was_already_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-3");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-3").await?;
 
     executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "set",
-            data_value!(
-                format!("{}-key-value-service-3-bucket", component.id),
-                "key",
-                vec![1u8, 2u8, 3u8]
-            ),
+            data_value!(bucket.clone(), "key", vec![1u8, 2u8, 3u8]),
         )
         .await?;
 
@@ -245,11 +243,7 @@ async fn readwrite_set_replaces_the_value_if_it_was_already_set(
             &component,
             &agent_id,
             "set",
-            data_value!(
-                format!("{}-key-value-service-3-bucket", component.id),
-                "key",
-                vec![4u8, 5u8, 6u8]
-            ),
+            data_value!(bucket.clone(), "key", vec![4u8, 5u8, 6u8]),
         )
         .await?;
 
@@ -258,25 +252,14 @@ async fn readwrite_set_replaces_the_value_if_it_was_already_set(
             &component,
             &agent_id,
             "get",
-            data_value!(
-                format!("{}-key-value-service-3-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(4), SchemaValue::U8(5), SchemaValue::U8(6),],
-            })),
-        }
-    );
+    assert_eq!(result, Some(vec![4u8, 5u8, 6u8]));
 
     Ok(())
 }
@@ -289,28 +272,20 @@ async fn readwrite_delete_removes_the_value_if_it_was_already_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-4");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-4").await?;
 
     executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "set",
-            data_value!(
-                format!("{}-key-value-service-4-bucket", component.id),
-                "key",
-                vec![1u8, 2u8, 3u8]
-            ),
+            data_value!(bucket.clone(), "key", vec![1u8, 2u8, 3u8]),
         )
         .await?;
 
@@ -319,10 +294,7 @@ async fn readwrite_delete_removes_the_value_if_it_was_already_set(
             &component,
             &agent_id,
             "delete",
-            data_value!(
-                format!("{}-key-value-service-4-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?;
 
@@ -331,18 +303,14 @@ async fn readwrite_delete_removes_the_value_if_it_was_already_set(
             &component,
             &agent_id,
             "get",
-            data_value!(
-                format!("{}-key-value-service-4-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(result, SchemaValue::Option { inner: None });
+    assert_eq!(result, None);
 
     Ok(())
 }
@@ -355,28 +323,20 @@ async fn readwrite_exists_returns_true_if_the_value_was_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-5");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-5").await?;
 
     executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "set",
-            data_value!(
-                format!("{}-key-value-service-5-bucket", component.id),
-                "key",
-                vec![1u8, 2u8, 3u8]
-            ),
+            data_value!(bucket.clone(), "key", vec![1u8, 2u8, 3u8]),
         )
         .await?;
 
@@ -385,10 +345,7 @@ async fn readwrite_exists_returns_true_if_the_value_was_set(
             &component,
             &agent_id,
             "exists",
-            data_value!(
-                format!("{}-key-value-service-5-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
         .into_typed::<bool>()?;
@@ -407,27 +364,20 @@ async fn readwrite_exists_returns_false_if_the_value_was_not_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-6");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-6").await?;
 
     let result = executor
         .invoke_and_await_agent(
             &component,
             &agent_id,
             "exists",
-            data_value!(
-                format!("{}-key-value-service-6-bucket", component.id),
-                "key"
-            ),
+            data_value!(bucket.clone(), "key"),
         )
         .await?
         .into_typed::<bool>()?;
@@ -447,13 +397,11 @@ async fn readwrite_buckets_can_be_shared_between_workers(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id_1 = agent_key!("KeyValue", "key-value-service-7");
     let worker_id_1 = executor
         .start_agent(&component.id, agent_id_1.clone())
@@ -484,20 +432,12 @@ async fn readwrite_buckets_can_be_shared_between_workers(
             data_value!(format!("{}-bucket", component.id), "key"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id_1).await?;
     executor.check_oplog_is_queryable(&worker_id_2).await?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3),],
-            })),
-        }
-    );
+    assert_eq!(result, Some(vec![1u8, 2u8, 3u8]));
 
     Ok(())
 }
@@ -510,19 +450,13 @@ async fn batch_get_many_gets_multiple_values(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-9");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-9-bucket", component.id);
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-9").await?;
 
     executor
         .invoke_and_await_agent(
@@ -562,28 +496,17 @@ async fn batch_get_many_gets_multiple_values(
             ),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<Vec<u8>>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     assert_eq!(
         result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::List {
-                        elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3)],
-                    },
-                    SchemaValue::List {
-                        elements: vec![SchemaValue::U8(4), SchemaValue::U8(5), SchemaValue::U8(6)],
-                    },
-                    SchemaValue::List {
-                        elements: vec![SchemaValue::U8(7), SchemaValue::U8(8), SchemaValue::U8(9)],
-                    },
-                ],
-            })),
-        }
+        Some(vec![
+            vec![1u8, 2u8, 3u8],
+            vec![4u8, 5u8, 6u8],
+            vec![7u8, 8u8, 9u8]
+        ])
     );
 
     Ok(())
@@ -597,19 +520,13 @@ async fn batch_get_many_fails_if_any_value_was_not_set(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-10");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-10-bucket", component.id);
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-10").await?;
 
     executor
         .invoke_and_await_agent(
@@ -640,11 +557,10 @@ async fn batch_get_many_fails_if_any_value_was_not_set(
             ),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<Vec<u8>>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
-    assert_eq!(result, SchemaValue::Option { inner: None });
+    assert_eq!(result, None);
     Ok(())
 }
 
@@ -656,19 +572,13 @@ async fn batch_set_many_sets_multiple_values(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-11");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-11-bucket", component.id);
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-11").await?;
 
     executor
         .invoke_and_await_agent(
@@ -694,8 +604,7 @@ async fn batch_set_many_sets_multiple_values(
             data_value!(bucket.clone(), "key1"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     let result2 = executor
         .invoke_and_await_agent(
@@ -705,41 +614,18 @@ async fn batch_set_many_sets_multiple_values(
             data_value!(bucket.clone(), "key2"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     let result3 = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!(bucket, "key3"))
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(
-        result1,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3),],
-            })),
-        }
-    );
-    assert_eq!(
-        result2,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(4), SchemaValue::U8(5), SchemaValue::U8(6),],
-            })),
-        }
-    );
-    assert_eq!(
-        result3,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(7), SchemaValue::U8(8), SchemaValue::U8(9),],
-            })),
-        }
-    );
+    assert_eq!(result1, Some(vec![1u8, 2u8, 3u8]));
+    assert_eq!(result2, Some(vec![4u8, 5u8, 6u8]));
+    assert_eq!(result3, Some(vec![7u8, 8u8, 9u8]));
 
     Ok(())
 }
@@ -752,19 +638,13 @@ async fn batch_delete_many_deletes_multiple_values(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-12");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-12-bucket", component.id);
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-12").await?;
 
     executor
         .invoke_and_await_agent(
@@ -813,8 +693,7 @@ async fn batch_delete_many_deletes_multiple_values(
             data_value!(bucket.clone(), "key1"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     let result2 = executor
         .invoke_and_await_agent(
@@ -824,20 +703,18 @@ async fn batch_delete_many_deletes_multiple_values(
             data_value!(bucket.clone(), "key2"),
         )
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     let result3 = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!(bucket, "key3"))
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Option<Vec<u8>>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    assert_eq!(result1, SchemaValue::Option { inner: None });
-    assert_eq!(result2, SchemaValue::Option { inner: None });
-    assert_eq!(result3, SchemaValue::Option { inner: None });
+    assert_eq!(result1, None);
+    assert_eq!(result2, None);
+    assert_eq!(result3, None);
 
     Ok(())
 }
@@ -850,19 +727,13 @@ async fn batch_get_keys_returns_multiple_keys(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "key-value-service-13");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let bucket = format!("{}-key-value-service-13-bucket", component.id);
+    let KvAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        bucket,
+    } = KvAgent::start(deps, last_unique_id, host_api_tests, "key-value-service-13").await?;
 
     executor
         .invoke_and_await_agent(
@@ -894,20 +765,13 @@ async fn batch_get_keys_returns_multiple_keys(
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "get_keys", data_value!(bucket))
         .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .into_typed::<Vec<String>>()?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     assert_eq!(
         result,
-        SchemaValue::List {
-            elements: vec![
-                SchemaValue::String("key1".to_string()),
-                SchemaValue::String("key2".to_string()),
-                SchemaValue::String("key3".to_string()),
-            ],
-        }
+        vec!["key1".to_string(), "key2".to_string(), "key3".to_string()]
     );
 
     Ok(())
@@ -921,13 +785,11 @@ async fn kv_set_increments_storage_bytes_and_objects_written_metrics(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("KeyValue", "kv-metrics-set-1");
     let bucket = format!("{}-kv-metrics-set-bucket", component.id);
 
@@ -994,13 +856,11 @@ async fn kv_delete_increments_storage_objects_deleted_metric(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("KeyValue", "kv-metrics-delete-1");
     let bucket = format!("{}-kv-metrics-delete-bucket", component.id);
 

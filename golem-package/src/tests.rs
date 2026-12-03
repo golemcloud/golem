@@ -910,3 +910,31 @@ fn refuses_duplicate_middleware_exports_even_without_provisions() {
         matches!(result, Err(error) if error.to_string().contains("Duplicate tool middleware name or alias example-middleware"))
     );
 }
+
+#[test]
+fn plugin_installation_names_exactly_one_kind_of_source() {
+    let installation =
+        |value: serde_json::Value| -> PluginInstallation { serde_json::from_value(value).unwrap() };
+    let granted = installation(json!({"installationName": "a", "name": "p", "version": "1"}));
+    assert!(matches!(
+        granted.source().unwrap(),
+        PluginSource::Grant {
+            account: None,
+            name: "p",
+            version: "1"
+        }
+    ));
+    let component = installation(json!({"installationName": "a", "component": "pkg:p"}));
+    assert!(matches!(
+        component.source().unwrap(),
+        PluginSource::Component(name) if name.0 == "pkg:p"
+    ));
+    for invalid in [
+        json!({"installationName": "a"}),
+        json!({"installationName": "a", "name": "p"}),
+        json!({"installationName": "a", "component": "pkg:p", "name": "p", "version": "1"}),
+        json!({"installationName": "a", "component": "pkg:p", "account": "x"}),
+    ] {
+        assert!(installation(invalid).source().is_err());
+    }
+}

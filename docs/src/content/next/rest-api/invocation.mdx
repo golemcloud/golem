@@ -91,6 +91,12 @@ Path|Method|Protected
 ---|---|---
 `/v1/runtime/envs/{environment_id}/invocations/{invocation_id}`|GET|Yes
 
+**Query Parameters**
+
+Name|Type|Required|Description
+---|---|---|---
+include|#/components/schemas/OplogInclude|No|Include verified claims after authorization to read the invocation's request entry.
+
 **Example Response JSON**
 
 ```json copy
@@ -159,6 +165,35 @@ Path|Method|Protected
         "value": true
       }
     }
+  },
+  "caller": {
+    "original": {
+      "kind": "user",
+      "pair": {
+        "issuer": "string",
+        "subject": "string"
+      },
+      "authenticatedAt": "2019-08-24T14:15:22Z",
+      "claims": {}
+    },
+    "immediate": {
+      "kind": "user",
+      "pair": {
+        "issuer": "string",
+        "subject": "string"
+      },
+      "authenticatedAt": "2019-08-24T14:15:22Z",
+      "claims": {}
+    },
+    "tokens": [
+      {
+        "id": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+        "maker": {
+          "issuer": "string",
+          "subject": "string"
+        }
+      }
+    ]
   }
 }
 ```

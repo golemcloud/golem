@@ -1,6 +1,9 @@
+/// <reference types="node" />
+
 // Snapshot ergonomics: typed `state` schema (scoped + validated),
 // config exclusion, and custom `save`/`restore` factories.
 
+import { constants, DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineAgent } from '../src/defineAgent';
@@ -923,7 +926,7 @@ function unmockSqlite() {
 describe('snapshot — multipart databases', () => {
   afterEach(unmockSqlite);
 
-  it('attaches restored databases to fresh schema-backed state before installation', async () => {
+  it('hydrates a loader-owned database without warming it before installation', async () => {
     const env = await isolate();
     let initializeCalls = 0;
     env
@@ -1016,7 +1019,7 @@ describe('snapshot — multipart databases', () => {
     expect(initializeCalls).toBe(0);
     expect(env.restoreDatabaseSync).toHaveBeenCalledTimes(1);
     expect(env.restoreDatabaseSync.mock.calls[0][1]).toEqual(databaseBytes);
-    expect(env.warmed).toEqual([':memory:: SELECT count(*) FROM sqlite_master']);
+    expect(env.warmed).toEqual([]);
 
     const saved = await env.isolatedGuest.saveSnapshot.save();
     const parts = env.multipart.decodeMultipart(saved.payload, env.boundaryOf(saved.mimeType));
@@ -1169,16 +1172,15 @@ describe('snapshot — restore plan', () => {
     });
   });
 
-  it('keeps the databases that the state holds and warms each open one once', async () => {
+  it('keeps the databases that the state holds and warms each eligible connection once', async () => {
     const { planRestore } = await import('../src/internal/databaseSnapshot');
     expect(
       planRestore(
         [
-          ['memDb', { kind: 'database', instance: 0, open: true, location: null }],
-          ['fileDb', { kind: 'database', instance: 1, open: true, location: '/data/app.db' }],
-          ['alias', { kind: 'database', instance: 1, open: true, location: '/data/app.db' }],
-          ['closedDb', { kind: 'database', instance: 2, open: false, location: null }],
-          ['otherDb', { kind: 'database', instance: 3, open: true, location: '/data/other.db' }],
+          ['memDb', { kind: 'database', warming: { instance: 0, location: null } }],
+          ['fileDb', { kind: 'database', warming: { instance: 1, location: '/data/app.db' } }],
+          ['alias', { kind: 'database', warming: { instance: 1, location: '/data/app.db' } }],
+          ['otherDb', { kind: 'database' }],
         ],
         { inMemory: [{ name: 'memDb', bytes }], fileDatabases: { fileDb: '/data/app.db' } },
       ),
@@ -1189,7 +1191,6 @@ describe('snapshot — restore plan', () => {
         warm: [
           { name: 'memDb', allPages: false },
           { name: 'fileDb', allPages: true },
-          { name: 'otherDb', allPages: true },
         ],
       },
     });
@@ -1227,6 +1228,60 @@ describe('snapshot — restore plan', () => {
       });
     }
   });
+});
+
+describe('snapshot — custom SQLite connections', () => {
+  it.each([
+    { name: 'CustomSqliteCount', warmDatabases: undefined, denyCatalog: false },
+    { name: 'CustomSqliteAuthorizer', warmDatabases: undefined, denyCatalog: true },
+    { name: 'OptInSqliteCount', warmDatabases: true, denyCatalog: false },
+    { name: 'OptInSqliteAuthorizer', warmDatabases: true, denyCatalog: true },
+  ])(
+    'loads $name with empty managed database metadata',
+    async ({ name, warmDatabases, denyCatalog }) => {
+      using db = new DatabaseSync(':memory:');
+      let countCalls = 0;
+      let catalogReads = 0;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: z.object({ label: z.string() }) },
+        methods: {},
+      }).implement({
+        init: () => ({ label: 'initial', db }),
+        methods: {},
+        snapshot: {
+          warmDatabases,
+          load() {
+            db.exec('CREATE TABLE app (value INTEGER); INSERT INTO app VALUES (17)');
+            db.function('count', () => ++countCalls);
+            db.setAuthorizer((action, table) => {
+              if (action === constants.SQLITE_READ && table === 'sqlite_master') {
+                catalogReads += 1;
+                if (denyCatalog) return constants.SQLITE_DENY;
+              }
+              return constants.SQLITE_OK;
+            });
+            return { label: 'restored', db };
+          },
+        },
+      });
+
+      const restored = restore(name, new TextEncoder().encode('{"label":"restored"}'));
+      if (warmDatabases && denyCatalog) {
+        await expect(restored).rejects.toThrow(/sqlite_master.*prohibited/);
+      } else {
+        await restored;
+      }
+
+      expect(catalogReads > 0).toBe(warmDatabases === true);
+      expect(countCalls).toBe(0);
+      expect(db.prepare('SELECT value FROM app').get()).toEqual({ value: 17 });
+      if (denyCatalog) {
+        expect(() => db.prepare('SELECT name FROM sqlite_master')).toThrow(/prohibited|authorized/);
+      }
+    },
+  );
 });
 
 describe('snapshot — in-memory and file-backed databases', () => {
@@ -1563,7 +1618,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
     expect(env.constructed).toEqual([
       { path: '/data/app.db', options: env.REOPENED_DATABASE_OPTIONS },
     ]);
-    expect(env.warmed).toEqual(['/data/app.db: SELECT count(*) FROM sqlite_master']);
+    expect(env.warmed).toEqual(['/data/app.db: SELECT name FROM main.sqlite_master LIMIT 1']);
     expect(env.serializeDatabaseSync.mock.calls.map(([db]) => db.path)).toEqual(['/data/app.db']);
     expect(env.restoreDatabaseSync).not.toHaveBeenCalled();
 
@@ -1656,8 +1711,8 @@ describe('snapshot — in-memory and file-backed databases', () => {
     ]);
     expect(env.restoreDatabaseSync).toHaveBeenCalledTimes(1);
     expect(env.warmed).toEqual([
-      ':memory:: SELECT count(*) FROM sqlite_master',
-      '/data/app.db: SELECT count(*) FROM sqlite_master',
+      ':memory:: SELECT name FROM main.sqlite_master LIMIT 1',
+      '/data/app.db: SELECT name FROM main.sqlite_master LIMIT 1',
     ]);
     expect(env.serializeDatabaseSync.mock.calls.map(([db]) => db.path)).toEqual(['/data/app.db']);
 
@@ -1668,7 +1723,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
     expect(parts[1].body).toEqual(memoryBytes);
   });
 
-  it('warms a database that a custom load opens and keeps it in place of a reopen', async () => {
+  it('warms only the database that the SDK opens when custom and SDK connections coexist', async () => {
     const env = await isolate();
     env
       .isolatedDefineAgent({
@@ -1688,13 +1743,12 @@ describe('snapshot — in-memory and file-backed databases', () => {
             return {
               count,
               fileDb: new env.FakeDatabaseSync('/data/app.db'),
-              otherDb: new env.FakeDatabaseSync('/data/other.db'),
             };
           },
         },
       });
     env.select('CustomLoadFileDatabase');
-    env.existingFiles.clear();
+    env.existingFiles.delete('/data/app.db');
 
     await env.isolatedGuest.loadSnapshot.load(
       {
@@ -1703,7 +1757,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
             version: 1,
             principal: { tag: 'anonymous' },
             state: { count: 7 },
-            fileDatabases: { fileDb: '/data/app.db' },
+            fileDatabases: { fileDb: '/data/app.db', sdkDb: '/data/other.db' },
           }),
         ),
         mimeType: 'application/json',
@@ -1715,15 +1769,9 @@ describe('snapshot — in-memory and file-backed databases', () => {
       '/data/app.db',
       '/data/other.db',
     ]);
-    expect(env.warmed).toEqual([
-      '/data/app.db: SELECT count(*) FROM sqlite_master',
-      '/data/other.db: SELECT count(*) FROM sqlite_master',
-    ]);
-    expect(env.serializeDatabaseSync.mock.calls.map(([db]) => db.path)).toEqual([
-      '/data/app.db',
-      '/data/other.db',
-    ]);
-    expect(env.existsSync).not.toHaveBeenCalled();
+    expect(env.warmed).toEqual(['/data/other.db: SELECT name FROM main.sqlite_master LIMIT 1']);
+    expect(env.serializeDatabaseSync.mock.calls.map(([db]) => db.path)).toEqual(['/data/other.db']);
+    expect(env.existsSync).toHaveBeenCalledExactlyOnceWith('/data/other.db');
   });
 
   it.each([
@@ -1784,6 +1832,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
         init: () => ({ count: 0 }),
         methods: {},
         snapshot: {
+          warmDatabases: true,
           load() {
             const fileDb = new env.FakeDatabaseSync('/data/app.db');
             fileDb.pragmas = { page_count: 489, page_size: 4096, cache_size: -2000 };
@@ -1810,8 +1859,8 @@ describe('snapshot — in-memory and file-backed databases', () => {
     );
 
     expect(env.warmed).toEqual([
-      '/data/app.db: SELECT count(*) FROM sqlite_master',
-      '/data/other.db: SELECT count(*) FROM sqlite_master',
+      '/data/app.db: SELECT name FROM main.sqlite_master LIMIT 1',
+      '/data/other.db: SELECT name FROM main.sqlite_master LIMIT 1',
     ]);
     expect(env.serializeDatabaseSync.mock.calls.map(([db]) => db.path)).toEqual(['/data/other.db']);
   });
@@ -1850,7 +1899,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
     );
 
     expect(env.constructed.map(({ path }) => path)).toEqual(['/data/app.db']);
-    expect(env.warmed).toEqual(['/data/app.db: SELECT count(*) FROM sqlite_master']);
+    expect(env.warmed).toEqual(['/data/app.db: SELECT name FROM main.sqlite_master LIMIT 1']);
     expect(env.serializeDatabaseSync).not.toHaveBeenCalled();
   });
 
@@ -1867,6 +1916,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
         init: () => ({ count: 0 }),
         methods: {},
         snapshot: {
+          warmDatabases: true,
           load() {
             const fileDb = new env.FakeDatabaseSync('/data/app.db');
             fileDb.returnArrays = true;
@@ -1910,6 +1960,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
         init: () => ({ count: 0 }),
         methods: {},
         snapshot: {
+          warmDatabases: true,
           load() {
             const fileDb = new env.FakeDatabaseSync('/data/app.db');
             fileDb.warmUpError = 'database disk image is malformed';
@@ -1950,6 +2001,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
         init: () => ({ count: 0 }),
         methods: {},
         snapshot: {
+          warmDatabases: true,
           load() {
             const fileDb = new env.FakeDatabaseSync('/data/app.db');
             return { count: 8, fileDb, alias: fileDb };
@@ -1973,7 +2025,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
       databaseInput,
     );
 
-    expect(env.warmed).toEqual(['/data/app.db: SELECT count(*) FROM sqlite_master']);
+    expect(env.warmed).toEqual(['/data/app.db: SELECT name FROM main.sqlite_master LIMIT 1']);
     expect(env.serializeDatabaseSync).toHaveBeenCalledTimes(1);
   });
 
@@ -1990,6 +2042,7 @@ describe('snapshot — in-memory and file-backed databases', () => {
         init: () => ({ count: 0 }),
         methods: {},
         snapshot: {
+          warmDatabases: true,
           load() {
             const closedDb = new env.FakeDatabaseSync('/data/closed.db');
             closedDb.isOpen = false;

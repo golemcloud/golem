@@ -116,21 +116,93 @@ mod tests {
     use anyhow::anyhow;
     use axum::Router;
     use axum::routing::post;
-    use futures::{StreamExt, TryStreamExt};
-    use golem_client::api::{RegistryServiceClient, WorkerClient, WorkerError};
+    use futures::future::join_all;
+    use golem_client::api::{
+        AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerClient,
+        WorkerClientLive, WorkerError,
+    };
+    use golem_client::model::GetOplogResponse;
+    use golem_common::config::DbPostgresConfig;
+    use golem_common::model::api::error_code;
+    use golem_common::model::component::ComponentDto;
+    use golem_common::model::environment::Environment;
     use golem_common::model::oplog::OplogIndex;
-    use golem_common::model::{AgentStatus, OwnedAgentId, PromiseId};
-    use golem_common::schema::FromSchema;
+    use golem_common::model::{
+        AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, PromiseId,
+    };
+    use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
-    use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-    use pretty_assertions::{assert_eq, assert_matches};
-    use std::net::SocketAddr;
+    use golem_test_framework::components::rdb::DbInfo;
+    use golem_test_framework::config::dsl_impl::TestUserContext;
+    use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
+    use golem_test_framework::local_http::LocalHttpServer;
+    use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
+    use golem_worker_executor::services::oplog::retention::OplogRetention;
+    use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
+    use integration_tests::api_error::assert_api_error;
+    use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use test_r::{test, timeout};
-    use tracing::Instrument;
     use tracing::debug;
     use tracing::info;
+
+    /// How long the deletion takes to reach the executor through the invalidation events.
+    const INVALIDATION_PROPAGATION: Duration = Duration::from_secs(2);
+    /// The window after the propagation in which a stopped agent must not ping.
+    const STABLE_WINDOW: Duration = Duration::from_secs(3);
+    /// How long the pending archive action takes to fire: the archive interval of 2 s plus a
+    /// scheduler process interval of up to 2 s, with a margin.
+    const ARCHIVE_FIRE_WINDOW: Duration = Duration::from_secs(8);
+    const PING_TIMEOUT: Duration = Duration::from_secs(30);
+    const PING_POLL: Duration = Duration::from_millis(200);
+    /// The pings that show that the self-scheduling loop runs.
+    const LOOP_PINGS: u64 = 3;
+    const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+    const DELETION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
+    const DELETION_VISIBILITY_POLL: Duration = Duration::from_millis(100);
+    /// How many times the test reads the stored status before it gives up waiting for the status
+    /// that covers the last oplog entry.
+    const STORED_STATUS_READS: u32 = 300;
+    const STORED_STATUS_POLL: Duration = Duration::from_millis(100);
+    /// The retained start that the test stores for the oplog of its agent.
+    const RETAINED_START: OplogIndex = OplogIndex::from_u64(3);
+    const OPLOG_PAGE_SIZE: u64 = 100;
+
+    /// A user, its registry client, and a new environment that the test deletes.
+    struct DeletableEnv {
+        user: TestUserContext<EnvBasedTestDependencies>,
+        client: RegistryServiceClientLive,
+        env: Environment,
+    }
+
+    impl DeletableEnv {
+        async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+            let user = deps.user().await?;
+            let client = user.registry_service_client().await;
+            let (_, env) = user.app_and_env().await?;
+            Ok(Self { user, client, env })
+        }
+
+        async fn delete(&self) -> anyhow::Result<()> {
+            self.client
+                .delete_environment(&self.env.id.0, self.env.revision.into())
+                .await?;
+            Ok(())
+        }
+    }
+
+    async fn store_counters(
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        env: &Environment,
+    ) -> anyhow::Result<ComponentDto> {
+        user.component(&env.id, "it_agent_counters_release")
+            .name("it:agent-counters")
+            .store()
+            .await
+    }
 
     /// Verify that deleting an environment stops a self-scheduling agent.
     ///
@@ -146,37 +218,24 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let user = deps.user().await?;
-        let registry_client = user.registry_service_client().await;
-        let (_, env) = user.app_and_env().await?;
+        let test = DeletableEnv::new(deps).await?;
+        let user = &test.user;
 
         let ping_count = Arc::new(AtomicU64::new(0));
-        let ping_count_clone = ping_count.clone();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let http_server = tokio::spawn(
-            async move {
-                let route = Router::new().route(
-                    "/ping",
-                    post(move || {
-                        let counter = ping_count_clone.clone();
-                        async move {
-                            counter.fetch_add(1, Ordering::SeqCst);
-                            "ok"
-                        }
-                    }),
-                );
-                axum::serve(listener, route).await.unwrap();
-            }
-            .in_current_span(),
-        );
+        let server = LocalHttpServer::serve(Router::new().route(
+            "/ping",
+            post({
+                let ping_count = ping_count.clone();
+                move || async move {
+                    ping_count.fetch_add(1, Ordering::SeqCst);
+                    "ok"
+                }
+            }),
+        ))
+        .await?;
 
         let component = user
-            .component(&env.id, "golem_it_agent_rpc_rust_release")
+            .component(&test.env.id, "golem_it_agent_rpc_rust_release")
             .name("golem-it:agent-rpc-rust")
             .store()
             .await?;
@@ -190,36 +249,32 @@ mod tests {
             &component,
             &parsed_agent_id,
             "tick",
-            golem_common::data_value!("127.0.0.1", port as u16),
+            data_value!("127.0.0.1", server.port()),
         )
         .await?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if ping_count.load(Ordering::SeqCst) >= 3 {
-                break;
+        poll_until(PING_TIMEOUT, PING_POLL, "the agent loop to start", || {
+            let ping_count = &ping_count;
+            async move {
+                let pings = ping_count.load(Ordering::SeqCst);
+                Ok(if pings >= LOOP_PINGS {
+                    Ok(())
+                } else {
+                    Err(format!("got {pings} pings"))
+                })
             }
-            if tokio::time::Instant::now() > deadline {
-                http_server.abort();
-                anyhow::bail!(
-                    "timed out waiting for the agent loop to start (got {} pings)",
-                    ping_count.load(Ordering::SeqCst)
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        })
+        .await?;
 
-        registry_client
-            .delete_environment(&env.id.0, env.revision.into())
-            .await?;
+        test.delete().await?;
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(INVALIDATION_PROPAGATION).await;
         let count_after_delete = ping_count.load(Ordering::SeqCst);
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(STABLE_WINDOW).await;
         let count_stable = ping_count.load(Ordering::SeqCst);
 
-        http_server.abort();
+        drop(server);
 
         assert_eq!(
             count_after_delete, count_stable,
@@ -253,36 +308,26 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let user = deps.user().await?;
-        let registry_client = user.registry_service_client().await;
-        let (_, env) = user.app_and_env().await?;
-
-        let component = user
-            .component(&env.id, "it_agent_counters_release")
-            .name("it:agent-counters")
-            .store()
-            .await?;
+        let test = DeletableEnv::new(deps).await?;
+        let component = store_counters(&test.user, &test.env).await?;
 
         // Invoke a method so the worker completes and transitions to Idle, which
         // schedules an ArchiveOplog action 2 s from now (archive_interval=2s in tests).
-        user.invoke_and_await_agent(
-            &component,
-            &agent_key!("Counter", "archive-panic-test"),
-            "increment",
-            data_value!(),
-        )
-        .await?;
-
-        // Delete the environment while the ArchiveOplog action is pending.
-        registry_client
-            .delete_environment(&env.id.0, env.revision.into())
+        test.user
+            .invoke_and_await_agent(
+                &component,
+                &agent_key!("Counter", "archive-panic-test"),
+                "increment",
+                data_value!(),
+            )
             .await?;
 
-        debug!("deleted environment {}", env.id);
+        // Delete the environment while the ArchiveOplog action is pending.
+        test.delete().await?;
 
-        // Wait long enough for the archive action to fire (archive_interval=2s +
-        // scheduler process_interval≤2s → up to 4s; 8s is a comfortable margin).
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        debug!("deleted environment {}", test.env.id);
+
+        tokio::time::sleep(ARCHIVE_FIRE_WINDOW).await;
 
         // Verify the executor is still alive
         assert!(deps.worker_executor_cluster().is_running().await);
@@ -292,24 +337,19 @@ mod tests {
         // be unresponsive. Only having a single executor guarantees we are hitting the instance.
         let liveness_user = deps.user().await?;
         let (_, liveness_env) = liveness_user.app_and_env().await?;
-
-        let liveness_component = liveness_user
-            .component(&liveness_env.id, "it_agent_counters_release")
-            .name("it:agent-counters")
-            .store()
-            .await?;
+        let liveness_component = store_counters(&liveness_user, &liveness_env).await?;
 
         liveness_user
-        .invoke_and_await_agent(
-            &liveness_component,
-            &agent_key!("Counter", "liveness-check"),
-            "increment",
-            data_value!(),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!(
-            "executor is no longer responsive after ArchiveOplog fired on deleted environment: {e}"
-        ))?;
+            .invoke_and_await_agent(
+                &liveness_component,
+                &agent_key!("Counter", "liveness-check"),
+                "increment",
+                data_value!(),
+            )
+            .await
+            .map_err(|e| anyhow!(
+                "executor is no longer responsive after ArchiveOplog fired on deleted environment: {e}"
+            ))?;
 
         Ok(())
     }
@@ -321,41 +361,28 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let user = deps.user().await?;
-        let registry_client = user.registry_service_client().await;
-        let (_, env) = user.app_and_env().await?;
-
-        let component = user
-            .component(&env.id, "it_agent_counters_release")
-            .name("it:agent-counters")
-            .store()
-            .await?;
+        let test = DeletableEnv::new(deps).await?;
+        let component = store_counters(&test.user, &test.env).await?;
 
         let parsed_agent_id = agent_key!("Counter", "env-delete-existing");
 
-        user.invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
+        test.user
+            .invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
             .await?;
 
-        registry_client
-            .delete_environment(&env.id.0, env.revision.into())
-            .await?;
+        test.delete().await?;
 
-        // Allow the invalidation event to propagate to the executor.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(INVALIDATION_PROPAGATION).await;
 
-        let error = user
+        let error = test
+            .user
             .invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
             .await
             .unwrap_err();
 
-        let downcasted = error
-            .downcast_ref::<golem_client::Error<golem_client::api::AgentError>>()
-            .unwrap();
-
-        assert_matches!(
-            downcasted,
-            golem_client::Error::Item(golem_client::api::AgentError::Error404(_))
-        );
+        let result: Result<(), _> =
+            Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
+        assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
         Ok(())
     }
@@ -369,24 +396,15 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let user = deps.user().await?;
-        let registry_client = user.registry_service_client().await;
-        let (_, env) = user.app_and_env().await?;
+        let test = DeletableEnv::new(deps).await?;
+        let component = store_counters(&test.user, &test.env).await?;
 
-        let component = user
-            .component(&env.id, "it_agent_counters_release")
-            .name("it:agent-counters")
-            .store()
-            .await?;
+        test.delete().await?;
 
-        registry_client
-            .delete_environment(&env.id.0, env.revision.into())
-            .await?;
+        tokio::time::sleep(INVALIDATION_PROPAGATION).await;
 
-        // Allow the invalidation event to propagate to the executor.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-        let error = user
+        let error = test
+            .user
             .invoke_and_await_agent(
                 &component,
                 &agent_key!("Counter", "env-delete-new"),
@@ -396,14 +414,9 @@ mod tests {
             .await
             .unwrap_err();
 
-        let downcasted = error
-            .downcast_ref::<golem_client::Error<golem_client::api::AgentError>>()
-            .unwrap();
-
-        assert_matches!(
-            downcasted,
-            golem_client::Error::Item(golem_client::api::AgentError::Error404(_))
-        );
+        let result: Result<(), _> =
+            Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
+        assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
         Ok(())
     }
@@ -415,12 +428,11 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let user = deps.user().await?;
-        let registry_client = user.registry_service_client().await;
-        let (_, env) = user.app_and_env().await?;
+        let test = DeletableEnv::new(deps).await?;
+        let user = &test.user;
 
         let component = user
-            .component(&env.id, "golem_it_agent_promise")
+            .component(&test.env.id, "golem_it_agent_promise")
             .name("golem-it:agent-promise")
             .store()
             .await?;
@@ -428,15 +440,10 @@ mod tests {
         let agent_id = agent_key!("PromiseAgent", "promise-env-delete-test");
         let worker = user.start_agent(&component.id, agent_id.clone()).await?;
 
-        let result = user
+        let promise_id = user
             .invoke_and_await_agent(&component, &agent_id, "getPromise", data_value!())
-            .await?;
-
-        let promise_id_value = result
-            .into_return_value()
-            .ok_or_else(|| anyhow!("expected promise id return value"))?;
-        let promise_id =
-            <PromiseId as FromSchema>::from_value(&promise_id_value).map_err(|e| anyhow!("{e}"))?;
+            .await?
+            .into_typed::<PromiseId>()?;
 
         // Suspend the agent on the promise.
         user.invoke_agent(
@@ -447,26 +454,35 @@ mod tests {
         )
         .await?;
 
-        user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10))
+        user.wait_for_status(&worker, AgentStatus::Suspended, STATUS_TIMEOUT)
             .await?;
 
         // Delete the environment while the agent is suspended.
-        registry_client
-            .delete_environment(&env.id.0, env.revision.into())
-            .await?;
+        test.delete().await?;
 
         // Invalidation is asynchronous. Observe deletion without completing the promise,
         // so the completion below still targets a pending promise rather than a consumed one.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while user.get_worker_metadata_opt(&worker).await?.is_some() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .map_err(|_| {
-            anyhow!("environment deletion did not become visible through agent metadata")
-        })??;
+        // `within` also bounds a metadata read that hangs.
+        within(
+            DELETION_VISIBILITY_TIMEOUT,
+            "environment deletion to become visible through agent metadata",
+            poll_until(
+                DELETION_VISIBILITY_TIMEOUT,
+                DELETION_VISIBILITY_POLL,
+                "environment deletion to become visible through agent metadata",
+                || {
+                    let worker = &worker;
+                    async move {
+                        Ok(if user.get_worker_metadata_opt(worker).await?.is_none() {
+                            Ok(())
+                        } else {
+                            Err("the agent metadata is still visible".to_string())
+                        })
+                    }
+                },
+            ),
+        )
+        .await??;
 
         info!("Completing pending promise");
 
@@ -475,14 +491,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        let downcasted = error
-            .downcast_ref::<golem_client::Error<golem_client::api::WorkerError>>()
-            .unwrap();
-
-        assert_matches!(
-            downcasted,
-            golem_client::Error::Item(golem_client::api::WorkerError::Error404(_))
-        );
+        let result: Result<(), _> = Err(error
+            .downcast::<golem_client::Error<WorkerError>>()
+            .unwrap());
+        assert_api_error(&result, 404, error_code::AGENT_NOT_FOUND);
 
         Ok(())
     }
@@ -490,15 +502,7 @@ mod tests {
     /// The key-value storage that the worker executors of `deps` keep their records in.
     async fn executor_key_value_storage(
         deps: &EnvBasedTestDependencies,
-    ) -> anyhow::Result<
-        Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-    > {
-        use golem_common::config::DbPostgresConfig;
-        use golem_test_framework::components::rdb::DbInfo;
-        use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
-        use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
-        use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
-
+    ) -> anyhow::Result<Arc<dyn KeyValueStorage + Send + Sync>> {
         // The PostgreSQL schema that the test framework gives the worker executors.
         const NAMESPACE: &str = "golem_worker_executor";
         match deps.rdb().info() {
@@ -532,12 +536,10 @@ mod tests {
     /// The last index of the status that the worker executors stored for the agent incarnation
     /// `fingerprint`, or `None` when they stored no status.
     async fn stored_status_index(
-        storage: Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-        owned_agent_id: OwnedAgentId,
-        fingerprint: golem_common::model::AgentFingerprint,
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
     ) -> anyhow::Result<Option<OplogIndex>> {
-        use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
-
         // The field of the stored status that holds its last index.
         const CORE_FIELD: &str = "core";
         storage
@@ -546,7 +548,7 @@ mod tests {
                 "stored_status_index",
                 "agent_status",
                 KeyValueStorageNamespace::AgentStatus {
-                    owned_agent_id,
+                    owned_agent_id: owned_agent_id.clone(),
                     fingerprint,
                 },
             )
@@ -554,67 +556,84 @@ mod tests {
             .into_iter()
             .find(|(name, _)| name == CORE_FIELD)
             .map(|(_, bytes)| {
-                golem_common::serialization::deserialize::<golem_common::model::AgentStatusRecord>(
-                    &bytes,
-                )
-                .map(|status| status.oplog_idx)
-                .map_err(|error| anyhow!(error))
+                deserialize::<AgentStatusRecord>(&bytes)
+                    .map(|status| status.oplog_idx)
+                    .map_err(|error| anyhow!(error))
             })
             .transpose()
     }
 
     /// Waits until the status that the worker executors stored for the agent incarnation
     /// `fingerprint` covers `last`, the last index of its oplog. The executors store the status in
-    /// the background, and a fold after a restart continues from the stored status. The wait reads
-    /// the stored status up to `attempts` times, 100 ms apart.
+    /// the background, and a fold after a restart continues from the stored status.
     async fn wait_for_stored_status(
-        storage: Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
-        owned_agent_id: OwnedAgentId,
-        fingerprint: golem_common::model::AgentFingerprint,
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
         last: OplogIndex,
-        attempts: u32,
     ) -> anyhow::Result<()> {
-        let reads = futures::stream::iter(0..attempts).then({
-            let owned_agent_id = owned_agent_id.clone();
-            move |attempt| {
-                let (storage, owned_agent_id) = (storage.clone(), owned_agent_id.clone());
-                async move {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    stored_status_index(storage, owned_agent_id, fingerprint).await
-                }
+        for attempt in 0..STORED_STATUS_READS {
+            if attempt > 0 {
+                tokio::time::sleep(STORED_STATUS_POLL).await;
             }
-        });
-        // The boxed stream hides the closure types. Without it, the `Send` check of the test future
-        // fails with a higher-ranked lifetime error.
-        let reached = reads
-            .try_skip_while(move |stored| {
-                futures::future::ready(Ok(!stored.is_some_and(|index| index >= last)))
-            })
-            .boxed()
-            .try_next()
-            .await?;
-        reached.map(|_| ()).ok_or_else(|| {
-            anyhow!(
-                "the stored status of {owned_agent_id} did not reach {last} in {attempts} reads"
-            )
-        })
+            let stored = stored_status_index(storage, owned_agent_id, fingerprint).await?;
+            if stored.is_some_and(|index| index >= last) {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "the stored status of {owned_agent_id} did not reach {last} in {STORED_STATUS_READS} reads"
+        ))
     }
 
-    /// The first page of up to 100 entries of the oplog of `owned_agent_id` through the REST API, from
-    /// `from`, or without a `from`.
+    /// Stops the worker executors, stores `retention` for the oplog of `owned_agent_id`, and starts
+    /// the executors again, so that they read the retention from the storage. Before the stop it waits until the stored status covers `last`, so the fold after
+    /// the start reads no entry below the retained start.
+    async fn restart_with_retained_start(
+        deps: &EnvBasedTestDependencies,
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        owned_agent_id: &OwnedAgentId,
+        retention: &OplogRetention,
+        last: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let storage = executor_key_value_storage(deps).await?;
+        let fingerprint = user.get_worker_metadata(owned_agent_id).await?.fingerprint;
+        wait_for_stored_status(&storage, owned_agent_id, fingerprint, last).await?;
+
+        let cluster = deps.worker_executor_cluster();
+        let started = cluster.started_indices().await;
+        join_all(started.iter().map(|index| cluster.stop(*index))).await;
+        let encoded = serialize(retention).map_err(anyhow::Error::msg)?;
+        storage
+            .set(
+                "oplog",
+                "force_retained_start",
+                "oplog_retention",
+                KeyValueStorageNamespace::AgentOplogRetention {
+                    owned_agent_id: owned_agent_id.clone(),
+                },
+                "Durable",
+                &encoded,
+            )
+            .await?;
+        drop(storage);
+        join_all(started.iter().map(|index| cluster.start(*index))).await;
+        Ok(())
+    }
+
+    /// The first page of up to [`OPLOG_PAGE_SIZE`] entries of the oplog of `owned_agent_id`
+    /// through the REST API, from `from`, or without a `from`.
     async fn oplog_page(
-        client: &golem_client::api::WorkerClientLive,
+        client: &WorkerClientLive,
         owned_agent_id: &OwnedAgentId,
         from: Option<OplogIndex>,
-    ) -> Result<golem_client::model::GetOplogResponse, golem_client::Error<WorkerError>> {
+    ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         client
             .get_oplog(
                 &owned_agent_id.environment_id.0,
                 &owned_agent_id.agent_id.0,
                 from.map(|from| from.as_u64()),
-                100,
+                OPLOG_PAGE_SIZE,
                 None,
                 None,
                 None,
@@ -651,9 +670,6 @@ mod tests {
         #[dimension(db)] deps: &EnvBasedTestDependencies,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        use golem_worker_executor::services::oplog::retention::OplogRetention;
-        use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
-
         let user = deps.user().await?;
         let (_, env) = user.app_and_env().await?;
         let component = user
@@ -669,107 +685,100 @@ mod tests {
         let control_id = user
             .start_agent(&component.id, parsed_control_id.clone())
             .await?;
-        user.invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?;
-        user.invoke_and_await_agent(
-            &component,
-            &parsed_control_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?;
+        for parsed_id in [&parsed_agent_id, &parsed_control_id] {
+            user.invoke_and_await_agent(
+                &component,
+                parsed_id,
+                "generate_idempotency_keys",
+                data_value!(),
+            )
+            .await?;
+        }
         let history = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let retained_start = OplogIndex::from_u64(3);
         let last = history
             .last()
             .map(|entry| entry.oplog_index)
             .unwrap_or(OplogIndex::NONE);
         assert!(
-            last > retained_start,
+            last > RETAINED_START,
             "the oplog has entries after the start: {history:?}"
         );
 
-        let storage = executor_key_value_storage(deps).await?;
-        let fingerprint = user.get_worker_metadata(&agent_id).await?.fingerprint;
-        wait_for_stored_status(storage.clone(), agent_id.clone(), fingerprint, last, 300).await?;
-        let cluster = deps.worker_executor_cluster();
-        let started = cluster.started_indices().await;
-        futures::future::join_all(started.iter().map(|index| cluster.stop(*index))).await;
-        let retention = OplogRetention::at_boundary(retained_start, component.revision);
-        let encoded =
-            golem_common::serialization::serialize(&retention).map_err(anyhow::Error::msg)?;
-        storage
-            .set(
-                "oplog",
-                "force_retained_start",
-                "oplog_retention",
-                KeyValueStorageNamespace::AgentOplogRetention {
-                    owned_agent_id: agent_id.clone(),
-                },
-                "Durable",
-                &encoded,
-            )
-            .await?;
-        drop(storage);
-        futures::future::join_all(started.iter().map(|index| cluster.start(*index))).await;
+        restart_with_retained_start(
+            deps,
+            &user,
+            &agent_id,
+            &OplogRetention::at_boundary(RETAINED_START, component.revision),
+            last,
+        )
+        .await?;
 
         let client = user
             .deps
             .worker_service()
             .worker_http_client(&user.token)
             .await;
-        let page = oplog_page(&client, &agent_id, None).await?;
-        assert_eq!(page.first_index_in_chunk, retained_start.as_u64());
-        assert_eq!(
-            page.entries.first().map(|entry| entry.oplog_index()),
-            Some(retained_start),
-            "a page without a `from` gives its entries from the retained start"
-        );
-        let page = oplog_page(&client, &control_id, None).await?;
-        assert_eq!(
-            page.entries.first().map(|entry| entry.oplog_index()),
-            Some(OplogIndex::INITIAL),
-            "a page without a `from` of an agent whose start is 1 gives its entries from index 1"
-        );
-
-        let page = user.get_oplog(&agent_id, retained_start).await?;
-        let retained = history
-            .iter()
-            .filter(|entry| entry.oplog_index >= retained_start)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            page[..retained.len()],
-            retained[..],
-            "the entries keep their original indexes"
-        );
-
-        let expired = futures::future::join_all(
-            [OplogIndex::INITIAL, retained_start.previous()]
+        let page_without_from = oplog_page(&client, &agent_id, None).await?;
+        let control_page_without_from = oplog_page(&client, &control_id, None).await?;
+        let page_from_start = user.get_oplog(&agent_id, RETAINED_START).await?;
+        let expired = join_all(
+            [OplogIndex::INITIAL, RETAINED_START.previous()]
                 .into_iter()
                 .map(|from| oplog_page(&client, &agent_id, Some(from))),
         )
         .await;
-        expired.into_iter().for_each(|result| match result {
-            Err(golem_client::Error::Item(WorkerError::Error400(body))) => {
-                assert_eq!(
-                    body.code,
-                    golem_common::base_model::api::error_code::OPLOG_EXPIRED
-                );
-                assert!(
-                    body.errors
-                        .iter()
-                        .any(|error| names_expired_start(error, retained_start)),
-                    "{body:?}"
-                );
+
+        // A page without a `from` starts at the retained start, or at index 1 when nothing
+        // expired.
+        assert_eq!(
+            page_without_from.first_index_in_chunk,
+            RETAINED_START.as_u64()
+        );
+        assert_eq!(
+            page_without_from
+                .entries
+                .first()
+                .map(|entry| entry.oplog_index()),
+            Some(RETAINED_START),
+            "a page without a `from` gives its entries from the retained start"
+        );
+        assert_eq!(
+            control_page_without_from
+                .entries
+                .first()
+                .map(|entry| entry.oplog_index()),
+            Some(OplogIndex::INITIAL),
+            "a page without a `from` of an agent whose start is 1 gives its entries from index 1"
+        );
+
+        // The retained entries keep their original indexes.
+        let retained = history
+            .iter()
+            .filter(|entry| entry.oplog_index >= RETAINED_START)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page_from_start[..retained.len()],
+            retained[..],
+            "the entries keep their original indexes"
+        );
+
+        // A `from` before the retained start returns the `OPLOG_EXPIRED` body that names the
+        // start.
+        for result in expired {
+            match result {
+                Err(golem_client::Error::Item(WorkerError::Error400(body))) => {
+                    assert_eq!(body.code, error_code::OPLOG_EXPIRED);
+                    assert!(
+                        body.errors
+                            .iter()
+                            .any(|error| names_expired_start(error, RETAINED_START)),
+                        "{body:?}"
+                    );
+                }
+                other => panic!("expected the OPLOG_EXPIRED error body, got {other:?}"),
             }
-            other => panic!("expected the OPLOG_EXPIRED error body, got {other:?}"),
-        });
+        }
         Ok(())
     }
 }

@@ -197,9 +197,9 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_page_result
     ),
     registry_entry!(
-        "AgentPluginToggleResult",
-        "agent.plugin-toggle",
-        arb_agent_plugin_toggle_result
+        "AgentProcessorToggleResult",
+        "agent.processor-toggle",
+        arb_agent_processor_toggle_result
     ),
     registry_entry!(
         "AgentRedeployResult",
@@ -1324,19 +1324,21 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                 plugins: vec![golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id:
+                    environment_plugin_grant_id: Some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(1),
                     parameters: BTreeMap::from_iter([(
                         "apiKey".to_string(),
                         "component-plugin-secret".to_string(),
                     )]),
-                    plugin_registration_id:
+                    plugin_registration_id: Some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     plugin_name: "plugin".to_string(),
                     plugin_version: "1.0.0".to_string(),
                     oplog_processor_component_id: None,
@@ -1592,8 +1594,9 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
             vec![crate::model::app_raw::PluginInstallation {
                 installation_name: "test-installation".to_string(),
                 account: None,
-                name: "plugin".to_string(),
-                version: "1.0.0".to_string(),
+                name: Some("plugin".to_string()),
+                version: Some("1.0.0".to_string()),
+                component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
                     "manifest-plugin-secret".to_string(),
@@ -3564,6 +3567,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
@@ -6088,16 +6092,34 @@ fn arb_invocation_outcome() -> BoxedStrategy<golem_client::model::InvocationOutc
     .boxed()
 }
 
+fn arb_public_caller() -> BoxedStrategy<golem_common::model::caller::PublicCaller> {
+    let callers: Vec<_> = sample_public_oplog_entries()
+        .into_iter()
+        .filter_map(|entry| {
+            if let golem_common::model::oplog::PublicOplogEntry::AgentInvocationStarted(params) =
+                entry
+            {
+                params.invocation.caller().cloned()
+            } else {
+                None
+            }
+        })
+        .collect();
+    proptest::sample::select(callers).boxed()
+}
+
 fn arb_invocation_get_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             arb_invocation_summary(),
             proptest::option::of(arb_invocation_outcome()),
+            proptest::option::of(arb_public_caller()),
         )
-            .prop_map(|(summary, result)| {
+            .prop_map(|(summary, result, caller)| {
                 crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
                     summary,
                     result,
+                    caller,
                 })
             }),
     )
@@ -6109,8 +6131,15 @@ fn arb_invocation_get_matches_result() -> OutputDocumentStrategy {
             (
                 arb_invocation_summary(),
                 proptest::option::of(arb_invocation_outcome()),
+                proptest::option::of(arb_public_caller()),
             )
-                .prop_map(|(summary, result)| golem_client::model::Invocation { summary, result }),
+                .prop_map(|(summary, result, caller)| {
+                    crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
+                        summary,
+                        result,
+                        caller,
+                    })
+                }),
             2..4,
         )
         .prop_map(|invocations| crate::model::invocation::InvocationGetMatchesView { invocations }),
@@ -6193,7 +6222,7 @@ fn arb_agent_revert_result() -> OutputDocumentStrategy {
     )
 }
 
-fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
+fn arb_agent_processor_toggle_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             any::<bool>(),
@@ -6201,11 +6230,11 @@ fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
             arb_small_string(),
             0i32..1000,
         )
-            .prop_map(|(activated, agent, plugin, priority)| {
-                crate::model::agent::action_result::AgentPluginToggleResult {
+            .prop_map(|(activated, agent, processor, priority)| {
+                crate::model::agent::action_result::AgentProcessorToggleResult {
                     activated,
                     agent_id: generated_agent_id(&agent),
-                    plugin,
+                    processor,
                     priority,
                 }
             }),
@@ -7188,8 +7217,9 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
             crate::model::app_raw::PluginInstallation {
                 installation_name: "test-installation".to_string(),
                 account,
-                name,
-                version,
+                name: Some(name),
+                version: Some(version),
+                component: None,
                 parameters,
             }
         })
@@ -7347,16 +7377,20 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id:
+                    // An installation from a component of the application has neither a grant nor
+                    // a registration.
+                    environment_plugin_grant_id: (priority % 2 == 1).then_some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(priority),
                     parameters,
-                    plugin_registration_id:
+                    plugin_registration_id: (priority % 2 == 1).then_some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             plugin_registration_id,
                         ),
+                    ),
                     plugin_name,
                     plugin_version,
                     oplog_processor_component_id: oplog_processor_component_id

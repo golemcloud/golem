@@ -175,7 +175,7 @@ components:
 - **Deploy required** — run `golem deploy` after adding the plugin configuration
 - Trace context propagates automatically through HTTP routes and RPC calls
 - Use `ContextApi.startSpan` from `golem.host.ContextApi` for custom spans
-- Plugin can be activated/deactivated per agent with `golem agent activate-plugin` / `golem agent deactivate-plugin`
+- Plugin can be activated/deactivated per agent with `golem agent activate-processor` / `golem agent deactivate-processor`
 
 ## Related Skills
 

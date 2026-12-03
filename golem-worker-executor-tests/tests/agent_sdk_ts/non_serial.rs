@@ -18,13 +18,16 @@
 
 use crate::Tracing;
 use crate::agent_sdk_ts::permissions::{OVERLAP, start_scenario};
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{OwnedAgentId, PromiseId};
-use golem_common::schema::FromSchema;
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, poll_until, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start,
 };
 use pretty_assertions::assert_eq;
@@ -41,6 +44,10 @@ inherit_test_dep!(
 
 /// How long a test waits for the agent to reach a state before it fails.
 const WAIT: Duration = Duration::from_secs(30);
+/// How often a test reads the oplog or the agent while it waits for a state.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// The shared value that the gate test's calls raise A's loop to.
+const GATE_TARGET: f64 = 3.0;
 
 #[derive(Debug, Clone, FromSchema, PartialEq)]
 struct Observation {
@@ -57,18 +64,6 @@ struct TimerObservation {
     observation: Observation,
 }
 
-/// The S1 scenario: A, which received a lent scope card, arms a timer whose callback waits for a
-/// release promise; B runs and returns while it waits; then the release lets the callback observe.
-struct S1Run {
-    executor: TestWorkerExecutor,
-    overlap_id: OwnedAgentId,
-    /// A, after the callback observed.
-    a: Invocation,
-    lent: TimerObservation,
-    b: Invocation,
-    b_observation: Observation,
-}
-
 /// One invocation of a method: its invocation id as the guest reports it
 /// (`<agent id>.<uuid>`), and where its `AgentInvocationStarted`, `AgentInvocationFinished` and
 /// `AgentInvocationSettled` lie in the oplog.
@@ -80,6 +75,55 @@ struct Invocation {
     settled: Option<OplogIndex>,
 }
 
+/// A started `TsOverlap` agent on a fresh executor.
+struct OverlapAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+}
+
+impl OverlapAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        agent_sdk_ts: &PrecompiledComponent,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let executor = start(deps, context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_ts)
+            .store()
+            .await?;
+        let agent = agent_key!(OVERLAP, name);
+        let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+        Ok(Self {
+            executor,
+            component,
+            agent,
+            agent_id,
+        })
+    }
+
+    async fn call<T: FromSchema + Send>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.executor
+            .invoke_and_await_typed(&self.component, &self.agent, method, params)
+            .await
+    }
+
+    /// Stops the executor without a shutdown and starts a new one with the same context.
+    async fn restart(self) -> anyhow::Result<Self> {
+        Ok(Self {
+            executor: self.executor.restart(Teardown::Drop).await?,
+            ..self
+        })
+    }
+}
+
 /// The invocations of `method` in the agent's oplog, in the order they started.
 async fn method_invocations(
     executor: &impl TestDsl,
@@ -88,37 +132,28 @@ async fn method_invocations(
 ) -> anyhow::Result<Vec<Invocation>> {
     let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
     Ok(oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
-                PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == method =>
-                {
-                    Some((call.invocation_id, entry.oplog_index))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .map(|(invocation_id, started)| Invocation {
-            id: format!("{}.{invocation_id}", agent_id.agent_id),
-            started,
-            finished: oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationFinished(params)
-                    if params.invocation_id == invocation_id =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            }),
-            settled: oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationSettled(params)
-                    if params.invocation_id == invocation_id =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            }),
+        .method_starts(method)
+        .into_iter()
+        .map(|start| {
+            let PublicOplogEntry::AgentInvocationStarted(params) = &start.entry else {
+                unreachable!("method_starts holds only AgentInvocationStarted entries")
+            };
+            let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation else {
+                unreachable!("method_starts holds only agent method invocations")
+            };
+            let record = oplog.invocation(&call.invocation_id);
+            Invocation {
+                id: format!("{}.{}", agent_id.agent_id, call.invocation_id),
+                started: start.oplog_index,
+                finished: record
+                    .terminals
+                    .iter()
+                    .find(|entry| {
+                        matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                    })
+                    .map(|entry| entry.oplog_index),
+                settled: record.settled.first().map(|entry| entry.oplog_index),
+            }
         })
         .collect())
 }
@@ -131,21 +166,20 @@ async fn wait_for_invocation(
     method: &str,
     finished: bool,
 ) -> anyhow::Result<Invocation> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let invocations = method_invocations(executor, agent_id, method).await?;
-        if let Some(invocation) = invocations
-            .iter()
-            .find(|invocation| !finished || invocation.finished.is_some())
-        {
-            return Ok(invocation.clone());
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "{method} did not reach the expected state: {invocations:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        WAIT,
+        POLL_INTERVAL,
+        format!("{method} to reach the expected state"),
+        || async {
+            let invocations = method_invocations(executor, agent_id, method).await?;
+            Ok(invocations
+                .iter()
+                .find(|invocation| !finished || invocation.finished.is_some())
+                .cloned()
+                .ok_or_else(|| format!("{invocations:?}")))
+        },
+    )
+    .await
 }
 
 /// The anchors of the host calls recorded after `after`, by the `AgentInvocationStarted` of the
@@ -167,6 +201,18 @@ async fn host_call_anchors_after(
         .collect())
 }
 
+/// The S1 scenario: A, which received a lent scope card, arms a timer whose callback waits for a
+/// release promise; B runs and returns while it waits; then the release lets the callback observe.
+struct S1Run {
+    executor: TestWorkerExecutor,
+    overlap_id: OwnedAgentId,
+    /// A, after the callback observed.
+    a: Invocation,
+    lent: TimerObservation,
+    b: Invocation,
+    b_observation: Observation,
+}
+
 /// Runs the S1 scenario. With `await_timer`, A returns only after its timer callback observed;
 /// otherwise A returns first, and B starts after A's result.
 async fn run_s1(
@@ -182,9 +228,8 @@ async fn run_s1(
     let overlap = agent_key!(OVERLAP, name);
     let overlap_id = executor.start_agent(&component.id, overlap.clone()).await?;
     let release: PromiseId = executor
-        .invoke_and_await_agent(&component, &overlap, "createRelease", data_value!())
-        .await?
-        .into_typed()?;
+        .invoke_and_await_typed(&component, &overlap, "createRelease", data_value!())
+        .await?;
     let a_method = if await_timer {
         "armAndAwaitTimer"
     } else {
@@ -199,27 +244,30 @@ async fn run_s1(
         let name = name.to_string();
         async move {
             executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<TimerObservation>(
                     &component,
                     &caller,
                     "lendToOverlapTimer",
                     data_value!(name, release, await_timer),
                 )
-                .await?
-                .into_typed::<TimerObservation>()
+                .await
         }
     });
     wait_for_invocation(&executor, &overlap_id, a_method, !await_timer).await?;
 
     // B must not wait for A's timer callback: the callback waits for a promise that is completed
     // only after B returned.
-    let b_observation: Observation = tokio::time::timeout(
+    let b_observation: Observation = within(
         WAIT,
-        executor.invoke_and_await_agent(&component, &overlap, "observe", data_value!()),
+        "B, which must not wait for A's timer callback",
+        executor.invoke_and_await_typed::<Observation>(
+            &component,
+            &overlap,
+            "observe",
+            data_value!(),
+        ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("B waited for A's timer callback"))??
-    .into_typed()?;
+    .await??;
     assert!(!lender.is_finished(), "A's timer callback did not wait");
     let b = wait_for_invocation(&executor, &overlap_id, "observe", true).await?;
     let a_before_release = method_invocations(&executor, &overlap_id, a_method).await?[0].clone();
@@ -247,13 +295,17 @@ async fn run_s1(
 /// invocation id and caller, and records its host calls under A after B returned. B, which
 /// overlaps A, runs as itself and never sees the variable that A's lent card grants.
 async fn assert_callback_runs_as_a(run: &S1Run) -> anyhow::Result<()> {
+    // The callback runs as A.
     assert_eq!(run.lent.armed, run.a.id);
     assert_eq!(run.lent.observation.invocation_id, run.a.id);
     assert_eq!(run.lent.observation.caller, "agent:PermissionCaller");
+
+    // B runs as itself.
     assert_eq!(run.b_observation.invocation_id, run.b.id);
     assert_ne!(run.b_observation.caller, run.lent.observation.caller);
     assert_eq!(run.b_observation.env, "<absent>", "B uses A's lent card");
 
+    // The callback's host calls after B returned are recorded under A, not B.
     let b_finished = run.b.finished.expect("B finished");
     let anchors = host_call_anchors_after(&run.executor, &run.overlap_id, b_finished).await?;
     assert!(
@@ -280,6 +332,7 @@ async fn ts_timer_callback_uses_the_lent_card_until_its_invocation_returns(
     #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
+
     let run = run_s1(deps, &context, agent_sdk_ts, "s1-awaited", true).await?;
 
     assert_callback_runs_as_a(&run).await?;
@@ -310,6 +363,7 @@ async fn ts_timer_callback_runs_as_its_invocation_without_the_lent_card_after_th
     #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
+
     let run = run_s1(deps, &context, agent_sdk_ts, "s1-returned", false).await?;
 
     assert_callback_runs_as_a(&run).await?;
@@ -346,71 +400,51 @@ async fn ts_overlapping_invocations_replay_their_interleaving_after_a_restart(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    const TARGET: f64 = 3.0;
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_ts)
-        .store()
-        .await?;
-    let agent = agent_key!(OVERLAP, "gate");
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let overlap = OverlapAgent::start(deps, &context, agent_sdk_ts, "gate").await?;
 
     let yielding = tokio::spawn({
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent = agent.clone();
+        let executor = overlap.executor.clone();
+        let component = overlap.component.clone();
+        let agent = overlap.agent.clone();
         async move {
             executor
-                .invoke_and_await_agent(&component, &agent, "yieldUntil", data_value!(TARGET))
-                .await?
-                .into_typed::<f64>()
+                .invoke_and_await_typed::<f64>(
+                    &component,
+                    &agent,
+                    "yieldUntil",
+                    data_value!(GATE_TARGET),
+                )
+                .await
         }
     });
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while method_invocations(&executor, &agent_id, "yieldUntil")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(tokio::time::Instant::now() < deadline, "A did not start");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_invocation(&overlap.executor, &overlap.agent_id, "yieldUntil", false).await?;
     // A ends only after these calls, so each of them starts while A runs.
-    for expected in 1..=TARGET as u64 {
-        let shared: f64 = executor
-            .invoke_and_await_agent(&component, &agent, "mutate", data_value!())
-            .await?
-            .into_typed()?;
+    for expected in 1..=GATE_TARGET as u64 {
+        let shared: f64 = overlap.call("mutate", data_value!()).await?;
         assert_eq!(shared, expected as f64);
     }
-    let rounds = tokio::time::timeout(WAIT, yielding)
-        .await
-        .map_err(|_| anyhow::anyhow!("A did not see B's calls"))???;
-    assert!(rounds >= TARGET, "A yielded {rounds} times");
+    let rounds = within(WAIT, "A to see B's calls", yielding).await???;
+    let live: Vec<String> = overlap.call("log", data_value!()).await?;
 
-    let live: Vec<String> = executor
-        .invoke_and_await_agent(&component, &agent, "log", data_value!())
-        .await?
-        .into_typed()?;
+    assert!(rounds >= GATE_TARGET, "A yielded {rounds} times");
     assert_eq!(
         live.iter().filter(|entry| entry.starts_with("b:")).count(),
-        TARGET as usize,
+        GATE_TARGET as usize,
         "{live:?}"
     );
     assert!(
         live.last()
-            .is_some_and(|entry| entry.starts_with(&format!("a:{TARGET}@"))),
+            .is_some_and(|entry| entry.starts_with(&format!("a:{GATE_TARGET}@"))),
         "A sees the last value: {live:?}"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<String> = executor
-        .invoke_and_await_agent(&component, &agent, "log", data_value!())
-        .await?
-        .into_typed()?;
-    // The log call after the restart adds no entry, so the replayed log is the live one.
-    assert_eq!(replayed, live);
+    let overlap = overlap.restart().await?;
+    let replayed: Vec<String> = overlap.call("log", data_value!()).await?;
+    assert_eq!(
+        replayed, live,
+        "the log call after the restart adds no entry, so the replayed log is the live one"
+    );
     Ok(())
 }
 
@@ -425,60 +459,46 @@ async fn ts_pending_timer_callback_runs_once_as_its_invocation_after_a_restart(
     #[tagged_as("agent_sdk_ts")] agent_sdk_ts: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_ts)
-        .store()
-        .await?;
-    let agent = agent_key!(OVERLAP, "crash");
-    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = executor
-        .invoke_and_await_agent(&component, &agent, "createRelease", data_value!())
-        .await?
-        .into_typed()?;
-    let armed: String = executor
-        .invoke_and_await_agent(&component, &agent, "armTimer", data_value!(release.clone()))
-        .await?
-        .into_typed()?;
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let before: Vec<Observation> = executor
-        .invoke_and_await_agent(&component, &agent, "observations", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(before, vec![]);
-    executor
-        .complete_promise(&component.environment_id, &release, vec![1])
+    let overlap = OverlapAgent::start(deps, &context, agent_sdk_ts, "crash").await?;
+    let release: PromiseId = overlap.call("createRelease", data_value!()).await?;
+    let armed: String = overlap
+        .call("armTimer", data_value!(release.clone()))
         .await?;
 
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let observed = loop {
-        let observed: Vec<Observation> = executor
-            .invoke_and_await_agent(&component, &agent, "observations", data_value!())
-            .await?
-            .into_typed()?;
-        if !observed.is_empty() {
-            break observed;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the timer callback did not run after the restart"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let a = method_invocations(&executor, &agent_id, "armTimer").await?;
+    let overlap = overlap.restart().await?;
+    let before: Vec<Observation> = overlap.call("observations", data_value!()).await?;
+    assert_eq!(before, vec![], "the callback waits for the release");
+    overlap
+        .executor
+        .complete_promise(&overlap.component.environment_id, &release, vec![1])
+        .await?;
+    let observed: Vec<Observation> = poll_until(
+        WAIT,
+        POLL_INTERVAL,
+        "the timer callback to run after the restart",
+        || async {
+            let observed: Vec<Observation> = overlap.call("observations", data_value!()).await?;
+            Ok(if observed.is_empty() {
+                Err("no observation yet".to_string())
+            } else {
+                Ok(observed)
+            })
+        },
+    )
+    .await?;
+
+    // The callback ran once, as A.
+    let a = method_invocations(&overlap.executor, &overlap.agent_id, "armTimer").await?;
     assert_eq!(a.len(), 1);
     assert_eq!(armed, a[0].id);
     assert_eq!(observed.len(), 1, "{observed:?}");
     assert_eq!(observed[0].invocation_id, a[0].id);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<Observation> = executor
-        .invoke_and_await_agent(&component, &agent, "observations", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(replayed, observed);
+    let overlap = overlap.restart().await?;
+    let replayed: Vec<Observation> = overlap.call("observations", data_value!()).await?;
+    assert_eq!(
+        replayed, observed,
+        "a second restart replays the one observation"
+    );
     Ok(())
 }
