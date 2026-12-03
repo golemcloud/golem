@@ -50,6 +50,7 @@ use golem_service_base::custom_api::{
     AgentSelection, CallAgentBehaviour, ConstructorParameter, MethodParameter, RequestBodySchema,
 };
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use http::{Method, StatusCode};
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -109,6 +110,7 @@ impl CallAgentHandler {
                 &request_key,
                 &behaviour.method_name,
                 &AuthCtx::System,
+                Surface::HttpRoute,
             )
             .await?;
         let agent_id = OwnedAgentId::new(resolved_route.route.environment_id, &target.agent_id);
@@ -177,6 +179,7 @@ impl CallAgentHandler {
                 proto_caller,
                 None,
                 None,
+                false,
             )
             .await;
         let agent_response = match agent_response {
@@ -325,7 +328,7 @@ impl CallAgentHandler {
     ) -> Result<Option<(AgentFingerprint, OplogIndex)>, RequestHandlerError> {
         match self
             .worker_service
-            .get_state_validator(agent_id, AuthCtx::System)
+            .get_state_validator(agent_id, AuthCtx::System, Surface::HttpRoute)
             .await
         {
             Ok(validator) => Ok(Some(validator)),

@@ -6,6 +6,7 @@ import {
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -24,6 +25,7 @@ pub fn wallet() -> Array[WalletCard]
 pub fn wallet_version() -> WalletVersionToken
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror PermissionError {
   NotPermitted(String)
   LowerBoundTooBroad(String)
@@ -37,7 +39,7 @@ pub(all) suberror PermissionError {
   InvalidVerb(String)
   InvalidOwner(String)
   InvalidRecipient(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn PermissionError::equal(Self, Self) -> Bool
 pub fn PermissionError::kind(Self) -> String
 pub fn PermissionError::message(Self) -> String
@@ -48,12 +50,13 @@ pub fn PermissionError::to_string(Self) -> String
 pub impl Show for PermissionError
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct Bounds {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, @debug.Debug)
+}
 pub fn Bounds::equal(Self, Self) -> Bool
 pub fn Bounds::new(lower_positive? : Array[PatternGrant], lower_negative? : Array[PatternGrant], upper_positive? : Array[PatternGrant], upper_negative? : Array[PatternGrant]) -> Self
 pub fn Bounds::not_equal(Self, Self) -> Bool
@@ -67,45 +70,49 @@ pub fn CardId::hash(Self) -> Int32
 pub fn CardId::hash_combine(Self, Hasher) -> Unit
 pub fn CardId::not_equal(Self, Self) -> Bool
 pub fn CardId::output(Self, &Logger) -> Unit
-pub fn CardId::to_json(Self) -> Json
+pub fn CardId::to_json(Self) -> @json.Json
 pub fn CardId::to_repr(Self) -> @debug.Repr
 pub fn CardId::to_string(Self) -> String
 pub impl Eq for CardId
 pub impl Hash for CardId
 pub impl Show for CardId
-pub impl ToJson for CardId
 pub impl @debug.Debug for CardId
+pub impl @json.ToJson for CardId
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CardView {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, @debug.Debug)
+}
 pub fn CardView::equal(Self, Self) -> Bool
 pub fn CardView::not_equal(Self, Self) -> Bool
 pub fn CardView::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Holder {
   Account(@schema.Uuid)
   App(@schema.Uuid)
   Agent(@schema.AgentId)
-} derive(Eq, @debug.Debug)
+}
 pub fn Holder::equal(Self, Self) -> Bool
 pub fn Holder::not_equal(Self, Self) -> Bool
 pub fn Holder::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) struct KernelModule {
   class_name : String
   verbs : Array[String]
-} derive(Eq, @debug.Debug)
+}
 pub fn KernelModule::equal(Self, Self) -> Bool
 pub fn KernelModule::not_equal(Self, Self) -> Bool
 pub fn KernelModule::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub struct Lifespan {
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn Lifespan::equal(Self, Self) -> Bool
 pub fn Lifespan::from_duration(@schema.Duration) -> Self raise PermissionError
 pub fn Lifespan::iso8601(String) -> Self
@@ -113,13 +120,14 @@ pub fn Lifespan::not_equal(Self, Self) -> Bool
 pub fn Lifespan::to_iso8601(Self) -> String
 pub fn Lifespan::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct PatternGrant {
   class : String
   owner : String
   recipient : String
   verb : String
   resource_id : String
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn PatternGrant::equal(Self, Self) -> Bool
 pub fn PatternGrant::hash(Self) -> Int32
 pub fn PatternGrant::hash_combine(Self, Hasher) -> Unit
@@ -210,10 +218,11 @@ pub fn ScopeCard::inspect(Self) -> CardView raise PermissionError
 pub fn ScopeCard::is_moved(Self) -> Bool
 pub fn ScopeCard::parents(Self) -> Array[CardId]
 
+#derive(Compare, Eq, @debug.Debug)
 pub(all) struct Timestamp {
   seconds : Int64
   nanoseconds : UInt32
-} derive(Compare, Eq, @debug.Debug)
+}
 pub fn Timestamp::compare(Self, Self) -> Int32
 pub fn Timestamp::equal(Self, Self) -> Bool
 pub fn Timestamp::not_equal(Self, Self) -> Bool
@@ -230,10 +239,11 @@ pub enum WalletCard {
 }
 pub fn WalletCard::drop(Self) -> Unit
 
+#derive(Eq, @debug.Debug)
 pub(all) struct WalletVersionToken {
   wallet_id_hash : Bytes
   generation : UInt64
-} derive(Eq, @debug.Debug)
+}
 pub fn WalletVersionToken::equal(Self, Self) -> Bool
 pub fn WalletVersionToken::not_equal(Self, Self) -> Bool
 pub fn WalletVersionToken::to_repr(Self) -> @debug.Repr

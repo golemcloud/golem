@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::TestContext;
+use super::context::{TestContext, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
-use assert2::let_assert;
-use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::schema::SchemaValue;
-use golem_common::{agent_key, data_value};
+use golem_common::agent_key;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
@@ -63,10 +60,7 @@ async fn rpc_provided_config_overrides_defaults(
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
@@ -74,20 +68,7 @@ async fn rpc_provided_config_overrides_defaults(
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -130,10 +111,7 @@ async fn rpc_can_start_agent_by_providing_config_missing_in_defaults(
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
@@ -141,20 +119,7 @@ async fn rpc_can_start_agent_by_providing_config_missing_in_defaults(
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -198,10 +163,7 @@ async fn rpc_does_not_override_values_of_existing_agent(
         )
         .with_agent_config(
             "RpcLocalConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            }],
+            vec![config_entry(&["foo"], json!(2))],
         )
         .store()
         .await?;
@@ -212,20 +174,7 @@ async fn rpc_does_not_override_values_of_existing_agent(
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,

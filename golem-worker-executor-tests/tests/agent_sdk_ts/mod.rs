@@ -27,6 +27,7 @@ pub mod checkout_v2_regressions;
 pub mod config;
 pub mod custom_durability;
 pub mod manifest_status;
+pub mod non_serial;
 pub mod permissions;
 pub mod sdk_policy;
 pub mod snapshot_divergence;

@@ -33,6 +33,14 @@ Every service exports its version, so a query can join any metric with the versi
 | `golem_internal_grpc_failure_total` | counter | `target`, `op`, `status_code` | Internal gRPC calls that failed without a retry or after the retries ran out |
 | `golem_internal_grpc_retry_total` | counter | `target`, `op` | Internal gRPC call attempts retried after a reconnectable error |
 
+## Authorization
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `golem_authorization_decisions_total` | counter | `class`, `outcome` | Authorization decisions, by the class of each decided part and the outcome |
+| `golem_authorization_denials_total` | counter | `class`, `surface` | Authorization denials, by the class of the failing part and the surface |
+| `golem_audit_records_lost_total` | counter | `surface` | Denials whose audit record could not be written, by surface |
+
 ## External calls
 
 | Metric | Type | Labels | Description |
@@ -180,6 +188,7 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_worker_memory_grow_rejected_total` | counter | `executor_id` | Invocations interrupted because a worker's linear-memory grow could not be admitted by the gate (out-of-memory trap, retried via reacquire) |
 | `golem_agent_status_flush_total` | counter | `reason` | Cached agent status blob flushes by reason (background/forced) |
 | `golem_agent_status_flush_failed_total` | counter | `reason` | Cached agent status blob flushes that failed, by reason (background/forced) |
+| `golem_agent_snapshot_declined_total` | counter |  | Agent snapshot saves that deliberately declined with a message |
 | `golem_replay_metadata_scan_entries_total` | counter | `start` | Oplog entries scanned for recovery metadata when a replay generation starts, by the start of the replayed history (snapshot/initial) |
 | `golem_agent_status_recompute_total` | counter | `source` | Agent status recomputes by the baseline used (cache/checkpoint/full) |
 | `golem_agent_status_checkpoint_write_total` | counter | `reason` | Clean agent status checkpoint writes by reason (snapshot/idle) |

@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::TestContext;
+use super::context::{TestContext, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
-use assert2::let_assert;
-use golem_client::api::AgentError;
+use golem_common::agent_key;
 use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::schema::SchemaValue;
-use golem_common::{agent_key, data_value};
+use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{StoreComponentBuilder, TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
-use pretty_assertions::assert_matches;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,31 +95,16 @@ async fn optional_group_present_with_all_fields(
         agent_id.clone(),
         HashMap::new(),
         vec![
-            AgentConfigEntryDto {
-                path: vec!["required".to_string()],
-                value: json!("hello").into(),
-            },
-            AgentConfigEntryDto {
-                path: vec![ctx.case_config_path_segment("optional-group")],
-                value: json!({ "a": 42, "b": "world" }).into(),
-            },
+            config_entry(&["required"], json!("hello")),
+            config_entry(
+                &[&ctx.case_config_path_segment("optional-group")],
+                json!({ "a": 42, "b": "world" }),
+            ),
         ],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
@@ -160,31 +143,16 @@ async fn optional_group_present_with_required_field_only(
         agent_id.clone(),
         HashMap::new(),
         vec![
-            AgentConfigEntryDto {
-                path: vec!["required".to_string()],
-                value: json!("hello").into(),
-            },
-            AgentConfigEntryDto {
-                path: vec![ctx.case_config_path_segment("optional-group")],
-                value: json!({ "a": 42 }).into(),
-            },
+            config_entry(&["required"], json!("hello")),
+            config_entry(
+                &[&ctx.case_config_path_segment("optional-group")],
+                json!({ "a": 42 }),
+            ),
         ],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,
@@ -220,19 +188,7 @@ async fn all_optional_group_is_absent_when_not_provided(
     user.start_agent_with(&component.id, agent_id.clone(), HashMap::new(), vec![])
         .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(parsed, json!({ "allOptionalGroup": null }));
 
@@ -262,26 +218,14 @@ async fn all_optional_group_present_when_child_provided(
         &component.id,
         agent_id.clone(),
         HashMap::new(),
-        vec![AgentConfigEntryDto {
-            path: vec![ctx.case_config_path_segment("all-optional-group")],
-            value: json!({ "x": 7 }).into(),
-        }],
+        vec![config_entry(
+            &[&ctx.case_config_path_segment("all-optional-group")],
+            json!({ "x": 7 }),
+        )],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(parsed, json!({ "allOptionalGroup": { "x": 7 } }));
 
@@ -311,17 +255,14 @@ async fn optional_group_rejects_a_record_missing_a_required_nested_field(
             &component.id,
             agent_id.clone(),
             HashMap::new(),
-            vec![AgentConfigEntryDto {
-                path: vec![ctx.case_config_path_segment("outer")],
-                value: json!({ "required": "hello" }).into(),
-            }],
+            vec![config_entry(
+                &[&ctx.case_config_path_segment("outer")],
+                json!({ "required": "hello" }),
+            )],
         )
         .await?;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(AgentError::Error400(_)))
-    );
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }
@@ -349,26 +290,14 @@ async fn optional_group_present_when_required_nested_child_provided(
         &component.id,
         agent_id.clone(),
         HashMap::new(),
-        vec![AgentConfigEntryDto {
-            path: vec![ctx.case_config_path_segment("outer")],
-            value: json!({ "required": "hello", "inner": { "a": 99 } }).into(),
-        }],
+        vec![config_entry(
+            &[&ctx.case_config_path_segment("outer")],
+            json!({ "required": "hello", "inner": { "a": 99 } }),
+        )],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(config) = response);
-    let parsed: serde_json::Value = serde_json::from_str(&config)?;
+    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed,

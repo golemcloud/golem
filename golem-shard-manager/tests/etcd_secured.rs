@@ -330,6 +330,7 @@ fn config(etcd: EtcdConfig) -> ShardManagerConfig {
             request_timeout: REQUEST_TIMEOUT,
             ..etcd
         }),
+        registry_service: crate::fake_registry::config(),
         ..ShardManagerConfig::default()
     }
 }

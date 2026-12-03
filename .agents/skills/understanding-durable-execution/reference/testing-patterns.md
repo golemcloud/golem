@@ -212,6 +212,10 @@ Do: run several concurrent host calls whose completion order is a non-identity p
 their initiation order, record the delivery order, restart, and assert the guest observes the
 same delivery order on replay. Use permutations, not a single reversed case.
 
+Calls in flight together can append their `Start`s in either order, so identify each one by its
+recorded request (for an RPC, the `remote_agent_id` of its `HostRequestGolemRpcInvoke`) or its
+invocation ID, never by its `Start` position.
+
 Copy: `tests/concurrent_delivery_order.rs::delivery_order_matches_completion_order_for_permutations`,
 `concurrent_host_call_initiation_order_is_stable_across_reexecution`.
 
@@ -285,8 +289,8 @@ admission skipped for incomplete bodies.
 Do: for streams, crash the producer after a committed `StreamItems` and the consumer after a
 journaled `ConsumerItemValue`, restart, and assert every item is observed exactly once by offset
 and that exactly one terminal is recorded. For tools, drive the body to a named checkpoint with an
-in-process crash-checkpoint server (`tests/tool_streaming.rs::start_crash_checkpoint_server`, a
-tokio task — not an external process), crash, restart, and assert (a) the completed path
+in-process crash-checkpoint server (`CrashCheckpointServer` from
+`golem-worker-executor-test-utils`, a tokio task — not an external process), crash, restart, and assert (a) the completed path
 (`ReplayingCompleted`) runs the body's guest export again with its host calls replayed from the
 owner oplog and releases the recorded terminal without a repeated external effect (checkpoint
 server hit count unchanged), (b) the incomplete path completes under the original entity `Start`

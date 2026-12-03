@@ -454,7 +454,10 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
       Custom { output =>
         assertTrue(
           output.contains("pong"),
-          output.contains("10")
+          output.contains("10"),
+          "Completed:false:5:pong:Scheduled:true:Cancelled:Cancelled:(Running|Waiting):CannotCancelRunning:5".r
+            .findFirstIn(output)
+            .isDefined
         )
       }
     ),
@@ -525,7 +528,7 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
     Sample(
       "oplog-inspector",
       "samples/oplog-inspector/repl-oplog-inspector.ts",
-      Contains("=== Oplog Inspector")
+      Contains("=== Oplog Inspector", "] by=agent CREATE")
     ),
     Sample(
       "oplog-search",

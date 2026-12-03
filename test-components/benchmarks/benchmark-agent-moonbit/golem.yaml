@@ -1,0 +1,17 @@
+manifestVersion: 2.0.0
+app: benchmark-agent-moonbit
+
+components:
+  benchmark:agent-moonbit:
+    dir: component
+    templates: moonbit
+    presets:
+      release:
+        customCommands:
+          copy:
+          - command: cp ../_build/wasm/release/benchmark_agent_moonbit.agent.wasm ../../../benchmark_agent_moonbit.wasm
+
+environments:
+  local:
+    server: local
+    componentPresets: release

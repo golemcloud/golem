@@ -15,21 +15,22 @@
 use crate::Tracing;
 use axum::Router;
 use axum::routing::post;
-use golem_common::model::AgentStatus;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::{AgentStatus, IdempotencyKey};
+use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::Instrument;
 
@@ -42,6 +43,15 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_ts")]
     PrecompiledComponent
 );
+
+/// How long scenario 1 keeps `/payment/charge` failing before it resets the chaos.
+const PAYMENT_FAILURE_WINDOW: Duration = Duration::from_secs(5);
+
+/// How often scenario 2 reads the shipment attempt counter.
+const SHIPMENT_ATTEMPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long scenario 3 waits for the agent to settle after the crash.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ===========================================================================
 // CheckoutAgentV2 / chaos-backend reproducers
@@ -93,6 +103,26 @@ struct AttemptCounts {
     payment: AtomicUsize,
     shipment: AtomicUsize,
     email: AtomicUsize,
+}
+
+/// One count per endpoint of the chaos-backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EndpointCounts {
+    inventory: usize,
+    payment: usize,
+    shipment: usize,
+    email: usize,
+}
+
+impl EndpointCounts {
+    const fn new(inventory: usize, payment: usize, shipment: usize, email: usize) -> Self {
+        Self {
+            inventory,
+            payment,
+            shipment,
+            email,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -163,46 +193,47 @@ impl ChaosInner {
     }
 }
 
+/// The held response of the next email request: `arrived` fires once the peer has applied the
+/// effect, and sending on `release` lets the response go out.
+struct HeldEmailResponse {
+    arrived: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
 /// Embedded in-process chaos-backend handle returned by
 /// `start_chaos_backend`. Holds:
 ///   - shared chaos config that handlers consult on every request,
 ///   - per-endpoint attempt counters,
 ///   - per-endpoint successful-call counters,
-///   - an `Arc<ServerShutdown>` that aborts the axum server when the
+///   - an `Arc<LocalHttpServer>` that stops the axum server when the
 ///     last `ChaosBackend` clone is dropped (matching the kill-on-drop
 ///     semantics of the previous `tokio::process::Child` handle).
 #[derive(Clone)]
 struct ChaosBackend {
+    port: u16,
     inner: ChaosInner,
-    _shutdown: Arc<ServerShutdown>,
-}
-
-struct ServerShutdown {
-    abort: tokio::task::AbortHandle,
-}
-
-impl Drop for ServerShutdown {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
+    _shutdown: Arc<LocalHttpServer>,
 }
 
 impl ChaosBackend {
     /// Withhold the next email response after applying its effect. Later
     /// requests remain ungated, including recovery of the ambiguous HTTP call.
-    fn hold_email_response(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    fn hold_email_response(&self) -> HeldEmailResponse {
         let (arrived_tx, arrived_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         *self.inner.email_response_gate.lock().unwrap() = Some(EmailResponseGate {
             arrived: arrived_tx,
             release: release_rx,
         });
-        (arrived_rx, release_tx)
+        HeldEmailResponse {
+            arrived: arrived_rx,
+            release: release_tx,
+        }
     }
 
-    fn attempts_snapshot(&self) -> (usize, usize, usize, usize) {
+    fn attempts_snapshot(&self) -> EndpointCounts {
         let a = &self.inner.attempts;
-        (
+        EndpointCounts::new(
             a.inventory.load(Ordering::SeqCst),
             a.payment.load(Ordering::SeqCst),
             a.shipment.load(Ordering::SeqCst),
@@ -241,13 +272,13 @@ impl ChaosBackend {
         *self.inner.chaos.lock().unwrap() = ChaosState::default();
     }
 
-    /// Returns `(inventory, payment, shipment, email)` applied-effect
+    /// Returns the per-endpoint applied-effect
     /// counts as observed by the chaos-backend (chaos-passed, body
     /// consumed, response possibly withheld). For total wire-level attempt counts
     /// (including hung/failed requests) use `attempts_snapshot`.
-    async fn snapshot(&self) -> (usize, usize, usize, usize) {
+    async fn snapshot(&self) -> EndpointCounts {
         let g = self.inner.log.lock().unwrap();
-        (g.inventory, g.payment, g.shipment, g.email)
+        EndpointCounts::new(g.inventory, g.payment, g.shipment, g.email)
     }
 }
 
@@ -376,23 +407,20 @@ fn chaos_failure_response() -> axum::response::Response {
 
 /// Spawn an embedded in-process axum chaos-backend on an ephemeral port.
 ///
-/// Returns `(port, ChaosBackend)`. The caller hands `port` to the agent
+/// The caller hands the backend's `port` to the agent
 /// under test (so it talks to a real HTTP server at the wire level) and
 /// uses the `ChaosBackend` handle to mutate chaos config (`set_*` /
 /// `reset`) and read counts (`snapshot` / `attempts_snapshot`). The
 /// embedded server is aborted when the last `ChaosBackend` clone is
 /// dropped, mirroring the kill-on-drop semantics of the previous
 /// `npx tsx server.ts` child process.
-async fn start_chaos_backend() -> (u16, ChaosBackend) {
+async fn start_chaos_backend() -> ChaosBackend {
     let inner = ChaosInner {
         attempts: Arc::new(AttemptCounts::default()),
         chaos: Arc::new(Mutex::new(ChaosState::default())),
         log: Arc::new(Mutex::new(LogState::default())),
         email_response_gate: Arc::new(Mutex::new(None)),
     };
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
 
     let make_route = |ep: Endpoint| {
         let s = inner.clone();
@@ -408,21 +436,16 @@ async fn start_chaos_backend() -> (u16, ChaosBackend) {
         .route("/shipment/create", post(make_route(Endpoint::Shipment)))
         .route("/email/send", post(make_route(Endpoint::Email)));
 
-    let handle = tokio::spawn(
-        async move {
-            let _ = axum::serve(listener, app).await;
-        }
-        .in_current_span(),
-    );
-    let abort = handle.abort_handle();
+    let http_server = LocalHttpServer::serve(app).await.unwrap();
+    let port = http_server.port();
 
     tracing::info!(port, "embedded chaos-backend ready");
 
-    let backend = ChaosBackend {
+    ChaosBackend {
+        port,
         inner,
-        _shutdown: Arc::new(ServerShutdown { abort }),
-    };
-    (port, backend)
+        _shutdown: Arc::new(http_server),
+    }
 }
 
 /// Common executor overrides for the four V2 scenarios:
@@ -444,7 +467,7 @@ fn v2_overrides() -> TestExecutorOverrides {
 
 /// Args for `CheckoutAgentV2.checkout(host, port, customerEmail, amount,
 /// address, sku, qty)`. Centralized so the four tests stay in lockstep.
-fn checkout_args(host: &str, port: u16) -> golem_common::schema::TypedSchemaValue {
+fn checkout_args(host: &str, port: u16) -> TypedSchemaValue {
     data_value!(
         host,
         port as f64,
@@ -484,7 +507,7 @@ async fn ts_v2_s1_payment_failure_then_reset(
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, v2_overrides()).await?;
 
-    let (port, backend) = start_chaos_backend().await;
+    let backend = start_chaos_backend().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -510,7 +533,7 @@ async fn ts_v2_s1_payment_failure_then_reset(
     let backend_for_reset = backend.clone();
     let reset_handle = tokio::spawn(
         async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(PAYMENT_FAILURE_WINDOW).await;
             tracing::info!("S1: 5s elapsed, resetting chaos so /payment recovers");
             backend_for_reset.reset().await;
         }
@@ -525,14 +548,19 @@ async fn ts_v2_s1_payment_failure_then_reset(
             &component,
             &agent_id,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?
         .into_typed::<bool>()?;
 
     let _ = reset_handle.await;
 
-    let (inv, pay, ship, mail) = backend.snapshot().await;
+    let EndpointCounts {
+        inventory: inv,
+        payment: pay,
+        shipment: ship,
+        email: mail,
+    } = backend.snapshot().await;
     eprintln!("S1 final counts: inventory={inv} payment={pay} shipment={ship} email={mail}");
 
     assert!(
@@ -586,7 +614,7 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, v2_overrides()).await?;
 
-    let (port, backend) = start_chaos_backend().await;
+    let backend = start_chaos_backend().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -608,14 +636,22 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
     let backend_for_reset = backend.clone();
     let reset_handle = tokio::spawn(
         async move {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while backend_for_reset.attempts_snapshot().2 < 2 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
+            poll_until(
+                SETTLE_TIMEOUT,
+                SHIPMENT_ATTEMPT_POLL_INTERVAL,
+                "a second shipment attempt",
+                || async {
+                    let shipment = backend_for_reset.attempts_snapshot().shipment;
+                    Ok(if shipment < 2 {
+                        Err(format!("{shipment} shipment attempts"))
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
             .await?;
             backend_for_reset.reset().await;
-            Ok::<(), tokio::time::error::Elapsed>(())
+            Ok::<(), anyhow::Error>(())
         }
         .in_current_span(),
     );
@@ -625,15 +661,25 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
             &component,
             &agent_id,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?
         .into_typed::<bool>()?;
 
     reset_handle.await??;
 
-    let (inv, pay, ship, mail) = backend.snapshot().await;
-    let (inv_a, pay_a, ship_a, mail_a) = backend.attempts_snapshot();
+    let EndpointCounts {
+        inventory: inv,
+        payment: pay,
+        shipment: ship,
+        email: mail,
+    } = backend.snapshot().await;
+    let EndpointCounts {
+        inventory: inv_a,
+        payment: pay_a,
+        shipment: ship_a,
+        email: mail_a,
+    } = backend.attempts_snapshot();
     eprintln!(
         "S2 final counts: inventory={inv} payment={pay} shipment={ship} email={mail}; \
          attempts: inventory={inv_a} payment={pay_a} shipment={ship_a} email={mail_a}"
@@ -667,18 +713,16 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
         "S2: shipment must retry after cancellation, within the guest's eleven-attempt bound; observed {ship_a}"
     );
 
-    let oplog = executor
-        .get_oplog(&worker_id, golem_common::model::oplog::OplogIndex::INITIAL)
-        .await?;
-    let start_indices: std::collections::HashSet<_> = oplog
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let start_indices: HashSet<_> = oplog
         .iter()
         .filter_map(|e| match &e.entry {
-            golem_common::model::oplog::PublicOplogEntry::Start(_) => Some(e.oplog_index),
+            PublicOplogEntry::Start(_) => Some(e.oplog_index),
             _ => None,
         })
         .collect();
     for e in &oplog {
-        if let golem_common::model::oplog::PublicOplogEntry::Error(params) = &e.entry {
+        if let PublicOplogEntry::Error(params) = &e.entry {
             assert!(
                 start_indices.contains(&params.retry_from),
                 "S2: Error.retry_from must identify the durable call Start; \
@@ -688,8 +732,7 @@ async fn ts_v2_s2_shipment_hangs_then_reset(
             );
         }
     }
-    use golem_common::model::oplog::PublicOplogEntry;
-    let send_starts: std::collections::HashSet<_> = oplog
+    let send_starts: HashSet<_> = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params) if params.function_name == "http::client::send" => {
@@ -741,7 +784,7 @@ async fn ts_v2_s3_process_crash_mid_workflow(
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, v2_overrides()).await?;
 
-    let (port, backend) = start_chaos_backend().await;
+    let backend = start_chaos_backend().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -753,8 +796,8 @@ async fn ts_v2_s3_process_crash_mid_workflow(
         .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
         .await?;
 
-    let (email_arrived, release_email) = backend.hold_email_response();
-    let invocation_key = golem_common::model::IdempotencyKey::fresh();
+    let held_email = backend.hold_email_response();
+    let invocation_key = IdempotencyKey::fresh();
 
     // Fire-and-forget: invoke the checkout, then crash the worker mid-flight.
     executor
@@ -763,19 +806,19 @@ async fn ts_v2_s3_process_crash_mid_workflow(
             &agent_id,
             &invocation_key,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(30), email_arrived).await??;
+    within(SETTLE_TIMEOUT, "the email request", held_email.arrived).await??;
     assert_eq!(
         backend.snapshot().await,
-        (1, 1, 1, 1),
+        EndpointCounts::new(1, 1, 1, 1),
         "S3: the peer applied all effects, but the email response is still withheld"
     );
     assert_eq!(
         backend.attempts_snapshot(),
-        (1, 1, 1, 1),
+        EndpointCounts::new(1, 1, 1, 1),
         "S3: crash only after the three completed steps and the first pending email request"
     );
     let pending_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -792,7 +835,7 @@ async fn ts_v2_s3_process_crash_mid_workflow(
     let crash_result = executor.simulated_crash(&worker_id).await;
     // Release even on a failed crash, and tolerate the old connection being
     // gone. Recovery requests are not held by this one-shot peer gate.
-    let _ = release_email.send(());
+    let _ = held_email.release.send(());
     crash_result?;
 
     // Wait for the agent to settle.
@@ -800,12 +843,22 @@ async fn ts_v2_s3_process_crash_mid_workflow(
         .wait_for_statuses(
             &worker_id,
             &[AgentStatus::Idle, AgentStatus::Failed],
-            Duration::from_secs(60),
+            RECOVERY_TIMEOUT,
         )
         .await?;
 
-    let (inv, pay, ship, mail) = backend.snapshot().await;
-    let (inv_a, pay_a, ship_a, mail_a) = backend.attempts_snapshot();
+    let EndpointCounts {
+        inventory: inv,
+        payment: pay,
+        shipment: ship,
+        email: mail,
+    } = backend.snapshot().await;
+    let EndpointCounts {
+        inventory: inv_a,
+        payment: pay_a,
+        shipment: ship_a,
+        email: mail_a,
+    } = backend.attempts_snapshot();
     eprintln!(
         "S3 final counts: inventory={inv} payment={pay} shipment={ship} email={mail} \
          status={:?}; attempts: inventory={inv_a} payment={pay_a} shipment={ship_a} email={mail_a}",
@@ -850,7 +903,7 @@ async fn ts_v2_s3_process_crash_mid_workflow(
             &agent_id,
             &invocation_key,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?
         .into_typed::<bool>()?;
@@ -858,7 +911,10 @@ async fn ts_v2_s3_process_crash_mid_workflow(
         recovered,
         "S3: the interrupted checkout must return success"
     );
-    assert_eq!(backend.snapshot().await, (inv, pay, ship, mail));
+    assert_eq!(
+        backend.snapshot().await,
+        EndpointCounts::new(inv, pay, ship, mail)
+    );
     let recovered_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
         recovered_oplog
@@ -883,7 +939,7 @@ async fn ts_v2_s3_process_crash_mid_workflow(
             &component,
             &agent_id,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?
         .into_typed::<bool>()?;
@@ -891,8 +947,14 @@ async fn ts_v2_s3_process_crash_mid_workflow(
         next,
         "S3: a fresh checkout must make progress after recovery"
     );
-    assert_eq!(backend.snapshot().await, (2, 2, 2, mail + 1));
-    assert_eq!(backend.attempts_snapshot(), (2, 2, 2, mail_a + 1));
+    assert_eq!(
+        backend.snapshot().await,
+        EndpointCounts::new(2, 2, 2, mail + 1)
+    );
+    assert_eq!(
+        backend.attempts_snapshot(),
+        EndpointCounts::new(2, 2, 2, mail_a + 1)
+    );
 
     Ok(())
 }
@@ -923,7 +985,7 @@ async fn ts_v2_s4_sustained_70_percent_chaos(
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, v2_overrides()).await?;
 
-    let (port, backend) = start_chaos_backend().await;
+    let backend = start_chaos_backend().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -951,12 +1013,17 @@ async fn ts_v2_s4_sustained_70_percent_chaos(
             &component,
             &agent_id,
             "checkout",
-            checkout_args("127.0.0.1", port),
+            checkout_args("127.0.0.1", backend.port),
         )
         .await?
         .into_typed::<bool>()?;
 
-    let (inv, pay, ship, mail) = backend.snapshot().await;
+    let EndpointCounts {
+        inventory: inv,
+        payment: pay,
+        shipment: ship,
+        email: mail,
+    } = backend.snapshot().await;
     eprintln!("S4 final counts: inventory={inv} payment={pay} shipment={ship} email={mail}");
 
     assert!(

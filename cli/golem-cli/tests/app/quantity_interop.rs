@@ -595,7 +595,8 @@ fn write_moonbit(ctx: &TestContext) {
         indoc! {r#"
             ///|
             #warnings("-struct_never_constructed")
-            pub(all) struct Length {} derive(Debug, Eq)
+            #derive(Debug, Eq)
+            pub(all) struct Length {}
 
             ///|
             pub impl @schema.QuantityUnit for Length with fn type_id() {

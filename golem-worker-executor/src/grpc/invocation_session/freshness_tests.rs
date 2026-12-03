@@ -57,7 +57,7 @@ use golem_schema::schema::{
     SchemaGraph, SchemaType, SchemaTypeDef, SchemaValueStream, TypeId, UnionBranch, UnionSpec,
     VariantCaseType, schema_fingerprint_v1,
 };
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::task::Poll;
@@ -332,7 +332,7 @@ mod retained_admission {
             "at oplog index {attachment_index}: corrupt payload: unknown serialization version: 99"
         );
         assert!(
-            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, details, .. }
+            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, failure: OplogFailure::Failed { details } }
             if *agent_id == owner.agent_id && details.contains("stream execution config")
                 && details.contains(&expected)),
             "{error:?}"
@@ -680,6 +680,7 @@ fn builder_fixture_for(
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
+            a2a: None,
         }],
         BTreeMap::new(),
     );
