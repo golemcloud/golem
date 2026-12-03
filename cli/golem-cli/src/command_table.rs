@@ -376,7 +376,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: false,
     },
     CommandRow {
-        path: &["agent", "activate-plugin"],
+        path: &["agent", "activate-processor"],
         class: ManagementControl,
         parts: &[agent(A::View, Agent), agent(A::ActivatePlugin, Agent)],
         interactive: false,
@@ -388,7 +388,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: false,
     },
     CommandRow {
-        path: &["agent", "deactivate-plugin"],
+        path: &["agent", "deactivate-processor"],
         class: ManagementControl,
         parts: &[agent(A::View, Agent), agent(A::DeactivatePlugin, Agent)],
         interactive: false,
