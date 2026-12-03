@@ -1303,6 +1303,7 @@ mod tests {
         super::ComponentDeployProperties {
             wasm_path: Default::default(),
             package_metadata: None,
+            static_config: Vec::new(),
             component_initial_card: None,
             component_env: Default::default(),
             component_files: Vec::new(),
