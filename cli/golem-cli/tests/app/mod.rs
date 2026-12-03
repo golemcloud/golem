@@ -74,6 +74,7 @@ mod server_restart;
 mod service_config_failure;
 mod size_fixtures;
 mod ssh;
+mod volumes;
 // The platform TLS verifier honours SSL_CERT_FILE on Linux.
 #[cfg(target_os = "linux")]
 mod tls_endpoint;
