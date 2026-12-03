@@ -211,6 +211,34 @@ if [[ "$(moonc -v 2>/dev/null || true)" != "v$moonbit_version "* ]]; then
     rm -f "$moon_installer"
 fi
 
+start_step "Install Go and golangci-lint"
+
+# The Go SDK's WIT bindings are generated with the system Go; CI installs the same version.
+go_version="$(awk '/^go / { print $2; exit }' sdks/go/golem/go.mod)"
+if [[ -z "$go_version" ]]; then
+    echo "Failed to read the Go version from sdks/go/golem/go.mod" >&2
+    exit 1
+fi
+if [[ "$(/usr/local/go/bin/go env GOVERSION 2>/dev/null || true)" != "go$go_version" ]]; then
+    go_archive="$(mktemp)"
+    curl -fsSL "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz" -o "$go_archive"
+    sudo rm -rf /usr/local/go
+    sudo tar xzf "$go_archive" -C /usr/local
+    rm -f "$go_archive"
+fi
+export PATH="/usr/local/go/bin:$PATH"
+
+golangci_lint_version="2.13.2"
+if [[ "$(golangci-lint version --short 2>/dev/null || true)" != "$golangci_lint_version" ]]; then
+    golangci_lint_dir="$(mktemp -d)"
+    curl -fsSL \
+        "https://github.com/golangci/golangci-lint/releases/download/v${golangci_lint_version}/golangci-lint-${golangci_lint_version}-linux-amd64.tar.gz" \
+        | tar xz -C "$golangci_lint_dir"
+    sudo install "$golangci_lint_dir/golangci-lint-${golangci_lint_version}-linux-amd64/golangci-lint" \
+        /usr/local/bin/golangci-lint
+    rm -rf "$golangci_lint_dir"
+fi
+
 profile_marker="# Golem Amp orb toolchain"
 touch "$HOME/.bash_profile"
 if ! grep -Fqx "$profile_marker" "$HOME/.bash_profile"; then
@@ -220,6 +248,14 @@ if ! grep -Fqx "$profile_marker" "$HOME/.bash_profile"; then
 export PATH="/opt/node24/bin:$HOME/.cargo/bin:$PATH"
 export WASI_SDK_VERSION=25
 export WASI_SDK_PATH=/opt/wasi-sdk
+EOF
+fi
+
+if ! grep -Fqx '# Golem Go toolchain' "$HOME/.bash_profile"; then
+    cat >> "$HOME/.bash_profile" <<'EOF'
+
+# Golem Go toolchain
+export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
 EOF
 fi
 

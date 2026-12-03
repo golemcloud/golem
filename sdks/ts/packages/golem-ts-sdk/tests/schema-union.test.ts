@@ -47,6 +47,64 @@ describe('explicit sum identity', () => {
   it('rejects unnamed sums rather than guessing a case', () => {
     expect(() => compileSchema(z.union([z.string(), z.number()]))).toThrow(/explicit|names/);
   });
+  it('keeps enum wire indices stable when the caller mutates its case names', () => {
+    const names = ['disabled', 'enabled'];
+    const schema = s.enum(names);
+    names.reverse();
+    const codec = compileSchema(schema);
+    names.push('other');
+    expect(codec.graph.root.body).toEqual({ tag: 'enum', cases: ['disabled', 'enabled'] });
+    expect(codec.toValue('enabled')).toEqual({ tag: 'enum', caseIndex: 1 });
+    expect(codec.fromValue({ tag: 'enum', caseIndex: 0 })).toBe('disabled');
+    expect(schema['~standard'].validate('other')).toHaveProperty('issues');
+    expect(() => codec.toValue('other')).toThrow();
+    expect(() => codec.fromValue({ tag: 'enum', caseIndex: 2 })).toThrow();
+  });
+
+  it('reads declared Variant getters but ignores ambient selectors and payloads', () => {
+    const schema = s.variant({ off: undefined, count: s.s32(), maybe: s.option(s.s32()) });
+    const codec = compileSchema(schema);
+    class Count {
+      get tag() {
+        return 'count' as const;
+      }
+      get val() {
+        return 7;
+      }
+    }
+    expect(schema['~standard'].validate(new Count())).toEqual({ value: { tag: 'count', val: 7 } });
+    expect(codec.toValue(new Count())).toEqual({
+      tag: 'variant',
+      caseIndex: 1,
+      payload: { tag: 's32', value: 7 },
+    });
+    for (const [name, value] of [
+      ['tag', 'off'],
+      ['val', 42],
+    ] as const) {
+      const original = Object.getOwnPropertyDescriptor(Object.prototype, name);
+      try {
+        Object.defineProperty(Object.prototype, name, { configurable: true, value });
+        if (name === 'tag') {
+          expect(schema['~standard'].validate({})).toHaveProperty('issues');
+          expect(() => codec.toValue({})).toThrow();
+        } else {
+          expect(schema['~standard'].validate({ tag: 'off' })).toEqual({ value: { tag: 'off' } });
+          expect(codec.toValue({ tag: 'off' })).toEqual({ tag: 'variant', caseIndex: 0 });
+          expect(schema['~standard'].validate({ tag: 'count' })).toHaveProperty('issues');
+          expect(codec.toValue({ tag: 'maybe' })).toEqual({
+            tag: 'variant',
+            caseIndex: 2,
+            payload: { tag: 'option' },
+          });
+        }
+      } finally {
+        if (original) Object.defineProperty(Object.prototype, name, original);
+        else Reflect.deleteProperty(Object.prototype, name);
+      }
+    }
+  });
+
   it('retains different case identities with the same payload type', () => {
     const codec = compileSchema(s.variant({ first: s.s32(), second: s.s32() }));
     expect(codec.toValue({ tag: 'second', val: 7 })).toEqual({
