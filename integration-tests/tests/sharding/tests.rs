@@ -148,8 +148,9 @@ fn batch_matches(expected: usize, metrics: &[String]) -> anyhow::Result<Option<(
 }
 
 /// Both earlier executors report two, then three within one lease from the third launch.
-/// One shard leaves the second executor empty, so no assignment can refresh its count.
-/// Startup and metrics polling run together.
+/// The first executor holds all shards before the second starts, and a rebalance threshold of
+/// 1.0 never moves a shard to an executor that joins later. The second executor stays empty, so
+/// no assignment can refresh its count. Startup and metrics polling run together.
 #[test]
 #[timeout("600s")]
 async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_tracing: &Tracing) {
@@ -168,6 +169,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     }
     let config = EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 1,
+        shard_manager_rebalance_threshold: Some(JOIN_WITHOUT_REBALANCE),
         db_type: DbType::Sqlite,
         redis_host: "127.0.0.1".to_string(),
         redis_port: 23100,
@@ -213,16 +215,30 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .figment()
         .extract::<ShardManagerConfig>()
         .expect("the effective shard manager configuration must load");
-    assert_eq!(
-        manager_config.rebalance_threshold, 0.1,
-        "the fixture requires the manager's 10% rebalance threshold"
-    );
     let lease_duration = manager_config.shard_lease_duration;
     // Dependency setup flushes Redis. The fixture requires an isolated test endpoint.
     let redis_port = std::net::TcpListener::bind((config.redis_host.as_str(), config.redis_port))
         .expect("the fixture refuses an occupied Redis endpoint before dependency setup");
     drop(redis_port);
     let deps = EnvBasedTestDependencies::new(config).await.unwrap();
+    // The second executor must register after the first holds every shard. In one pass the
+    // manager would split the shards between them.
+    poll_until(
+        ROUTING_TABLE_TIMEOUT,
+        Duration::from_millis(200),
+        "the first executor to hold every shard",
+        || async {
+            let table = deps.shard_manager().get_routing_table().await?;
+            let counts: Vec<usize> = table.shards_per_pod().into_values().collect();
+            Ok(if counts == [NUMBER_OF_SHARDS] {
+                Ok(())
+            } else {
+                Err(format!("{table}"))
+            })
+        },
+    )
+    .await
+    .expect("the first executor must hold all 1024 shards before the second starts");
     let spawn = |http_port, grpc_port| {
         SpawnedWorkerExecutor::new(
             &executable,
@@ -273,8 +289,9 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .collect::<anyhow::Result<Box<[_]>>>()
     };
 
-    // The manager never moves the only shard at the 10% threshold. The empty executor
-    // receives no assignment or revoke, including a pending fan-out or its retry.
+    // At a rebalance threshold of 1.0 the manager never moves a shard between live executors.
+    // The empty executor receives no assignment or revoke, including a pending fan-out or its
+    // retry.
     let before = within(
         ROUTING_TABLE_TIMEOUT,
         "the before-join routing table",
@@ -358,6 +375,9 @@ pub fn tracing() -> Tracing {
 
 /// How long the shard manager may take to return its routing table.
 const ROUTING_TABLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The rebalance threshold at which the manager gives a joining executor no shard while the
+/// other executors are live.
+const JOIN_WITHOUT_REBALANCE: f64 = 1.0;
 
 /// How long each invocation of a sharding scenario may take to finish, counted per join.
 const INVOCATION_JOIN_TIMEOUT: Duration = Duration::from_secs(180);

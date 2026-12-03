@@ -44,6 +44,7 @@ struct SuiteInputs {
     executable: Box<Path>,
     working_directory: Box<Path>,
     state_write_timeout_override: Option<Duration>,
+    rebalance_threshold_override: Option<f64>,
     rdb: Arc<dyn Rdb>,
     registry_service: Arc<dyn RegistryService>,
     verbosity: Level,
@@ -105,6 +106,7 @@ impl SpawnedShardManager {
         executable: &Path,
         working_directory: &Path,
         state_write_timeout_override: Option<Duration>,
+        rebalance_threshold_override: Option<f64>,
         automatic_restart: bool,
         http_port: u16,
         grpc_port: u16,
@@ -125,6 +127,7 @@ impl SpawnedShardManager {
             executable: executable.into(),
             working_directory: working_directory.into(),
             state_write_timeout_override,
+            rebalance_threshold_override,
             rdb,
             registry_service,
             verbosity,
@@ -202,6 +205,7 @@ impl SpawnedShardManager {
                 command.current_dir(suite.working_directory.as_ref()).envs(
                     super::env_vars(
                         suite.state_write_timeout_override,
+                        suite.rebalance_threshold_override,
                         http_port,
                         grpc_port,
                         &suite.rdb,

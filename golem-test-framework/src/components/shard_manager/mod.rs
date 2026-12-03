@@ -91,6 +91,7 @@ async fn try_get_routing_table(client: &GrpcShardManager) -> crate::Result<Routi
 
 async fn env_vars(
     state_write_timeout_override: Option<Duration>,
+    rebalance_threshold_override: Option<f64>,
     http_port: u16,
     grpc_port: u16,
     rdb: &Arc<dyn Rdb>,
@@ -126,6 +127,13 @@ async fn env_vars(
         builder = builder.with(
             "GOLEM_ADVANCED__SHARD_MANAGER__STATE_WRITE_TIMEOUT",
             format!("{}ms", state_write_timeout.as_millis()),
+        );
+    }
+
+    if let Some(rebalance_threshold) = rebalance_threshold_override {
+        builder = builder.with(
+            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD",
+            rebalance_threshold.to_string(),
         );
     }
 
