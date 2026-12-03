@@ -389,8 +389,6 @@ func secretErrorToGo(path []string, e secrets.SecretError) error {
 	switch e.Tag() {
 	case secrets.SecretErrorUnavailable:
 		return fmt.Errorf("golem/secret %v: unavailable: %s", path, e.Unavailable())
-	case secrets.SecretErrorVersionNotFound:
-		return fmt.Errorf("golem/secret %v: requested version not found", path)
 	case secrets.SecretErrorInternal:
 		return fmt.Errorf("golem/secret %v: internal error: %s", path, e.Internal())
 	default:

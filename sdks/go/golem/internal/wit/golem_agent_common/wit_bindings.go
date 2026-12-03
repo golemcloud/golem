@@ -67,6 +67,26 @@ const (
 
 type AgentMode = uint8
 
+// One skill listed on the agent type's A2A Agent Card.
+type A2aSkill struct {
+	Id          string
+	Name        string
+	Description witTypes.Option[string]
+	Tags        []string
+	Examples    []string
+}
+
+// The A2A handler declaration of an agent type.
+type A2aDetails struct {
+	// Name of the method that handles A2A messages.
+	Handler string
+	// Media types the handler accepts. Empty when not declared.
+	Accepts []string
+	// Media types the handler produces. Empty when not declared.
+	Produces []string
+	Skills   []A2aSkill
+}
+
 const (
 	AgentTypeKindRegular    uint8 = 0
 	AgentTypeKindHttpRouter uint8 = 1
@@ -585,6 +605,8 @@ type AgentType struct {
 	HttpMount    witTypes.Option[HttpMountDetails]
 	Snapshotting Snapshotting
 	Config       []AgentConfigDeclaration
+	// The agent type's A2A handler. Present only when the type declares one.
+	A2a witTypes.Option[A2aDetails]
 }
 
 // An agent type deployed in the current environment

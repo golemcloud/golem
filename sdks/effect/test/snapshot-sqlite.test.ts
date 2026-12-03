@@ -154,12 +154,12 @@ describe("snapshot + sqlite databases", () => {
     expect(new TextDecoder().decode(restoreCalled!.bytes)).toBe("SQLITE-DB#1")
   })
 
-  it("save fails fast if the user declared a DB but never attached it", async () => {
+  it("save declines if the user declared a DB but never attached it", async () => {
     await withCaller(oidcZoe, () => guest.initialize("SqliteForgetfulAttach", wire()))
-    await expect(dispatchSaveSnapshot()).rejects.toThrow(/SnapshotDatabaseMissingPartError/)
+    await expect(dispatchSaveSnapshot()).rejects.toMatch(/SnapshotDatabaseMissingPartError/)
   })
 
-  it("save fails when isAutocommitDatabaseSync returns false", async () => {
+  it("save declines when isAutocommitDatabaseSync returns false", async () => {
     const stringCodec = await Effect.runPromise(toWitCodec(Schema.String))
     const xWv = await Effect.runPromise(Schema.encodeEffect(stringCodec.codec)("zoe"))
 
@@ -167,7 +167,7 @@ describe("snapshot + sqlite databases", () => {
     __setSerializeDatabaseSyncForTest(() => new Uint8Array([0]))
 
     await withCaller(oidcZoe, () => guest.initialize("SqliteCounterTest", wire(xWv)))
-    await expect(dispatchSaveSnapshot()).rejects.toThrow(/SnapshotDatabaseNotInAutocommitError/)
+    await expect(dispatchSaveSnapshot()).rejects.toMatch(/SnapshotDatabaseNotInAutocommitError/)
   })
 
   it("rejects an unknown 'db:<name>' part on load", async () => {
