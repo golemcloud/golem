@@ -30,19 +30,17 @@ use golem_common::model::{AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
-use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::invocation_error::InvocationError;
+use golem_test_framework::dsl::{TestDsl, within};
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies, assert_worker_error, start_with_overrides,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(LastUniqueId);
@@ -120,10 +118,13 @@ impl HeldLookup {
     }
 
     async fn entered(&self) -> anyhow::Result<()> {
-        timeout(LOOKUP_TIMEOUT, self.entered.acquire())
-            .await
-            .map_err(|_| anyhow!("no component revision lookup was held"))??
-            .forget();
+        within(
+            LOOKUP_TIMEOUT,
+            "a held component revision lookup",
+            self.entered.acquire(),
+        )
+        .await??
+        .forget();
         Ok(())
     }
 
@@ -327,25 +328,6 @@ impl Fixture {
     }
 }
 
-/// The worker error of a failed call: a cause of the error, or the error of a rejected
-/// invocation.
-fn worker_error(error: &anyhow::Error) -> Option<&WorkerExecutorError> {
-    error.chain().find_map(|cause| {
-        cause.downcast_ref::<WorkerExecutorError>().or_else(|| {
-            cause
-                .downcast_ref::<InvocationError>()
-                .and_then(InvocationError::worker_error)
-        })
-    })
-}
-
-fn is_component_not_found(error: &anyhow::Error) -> bool {
-    matches!(
-        worker_error(error),
-        Some(WorkerExecutorError::ComponentNotFound { .. })
-    )
-}
-
 fn errors(oplog: &[OplogEntry]) -> usize {
     oplog
         .iter()
@@ -363,10 +345,15 @@ async fn refuse_a_call_after_the_deletion(fixture: &Fixture, name: &str) -> anyh
     fixture
         .delete_environment(fixture.component.environment_id)
         .await;
-    let refused = fixture.healthcheck(name).await;
-    assert!(
-        refused.as_ref().is_err_and(is_component_not_found),
-        "a call to an agent of a deleted environment fails with ComponentNotFound, got {refused:?}"
+    let refused = fixture
+        .healthcheck(name)
+        .await
+        .err()
+        .ok_or_else(|| anyhow!("a call to an agent of a deleted environment must fail"))?;
+    assert_worker_error!(
+        refused,
+        WorkerExecutorError::ComponentNotFound { .. },
+        "a call to an agent of a deleted environment fails with ComponentNotFound"
     );
     Ok(())
 }
@@ -397,9 +384,13 @@ async fn a_call_does_not_start_an_agent_of_a_deleted_environment(
     let refused = fixture.healthcheck(name).await;
 
     // No start: the call fails, the agent is not loaded, and its oplog gets no entry.
-    assert!(
-        refused.as_ref().is_err_and(is_component_not_found),
-        "a call to an agent of a deleted environment fails with ComponentNotFound, got {refused:?}"
+    let refused = refused
+        .err()
+        .ok_or_else(|| anyhow!("a call to an agent of a deleted environment must fail"))?;
+    assert_worker_error!(
+        refused,
+        WorkerExecutorError::ComponentNotFound { .. },
+        "a call to an agent of a deleted environment fails with ComponentNotFound"
     );
     assert!(!fixture.executor.worker_is_loaded(&agent).await);
     assert_eq!(
@@ -496,12 +487,10 @@ async fn an_agent_built_while_its_environment_is_deleted_does_not_start(
     let error = refused
         .err()
         .ok_or_else(|| anyhow!("a call to an agent of a deleted environment must fail"))?;
-    assert!(
-        matches!(
-            worker_error(&error),
-            Some(WorkerExecutorError::Runtime { .. })
-        ),
-        "the start of a retired agent fails with the retirement error, got {error:?}"
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::Runtime { .. },
+        "the start of a retired agent fails with the retirement error"
     );
     Ok(())
 }
