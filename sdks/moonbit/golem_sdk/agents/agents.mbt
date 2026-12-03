@@ -8,8 +8,8 @@ let state : AgentState = AgentState::new()
 /// Internal mutable state for the agent registry.
 priv struct AgentState {
   registered_agents : @hashmap.HashMap[String, RegisteredAgent]
+  declaration_errors : Array[String]
   mut agent_instance : AgentInstance?
-  mut constructing_config : Array[() -> Unit raise @common.AgentError]?
 }
 
 ///|
@@ -17,53 +17,24 @@ priv struct AgentState {
 fn AgentState::new() -> AgentState {
   {
     registered_agents: @hashmap.HashMap([]),
+    declaration_errors: [],
     agent_instance: None,
-    constructing_config: None,
   }
-}
-
-///|
-/// Retains constructor-loaded config handles for refresh before method dispatch.
-/// Method-local loads are not retained by the agent instance.
-pub fn register_config_refresh(
-  refresh : () -> Unit raise @common.AgentError,
-) -> Unit {
-  if state.constructing_config is Some(refreshers) {
-    refreshers.push(refresh)
-  }
-}
-
-///|
-priv struct ConfigRefreshingAgent {
-  raw : &RawAgent
-  refreshers : Array[() -> Unit raise @common.AgentError]
-}
-
-///|
-#warnings("-result_error_return")
-impl RawAgent for ConfigRefreshingAgent with fn invoke(
-  self,
-  method_name,
-  input,
-  context,
-) {
-  // Ordinary recorded reads preserve each historical invocation's config during
-  // replay; new invocations see the host's capture from the selected revision.
-  for refresh in self.refreshers {
-    refresh() catch {
-      error => {
-        discard_wire_value(input)
-        return Err(error)
-      }
-    }
-  }
-  self.raw.invoke(method_name, input, context)
 }
 
 ///|
 /// Registers an agent type in the global registry. Called during `init` by generated code.
 pub fn register_agent(agent : RegisteredAgent) -> Unit {
   state.registered_agents.set(agent.name, agent)
+}
+
+///|
+/// Retains a declaration failure for discovery without trapping initialization.
+pub fn register_declaration_error(
+  name : String,
+  error : @common.AgentError,
+) -> Unit {
+  state.declaration_errors.push(name + ": " + repr(error))
 }
 
 ///|
@@ -74,7 +45,10 @@ pub fn get_registered_agent(name : String) -> RegisteredAgent? {
 
 ///|
 /// Returns the `AgentType` definitions for all registered agents.
-pub fn get_all_registered_agents() -> Array[@common.AgentType] {
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError {
+  if !state.declaration_errors.is_empty() {
+    raise @common.AgentError::InvalidInput(state.declaration_errors.join("\n"))
+  }
   state.registered_agents.to_array().map(kv => kv.1.agent_type)
 }
 
@@ -224,15 +198,10 @@ fn install_constructed_agent(
   registered_agent : RegisteredAgent,
   constructed : ConstructedAgent,
 ) -> Unit {
-  let interface : &RawAgent = match state.constructing_config {
-    Some(refreshers) if !refreshers.is_empty() =>
-      (ConfigRefreshingAgent::{ raw: constructed.raw, refreshers, } : &RawAgent)
-    _ => constructed.raw
-  }
   set_agent_instance({
     name: registered_agent.name,
     agent_type: registered_agent.agent_type,
-    interface,
+    interface: constructed.raw,
     snapshottable: constructed.snapshottable,
     snapshot_format: constructed.snapshot_format,
     multipart_snapshottable: constructed.multipart_snapshottable,
@@ -269,10 +238,6 @@ pub async fn construct_and_set_instance(
         "Agent type not found: \{agent_type}",
       )
     Some(registered_agent) => {
-      state.constructing_config = Some([])
-      defer {
-        state.constructing_config = None
-      }
       let constructed = (registered_agent.construct)(input, context)
       match constructed {
         Ok(constructed) => {
@@ -300,10 +265,6 @@ pub async fn restore_and_set_instance(
       match registered_agent.load_snapshot {
         None => Err("Agent does not support snapshots")
         Some(load_snapshot) => {
-          state.constructing_config = Some([])
-          defer {
-            state.constructing_config = None
-          }
           let restored = match load_snapshot(snapshot, context) {
             Ok(restored) => restored
             Err(error) => return Err(error)

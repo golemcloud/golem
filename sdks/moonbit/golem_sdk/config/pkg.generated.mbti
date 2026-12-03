@@ -9,7 +9,7 @@ import {
 }
 
 // Values
-pub fn[T : WireConfigField] append_wire_entries_with(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String]) -> Array[@common.AgentConfigDeclaration]
+pub fn[T : WireConfigField] append_wire_entries_with(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String]) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
 
 pub fn[T : ConfigField] collect_entries_of(@schema.TypeTag[T], Array[String]) -> Array[@agents.AgentConfigDef] raise @common.AgentError
 
@@ -23,13 +23,13 @@ pub fn[T : ConfigField] load_snapshot_config(@agents.SnapshotRestoreContext, @sc
 
 pub fn[T : @schema.IntoSchema] local_entry(@schema.TypeTag[T], Array[String], default_value? : String) -> Array[@agents.AgentConfigDef] raise @common.AgentError
 
-pub fn[T : @schema.WireSchema] wire_local_entry(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String], default_value? : String) -> Array[@common.AgentConfigDeclaration]
+pub fn[T : @schema.WireSchema] wire_local_entry(@schema.WireTypeEncoder, @schema.TypeTag[T], Array[String], default_value? : String) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
 
 // Errors
 
 // Types and methods
-pub struct Config[T] {
-  mut value : T
+pub(all) struct Config[T] {
+  value : T
 }
 
 pub(all) struct Secret[T] {
@@ -63,7 +63,7 @@ pub impl[T : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire] ConfigF
 pub impl[T : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire, E : @schema.IntoSchema + @schema.WireSchema + @schema.FromWire] ConfigField for Result[T, E]
 
 pub(open) trait WireConfigField {
-  fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[@common.AgentConfigDeclaration]
+  fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError
 }
 pub impl WireConfigField for Bool
 pub impl WireConfigField for Byte

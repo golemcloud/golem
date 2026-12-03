@@ -22,7 +22,9 @@ fn canonical_config_name(name : String) -> String {
 ///|
 // Project only config graphs. Positional codecs and ordinary method schemas
 // retain their native fields; discriminator literals and catalog paths are data.
-pub fn canonical_config_graph(graph : @types.SchemaGraph) -> @types.SchemaGraph {
+pub fn canonical_config_graph(
+  graph : @types.SchemaGraph,
+) -> @types.SchemaGraph raise WireError {
   let nodes = graph.type_nodes.map(node => {
     let body = match node.body {
       @types.RecordType(fields) => {
@@ -31,7 +33,9 @@ pub fn canonical_config_graph(graph : @types.SchemaGraph) -> @types.SchemaGraph 
           fields.map(field => {
             let name = canonical_config_name(field.name)
             if name.is_empty() || name.has_prefix("$") || names.contains(name) {
-              abort("invalid or duplicate canonical config field: " + name)
+              raise WireError::Invalid(
+                "invalid or duplicate canonical config field: " + name,
+              )
             }
             names[name] = ()
             { ..field, name, }

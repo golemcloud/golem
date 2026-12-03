@@ -76,7 +76,9 @@ test "config rejects nonportable defaults and invalid canonical names" {
       "#derive.config(default=make_default)\n value : String", "#derive.config(default=42)\n value : Int",
       "#derive.config(default=\"not JSON\")\n value : String", "#derive.config(default=\"null\")\n value : @config.Secret[String]",
       "#derive.config(name=\"$config\")\n value : String", "#derive.config(name=\"\")\n value : String",
-      "max_chars : UInt\n maxChars : UInt", "#derive.config(default=\"1\", default=\"2\")\n value : Int",
+      "#derive.config(name=\"db.host\")\n value : String", "#derive.config(name=\"db\\\"host\")\n value : String",
+      "#derive.config(name=\"db\\\\host\")\n value : String", "max_chars : UInt\n maxChars : UInt",
+      "#derive.config(default=\"1\", default=\"2\")\n value : Int",
     ] {
     let source = "#derive.config\nstruct Bad {\n" + field + "\n}"
     try @lib.parse_config_types([("bad.mbt", source)]) catch {

@@ -50,7 +50,7 @@ pub async fn[T : @schema.IntoWire] encode_wire_output(T) -> @types.SchemaValueTr
 
 pub fn get_agent_instance() -> AgentInstance?
 
-pub fn get_all_registered_agents() -> Array[@common.AgentType]
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError
 
 pub fn get_registered_agent(String) -> RegisteredAgent?
 
@@ -58,7 +58,7 @@ pub fn[T] panic_with_message(String, String) -> T
 
 pub fn register_agent(RegisteredAgent) -> Unit
 
-pub fn register_config_refresh(() -> Unit raise @common.AgentError) -> Unit
+pub fn register_declaration_error(String, @common.AgentError) -> Unit
 
 pub async fn restore_and_set_instance(String, SnapshotData, SnapshotRestoreContext) -> Result[Unit, String]
 

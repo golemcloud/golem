@@ -118,7 +118,10 @@ pub fn parse_config_types(
                     }
                   }
                   if canonical_name.val.is_empty() ||
-                    canonical_name.val.has_prefix("$") {
+                    canonical_name.val.has_prefix("$") ||
+                    canonical_name.val.contains(".") ||
+                    canonical_name.val.contains("\"") ||
+                    canonical_name.val.contains("\\") {
                     raise AgentParseError(
                       "Invalid config field name '\{canonical_name.val}' on '\{name}.\{field_name}'",
                     )

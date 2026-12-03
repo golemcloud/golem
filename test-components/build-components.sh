@@ -74,7 +74,7 @@ print_groups_json() {
   done
   printf '%s{"name":"effect","needs-node":true,"needs-effect":true}' "$sep"
   printf '%s{"name":"scala","needs-node":false,"needs-scala":true,"expected-artifacts":"golem_it_tool_streaming_scala.wasm golem_it_fault_matrix_scala.wasm"}' "$sep"
-  printf ',{"name":"moonbit","needs-node":true,"needs-moonbit":true}'
+  printf ',{"name":"moonbit","needs-node":false,"needs-moonbit":true}'
   for ((i=1; i<=GO_CHUNKS; i++)); do
     printf ',{"name":"go-%d","needs-node":false,"needs-go":true}' "$i"
   done

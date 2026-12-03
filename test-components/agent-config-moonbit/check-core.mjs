@@ -21,6 +21,7 @@ function expectedType({kind, value: v}) {
 function guest(values, {deny = false, malformed = false} = {}) {
   let instance, context = 0, nextSet = 1, returned;
   const captured = structuredClone(values);
+  let configReads = 0;
   const view = () => new DataView(instance.exports.memory.buffer);
   const u32 = p => view().getUint32(p, true);
   const byte = p => view().getUint8(p);
@@ -53,7 +54,7 @@ function guest(values, {deny = false, malformed = false} = {}) {
         case 18: return ['tuple', list(n + 8, 4, i => type(u32(i)))];
         case 19: return ['list', type(u32(n + 8))];
         case 22: return ['option', type(u32(n + 8))];
-        case 32: return ['union', list(n + 8, 92, b => {
+        case 33: return ['union', list(n + 8, 92, b => {
           assert.equal(byte(b + 12), 0, 'prefix discriminator');
           return [str(b), type(u32(b + 8)), str(b + 16)];
         })];
@@ -79,7 +80,7 @@ function guest(values, {deny = false, malformed = false} = {}) {
         }
       }
       if (t[0] === 'ref') return read(defs[t[1]], index);
-      const tags = {record: 13, tuple: 17, list: 18, option: 21, union: 31};
+      const tags = {record: 13, tuple: 17, list: 18, option: 21, union: 32};
       assert.equal(byte(n), tags[t[0]], `native default matches ${t[0]}`);
       const indices = () => list(n + 8, 4, u32);
       switch (t[0]) {
@@ -135,7 +136,7 @@ function guest(values, {deny = false, malformed = false} = {}) {
         case 'union': {
           const [tag, body] = t[1].find(([, , prefix]) => v.startsWith(prefix));
           const child = add(body, v);
-          return push(31, p => { writeString(p + 8, tag); put(p + 16, child); });
+          return push(32, p => { writeString(p + 8, tag); put(p + 16, child); });
         }
         default: throw Error(`unsupported fixture compound ${t[0]}`);
       }
@@ -171,6 +172,7 @@ function guest(values, {deny = false, malformed = false} = {}) {
     },
     'golem:agent/host@2.0.0': {
       'get-config-value': (keys, length, nodes, nodeCount, defs, defCount, root, result) => {
+        configReads++;
         const key = Array.from({length}, (_, i) => str(keys + i * 8));
         if (deny) { put(result, 1); put(result + 4, 0); return; }
         const g = alloc(20);
@@ -205,7 +207,13 @@ function guest(values, {deny = false, malformed = false} = {}) {
     assert.notEqual(returned, undefined, 'export returned through task-return');
     return returned;
   }
-  return {agents, initialize: (name, input = []) => call('initialize', name, input), read: () => call('invoke', 'read', [])};
+  return {
+    agents,
+    initialize: (name, input = []) => call('initialize', name, input),
+    read: () => call('invoke', 'read', []),
+    setConfig: values => Object.assign(captured, structuredClone(values)),
+    configReads: () => configReads,
+  };
 }
 
 const discovered = guest({}).agents;
@@ -233,11 +241,14 @@ for (const c of corpus.staticCases.filter(c => c.schema === 'reference' && c.exp
   const g = guest(resolved);
   assert.equal(g.initialize(corpus.reference.agentType, [c.id])[0], 0);
   assert.deepEqual(g.read(), readExpected(c.expected), c.id);
+  const readsAfterInitialization = g.configReads();
   resolved.settings = {label: 'changed-after-initialization', count: 999};
-  assert.deepEqual(g.read(), readExpected(c.expected), 'host capture stays fixed until an explicit update');
-  const reconstructed = guest(c.expected);
+  g.setConfig(resolved);
+  assert.deepEqual(g.read(), readExpected(c.expected), 'constructor-loaded config remains materialized');
+  assert.equal(g.configReads(), readsAfterInitialization, 'method calls do not reread static config');
+  const reconstructed = guest(resolved);
   assert.equal(reconstructed.initialize(corpus.reference.agentType, [c.id])[0], 0);
-  assert.deepEqual(reconstructed.read(), readExpected(c.expected), 'fresh guest captures same resolved values');
+  assert.deepEqual(reconstructed.read(), readExpected(resolved), 'fresh guest loads changed host values');
   console.log(`PASS: ${c.id} capture, pinned read and fresh-instance recapture`);
 }
 for (const key of ['expectedDeploymentRead', 'expectedRead']) {

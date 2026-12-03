@@ -12,7 +12,7 @@ import {
 // Values
 pub fn[T : WireSchema] append_wire_type_with(WireTypeEncoder, TypeTag[T]) -> Int32
 
-pub fn canonical_config_graph(@types.SchemaGraph) -> @types.SchemaGraph
+pub fn canonical_config_graph(@types.SchemaGraph) -> @types.SchemaGraph raise WireError
 
 pub fn check_case_index(UInt32, UInt32, String) -> Unit raise FromSchemaError
 

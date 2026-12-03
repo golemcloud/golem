@@ -3,7 +3,7 @@
 pub(open) trait WireConfigField {
   fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[
     @common.AgentConfigDeclaration,
-  ]
+  ] raise @common.AgentError
 }
 
 ///|
@@ -11,7 +11,7 @@ pub fn[T : WireConfigField] append_wire_entries_with(
   encoder : @schema.WireTypeEncoder,
   _tag : @schema.TypeTag[T],
   path : Array[String],
-) -> Array[@common.AgentConfigDeclaration] {
+) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError {
   T::append_wire_entries(encoder, path)
 }
 
@@ -22,17 +22,31 @@ pub fn[T : @schema.WireSchema] wire_local_entry(
   tag : @schema.TypeTag[T],
   path : Array[String],
   default_value? : String,
-) -> Array[@common.AgentConfigDeclaration] {
-  let graph = @schema.canonical_config_graph(@schema.wire_schema(tag))
+) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError {
+  let graph = @schema.canonical_config_graph(@schema.wire_schema(tag)) catch {
+    error =>
+      raise @common.AgentError::InvalidInput(
+        "config " + path.join(".") + ": " + repr(error),
+      )
+  }
   let value = default_value.map(json => {
     let model = @model.schema_graph_from_wit(graph) catch {
-      error => abort("invalid config schema: " + repr(error))
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "config " + path.join(".") + ": " + repr(error),
+        )
     }
     let value = @reflection.SchemaRef::new(model).pack_json(@json.parse(json)) catch {
-      error => abort("invalid config default: " + repr(error))
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "invalid config default at " + path.join(".") + ": " + repr(error),
+        )
     }
     @model.schema_value_to_wit(value) catch {
-      error => abort("invalid config default: " + repr(error))
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "invalid config default at " + path.join(".") + ": " + repr(error),
+        )
     }
   })
   [

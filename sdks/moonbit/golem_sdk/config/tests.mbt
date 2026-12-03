@@ -354,13 +354,49 @@ impl @schema.WireSchema for CollidingFixture with fn append_wire_type(encoder) {
 }
 
 ///|
-test "panic config projection rejects colliding record names" {
+test "config projection rejects colliding record names" {
   ignore(CollidingFixture::{ })
-  ignore(
+  try
     wire_local_entry(
       @schema.WireTypeEncoder::new(),
       (@schema.type_tag() : @schema.TypeTag[CollidingFixture]),
       ["settings"],
-    ),
+    )
+  catch {
+    @common.AgentError::InvalidInput(message) => {
+      assert_true(message.contains("settings"))
+      assert_true(message.contains("maxChars"))
+    }
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("expected a declaration diagnostic")
+  }
+}
+
+///|
+test "invalid defaults return diagnostics without preventing later declarations" {
+  let encoder = @schema.WireTypeEncoder::new()
+  let tag = (@schema.type_tag() : @schema.TypeTag[UInt32])
+  try
+    wire_local_entry(
+      encoder,
+      tag,
+      ["settings", "limit"],
+      default_value="\"wrong\"",
+    )
+  catch {
+    @common.AgentError::InvalidInput(message) =>
+      assert_true(message.contains("settings.limit"))
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("expected wrong-typed default to fail")
+  }
+  let valid = wire_local_entry(
+    encoder,
+    tag,
+    ["settings", "limit"],
+    default_value="17",
   )
+  assert_eq(valid.length(), 1)
+  assert_true(valid[0].default_value is Some(_))
 }

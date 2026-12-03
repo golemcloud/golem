@@ -3,10 +3,10 @@
 
 ///|
 /// A loaded configuration value of type `T`. Generated constructor glue
-/// materializes `Config[T]` parameters via `load_config`. Constructor-held
-/// handles refresh before each method with the host's captured configuration.
-pub struct Config[T] {
-  mut value : T
+/// materializes `Config[T]` parameters via `load_config`. The loaded value
+/// remains unchanged for the lifetime of this handle.
+pub(all) struct Config[T] {
+  value : T
 }
 
 ///|
@@ -49,7 +49,12 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(
 ) -> T raise @common.AgentError {
   let wire_graph = @schema.canonical_config_graph(
     @schema.wire_schema((@schema.type_tag() : @schema.TypeTag[T])),
-  )
+  ) catch {
+    error =>
+      raise @common.AgentError::InvalidInput(
+        "config " + key.join(".") + ": " + repr(error),
+      )
+  }
   let wire_value = match @host.get_config_value(key, wire_graph) {
     Ok(value) => value
     Err(@host.ConfigValueError::PermissionDenied) =>
@@ -145,9 +150,7 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
 pub fn[T : ConfigField] load_config(
   _tag : @schema.TypeTag[T],
 ) -> Config[T] raise @common.AgentError {
-  let config = Config::{ value: T::load([]), }
-  @agents.register_config_refresh(() => config.value = T::load([]))
-  config
+  Config::{ value: T::load([]), }
 }
 
 ///|
@@ -198,7 +201,12 @@ pub fn[T : @schema.IntoSchema] local_entry(
   let graph = @model.schema_graph_from_wit(
     @schema.canonical_config_graph(
       @model.schema_graph_to_wit(schema_graph_of(tag)),
-    ),
+    ) catch {
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "config " + path.join(".") + ": " + repr(error),
+        )
+    },
   ) catch {
     e => raise @common.AgentError::InvalidInput(repr(e))
   }

@@ -46,9 +46,11 @@ cp _build/wasm/release/agent_config_moonbit.agent.wasm ../agent_config_moonbit.w
 ```
 
 `check-core.mjs` executes actual metadata, initialization and invocation exports.
-It compares declarations and schema graphs with the independent corpus and gives
-the host import an immutable copy of the corpus's already-resolved expected values.
-It checks repeated reads from that host capture, fresh-instance recapture, canonical
+It is a standalone SDK test, not a required fixture build step. It compares
+declarations and schema graphs with the independent corpus. After construction,
+it mutates the values served by the fake host and verifies that repeated method
+calls retain the materialized config without additional static host reads.
+A fresh guest loads the changed values. It also checks canonical
 paths, recursive data and failed host reads/decodes without a code fallback.
 It does **not** resolve selectors, merge layers, validate supplied config defaults,
 perform an explicit update or replay an oplog. Fresh instantiation is not executor
