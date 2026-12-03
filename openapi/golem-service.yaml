@@ -31197,6 +31197,7 @@ components:
         installationName:
           type: string
         environmentPluginGrantId:
+          description: The grant that made the plugin available. Absent for an installation from a component.
           type: string
           format: uuid
         priority:
@@ -31210,11 +31211,14 @@ components:
           additionalProperties:
             type: string
         pluginRegistrationId:
+          description: The registered plugin. Absent for an installation from a component.
           type: string
           format: uuid
         pluginName:
+          description: The registered plugin's name, or the name of the processor component.
           type: string
         pluginVersion:
+          description: The registered plugin's version, or the hex hash of the processor component revision.
           type: string
         oplogProcessorComponentId:
           type: string
@@ -31231,10 +31235,8 @@ components:
       required:
       - installationId
       - installationName
-      - environmentPluginGrantId
       - priority
       - parameters
-      - pluginRegistrationId
       - pluginName
       - pluginVersion
       - installedBy
@@ -32515,15 +32517,36 @@ components:
       - monthlyRpcCallLimit
       - maxConcurrentAgentsPerExecutor
       - oplogWritesPerSecond
+    PluginComponentSource:
+      title: PluginComponentSource
+      description: |-
+        An oplog processor that is a component of the environment, for example one that an
+        installed package unpacked into the application. The registry pins the component's
+        revision that the environment has staged when it writes the installation.
+      type: object
+      properties:
+        componentName:
+          type: string
+      required:
+      - componentName
+    PluginGrantSource:
+      title: PluginGrantSource
+      description: An oplog processor that an environment plugin grant makes available.
+      type: object
+      properties:
+        environmentPluginGrantId:
+          type: string
+          format: uuid
+      required:
+      - environmentPluginGrantId
     PluginInstallation:
       title: PluginInstallation
       type: object
       properties:
         installationName:
           type: string
-        environmentPluginGrantId:
-          type: string
-          format: uuid
+        source:
+          $ref: '#/components/schemas/PluginInstallationSource'
         priority:
           title: |-
             Priority of a given plugin. Plugins with a lower priority will be applied before plugins with a higher priority.
@@ -32537,7 +32560,7 @@ components:
             type: string
       required:
       - installationName
-      - environmentPluginGrantId
+      - source
       - priority
       - parameters
     PluginInstallationAction:
@@ -32588,6 +32611,40 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/PluginUninstallation'
+    PluginInstallationSource:
+      discriminator:
+        propertyName: type
+        mapping:
+          Grant: '#/components/schemas/PluginInstallationSource_PluginGrantSource'
+          Component: '#/components/schemas/PluginInstallationSource_PluginComponentSource'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/PluginInstallationSource_PluginGrantSource'
+      - $ref: '#/components/schemas/PluginInstallationSource_PluginComponentSource'
+    PluginInstallationSource_PluginComponentSource:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Component
+            type: string
+            enum:
+            - Component
+        required:
+        - type
+      - $ref: '#/components/schemas/PluginComponentSource'
+    PluginInstallationSource_PluginGrantSource:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Grant
+            type: string
+            enum:
+            - Grant
+        required:
+        - type
+      - $ref: '#/components/schemas/PluginGrantSource'
     PluginInstallationUpdate:
       title: PluginInstallationUpdate
       type: object
@@ -32604,6 +32661,14 @@ components:
           type: object
           additionalProperties:
             type: string
+        refreshComponent:
+          description: |-
+            Re-pins an installation from a component to the revision of its processor component
+            that the environment has staged now. The re-pinned installation is a new
+            installation: it gets a new installation ID and the updating account as its installer,
+            and agents that run the earlier revision of the component keep the earlier one.
+          default: false
+          type: boolean
       required:
       - installationName
     PluginRegistrationCreation:

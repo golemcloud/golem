@@ -41,7 +41,7 @@ use crate::log::{
     log_failed_to, log_warn, log_warn_action, logln, message_for_output, try_print_bytes,
 };
 use crate::model::agent::action_result::{
-    AgentDeleteView, AgentFileContentsResult, AgentInterruptResult, AgentPluginToggleResult,
+    AgentDeleteView, AgentFileContentsResult, AgentInterruptResult, AgentProcessorToggleResult,
     AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
@@ -318,20 +318,15 @@ impl AgentCommandHandler {
                     path,
                     output,
                 } => self.cmd_file_contents(agent_id, path, output).await,
-                AgentSubcommand::ActivatePlugin {
+                AgentSubcommand::ActivateProcessor {
                     agent_id,
-                    plugin_name,
-                    plugin_priority,
-                } => {
-                    self.cmd_activate_plugin(agent_id, plugin_name, plugin_priority)
-                        .await
-                }
-                AgentSubcommand::DeactivatePlugin {
+                    processor_name,
+                } => self.cmd_set_processor(agent_id, processor_name, true).await,
+                AgentSubcommand::DeactivateProcessor {
                     agent_id,
-                    plugin_name,
-                    plugin_priority,
+                    processor_name,
                 } => {
-                    self.cmd_deactivate_plugin(agent_id, plugin_name, plugin_priority)
+                    self.cmd_set_processor(agent_id, processor_name, false)
                         .await
                 }
             }
@@ -2354,192 +2349,102 @@ impl AgentCommandHandler {
         }
     }
 
-    async fn cmd_activate_plugin(
+    async fn cmd_set_processor(
         &self,
         agent_id: AgentIdArgs,
-        plugin_name: String,
-        explicit_priority: Option<i32>,
+        processor_name: String,
+        activate: bool,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
 
-        let plugin_priority = self.resolve_plugin_priority(
+        let priority = self.resolve_processor_priority(
             &component,
             &agent_id_match.agent_type_name,
-            &plugin_name,
-            explicit_priority,
+            &processor_name,
         )?;
 
-        log_action(
-            "Activating plugin",
-            format!(
-                "{} for agent {}",
-                plugin_name.log_color_highlight(),
-                format_agent_id_match(&agent_id_match)
-            ),
+        let (doing, done) = if activate {
+            ("Activating processor", "Activated processor")
+        } else {
+            ("Deactivating processor", "Deactivated processor")
+        };
+        let subject = format!(
+            "{} for agent {}",
+            processor_name.log_color_highlight(),
+            format_agent_id_match(&agent_id_match)
         );
+        log_action(doing, &subject);
 
         let clients = self.ctx.golem_clients().await?;
-        clients
-            .worker
-            .activate_plugin(
-                &agent_id_match.environment.environment_id.0,
-                &agent_id.0,
-                plugin_priority,
-                None,
-            )
-            .await
-            .map(|_| ())
-            .map_service_error()?;
+        let environment_id = &agent_id_match.environment.environment_id.0;
+        if activate {
+            clients
+                .worker
+                .activate_plugin(environment_id, &agent_id.0, priority, None)
+                .await
+                .map(|_| ())
+        } else {
+            clients
+                .worker
+                .deactivate_plugin(environment_id, &agent_id.0, priority, None)
+                .await
+                .map(|_| ())
+        }
+        .map_service_error()?;
 
-        log_action(
-            "Activated plugin",
-            format!(
-                "{} for agent {}",
-                plugin_name.log_color_highlight(),
-                format_agent_id_match(&agent_id_match)
-            ),
-        );
+        log_action(done, &subject);
 
-        self.ctx.log_handler().log_output(AgentPluginToggleResult {
-            activated: true,
-            agent_id,
-            plugin: plugin_name.clone(),
-            priority: plugin_priority,
-        })?;
+        self.ctx
+            .log_handler()
+            .log_output(AgentProcessorToggleResult {
+                activated: activate,
+                agent_id,
+                processor: processor_name,
+                priority,
+            })?;
 
         Ok(())
     }
 
-    async fn cmd_deactivate_plugin(
-        &self,
-        agent_id: AgentIdArgs,
-        plugin_name: String,
-        explicit_priority: Option<i32>,
-    ) -> anyhow::Result<()> {
-        self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
-
-        let plugin_priority = self.resolve_plugin_priority(
-            &component,
-            &agent_id_match.agent_type_name,
-            &plugin_name,
-            explicit_priority,
-        )?;
-
-        log_action(
-            "Deactivating plugin",
-            format!(
-                "{} for agent {}",
-                plugin_name.log_color_highlight(),
-                format_agent_id_match(&agent_id_match)
-            ),
-        );
-
-        let clients = self.ctx.golem_clients().await?;
-        clients
-            .worker
-            .deactivate_plugin(
-                &agent_id_match.environment.environment_id.0,
-                &agent_id.0,
-                plugin_priority,
-                None,
-            )
-            .await
-            .map(|_| ())
-            .map_service_error()?;
-
-        log_action(
-            "Deactivated plugin",
-            format!(
-                "{} for agent {}",
-                plugin_name.log_color_highlight(),
-                format_agent_id_match(&agent_id_match)
-            ),
-        );
-
-        self.ctx.log_handler().log_output(AgentPluginToggleResult {
-            activated: false,
-            agent_id,
-            plugin: plugin_name.clone(),
-            priority: plugin_priority,
-        })?;
-
-        Ok(())
-    }
-
-    fn resolve_plugin_priority(
+    /// The priority of the processor installation of the agent type that has the installation name.
+    fn resolve_processor_priority(
         &self,
         component: &ComponentDto,
         agent_type: &AgentTypeName,
-        plugin_name: &str,
-        explicit_priority: Option<i32>,
+        processor_name: &str,
     ) -> anyhow::Result<i32> {
         let component_metadata: ComponentMetadata = component.metadata.clone().into();
-        let plugins = component_metadata
+        let installations = component_metadata
             .agent_type_plugins(agent_type)
             .unwrap_or_default();
 
-        let matching: Vec<_> = plugins
+        if let Some(installation) = installations
             .iter()
-            .filter(|p| p.plugin_name == plugin_name)
-            .collect();
-
-        match matching.len() {
-            0 => {
-                let available: Vec<_> = plugins
-                    .iter()
-                    .map(|p| format!("{} (priority {})", p.plugin_name, p.priority.0))
-                    .collect();
-                logln("");
-                log_error(format!(
-                    "Plugin {} is not installed for agent type {}.",
-                    plugin_name.log_color_error_highlight(),
-                    agent_type.0.log_color_error_highlight(),
-                ));
-                if !available.is_empty() {
-                    logln(format!(
-                        "Installed plugins: {}",
-                        available.join(", ").log_color_highlight()
-                    ));
-                }
-                logln("");
-                bail!(NonSuccessfulExit);
-            }
-            1 => Ok(matching[0].priority.0),
-            _ => {
-                if let Some(priority) = explicit_priority {
-                    if matching.iter().any(|p| p.priority.0 == priority) {
-                        Ok(priority)
-                    } else {
-                        let priorities: Vec<_> = matching.iter().map(|p| p.priority.0).collect();
-                        logln("");
-                        log_error(format!(
-                            "Plugin {} has no installation with priority {}. Available priorities: {:?}",
-                            plugin_name.log_color_error_highlight(),
-                            priority,
-                            priorities,
-                        ));
-                        logln("");
-                        bail!(NonSuccessfulExit);
-                    }
-                } else {
-                    let priorities: Vec<_> = matching.iter().map(|p| p.priority.0).collect();
-                    logln("");
-                    log_error(format!(
-                        "Multiple installations of plugin {} found (priorities: {:?}).",
-                        plugin_name.log_color_error_highlight(),
-                        priorities,
-                    ));
-                    logln("Use --plugin-priority to specify which installation to target.");
-                    logln("Use `golem component get` to list installed plugins.");
-                    logln("");
-                    bail!(NonSuccessfulExit);
-                }
-            }
+            .find(|installation| installation.installation_name == processor_name)
+        {
+            return Ok(installation.priority.0);
         }
+
+        logln("");
+        log_error(format!(
+            "Processor {} is not installed for agent type {}.",
+            processor_name.log_color_error_highlight(),
+            agent_type.0.log_color_error_highlight(),
+        ));
+        if !installations.is_empty() {
+            logln(format!(
+                "Installed processors: {}",
+                installations
+                    .iter()
+                    .map(|installation| installation.installation_name.as_str())
+                    .join(", ")
+                    .log_color_highlight()
+            ));
+        }
+        logln("");
+        bail!(NonSuccessfulExit);
     }
 
     pub async fn agent_metadata(
