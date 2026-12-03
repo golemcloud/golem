@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::app::context::ApplicationContext;
+use crate::app::context::{ApplicationContext, ApplicationLoadPlan, ApplicationPreloadResult};
 use crate::app::template::AppTemplateRepo;
 use crate::client::{GolemClients, new_raw_reqwest_client, wait_for_server_startup};
 use crate::command::GolemCliGlobalFlags;
@@ -90,7 +90,7 @@ pub struct Context {
     /// How the global flags select the manifests: the root manifest, the search for it, or none.
     manifest_discovery: ApplicationSourceMode,
     /// The directory that the manifest search at start began in, when it found the manifests.
-    /// A tool call of `golem mcp serve` searches again from it.
+    /// Reloads and tool calls search again from it.
     manifest_search_dir: Option<PathBuf>,
     http_batch_size: u64,
     http_parallelism: usize,
@@ -109,6 +109,8 @@ pub struct Context {
     // Lazy initialized
     golem_clients: tokio::sync::OnceCell<GolemClients>,
     selected_context_logging: std::sync::OnceLock<()>,
+    application_load_plan: tokio::sync::Mutex<Option<ApplicationLoadPlan>>,
+    application_root_manifest: Option<PathBuf>,
 
     // Directly mutable
     app_context_state: tokio::sync::RwLock<ApplicationContextState>,
@@ -158,9 +160,14 @@ impl Drop for CancellationCleanup {
 
 impl Context {
     pub async fn new(
-        global_flags: GolemCliGlobalFlags,
+        mut global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
+        allow_manifest_upgrades: bool,
+        defer_application_writes: bool,
     ) -> anyhow::Result<Self> {
+        if let Some(path) = &mut global_flags.app_manifest_path {
+            *path = crate::fs::absolute_lexical_path(path)?;
+        }
         if matches!(
             global_flags.environment,
             Some(EnvironmentReference::Environment { .. })
@@ -203,19 +210,35 @@ impl Context {
         let app_source_mode =
             ApplicationContextConfig::app_source_mode_from_global_flags(&global_flags);
 
-        if log_output_for_help.is_none() {
-            ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
-                app_source_mode.clone(),
-                global_flags.yes,
-            )?;
-        }
-
+        let cancellation = Cancellation::default();
+        let application_root_manifest =
+            application_root_manifest(&app_source_mode, &crate::fs::current_dir_lexical()?);
         let manifest_discovery = app_source_mode.clone();
-        let preloaded_app = ApplicationContext::preload_application(
-            app_source_mode,
-            &crate::fs::current_dir_lexical()?,
-            global_flags.dev_mode,
-        )?;
+        let preloaded_app = {
+            let _operation = match application_root_manifest.as_deref().and_then(Path::parent) {
+                Some(root) => Some(
+                    crate::fs::lock_file(
+                        &crate::model::app::Application::operation_lock_path(root),
+                        cancellation.token(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            if allow_manifest_upgrades && log_output_for_help.is_none() {
+                ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
+                    app_source_mode.clone(),
+                    global_flags.yes,
+                )?;
+            }
+            ApplicationContext::preload_application(
+                app_source_mode,
+                &crate::fs::current_dir_lexical()?,
+                global_flags.dev_mode,
+                defer_application_writes || log_output_for_help.is_some(),
+                application_root_manifest.as_deref().and_then(Path::parent),
+            )?
+        };
 
         if preloaded_app.loaded_with_warnings
             && log_output_for_help.is_none()
@@ -437,6 +460,8 @@ impl Context {
             golem_clients: tokio::sync::OnceCell::new(),
             file_download_client,
             selected_context_logging: std::sync::OnceLock::new(),
+            application_load_plan: tokio::sync::Mutex::new(Some(preloaded_app.load_plan)),
+            application_root_manifest,
             app_context_state: tokio::sync::RwLock::new(ApplicationContextState::new(
                 yes,
                 SHOULD_COLORIZE.should_colorize(),
@@ -445,7 +470,7 @@ impl Context {
             manifest_discovery,
             manifest_search_dir,
             caches: Caches::new(),
-            cancellation: Cancellation::default(),
+            cancellation,
         })
     }
 
@@ -460,7 +485,7 @@ impl Context {
     /// confirms, so neither `--yes` nor the manifest's `cli.autoConfirm` confirms a command. The
     /// questions about the manifest itself keep the answer that the server got at start.
     /// `cancellation` is the call's: the client cancels it.
-    pub fn for_tool_call(
+    pub async fn for_tool_call(
         &self,
         confirmed: bool,
         environment: ResolvedEnvironmentIdentity,
@@ -476,11 +501,13 @@ impl Context {
         profile.profile.auth = stored.profile.auth;
         let app_source_mode = match &self.manifest_search_dir {
             Some(search_dir) => {
-                ApplicationContext::preload_application(
+                Self::preload_application(
                     self.manifest_discovery.clone(),
                     search_dir,
                     self.dev_mode,
-                )?
+                    cancellation.token(),
+                )
+                .await?
                 .source_mode
             }
             None => ApplicationSourceMode::None,
@@ -517,6 +544,8 @@ impl Context {
             file_download_client: self.file_download_client.clone(),
             golem_clients: tokio::sync::OnceCell::new(),
             selected_context_logging: std::sync::OnceLock::new(),
+            application_load_plan: tokio::sync::Mutex::new(None),
+            application_root_manifest: self.application_root_manifest.clone(),
             app_context_state: tokio::sync::RwLock::new(ApplicationContextState::new(
                 self.yes,
                 self.should_colorize,
@@ -529,6 +558,114 @@ impl Context {
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    pub(crate) fn application_root_manifest(&self) -> Option<&Path> {
+        self.application_root_manifest.as_deref()
+    }
+
+    pub(crate) fn has_application_context(&self) -> bool {
+        self.app_context_config.is_some()
+    }
+
+    pub(crate) async fn start_application_operation(
+        &self,
+    ) -> anyhow::Result<Option<std::fs::File>> {
+        let Some(root) = self.application_root_manifest().and_then(Path::parent) else {
+            return Ok(None);
+        };
+        let path = crate::model::app::Application::operation_lock_path(root);
+        Ok(Some(
+            crate::fs::lock_file(&path, self.cancellation.token()).await?,
+        ))
+    }
+
+    async fn preload_application(
+        source_mode: ApplicationSourceMode,
+        search_dir: &Path,
+        dev_mode: bool,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<ApplicationPreloadResult> {
+        let manifest = application_root_manifest(&source_mode, search_dir);
+        let _operation = match manifest.as_deref().and_then(Path::parent) {
+            Some(root) => Some(
+                crate::fs::lock_file(
+                    &crate::model::app::Application::operation_lock_path(root),
+                    cancellation,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        ApplicationContext::preload_application(
+            source_mode,
+            search_dir,
+            dev_mode,
+            false,
+            manifest.as_deref().and_then(Path::parent),
+        )
+    }
+
+    pub async fn has_pending_application_changes(&self) -> bool {
+        self.application_load_plan
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|plan| !plan.is_empty())
+    }
+
+    pub async fn apply_application_load_plan(&self) -> anyhow::Result<()> {
+        let mut pending = self.application_load_plan.lock().await;
+        if let Some(plan) = pending.as_ref() {
+            plan.apply(self.yes)?;
+            *pending = None;
+        }
+        Ok(())
+    }
+
+    pub async fn reload_application(&self, defer_writes: bool) -> anyhow::Result<()> {
+        let Some(config) = &self.app_context_config else {
+            return Ok(());
+        };
+        let mut state = self.app_context_state.write().await;
+        let selected = match &state.app_context {
+            Some(Ok(Some(app_ctx))) => app_ctx.selected_component_names().clone(),
+            _ => Default::default(),
+        };
+        let preloaded = ApplicationContext::preload_application(
+            self.manifest_discovery.clone(),
+            self.manifest_search_dir
+                .as_deref()
+                .expect("Missing manifest search directory"),
+            config.dev_mode,
+            defer_writes,
+            self.application_root_manifest
+                .as_deref()
+                .and_then(Path::parent),
+        )?;
+        if defer_writes {
+            *self.application_load_plan.lock().await = Some(preloaded.load_plan);
+        }
+        let preload = preloaded.application_preload.ok_or_else(|| {
+            anyhow!("Application manifest disappeared during project preparation")
+        })?;
+        let reloaded_config = ApplicationContextConfig {
+            application_name: preload.application_name,
+            environments: preload.environments,
+            local_server: preload.local_server,
+            ..config.clone()
+        };
+        state.app_source_mode = Some(preloaded.source_mode);
+        state.app_context = None;
+        state.init(&Some(reloaded_config), &self.config_dir).await?;
+        if !selected.is_empty() {
+            state.some_or_err_mut()?.select_components(
+                &crate::model::app::ApplicationComponentSelectMode::Explicit(
+                    selected.into_iter().collect(),
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     pub async fn repl_history_file(&self, language: ReplLanguage) -> anyhow::Result<PathBuf> {
@@ -811,6 +948,18 @@ impl Context {
         }
     }
 
+    pub(crate) async fn initialize_for_clean(&self) {
+        let mut state = self.app_context_state.write().await;
+        state.app_context = None;
+        state.omit_package_inspection = true;
+    }
+
+    pub(crate) async fn finish_clean(&self) {
+        let mut state = self.app_context_state.write().await;
+        state.app_context = None;
+        state.omit_package_inspection = false;
+    }
+
     pub async fn app_context_lock(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, ApplicationContextState> {
@@ -1003,10 +1152,6 @@ impl ResolvedServerConfig {
 
 #[derive(Clone)]
 struct ApplicationContextConfig {
-    #[allow(unused)]
-    app_manifest_path: Option<PathBuf>,
-    #[allow(unused)]
-    disable_app_manifest_discovery: bool,
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, Environment>,
     local_server: Option<WithSource<crate::model::app_raw::LocalServer>>,
@@ -1025,8 +1170,6 @@ impl ApplicationContextConfig {
         builtin_local_url: Url,
     ) -> Self {
         Self {
-            app_manifest_path: global_flags.app_manifest_path.clone(),
-            disable_app_manifest_discovery: global_flags.disable_app_manifest_discovery,
             application_name: application_preload.application_name,
             environments: application_preload.environments,
             local_server: application_preload.local_server,
@@ -1064,12 +1207,24 @@ impl ApplicationContextConfig {
     }
 }
 
+fn application_root_manifest(source: &ApplicationSourceMode, cwd: &Path) -> Option<PathBuf> {
+    match source {
+        ApplicationSourceMode::Automatic => crate::app::context::find_main_source_from(cwd),
+        ApplicationSourceMode::ByRootManifest(path) => {
+            Some(crate::fs::absolute_lexical_path_from_base_dir(path, cwd))
+        }
+        ApplicationSourceMode::Preloaded(loaded) => Some(loaded.root_manifest.clone()),
+        ApplicationSourceMode::None => None,
+    }
+}
+
 #[derive()]
 pub struct ApplicationContextState {
     yes: bool,
     should_colorize: bool,
     app_source_mode: Option<ApplicationSourceMode>,
     pub silent_init: bool,
+    omit_package_inspection: bool,
 
     app_context: Option<Result<Option<ApplicationContext>, Arc<anyhow::Error>>>,
 }
@@ -1081,6 +1236,7 @@ impl ApplicationContextState {
             should_colorize,
             app_source_mode: Some(source_mode),
             silent_init: false,
+            omit_package_inspection: false,
             app_context: None,
         }
     }
@@ -1115,8 +1271,9 @@ impl ApplicationContextState {
         self.app_context = Some(
             ApplicationContext::new(
                 self.app_source_mode
-                    .take()
-                    .expect("ApplicationContextState.app_source_mode is not set"),
+                    .as_ref()
+                    .expect("ApplicationContextState.app_source_mode is not set")
+                    .clone(),
                 app_config,
                 config.application_name.clone(),
                 config.environments.clone(),
@@ -1124,6 +1281,7 @@ impl ApplicationContextState {
                 config.component_presets.clone(),
                 config.builtin_local_url.clone(),
                 config_dir,
+                !self.omit_package_inspection,
             )
             .await
             .map_err(Arc::new),

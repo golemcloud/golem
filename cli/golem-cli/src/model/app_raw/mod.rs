@@ -66,6 +66,7 @@ static JSON_SCHEMA_VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(||
 pub struct ApplicationWithSource {
     pub source: PathBuf,
     pub application: Application,
+    pub package_source: bool,
     pub(crate) development_root: Option<(PathBuf, Option<String>)>,
 }
 
@@ -92,6 +93,7 @@ impl ApplicationWithSource {
         Ok(Self {
             source,
             application: Application::from_yaml_str(string)?,
+            package_source: false,
             development_root: None,
         })
     }

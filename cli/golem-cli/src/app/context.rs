@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::app::build::build_app;
 use crate::app::build::clean::clean_app;
 use crate::app::build::command::execute_custom_command;
+use crate::app::build::{BuildExecution, build_app};
 use crate::app::error::{AppValidationError, CustomCommandError, format_warns};
-use crate::app::manifest_upgrade::plan_manifest_upgrade_steps;
+use crate::app::manifest_upgrade::{ManifestUpgradeStep, plan_manifest_upgrade_steps};
 use crate::app::manifest_version::validate_manifest_versions;
 use crate::app::template::AppTemplateRepo;
-use crate::command_handler::ResolvedToolMiddlewareGrants;
 use crate::command_handler::interactive::InteractiveHandler;
 use crate::error::NonSuccessfulExit;
 use crate::fs;
@@ -37,11 +36,11 @@ use crate::model::deploy::log_unified_diff_for_path;
 use crate::model::format::Format;
 use crate::model::language::GuestLanguage;
 use crate::model::text_format::DecoratedIndent;
-use crate::model::tool_release::ResolvedToolGrants;
 use crate::validation::{ValidatedResult, ValidationBuilder};
 use anyhow::{Context, anyhow, bail, ensure};
 use colored::Colorize;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::extraction::ExtractedComponentMetadata;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::DeploymentPlanAmbientToolEntry;
@@ -50,7 +49,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::environment::EnvironmentName;
 use golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails;
 use itertools::Itertools;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_CONFIG_FILE_NAME: &str = "golem.yaml";
@@ -77,59 +76,90 @@ pub enum ResolvedEnvironmentTool<'a> {
     Mcp(&'a golem_client::model::McpResolvedTool),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum BuildMetadataRequired {
-    #[error("Remote tool '{0}' is not granted to the selected environment")]
-    Tool(golem_common::model::tool::ToolName),
-    #[error("Tool middleware '{0}' has no environment release grant")]
-    Middleware(golem_common::model::tool_middleware::ToolMiddlewareName),
-    #[error(
-        "Environment tool dependency '{0}' was not found among the selected environment's ambient tools or MCP imports"
-    )]
-    EnvironmentTool(golem_common::model::tool::ToolName),
+impl ResolvedEnvironmentTools {
+    pub fn result_count(&self) -> usize {
+        self.ambient_tools
+            .len()
+            .saturating_add(self.mcp_tools.len())
+            .saturating_add(self.mcp_diagnostics.len())
+    }
+
+    pub fn tool(
+        &self,
+        name: &golem_common::model::tool::ToolName,
+    ) -> anyhow::Result<ResolvedEnvironmentTool<'_>> {
+        if let Some(tool) = self.ambient_tools.iter().find(|tool| tool.name == *name) {
+            return Ok(ResolvedEnvironmentTool::Ambient(tool));
+        }
+        if let Some(tool) = self
+            .mcp_tools
+            .iter()
+            .find(|tool| tool.definition.name() == Some(name.as_str()))
+        {
+            return Ok(ResolvedEnvironmentTool::Mcp(tool));
+        }
+        if let Some(diagnostic) = self
+            .mcp_diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.canonical_name == name.as_str())
+        {
+            bail!(
+                "Environment tool '{name}' was rejected by MCP import {} (upstream '{}'): {}",
+                diagnostic.import_index,
+                diagnostic.upstream_name,
+                diagnostic.reason
+            );
+        }
+        bail!(
+            "Environment tool dependency '{name}' was not found among the selected environment's ambient tools or MCP imports"
+        )
+    }
 }
 
 pub struct BuildContext<'a> {
     application_context: &'a ApplicationContext,
     build_config: &'a BuildConfig,
-    resolved_tool_grants: Option<&'a ResolvedToolGrants>,
-    resolved_tool_middleware_grants: Option<&'a ResolvedToolMiddlewareGrants>,
-    environment_tools: Option<&'a ResolvedEnvironmentTools>,
-    pub(crate) extracted_metadata: std::sync::Mutex<
-        BTreeMap<ComponentName, golem_common::model::agent::extraction::ExtractedComponentMetadata>,
-    >,
+    execution: &'a BuildExecution,
 }
 
 impl<'a> BuildContext<'a> {
-    pub fn new(application_context: &'a ApplicationContext, build_config: &'a BuildConfig) -> Self {
-        Self {
-            application_context,
-            build_config,
-            resolved_tool_grants: None,
-            resolved_tool_middleware_grants: None,
-            environment_tools: None,
-            extracted_metadata: Default::default(),
-        }
+    pub(crate) fn execution(&self) -> &BuildExecution {
+        self.execution
     }
 
-    pub fn new_with_resolved_tool_grants(
+    pub fn extracted_metadata(&self) -> BTreeMap<ComponentName, ExtractedComponentMetadata> {
+        self.execution.extracted_metadata()
+    }
+
+    pub fn extracted_component_metadata(
+        &self,
+        name: &ComponentName,
+    ) -> Option<ExtractedComponentMetadata> {
+        self.execution.component_metadata(name)
+    }
+
+    pub fn store_extracted_component_metadata(
+        &self,
+        name: ComponentName,
+        metadata: ExtractedComponentMetadata,
+    ) {
+        self.execution.store_component_metadata(name, metadata);
+    }
+
+    pub fn remove_extracted_component_metadata(&self, name: &ComponentName) {
+        self.execution.remove_component_metadata(name);
+    }
+
+    pub fn new(
         application_context: &'a ApplicationContext,
         build_config: &'a BuildConfig,
-        resolved_tool_grants: &'a ResolvedToolGrants,
+        execution: &'a BuildExecution,
     ) -> Self {
         Self {
             application_context,
             build_config,
-            resolved_tool_grants: Some(resolved_tool_grants),
-            resolved_tool_middleware_grants: None,
-            environment_tools: None,
-            extracted_metadata: Default::default(),
+            execution,
         }
-    }
-
-    pub fn with_tool_middleware_grants(mut self, grants: &'a ResolvedToolMiddlewareGrants) -> Self {
-        self.resolved_tool_middleware_grants = Some(grants);
-        self
     }
 
     pub(crate) fn remote_middleware_definition(
@@ -148,63 +178,51 @@ impl<'a> BuildContext<'a> {
             .ok_or_else(|| anyhow!("Tool middleware '{name}' has no release"))?
             .to_release_reference()
             .map_err(anyhow::Error::msg)?;
-        self.resolved_tool_middleware_grants
-            .and_then(|grants| grants.get(&reference))
+        self.execution
+            .resolved_middleware_grants()
+            .get(&reference)
             .map(|grant| grant.release.definition.clone())
-            .ok_or_else(|| BuildMetadataRequired::Middleware(name.clone()).into())
-    }
-
-    pub fn with_environment_tools(mut self, tools: &'a ResolvedEnvironmentTools) -> Self {
-        self.environment_tools = Some(tools);
-        self
+            .ok_or_else(|| anyhow!("Tool middleware '{name}' has no resolved build preparation"))
     }
 
     pub fn mcp_tools(&self) -> &[golem_client::model::McpResolvedTool] {
-        self.environment_tools
+        self.execution
+            .environment_tools()
             .map(|tools| tools.mcp_tools.as_slice())
             .unwrap_or_default()
     }
 
     pub fn ambient_tools(&self) -> &[DeploymentPlanAmbientToolEntry] {
-        self.environment_tools
+        self.execution
+            .environment_tools()
             .map(|tools| tools.ambient_tools.as_slice())
             .unwrap_or_default()
     }
 
     pub fn environment_tools_id(&self) -> Option<EnvironmentId> {
-        self.environment_tools.map(|tools| tools.environment_id)
+        self.execution
+            .environment_tools()
+            .map(|tools| tools.environment_id)
     }
 
     pub fn environment_tool(
         &self,
         name: &golem_common::model::tool::ToolName,
     ) -> anyhow::Result<ResolvedEnvironmentTool<'_>> {
-        if let Some(tool) = self.ambient_tools().iter().find(|tool| tool.name == *name) {
-            return Ok(ResolvedEnvironmentTool::Ambient(tool));
-        }
-        if let Some(tool) = self
-            .mcp_tools()
-            .iter()
-            .find(|tool| tool.definition.name() == Some(name.as_str()))
-        {
-            return Ok(ResolvedEnvironmentTool::Mcp(tool));
-        }
-        if let Some(diagnostic) = self.environment_tool_diagnostic(name) {
-            bail!(
-                "Environment tool '{name}' was rejected by MCP import {} (upstream '{}'): {}",
-                diagnostic.import_index,
-                diagnostic.upstream_name,
-                diagnostic.reason
-            );
-        }
-        Err(BuildMetadataRequired::EnvironmentTool(name.clone()).into())
+        self.execution
+            .environment_tools()
+            .ok_or_else(|| {
+                anyhow!("Environment tool dependency '{name}' has no resolved build preparation")
+            })?
+            .tool(name)
     }
 
     pub fn environment_tool_diagnostic(
         &self,
         name: &golem_common::model::tool::ToolName,
     ) -> Option<&ResolvedMcpDiagnostic> {
-        self.environment_tools
+        self.execution
+            .environment_tools()
             .into_iter()
             .flat_map(|tools| &tools.mcp_diagnostics)
             .find(|diagnostic| diagnostic.canonical_name == name.as_str())
@@ -258,7 +276,8 @@ impl<'a> BuildContext<'a> {
         &self,
         reference: &app_raw::RegistrySubject,
     ) -> Option<&EnvironmentToolGrantWithDetails> {
-        self.resolved_tool_grants?
+        self.execution
+            .resolved_tool_grants()
             .get(&reference.to_release_reference().ok()?)
     }
 
@@ -273,7 +292,7 @@ impl<'a> BuildContext<'a> {
 }
 
 pub struct ToolsWithEnsuredCommonDeps {
-    tools_with_ensured_common_deps: tokio::sync::RwLock<HashSet<String>>,
+    tools_with_ensured_common_deps: tokio::sync::RwLock<HashMap<String, bool>>,
 }
 
 impl Default for ToolsWithEnsuredCommonDeps {
@@ -285,30 +304,28 @@ impl Default for ToolsWithEnsuredCommonDeps {
 impl ToolsWithEnsuredCommonDeps {
     pub fn new() -> ToolsWithEnsuredCommonDeps {
         ToolsWithEnsuredCommonDeps {
-            tools_with_ensured_common_deps: tokio::sync::RwLock::new(HashSet::new()),
+            tools_with_ensured_common_deps: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
     pub async fn ensure_common_deps_for_tool_once(
         &self,
         tool: &str,
-        ensure: impl AsyncFnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        if self
-            .tools_with_ensured_common_deps
-            .read()
-            .await
-            .contains(tool)
-        {
-            return Ok(());
+        ensure: impl AsyncFnOnce() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        if let Some(changed) = self.tools_with_ensured_common_deps.read().await.get(tool) {
+            return Ok(*changed);
         }
 
         let mut lock = self.tools_with_ensured_common_deps.write().await;
+        if let Some(changed) = lock.get(tool) {
+            return Ok(*changed);
+        }
 
         let result = ensure().await;
 
-        if result.is_ok() {
-            lock.insert(tool.to_string());
+        if let Ok(changed) = &result {
+            lock.insert(tool.to_string(), *changed);
         }
 
         result
@@ -320,6 +337,22 @@ pub struct ApplicationPreloadResult {
     pub loaded_with_warnings: bool,
     pub application_preload: Option<ApplicationPreload>,
     pub resolved_local_server: Option<ResolvedLocalServer>,
+    pub load_plan: ApplicationLoadPlan,
+}
+
+#[derive(Default)]
+pub struct ApplicationLoadPlan {
+    upgrades: Vec<ManifestUpgradeStep>,
+}
+
+impl ApplicationLoadPlan {
+    pub fn is_empty(&self) -> bool {
+        self.upgrades.is_empty()
+    }
+
+    pub fn apply(&self, yes: bool) -> anyhow::Result<()> {
+        ApplicationContext::apply_manifest_upgrades(&self.upgrades, yes)
+    }
 }
 
 pub struct ApplicationContext {
@@ -328,11 +361,12 @@ pub struct ApplicationContext {
     application: Application,
     pub(crate) js_compilation_cache_dir: PathBuf,
     component_metadata: crate::app::component_metadata::ComponentMetadataRegistry,
-    pub(crate) publisher_package: Option<golem_package::PackageIdentity>,
-    pub(crate) has_development_packages: bool,
-    pub(crate) installed_components: BTreeMap<ComponentName, golem_package::InstalledComponent>,
-    pub(crate) installed_package_calls: BTreeMap<String, BTreeSet<AgentTypeName>>,
-    _package_dir: Option<crate::package::UnpackRoot>,
+    publisher_package: Option<golem_package::PackageIdentity>,
+    has_development_packages: bool,
+    installed_components: BTreeMap<ComponentName, golem_package::InstalledComponent>,
+    installed_package_calls: BTreeMap<String, BTreeSet<AgentTypeName>>,
+    package_preparation: Option<crate::package::PackagePreparation>,
+    prepared_packages: Option<std::sync::Arc<crate::package::PreparedPackages>>,
     calling_working_dir: PathBuf,
     selected_component_names: BTreeSet<ComponentName>,
     builtin_local_url: url::Url,
@@ -340,6 +374,23 @@ pub struct ApplicationContext {
 }
 
 impl ApplicationContext {
+    pub(crate) fn installed_package_calls(&self) -> &BTreeMap<String, BTreeSet<AgentTypeName>> {
+        &self.installed_package_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_packages(
+        mut self,
+        publisher: golem_package::PackageIdentity,
+        calls: BTreeMap<String, BTreeSet<AgentTypeName>>,
+        components: BTreeMap<ComponentName, golem_package::InstalledComponent>,
+    ) -> Self {
+        self.publisher_package = Some(publisher);
+        self.installed_package_calls = calls;
+        self.installed_components = components;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(application: Application) -> Self {
         Self {
@@ -363,7 +414,8 @@ impl ApplicationContext {
             has_development_packages: false,
             installed_components: BTreeMap::new(),
             installed_package_calls: BTreeMap::new(),
-            _package_dir: None,
+            package_preparation: None,
+            prepared_packages: None,
             builtin_local_url: "http://localhost:9881".parse().unwrap(),
             tools_with_ensured_common_deps: ToolsWithEnsuredCommonDeps::new(),
         }
@@ -408,12 +460,25 @@ impl ApplicationContext {
         if steps.is_empty() {
             return Ok(());
         }
+        Self::confirm_manifest_upgrades(&steps, yes)?;
+        Self::apply_confirmed_manifest_upgrades(&steps)?;
+        Ok(())
+    }
 
+    fn apply_manifest_upgrades(steps: &[ManifestUpgradeStep], yes: bool) -> anyhow::Result<()> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        Self::confirm_manifest_upgrades(steps, yes)?;
+        Self::apply_confirmed_manifest_upgrades(steps)
+    }
+
+    fn confirm_manifest_upgrades(steps: &[ManifestUpgradeStep], yes: bool) -> anyhow::Result<()> {
         let _output = LogOutput::new(Output::Stderr);
         logln("");
         log_action("Planned", "automatic application manifest upgrade changes");
         let _indent = DecoratedIndent::new_primary(Format::Text);
-        for step in &steps {
+        for step in steps {
             logln(format!(
                 "- {} {}",
                 "update".green(),
@@ -429,11 +494,23 @@ impl ApplicationContext {
         if !InteractiveHandler::confirm_manifest_upgrade_plan_apply(yes)? {
             bail!(NonSuccessfulExit);
         }
+        Ok(())
+    }
 
+    fn apply_confirmed_manifest_upgrades(steps: &[ManifestUpgradeStep]) -> anyhow::Result<()> {
+        let _output = LogOutput::new(Output::Stderr);
+        // Check all originals after confirmation, before the first write.
+        for step in steps {
+            anyhow::ensure!(
+                fs::read_to_string(&step.path)? == step.current,
+                "Manifest {} changed after inspection; run the build again",
+                step.path.display()
+            );
+        }
         logln("");
         log_action("Applying", "application manifest upgrades");
         let _indent = LogIndent::new();
-        for step in &steps {
+        for step in steps {
             log_action(
                 "Updating",
                 format!("{}", step.path.display().to_string().log_color_highlight()),
@@ -449,10 +526,24 @@ impl ApplicationContext {
         source_mode: ApplicationSourceMode,
         calling_working_dir: &Path,
         dev_mode: bool,
+        defer_writes: bool,
+        expected_root: Option<&Path>,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
-        match preload_app(source_mode, calling_working_dir, dev_mode) {
+        let mut load_plan = ApplicationLoadPlan::default();
+        let source_mode = if defer_writes {
+            prospective_application_source(source_mode, calling_working_dir, &mut load_plan)?
+        } else {
+            source_mode
+        };
+        match preload_app(
+            source_mode,
+            calling_working_dir,
+            dev_mode,
+            load_plan,
+            expected_root,
+        ) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
                 environments,
@@ -466,6 +557,7 @@ impl ApplicationContext {
                 loaded_with_warnings: false,
                 application_preload: None,
                 resolved_local_server: None,
+                load_plan: ApplicationLoadPlan::default(),
             }),
         }
     }
@@ -479,12 +571,13 @@ impl ApplicationContext {
         component_presets: ComponentPresetSelector,
         builtin_local_url: url::Url,
         config_dir: &Path,
+        inspect_packages: bool,
     ) -> anyhow::Result<Option<ApplicationContext>> {
         let mut source_mode = source_mode;
         let mut has_development_packages = false;
         let mut package_agent_defaults = BTreeMap::new();
-        let (publisher_package, expanded, package_dir) = match &mut source_mode {
-            ApplicationSourceMode::Preloaded(loaded) => {
+        let (publisher_package, expanded, package_preparation) = match &mut source_mode {
+            ApplicationSourceMode::Preloaded(loaded) if inspect_packages => {
                 let (publisher_package, pins, lock) = package_pins(loaded)?;
                 has_development_packages = package_root(loaded).is_some_and(|root| {
                     root.packages
@@ -495,19 +588,16 @@ impl ApplicationContext {
                 if pins.is_empty() {
                     (publisher_package, Default::default(), None)
                 } else {
-                    let dir = crate::package::UnpackRoot::new(&loaded.app_root_dir)?;
-                    let mut effects = crate::package::LocalEffects {
-                        app_root: &loaded.app_root_dir,
-                        cache_root: config_dir.join("package-cache"),
-                    };
-                    let mut expanded = golem_package::expand(
+                    let plan = crate::package::PackagePreparation::inspect(
+                        &loaded.app_root_dir,
+                        config_dir.join("package-cache"),
+                        &loaded.root_manifest,
                         &pins,
                         &lock,
                         &selected_tools,
-                        dir.path(),
-                        &mut effects,
                     )
                     .await?;
+                    let mut expanded = plan.inspection().bind(plan.root());
                     check_package_tool_collisions(&loaded.raw_apps, &expanded.declarations)?;
                     for installed in expanded.components.values_mut() {
                         if let golem_package::PackageSource::File(path) =
@@ -525,7 +615,7 @@ impl ApplicationContext {
                                 };
                         }
                     }
-                    let mut package_app = package_manifest(dir.path(), &expanded.declarations)?;
+                    let mut package_app = package_manifest(plan.root(), &expanded.declarations)?;
                     for app in &loaded.raw_apps {
                         for (name, agent) in &app.application.agents {
                             if agent.package.is_some()
@@ -540,7 +630,7 @@ impl ApplicationContext {
                         }
                     }
                     loaded.raw_apps.push(package_app);
-                    (publisher_package, expanded, Some(dir))
+                    (publisher_package, expanded, Some(plan))
                 }
             }
             _ => (None, Default::default(), None),
@@ -571,8 +661,13 @@ impl ApplicationContext {
         ctx.installed_components = expanded.components;
         ctx.installed_package_calls = expanded.calls;
         ctx.application.package_agent_defaults = package_agent_defaults;
-        ctx._package_dir = package_dir;
         ctx.js_compilation_cache_dir = config_dir.join("js-compilation-cache");
+        ctx.package_preparation = package_preparation;
+        for (name, installed) in &ctx.installed_components {
+            ctx.component_metadata
+                .add_cached_component_metadata(name, installed.metadata.clone())
+                .await?;
+        }
 
         if ctx.config.offline {
             log_action("Using", "offline mode");
@@ -587,6 +682,48 @@ impl ApplicationContext {
 
     pub fn application(&self) -> &Application {
         &self.application
+    }
+
+    pub fn publisher_package(&self) -> Option<&golem_package::PackageIdentity> {
+        self.publisher_package.as_ref()
+    }
+
+    pub(crate) fn has_development_packages(&self) -> bool {
+        self.has_development_packages
+    }
+
+    pub fn installed_component(
+        &self,
+        name: &ComponentName,
+    ) -> Option<&golem_package::InstalledComponent> {
+        self.installed_components.get(name)
+    }
+
+    pub(crate) fn package_preparation(&self) -> Option<&crate::package::PackagePreparation> {
+        self.package_preparation.as_ref()
+    }
+
+    pub(crate) fn prepared_packages(&self) -> Option<&crate::package::PreparedPackages> {
+        self.prepared_packages.as_deref()
+    }
+
+    pub(crate) async fn prepare_packages(
+        &mut self,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        let Some(preparation) = &self.package_preparation else {
+            return Ok(());
+        };
+        if let Some(prepared) = &self.prepared_packages {
+            return prepared.validate(preparation);
+        }
+        let (prepared, reused) = preparation.execute(cancellation).await?;
+        log_action(
+            if reused { "Up-to-date" } else { "Prepared" },
+            "local file packages",
+        );
+        self.prepared_packages = Some(prepared);
+        Ok(())
     }
 
     pub fn component_metadata(&self) -> &crate::app::component_metadata::ComponentMetadataRegistry {
@@ -625,7 +762,8 @@ impl ApplicationContext {
                 has_development_packages: false,
                 installed_components: BTreeMap::new(),
                 installed_package_calls: BTreeMap::new(),
-                _package_dir: None,
+                package_preparation: None,
+                prepared_packages: None,
                 calling_working_dir,
                 selected_component_names: BTreeSet::new(),
                 builtin_local_url,
@@ -787,19 +925,10 @@ impl ApplicationContext {
     pub async fn build(
         &self,
         build_config: &BuildConfig,
-        resolved_tool_grants: &ResolvedToolGrants,
-        resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
-        environment_tools: Option<&ResolvedEnvironmentTools>,
-    ) -> anyhow::Result<()> {
-        let ctx =
-            BuildContext::new_with_resolved_tool_grants(self, build_config, resolved_tool_grants)
-                .with_tool_middleware_grants(resolved_tool_middleware_grants);
-        match environment_tools {
-            Some(environment_tools) => {
-                build_app(&ctx.with_environment_tools(environment_tools)).await
-            }
-            None => build_app(&ctx).await,
-        }
+        plan: &crate::app::build::plan::BuildPlan,
+        execution: &BuildExecution,
+    ) -> anyhow::Result<crate::app::build::BuildAdvance> {
+        build_app(&BuildContext::new(self, build_config, execution), plan).await
     }
 
     pub async fn custom_command(
@@ -807,11 +936,18 @@ impl ApplicationContext {
         build_config: &BuildConfig,
         command_name: &str,
     ) -> Result<(), CustomCommandError> {
-        execute_custom_command(&BuildContext::new(self, build_config), command_name).await
+        execute_custom_command(
+            &BuildContext::new(self, build_config, &BuildExecution::default()),
+            command_name,
+        )
+        .await
     }
 
     pub fn clean(&self, build_config: &BuildConfig, mode: CleanMode) -> anyhow::Result<()> {
-        clean_app(&BuildContext::new(self, build_config), mode)
+        clean_app(
+            &BuildContext::new(self, build_config, &BuildExecution::default()),
+            mode,
+        )
     }
 
     pub fn log_dynamic_help(&self, config: &DynamicHelpSections) -> anyhow::Result<()> {
@@ -1043,10 +1179,20 @@ fn preload_app(
     source_mode: ApplicationSourceMode,
     calling_working_dir: &Path,
     dev_mode: bool,
+    load_plan: ApplicationLoadPlan,
+    expected_root: Option<&Path>,
 ) -> Option<ValidatedResult<ApplicationPreloadResult>> {
     load_raw_apps(source_mode, calling_working_dir).map(|loaded_raw_apps| {
         loaded_raw_apps.and_then(|mut loaded_raw_apps| {
             ValidatedResult::from_result((|| -> anyhow::Result<()> {
+                if let Some(expected_root) = expected_root {
+                    anyhow::ensure!(
+                        fs::path_eq_normalized(&loaded_raw_apps.app_root_dir, expected_root),
+                        "Application root changed during project preparation: expected {}, found {}",
+                        expected_root.display(),
+                        loaded_raw_apps.app_root_dir.display(),
+                    );
+                }
                 package_pins(&loaded_raw_apps)?;
                 let development = development_manifests(&loaded_raw_apps)?;
                 loaded_raw_apps.raw_apps.extend(development);
@@ -1094,6 +1240,7 @@ fn preload_app(
                             loaded_with_warnings: false,
                             application_preload: Some(application_preload),
                             resolved_local_server,
+                            load_plan,
                         }
                     })
             })
@@ -1106,11 +1253,10 @@ fn package_manifest(
     declarations: &golem_package::Declarations,
 ) -> anyhow::Result<app_raw::ApplicationWithSource> {
     let source = root.join("package-manifest.json");
-    let declarations = serde_json::to_string(declarations)?;
-    std::fs::write(&source, &declarations)?;
     Ok(app_raw::ApplicationWithSource {
         source,
-        application: serde_json::from_str(&declarations)?,
+        application: serde_json::from_value(serde_json::to_value(declarations)?)?,
+        package_source: true,
         development_root: None,
     })
 }
@@ -1365,6 +1511,7 @@ fn development_manifests(
                 }
                 manifests.push(app_raw::ApplicationWithSource {
                     source,
+                    package_source: false,
                     development_root: Some((
                         fs::normalize_path_lexically(&directory),
                         producer_name.clone(),
@@ -1398,8 +1545,8 @@ fn ensure_on_demand_commons(
         if let Some(template) = app_template_repo.common_on_demand_template(language)? {
             let app_dir = std::env::current_dir()?;
             let target_dir = Application::on_demand_common_dir_for_language(template.0.language);
-            template.generate(application_name, &app_dir, &target_dir)?;
             let golem_yaml_path = target_dir.join("golem.yaml");
+            template.generate(application_name, &app_dir, &target_dir)?;
             if golem_yaml_path.exists() {
                 on_demand_raw_apps.push(app_raw::ApplicationWithSource::from_yaml_file(
                     &golem_yaml_path,
@@ -1409,6 +1556,51 @@ fn ensure_on_demand_commons(
     }
 
     Ok(on_demand_raw_apps)
+}
+
+fn prospective_application_source(
+    source_mode: ApplicationSourceMode,
+    calling_working_dir: &Path,
+    load_plan: &mut ApplicationLoadPlan,
+) -> anyhow::Result<ApplicationSourceMode> {
+    let root = match &source_mode {
+        ApplicationSourceMode::Automatic => None,
+        ApplicationSourceMode::ByRootManifest(root) => Some(root.as_path()),
+        ApplicationSourceMode::Preloaded(_) | ApplicationSourceMode::None => {
+            return Ok(source_mode);
+        }
+    };
+    let Some(collected) = collect_sources_and_switch_to_app_root(calling_working_dir, root) else {
+        return Ok(ApplicationSourceMode::None);
+    };
+    let collected =
+        validated_to_anyhow("Failed to collect application manifests", collected, None)?;
+    load_plan.upgrades = plan_manifest_upgrade_steps(&collected.sources)?;
+    if load_plan.upgrades.is_empty() {
+        validated_to_anyhow(
+            "Invalid manifest versions",
+            validate_manifest_versions(&collected.sources),
+            None,
+        )?;
+    }
+    let raw_apps = collected
+        .sources
+        .iter()
+        .map(
+            |source| match load_plan.upgrades.iter().find(|step| &step.path == source) {
+                Some(step) => {
+                    app_raw::ApplicationWithSource::from_yaml_string(source.clone(), &step.new)
+                }
+                None => app_raw::ApplicationWithSource::from_yaml_file(source),
+            },
+        )
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(ApplicationSourceMode::Preloaded(LoadedRawApps {
+        app_root_dir: collected.app_root_dir,
+        root_manifest: collected.root_manifest,
+        calling_working_dir: collected.calling_working_dir,
+        raw_apps,
+    }))
 }
 
 fn load_raw_apps(
@@ -1630,7 +1822,6 @@ mod tests {
         use std::fs;
 
         let app = tempfile::tempdir().unwrap();
-        let unpack = app.path().join("unpack");
         let mut pins = Pins::new();
         for (name, tools) in [
             ("first", vec!["shared", "other"]),
@@ -1678,10 +1869,7 @@ mod tests {
                 },
             );
         }
-        let mut effects = crate::package::LocalEffects {
-            app_root: app.path(),
-            cache_root: app.path().join("cache"),
-        };
+        let mut effects = crate::package::LocalEffects::new(app.path(), app.path().join("cache"));
         let mut expected = BTreeMap::new();
         for (first, fragments) in [
             ("shared", ["shared", "first", "second"]),
@@ -1694,8 +1882,7 @@ mod tests {
                     local: first.parse().unwrap(),
                 }],
             );
-            let unpack = app.path().join(first);
-            let error = expand(&pins, &pins, &expected, &unpack, &mut effects)
+            let error = inspect(&pins, &pins, &expected, &mut effects)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -1711,7 +1898,7 @@ mod tests {
                 local: "other".parse().unwrap(),
             }],
         );
-        let expanded = expand(&pins, &pins, &expected, &unpack, &mut effects)
+        let expanded = inspect(&pins, &pins, &expected, &mut effects)
             .await
             .unwrap();
         let manifest = ApplicationWithSource::from_yaml_string(
@@ -1721,7 +1908,7 @@ mod tests {
         .unwrap();
         let error = super::check_package_tool_collisions(
             std::slice::from_ref(&manifest),
-            &expanded.declarations,
+            expanded.declarations(),
         )
         .unwrap_err()
         .to_string();
@@ -1738,21 +1925,15 @@ mod tests {
                 local: "local-shared".parse().unwrap(),
             }],
         );
-        let expanded = expand(
-            &pins,
-            &pins,
-            &expected,
-            &app.path().join("renamed"),
-            &mut effects,
-        )
-        .await
-        .unwrap();
-        super::check_package_tool_collisions(&[manifest], &expanded.declarations).unwrap();
+        let expanded = inspect(&pins, &pins, &expected, &mut effects)
+            .await
+            .unwrap();
+        super::check_package_tool_collisions(&[manifest], expanded.declarations()).unwrap();
         assert_eq!(
-            expanded.declarations.tool_package("local-shared"),
+            expanded.declarations().tool_package("local-shared"),
             Some("second")
         );
-        assert_eq!(expanded.declarations.tool_package("shared"), None);
+        assert_eq!(expanded.declarations().tool_package("shared"), None);
     }
 
     #[test]
@@ -1767,6 +1948,7 @@ mod tests {
         ] {
             let app = app_raw::ApplicationWithSource {
                 source: "golem.yaml".into(),
+                package_source: false,
                 application: app_raw::Application::from_yaml_str(&format!(
                     "agents:\n  {agent}:\n    package: {package}\n"
                 ))
@@ -1867,10 +2049,8 @@ mod tests {
                 digest,
             },
         )]);
-        let mut effects = crate::package::LocalEffects {
-            app_root: app.path(),
-            cache_root: app.path().join("cache"),
-        };
+        let mut effects = crate::package::LocalEffects::new(app.path(), app.path().join("cache"))
+            .with_cache_population(&tokio_util::sync::CancellationToken::new());
         let expanded = expand(&pins, &pins, &BTreeMap::new(), &unpack, &mut effects)
             .await
             .unwrap();
@@ -1936,6 +2116,11 @@ tools:
         };
         let installed = resolve(installed);
         let local = resolve(local);
+        assert_eq!(
+            installed.all_sources(),
+            &std::collections::BTreeSet::from([root.clone()])
+        );
+        assert!(local.all_sources().contains(&local_source));
         let component_name: golem_common::model::component::ComponentName =
             "sample:shared".parse().unwrap();
         let agent_name: golem_common::model::agent::AgentTypeName = "SampleAgent".parse().unwrap();
