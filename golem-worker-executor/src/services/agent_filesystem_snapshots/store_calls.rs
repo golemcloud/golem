@@ -825,24 +825,30 @@ impl StoreCalls {
         self.store.list(agent, &slots).await
     }
 
-    /// Gives the restore of the snapshot `name` of `agent`. Each run of it takes a slot of the
-    /// restores when the lifecycle calls it, and it does not count: it only reads.
+    /// Gives the restore of the snapshot `name` of `agent`. Each run of a restore of the tree
+    /// takes a slot of the restores when the lifecycle calls it, and it does not count: it only
+    /// reads. A restore of one file takes no slot of the restores: the read that calls it holds a
+    /// slot of the snapshot reads.
     pub(super) fn restore(
         &self,
         agent: &AgentSnapshots,
         name: &FilesystemSnapshotName,
     ) -> StoreRestore {
+        let shutdown = || {
+            or_shutdown(
+                std::future::pending().boxed().shared(),
+                self.shutdown.clone(),
+            )
+        };
         StoreRestore {
             store: Arc::clone(&self.store),
             agent: agent.clone(),
             name: name.clone(),
             snapshot_reads: Arc::clone(&self.snapshot_reads),
-            slots: self.slots(
-                &self.restores,
-                or_shutdown(
-                    std::future::pending().boxed().shared(),
-                    self.shutdown.clone(),
-                ),
+            slots: self.slots(&self.restores, shutdown(), None, Grant::Nothing),
+            file_slots: self.slots(
+                &Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                shutdown(),
                 None,
                 Grant::Nothing,
             ),
@@ -983,7 +989,10 @@ pub(crate) struct StoreRestore {
     name: FilesystemSnapshotName,
     /// The slots of the reads of one file, as [`RestoreFile::try_read_slot`] takes them.
     snapshot_reads: Arc<Semaphore>,
+    /// The slots of the restores of the tree.
     slots: ServiceSlots,
+    /// The slots of the restores of one file, which never run out and end at the shutdown.
+    file_slots: ServiceSlots,
 }
 
 /// Whether a restore that failed with `failure` can succeed when the start runs again: `Failed`
@@ -1012,11 +1021,11 @@ impl RestoreFile for StoreRestore {
         Arc::clone(&self.snapshot_reads).try_acquire_owned().ok()
     }
 
-    /// Each call takes a slot of the restores, as a restore of the tree does.
+    /// A call takes no slot of the restores, so it does not wait for the restores of starts.
     async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
         let name = super::store_name(&self.name)?;
         self.store
-            .restore_file(&self.agent, &name, path, into, &self.slots)
+            .restore_file(&self.agent, &name, path, into, &self.file_slots)
             .await
             .map_err(|error| {
                 anyhow::Error::new(error).context(format!(

@@ -20,7 +20,7 @@ use crate::filesystem_snapshot::{
     CallError, Failed, FilesystemSnapshotStore, InMemorySnapshotStore, ReadError, RestoreFailure,
     RunSlots, SavedEntry, Unlimited, Withdrawal,
 };
-use crate::services::agent_filesystem::{RestoreClass, RestoreTree};
+use crate::services::agent_filesystem::{RestoreClass, RestoreFile, RestoreTree};
 use crate::services::golem_config::FilesystemSnapshotUploadValues;
 use async_trait::async_trait;
 use futures::FutureExt as _;
@@ -1992,6 +1992,62 @@ fn at_most_the_configured_number_of_restores_run_at_the_same_time() {
                 .unwrap()
                 .is_err_and(|error| error.class == RestoreClass::Lost)
         }));
+    })
+}
+
+#[test]
+fn a_restore_of_one_file_and_a_restore_of_the_tree_do_not_wait_for_each_other() {
+    paused(async {
+        let store = Arc::new(scripted_store());
+        let snapshots = service(&store, settings(4, 1));
+        let agent = agent_snapshots("file-and-tree-restores");
+        let name = {
+            let admission = snapshots
+                .admit_update(&agent, no_interrupt())
+                .await
+                .unwrap();
+            let name = admission.name().clone();
+            drop(
+                admission
+                    .upload_now(
+                        capture(b"tree", &Arc::new(AtomicUsize::new(0))),
+                        no_interrupt(),
+                        no_lost_shard(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            name
+        };
+        let gate = Arc::new(Gate::default());
+        *store.restore_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let (tree_into, file_into) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+        // The restore of the tree holds the only slot of the restores until the gate opens.
+        let restoring_tree = {
+            let restore = snapshots.restore(&agent, &name).unwrap();
+            let into = tree_into.path().to_path_buf();
+            tokio::spawn(async move { restore.restore(&into).await })
+        };
+        gate.wait_reached(1).await;
+        let reading = snapshots.restore(&agent, &name).unwrap();
+        let read_slot = reading
+            .try_read_slot()
+            .expect("a free slot of the snapshot reads");
+        let file = tokio::time::timeout(
+            Duration::from_secs(60),
+            reading.restore_file(std::path::Path::new("tree/a.txt"), file_into.path()),
+        )
+        .await;
+        // Every slot of the snapshot reads is taken, and the restore of the tree still ends.
+        let no_second_slot = reading.try_read_slot().is_none();
+        gate.open();
+        let tree = restoring_tree.await.unwrap();
+        drop(read_slot);
+
+        assert!(matches!(file, Ok(Ok(_))), "{file:?}");
+        assert!(no_second_slot);
+        assert!(tree.is_ok(), "{tree:?}");
     })
 }
 
