@@ -512,12 +512,15 @@ oplog_entry! {
         wit_public_type: "log-parameters"
         raw {
             parent_start_index: Option<OplogIndex>,
+            /// The invocation that wrote the line; `None` for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing.
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,
             trace_context: Option<LogTraceContext>,
         }
         public {
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,

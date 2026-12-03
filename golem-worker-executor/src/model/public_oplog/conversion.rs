@@ -920,6 +920,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
 
             OplogEntry::Log {
                 timestamp,
+                invocation_id,
                 level,
                 context,
                 message,
@@ -927,6 +928,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ..
             } => Ok(PublicOplogEntry::Log(LogParams {
                 timestamp,
+                invocation_id,
                 level,
                 context,
                 message,

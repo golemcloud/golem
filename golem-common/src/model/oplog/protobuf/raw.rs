@@ -825,6 +825,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             }),
             OplogEntry::Log {
                 parent_start_index,
+                invocation_id,
                 level,
                 context,
                 message,
@@ -837,6 +838,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 message,
                 parent_start_index: parent_start_index.map(|index| index.as_u64()),
                 trace_context: trace_context.map(Into::into),
+                invocation_id: invocation_id.map(Into::into),
             }),
             OplogEntry::Restart { .. } => Entry::Restart(RawTimestampOnly {}),
             OplogEntry::Resumed { .. } => Entry::Resumed(RawTimestampOnly {}),
@@ -1579,6 +1581,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::Log {
                     timestamp,
                     parent_start_index: p.parent_start_index.map(OplogIndex::from_u64),
+                    invocation_id: p.invocation_id.map(Into::into),
                     level,
                     context: p.context,
                     message: p.message,

@@ -27717,6 +27717,9 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         level:
           $ref: '#/components/schemas/LogLevel'
         context:

@@ -3539,6 +3539,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: timestamp(),
+            invocation_id: Some(InvocationId(Uuid::from_u128(7))),
             level: LogLevel::Info,
             context: "generated".to_string(),
             message: "message".to_string(),

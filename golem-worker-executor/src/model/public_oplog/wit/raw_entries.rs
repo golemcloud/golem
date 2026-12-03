@@ -324,6 +324,7 @@ before (value) {}
     Log { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         parent_start_index: None,
+        invocation_id: params.invocation_id.map(|id| uuid::Uuid::from(id).into()),
         level: params.level.into(),
         context: params.context,
         message: params.message,
@@ -806,6 +807,7 @@ before (value) {}
     } }
     Log { record (parent_start_index) => LogParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         level: level.into(),
         context: context,
         message: message,

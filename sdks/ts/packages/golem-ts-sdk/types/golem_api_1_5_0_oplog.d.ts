@@ -819,6 +819,8 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LogParameters = {
     timestamp: Datetime;
+    /** The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing. */
+    invocationId?: Uuid;
     level: LogLevel;
     context: string;
     message: string;

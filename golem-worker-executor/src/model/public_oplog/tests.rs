@@ -543,6 +543,7 @@ fn raw_log_trace_context_survives_wit_roundtrip() {
     ] {
         let entry = OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
+            invocation_id: None,
             parent_start_index: None,
             level: LogLevel::Stdout,
             context: "context".to_string(),
@@ -1551,6 +1552,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let log_index = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation_id: None,
             parent_start_index: Some(tool_start),
             level: LogLevel::Info,
             context: "tool".to_string(),
@@ -1629,6 +1631,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let observational_log = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation_id: None,
             parent_start_index: Some(observational_start),
             level: LogLevel::Info,
             context: "custom".to_string(),
@@ -1749,6 +1752,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let final_log = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation_id: None,
             parent_start_index: Some(tool_start),
             level: LogLevel::Info,
             context: "tool".to_string(),
@@ -2269,6 +2273,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
             context: "tool".to_string(),
             message: "retained".to_string(),
             trace_context: None,
+            invocation_id: None,
         })
         .await
         .unwrap();
@@ -3662,6 +3667,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
 fn log_entry(message_size: usize) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation_id: None,
         parent_start_index: None,
         level: LogLevel::Stdout,
         context: "context".to_string(),
@@ -3889,6 +3895,7 @@ async fn oplog_search_pages_share_the_byte_budget_across_chunks_and_count_only_m
             oplog
                 .add(OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation_id: None,
                     parent_start_index: None,
                     level: LogLevel::Stderr,
                     context: "context".to_string(),
@@ -3942,6 +3949,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
     let (oplog_service, owned_agent_id, oplog) = open_test_oplog("search-count").await;
     let needle = || OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation_id: None,
         parent_start_index: None,
         level: LogLevel::Stderr,
         context: "context".to_string(),
@@ -4099,6 +4107,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         } else if i == 9 {
             OplogEntry::Log {
                 timestamp: Timestamp::now_utc(),
+                invocation_id: None,
                 parent_start_index: None,
                 level: LogLevel::Stderr,
                 context: "context".to_string(),
@@ -6268,6 +6277,7 @@ async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribut
         .oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation_id: None,
             parent_start_index: Some(entity_start),
             level: LogLevel::Stdout,
             context: "context".to_string(),
@@ -6318,6 +6328,7 @@ async fn an_entity_whose_ancestor_is_below_the_retained_start_keeps_its_attribut
         .oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation_id: None,
             parent_start_index: Some(child),
             level: LogLevel::Stdout,
             context: "context".to_string(),

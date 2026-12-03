@@ -8095,8 +8095,8 @@
     },
     "PublicOplogEntryLog": {
       "type": "object",
-      "required": ["type", "timestamp", "level", "context", "message", "traceContext"],
-      "properties": { "type": { "const": "Log" }, "timestamp": { "type": "string" }, "level": { "$ref": "#/definitions/LogLevel" }, "context": { "type": "string" }, "message": { "type": "string" }, "traceContext": { "oneOf": [{ "$ref": "#/definitions/LogTraceContext" }, { "type": "null" }] } },
+      "required": ["type", "timestamp", "invocationId", "level", "context", "message", "traceContext"],
+      "properties": { "type": { "const": "Log" }, "timestamp": { "type": "string" }, "invocationId": { "type": ["string", "null"] }, "level": { "$ref": "#/definitions/LogLevel" }, "context": { "type": "string" }, "message": { "type": "string" }, "traceContext": { "oneOf": [{ "$ref": "#/definitions/LogTraceContext" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "LogTraceContext": {
