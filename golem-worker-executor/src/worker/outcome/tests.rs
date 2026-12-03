@@ -1156,6 +1156,79 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
     resident.stop().await;
 }
 
+#[test]
+#[test_r::timeout("60s")]
+async fn a_result_lookup_observes_seal_retirement_during_status_repair() {
+    use crate::services::oplog::CommitLevel;
+    use crate::storage::indexed::{IndexedStorageError, IndexedStorageNamespace};
+    use crate::worker::RetirementReason;
+
+    for repair_fails in [false, true] {
+        for shard_lost in [false, true] {
+            let resident = ResidentWorker::start().await;
+            let worker = &resident.worker;
+            resident
+                .indexed
+                .set_read_error(Some(IndexedStorageError::Other(
+                    "status repair initially unavailable".into(),
+                )));
+            resident.oplog.add(OplogEntry::suspend()).await.unwrap();
+            assert!(
+                worker
+                    .commit_oplog_and_update_state(CommitLevel::Always)
+                    .await
+                    .is_err()
+            );
+            assert!(worker.last_known_status_detached());
+            resident.indexed.set_read_error(None);
+
+            let (repair_started, resume_repair) = resident.indexed.pause_next_read(
+                IndexedStorageNamespace::OpLog {
+                    owned_agent_id: worker.owned_agent_id.clone(),
+                    agent_mode: AgentMode::Durable,
+                },
+                false,
+            );
+            let lookup = tokio::spawn({
+                let worker = worker.clone();
+                async move {
+                    worker
+                        .try_lookup_invocation_result(&InvocationId(uuid::Uuid::new_v4()))
+                        .await
+                }
+            });
+            repair_started.await.unwrap();
+            worker.state_actor.retire_for_seal();
+            if shard_lost {
+                worker.record_retirement(InterruptKind::ShardLost, RetirementReason::ShardRevoked);
+            }
+            if repair_fails {
+                resident
+                    .indexed
+                    .set_read_error(Some(IndexedStorageError::Other(
+                        "status repair remains unavailable".into(),
+                    )));
+            }
+            resume_repair.send(()).unwrap();
+
+            let result = lookup.await.unwrap();
+            if shard_lost {
+                assert!(
+                    matches!(result, Err(WorkerExecutorError::ShardingNotReady)),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(WorkerExecutorError::OplogUnavailable { .. })),
+                    "{result:?}"
+                );
+            }
+            resident.indexed.set_read_error(None);
+            resident.stop().await;
+        }
+    }
+}
+
 /// An automatic update whose commit stored its `PendingUpdate` but whose status after the commit
 /// did not read fails with the read error. The caller's retry repairs the status before the
 /// duplicate check, finds the stored update, and appends nothing more.

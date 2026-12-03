@@ -841,7 +841,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         key: &InvocationId,
     ) -> Result<LookupResult, WorkerExecutorError> {
-        let status = match self.state_actor.observe_repaired_status().await {
+        if self.retired_for_seal() {
+            return Err(self.retirement_error());
+        }
+        let observed = self.state_actor.observe_repaired_status().await;
+        if self.retired_for_seal() {
+            return Err(self.retirement_error());
+        }
+        let status = match observed {
             Ok(Some(status)) => status,
             Ok(None) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
             Ok(None) => return Err(WorkerExecutorError::runtime("Worker status actor stopped")),

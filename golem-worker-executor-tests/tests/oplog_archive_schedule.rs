@@ -2659,7 +2659,7 @@ fn ephemeral_duplicate_stream_request(
             input: Some(input.try_into().map_err(anyhow::Error::msg)?),
             idempotency_key: Some(key.clone().into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
+            caller: Some(callers::account(executor.auth_ctx().account_id()).into()),
             environment_id: Some(component.environment_id.into()),
             component_owner_account_id: Some(component.account_id.into()),
             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
@@ -2669,7 +2669,7 @@ fn ephemeral_duplicate_stream_request(
             attempt_id: Some(attempt_id.into()),
             request_key: Some(
                 golem_common::model::InvocationRequestKey::external(
-                    executor.auth_ctx().idempotency_scope(&callers::anonymous()),
+                    executor.idempotency_scope(),
                     Some(key),
                 )
                 .into(),
