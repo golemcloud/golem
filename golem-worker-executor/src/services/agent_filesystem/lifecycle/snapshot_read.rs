@@ -16,7 +16,7 @@
 //! without a restore of the whole tree.
 
 use super::baseline::{CaptureRecord, RECORD_FILE, TREE_DIRECTORY};
-use super::initial_files::PathState;
+use super::initial_files::{DeclarationView, PathState, Step, plan, refuse_nested_seeds};
 use crate::filesystem::host_directories::{HostDirectory, HostPath};
 use crate::filesystem_snapshot::SavedEntry;
 use crate::services::file_loader::FileLoader;
@@ -30,6 +30,7 @@ use golem_common::model::filesystem::{
 };
 use golem_common::model::oplog::OplogIndex;
 use golem_service_base::model::FileReadResponse;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -174,6 +175,18 @@ enum Found {
 }
 
 /// Finds the file of the guest path `relative` as a start restores it.
+///
+/// The install of a start decides the paths that the record or the start declares together, so
+/// the read runs the plan of the install, [`plan`], on each declared path that is `relative`, above
+/// it or below it. It reads what the saved tree holds at these paths and above them. The install
+/// seeds a file under `relative`, which makes a directory there, or it removes a file above
+/// `relative`. Where the plan finds a conflict at one of these paths, the start fails, and the read
+/// gives what the tree holds at `relative`.
+///
+/// The read cannot list a saved directory. Where a new declaration is at a saved directory that
+/// holds only the dropped initial files of the record, a start removes them and seeds the file,
+/// but the read sees another object there and gives what the tree holds, until the agent starts
+/// again.
 async fn find(
     directory: &ScratchDirectory,
     loader: &FileLoader,
@@ -185,110 +198,267 @@ async fn find(
         return Ok(Found::Rejected(FileReadHead::NotRegular));
     }
     let record = read_record(directory, snapshot.restore).await?;
-    let others = record
-        .link_groups
-        .iter()
-        .flat_map(|group| {
-            group
-                .others
-                .iter()
-                .map(move |other| (&**other, &*group.first))
-        })
-        .collect::<Vec<_>>();
-    let is_file_of_record = |path: &Path| {
-        record.left_out.iter().any(|left_out| &**left_out == path)
-            || others.iter().any(|(other, _)| *other == path)
+    let old_files = related_declarations(
+        record
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter()),
+        relative,
+    );
+    let new_files = related_declarations(
+        snapshot
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter()),
+        relative,
+    );
+    let (old, new) = (view(&old_files), view(&new_files));
+    let mut tree = SavedTree {
+        directory,
+        restore: snapshot.restore,
+        record: &record,
+        kinds: HashMap::new(),
     };
-    // A name above the path that the record makes a file is no directory.
-    if relative.ancestors().skip(1).any(is_file_of_record) {
+    tree.read(relative).await?;
+    let recorded = old.get(relative).copied();
+    if old == new {
+        return tree.saved(relative, recorded, loader, environment_id).await;
+    }
+    let paths = old
+        .keys()
+        .chain(new.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut states = HashMap::new();
+    for path in paths {
+        let state = tree.state(path, old.get(path).copied()).await?;
+        states.insert(path, state);
+    }
+    let steps = match plan(&old, &new, |path| {
+        states.get(path).copied().unwrap_or(PathState::Absent)
+    }) {
+        Ok(steps) if refuse_nested_seeds(&steps).is_ok() => steps,
+        _ => return tree.saved(relative, recorded, loader, environment_id).await,
+    };
+    let seeded_here = steps.iter().find_map(|step| match step {
+        Step::Seed { path, file, .. } if *path == relative => Some(*file),
+        _ => None,
+    });
+    if let Some(file) = seeded_here {
+        return Ok(load_declared(directory, loader, environment_id, file, "installed").await?);
+    }
+    if steps
+        .iter()
+        .any(|step| matches!(step, Step::Seed { path, .. } if related(path, relative)))
+    {
+        // A seed below the path makes a directory at it, and a seed above it makes a file there.
         return Ok(Found::Rejected(FileReadHead::NotRegular));
     }
-    let declared_at = |files: &'_ [InitialAgentFile]| {
-        files
-            .iter()
-            .find(|file| Path::new(&file.path.to_rel_string()) == relative)
-            .cloned()
-    };
-    let recorded =
-        declared_at(&record.initial_files).or_else(|| declared_at(&record.provisioned_files));
-    let installed =
-        declared_at(snapshot.initial_files).or_else(|| declared_at(&record.provisioned_files));
-    let saved = if record
-        .left_out
+    if steps
         .iter()
-        .any(|left_out| &**left_out == relative)
+        .any(|step| matches!(step, Step::Unlink { path } if relative.starts_with(path)))
     {
-        let declared = recorded.as_ref().ok_or(SnapshotReadFailure::Restore)?;
-        Saved::LeftOut(
-            load_declared(directory, loader, environment_id, declared, "left-out").await?,
-        )
-    } else {
-        Saved::Tree(restore_saved(directory, snapshot.restore, relative, &others).await?)
-    };
-    if recorded == installed {
-        return Ok(saved.found());
+        return Ok(Found::Rejected(FileReadHead::Absent));
     }
-    let state = saved.state(recorded.as_ref()).await?;
-    Ok(match (&recorded, &installed, state) {
-        (None, Some(new), PathState::Absent) | (Some(_), Some(new), PathState::InitialFile) => {
-            load_declared(directory, loader, environment_id, new, "installed").await?
-        }
-        (Some(_), None, PathState::InitialFile) => Found::Rejected(FileReadHead::Absent),
-        _ => saved.found(),
-    })
+    tree.saved(relative, recorded, loader, environment_id).await
 }
 
-/// What a start restores at a path before its install of initial files.
-enum Saved {
-    /// A read-only declared file that the tree leaves out, which is the initial file of the
-    /// declaration of the record.
-    LeftOut(Found),
-    /// What the tree holds at the path.
-    Tree(Found),
+/// The declarations of `files` at `relative`, above it and below it, with their paths.
+fn related_declarations<'a>(
+    files: impl Iterator<Item = &'a InitialAgentFile>,
+    relative: &Path,
+) -> Vec<(PathBuf, &'a InitialAgentFile)> {
+    files
+        .map(|file| (PathBuf::from(file.path.to_rel_string()), file))
+        .filter(|(path, _)| related(path, relative))
+        .collect()
 }
 
-impl Saved {
-    fn found(self) -> Found {
-        match self {
-            Self::LeftOut(found) | Self::Tree(found) => found,
-        }
+/// Whether `path` is `relative`, above it or below it.
+fn related(path: &Path, relative: &Path) -> bool {
+    path.starts_with(relative) || relative.starts_with(path)
+}
+
+/// The declarations of `files` by path.
+fn view<'a>(files: &'a [(PathBuf, &'a InitialAgentFile)]) -> DeclarationView<'a> {
+    files
+        .iter()
+        .map(|(path, file)| (path.as_path(), *file))
+        .collect()
+}
+
+/// What the saved tree holds at a path, before the install of a start.
+enum Kind {
+    /// A read-only declared file that the tree leaves out. It is the initial file of its
+    /// declaration in the record.
+    LeftOut,
+    /// A regular file, restored to this host path.
+    File(PathBuf),
+    Absent,
+    Symlink,
+    /// A directory, or an object of another kind.
+    Other,
+    /// A name above the path is a file that the record names: a left-out file or another name of
+    /// a file with more than one name.
+    UnderFile,
+}
+
+/// The paths of the saved tree that a read looked at.
+struct SavedTree<'a, Restore> {
+    directory: &'a ScratchDirectory,
+    restore: &'a Restore,
+    record: &'a CaptureRecord,
+    kinds: HashMap<PathBuf, Kind>,
+}
+
+impl<Restore: RestoreFile> SavedTree<'_, Restore> {
+    /// What the saved tree gives at `path`, which the read already read, where the record
+    /// declares `recorded`. A left-out file comes from the initial-file cache.
+    async fn saved(
+        &self,
+        path: &Path,
+        recorded: Option<&InitialAgentFile>,
+        loader: &FileLoader,
+        environment_id: EnvironmentId,
+    ) -> Result<Found, SnapshotReadFailure> {
+        Ok(match (self.kinds.get(path), recorded) {
+            (Some(Kind::LeftOut), Some(declared)) => {
+                load_declared(self.directory, loader, environment_id, declared, "left-out").await?
+            }
+            (Some(Kind::LeftOut), None) => return Err(SnapshotReadFailure::Restore),
+            (Some(Kind::File(file)), _) => Found::File {
+                path: file.clone(),
+                saved_time: true,
+            },
+            (Some(Kind::Absent), _) => Found::Rejected(FileReadHead::Absent),
+            (Some(Kind::Symlink), _) => Found::Rejected(FileReadHead::Symlink),
+            _ => Found::Rejected(FileReadHead::NotRegular),
+        })
     }
 
-    /// What the install of a start finds at the path, where the record declares `recorded`, as
-    /// [`super::initial_files::initial_file_match`] decides: the initial file of `recorded` is a
-    /// regular file with the declared size and content, without write permission where the
-    /// declaration is read-only.
-    async fn state(&self, recorded: Option<&InitialAgentFile>) -> Result<PathState, FileReadError> {
-        let (path, recorded) = match (self, recorded) {
-            (Self::LeftOut(_), _) => return Ok(PathState::InitialFile),
-            (Self::Tree(Found::Rejected(FileReadHead::Absent)), _) => return Ok(PathState::Absent),
-            (Self::Tree(Found::File { path, .. }), Some(recorded)) => (path, recorded),
-            (Self::Tree(_), _) => return Ok(PathState::Other),
+    /// Reads what the tree holds at `path`, unless the read already did.
+    async fn read(&mut self, path: &Path) -> Result<(), SnapshotReadFailure> {
+        if self.kinds.contains_key(path) {
+            return Ok(());
+        }
+        let kind = match self.record_kind(path) {
+            Ok(kind) => kind,
+            Err(saved) => {
+                let into = self
+                    .directory
+                    .path()
+                    .join(format!("file-{}", self.kinds.len()));
+                tokio::fs::create_dir(&into)
+                    .await
+                    .map_err(|error| storage("make the directory of a snapshot file", error))?;
+                match self
+                    .restore
+                    .restore_file(&Path::new(TREE_DIRECTORY).join(&saved), &into)
+                    .await
+                    .map_err(|error| {
+                        restore_failure("restore a file of a filesystem snapshot", error)
+                    })? {
+                    SavedEntry::File => {
+                        Kind::File(into.join(saved.file_name().unwrap_or_default()))
+                    }
+                    SavedEntry::Absent => Kind::Absent,
+                    SavedEntry::Symlink => Kind::Symlink,
+                    SavedEntry::NotRegular => Kind::Other,
+                }
+            }
         };
-        let metadata = tokio::fs::metadata(path)
-            .await
-            .map_err(|error| storage("read the metadata of a snapshot file", error))?;
-        if metadata.len() != recorded.size
-            || (recorded.permissions == AgentFilePermissions::ReadOnly
-                && !metadata.permissions().readonly())
+        self.kinds.insert(path.to_path_buf(), kind);
+        Ok(())
+    }
+
+    /// What the record alone tells about `path`, or the path of the tree that holds the content
+    /// of `path`: the first name of its link group, or the path itself.
+    fn record_kind(&self, path: &Path) -> Result<Kind, PathBuf> {
+        let record = self.record;
+        let first_of = |path: &Path| {
+            record.link_groups.iter().find_map(|group| {
+                group
+                    .others
+                    .iter()
+                    .any(|other| &**other == path)
+                    .then(|| group.first.to_path_buf())
+            })
+        };
+        let left_out = |path: &Path| record.left_out.iter().any(|left_out| &**left_out == path);
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| left_out(ancestor) || first_of(ancestor).is_some())
         {
-            return Ok(PathState::Other);
-        }
-        let path = path.clone();
-        let hash = tokio::task::spawn_blocking(move || {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_reader(std::fs::File::open(path)?)?;
-            std::io::Result::Ok(hasher.finalize())
-        })
-        .await
-        .map_err(|error| storage("hash a snapshot file", error))?
-        .map_err(|error| storage("hash a snapshot file", error))?;
-        Ok(if &hash == recorded.content_hash.0.as_blake3_hash() {
-            PathState::InitialFile
+            Ok(Kind::UnderFile)
+        } else if left_out(path) {
+            Ok(Kind::LeftOut)
         } else {
-            PathState::Other
+            Err(first_of(path).unwrap_or_else(|| path.to_path_buf()))
+        }
+    }
+
+    /// What the install of a start finds at `path`, where the record declares `recorded`.
+    async fn state(
+        &mut self,
+        path: &Path,
+        recorded: Option<&InitialAgentFile>,
+    ) -> Result<PathState, SnapshotReadFailure> {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            self.read(ancestor).await?;
+            if matches!(
+                self.kinds.get(ancestor),
+                Some(Kind::File(_) | Kind::LeftOut | Kind::Symlink | Kind::UnderFile)
+            ) {
+                return Ok(PathState::Blocked);
+            }
+        }
+        self.read(path).await?;
+        Ok(match (self.kinds.get(path), recorded) {
+            (Some(Kind::LeftOut), _) => PathState::InitialFile,
+            (Some(Kind::Absent), _) => PathState::Absent,
+            (Some(Kind::UnderFile), _) => PathState::Blocked,
+            (Some(Kind::File(file)), Some(recorded)) => {
+                if holds_initial_file(file, recorded).await? {
+                    PathState::InitialFile
+                } else {
+                    PathState::Other
+                }
+            }
+            _ => PathState::Other,
         })
     }
+}
+
+/// Whether the host file `path` is the initial file of `declared`, as
+/// [`super::initial_files::initial_file_match`] decides: a regular file with the declared size
+/// and content, without write permission where the declaration is read-only.
+async fn holds_initial_file(
+    path: &Path,
+    declared: &InitialAgentFile,
+) -> Result<bool, FileReadError> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| storage("read the metadata of a snapshot file", error))?;
+    if metadata.len() != declared.size
+        || (declared.permissions == AgentFilePermissions::ReadOnly
+            && !metadata.permissions().readonly())
+    {
+        return Ok(false);
+    }
+    let path = path.to_path_buf();
+    let hash = tokio::task::spawn_blocking(move || {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(std::fs::File::open(path)?)?;
+        std::io::Result::Ok(hasher.finalize())
+    })
+    .await
+    .map_err(|error| storage("hash a snapshot file", error))?
+    .map_err(|error| storage("hash a snapshot file", error))?;
+    Ok(&hash == declared.content_hash.0.as_blake3_hash())
 }
 
 /// Copies the content of the declared file `declared` from the initial-file cache to the file
@@ -311,37 +481,6 @@ async fn load_declared(
     Ok(Found::File {
         path,
         saved_time: false,
-    })
-}
-
-/// Restores what the tree holds at `relative`, where a path of `others` gives the file of the
-/// first name of its group.
-async fn restore_saved(
-    directory: &ScratchDirectory,
-    snapshot: &impl RestoreFile,
-    relative: &Path,
-    others: &[(&Path, &Path)],
-) -> Result<Found, SnapshotReadFailure> {
-    let saved = others
-        .iter()
-        .find(|(other, _)| *other == relative)
-        .map_or(relative, |(_, first)| *first);
-    let into = directory.path().join("file");
-    tokio::fs::create_dir(&into)
-        .await
-        .map_err(|error| storage("make the directory of a snapshot file", error))?;
-    let entry = snapshot
-        .restore_file(&Path::new(TREE_DIRECTORY).join(saved), &into)
-        .await
-        .map_err(|error| restore_failure("restore a file of a filesystem snapshot", error))?;
-    Ok(match entry {
-        SavedEntry::File => Found::File {
-            path: into.join(saved.file_name().unwrap_or_default()),
-            saved_time: true,
-        },
-        SavedEntry::Absent => Found::Rejected(FileReadHead::Absent),
-        SavedEntry::Symlink => Found::Rejected(FileReadHead::Symlink),
-        SavedEntry::NotRegular => Found::Rejected(FileReadHead::NotRegular),
     })
 }
 

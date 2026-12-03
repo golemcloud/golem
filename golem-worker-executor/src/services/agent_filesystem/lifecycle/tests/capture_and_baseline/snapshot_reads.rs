@@ -246,3 +246,82 @@ async fn a_record_that_a_start_cannot_use_is_a_failed_restore() {
         );
     }
 }
+
+#[test]
+async fn a_read_applies_the_install_of_a_start_above_and_below_its_path() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let read_only = AgentFilePermissions::ReadOnly;
+    let replaced_by_directory = store.declare("/a", read_only, b"old").await;
+    let under_replaced = store.declare("/a/b", read_only, b"new").await;
+    let in_new_directory = store.declare("/x/y", read_only, b"new").await;
+    let changed_by_agent = store.declare("/c", read_only, b"old").await;
+    let under_changed = store.declare("/c/d", read_only, b"new").await;
+    let restore = CaptureRestore::new(
+        &[("c", b"bad")],
+        &record(
+            &[&replaced_by_directory, &changed_by_agent],
+            serde_json::json!(["a"]),
+            serde_json::json!([]),
+        ),
+        1,
+    );
+    let initial_files = [under_replaced, in_new_directory, under_changed];
+
+    let mut found = Vec::new();
+    for path in ["/a/b", "/a", "/x", "/x/y", "/c/d", "/c"] {
+        let response = read(&store, &scratch, &restore, &initial_files, path)
+            .await
+            .unwrap();
+        found.push((path, content(response).await));
+    }
+    assert_eq!(
+        found,
+        vec![
+            // The start removes the old initial file /a and seeds /a/b.
+            ("/a/b", Ok(b"new".to_vec())),
+            ("/a", Err(FileReadHead::NotRegular)),
+            // A seed of /x/y makes the directory /x.
+            ("/x", Err(FileReadHead::NotRegular)),
+            ("/x/y", Ok(b"new".to_vec())),
+            // The agent changed /c, so the start finds a conflict there and the read gives what
+            // the snapshot holds.
+            ("/c/d", Err(FileReadHead::NotRegular)),
+            ("/c", Ok(b"bad".to_vec())),
+        ]
+    );
+}
+
+#[test]
+async fn a_read_gives_the_saved_directory_where_a_declared_file_replaces_it() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let read_only = AgentFilePermissions::ReadOnly;
+    let dropped = store.declare("/d/old", read_only, b"old").await;
+    let replacing = store.declare("/d", read_only, b"new").await;
+    let restore = CaptureRestore::new(
+        &[("d/old", b"old")],
+        &record(&[&dropped], serde_json::json!([]), serde_json::json!([])),
+        1,
+    );
+    restore.make_read_only("d/old");
+    let initial_files = [replacing];
+
+    let mut found = Vec::new();
+    for path in ["/d", "/d/old"] {
+        let response = read(&store, &scratch, &restore, &initial_files, path)
+            .await
+            .unwrap();
+        found.push((path, content(response).await));
+    }
+    // A start that finds only dropped initial files in /d removes them and seeds /d. A read
+    // cannot list the saved directory, so it gives what the snapshot holds until the agent
+    // starts again.
+    assert_eq!(
+        found,
+        vec![
+            ("/d", Err(FileReadHead::NotRegular)),
+            ("/d/old", Ok(b"old".to_vec())),
+        ]
+    );
+}
