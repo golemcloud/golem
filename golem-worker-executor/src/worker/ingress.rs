@@ -78,6 +78,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.state_actor.bind_awaited_rpc(binding).await
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, epoch = ?epoch))]
+    pub(crate) async fn reconcile_dropped_rpcs(
+        &self,
+        epoch: ShardEpoch,
+    ) -> Result<Vec<state_actor::PendingRpcCancellation>, WorkerExecutorError> {
+        self.state_actor.reconcile_dropped_rpcs(epoch).await
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(agent_id = %self.owned_agent_id.agent_id, cancelled_index = %pending.proof.cancelled_index, disposition = ?disposition))]
+    pub(crate) async fn acknowledge_dropped_rpc(
+        &self,
+        pending: state_actor::PendingRpcCancellation,
+        disposition: golem_common::model::oplog::DroppedRpcCancelDisposition,
+    ) -> Result<(), WorkerExecutorError> {
+        self.state_actor
+            .acknowledge_dropped_rpc(pending, disposition)
+            .await
+    }
+
     /// `None` resolves a previously dispatched incomplete call from retained history.
     pub(crate) fn rpc_cancellation_recorder(
         self: &Arc<Self>,

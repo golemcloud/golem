@@ -223,16 +223,8 @@ began, which gets a request like a started invocation.
   because the registry no longer holds the key of an ended invocation. A cancelled failure is never
   retried, and a later give-up leaves it `cancelled` (`InvocationEnd::Cancelled`). Code that catches
   the request and returns a value completes.
-- **RPC.** Dropping an awaited call sends an unrecorded cancel to the target
-  (`PendingWithdrawal`): it withdraws a pending invocation and requests the cancellation of a
-  started one. Its durable answer in the caller stays the call's `Cancelled` entry. A store task
-  of the caller's invocation sends it, so an invocation that is still open settles only after the
-  target answered, and a crash before the answer leaves it open. A drop that replays sends the
-  cancel again once the Store is live, when the recorded history leaves the invocation open (no
-  `AgentInvocationSettled` and no terminal that settles it); when the replay goes live only at
-  its tail, it settles the invocation first, and a second crash before the answer loses that
-  send. The target records one request however often it is asked. Agent-level work, entity
-  bodies and ephemeral targets get no replayed send. A drop by a caller that is torn down sends nothing.
+- **RPC drop.** A durable source binds the exact dispatch before sending it. The source actor registers persistent cancellation recovery membership before committing `Cancelled` with its binding pointer. Both drop drains retain that original receipt; settlement waits for the durable intent, not the target reply. Recorded replay terminals and structural teardown create no new cancellation. Ephemeral sources retain best-effort cancellation, and unbound stream cleanup remains separate.
+- **RPC recovery.** The executor supervisor discovers exact source incarnations independently of guest traffic, settlement, `RunningWorkers` and Store restoration. Retain pending source actor receipts across scans, without holding external-I/O capacity or submitting replacement jobs. Existing-source registration, acknowledgement and fresh removal use the source actor and shared recovery guard through backend retries. Stale-incarnation cleanup uses the same guard and authoritative identity checks; lookup errors preserve membership. A recognized definitive target disposition permits an exact durable acknowledgement; a missing or ambiguous reply leaves the intent pending. Epoch-fence both oplog writes and membership mutations. Keep source authority validation shared by direct and remote RPC, and serialize target cancellation with admission.
 
 ## External effects
 

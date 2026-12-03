@@ -234,6 +234,12 @@ pub enum AwaitedRpcRecord {
         reservation_index: OplogIndex,
         output: Box<AgentInvocationOutput>,
     },
+    Acknowledged {
+        invocation_id: InvocationId,
+        cancelled_index: OplogIndex,
+        binding_index: OplogIndex,
+        disposition: DroppedRpcCancelDisposition,
+    },
 }
 
 /// Durable target protection. Neither a restart nor a repeated preparation reopens it.
@@ -253,6 +259,7 @@ pub struct AwaitedRpcState {
     pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
     /// Intent-bearing Cancelled index to its immutable binding index.
     pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
+    pub acknowledgements: BTreeMap<OplogIndex, (OplogIndex, DroppedRpcCancelDisposition)>,
 }
 
 impl AwaitedRpcState {
@@ -361,6 +368,25 @@ impl AwaitedRpcState {
                 }
                 reservation.observation = Some(output.clone());
             }
+            AwaitedRpcRecord::Acknowledged {
+                invocation_id,
+                cancelled_index,
+                binding_index,
+                disposition,
+            } => {
+                if self.pending_cancellations.get(cancelled_index) != Some(binding_index)
+                    || !self.bindings.values().any(|(index, binding)| {
+                        index == binding_index && binding.invocation_id() == *invocation_id
+                    })
+                {
+                    return Err(format!(
+                        "awaited RPC acknowledgement at {index} has no intent"
+                    ));
+                }
+                self.pending_cancellations.remove(cancelled_index);
+                self.acknowledgements
+                    .insert(*cancelled_index, (*binding_index, *disposition));
+            }
         }
         Ok(())
     }
@@ -370,9 +396,9 @@ impl AwaitedRpcRecord {
     pub fn invocation_id(&self) -> InvocationId {
         match self {
             Self::Reserved { binding, .. } | Self::Bound { binding } => binding.invocation_id(),
-            Self::Disposition { invocation_id, .. } | Self::Observed { invocation_id, .. } => {
-                *invocation_id
-            }
+            Self::Disposition { invocation_id, .. }
+            | Self::Observed { invocation_id, .. }
+            | Self::Acknowledged { invocation_id, .. } => *invocation_id,
         }
     }
 
@@ -382,6 +408,7 @@ impl AwaitedRpcRecord {
             Self::Bound { .. } => "bound",
             Self::Disposition { .. } => "disposition",
             Self::Observed { .. } => "observed",
+            Self::Acknowledged { .. } => "acknowledged",
         }
     }
 }

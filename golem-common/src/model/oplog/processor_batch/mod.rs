@@ -78,7 +78,8 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
                 remove_claims_from_invocation(&mut binding.payload)
             }
             crate::model::oplog::AwaitedRpcRecord::Disposition { .. }
-            | crate::model::oplog::AwaitedRpcRecord::Observed { .. } => Ok(false),
+            | crate::model::oplog::AwaitedRpcRecord::Observed { .. }
+            | crate::model::oplog::AwaitedRpcRecord::Acknowledged { .. } => Ok(false),
         }),
         OplogEntry::AgentInvocationStarted { payload, .. }
         | OplogEntry::PendingAgentInvocation { payload, .. } => {

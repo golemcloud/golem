@@ -2981,29 +2981,9 @@ never aborts guest code or a host call in flight.
   longer holds the key of an ended invocation. A constructor's cancelled failure is decided where
   its result is built. A cancelled failure is never retried; a later give-up leaves it `cancelled`
   (`InvocationEnd::Cancelled`). Code that catches the request and returns a value completes.
-- *RPC.* Dropping an awaited call sends an unrecorded cancel to the target
-  (`durable_host/rpc/invoke_and_await.rs::PendingWithdrawal`): it withdraws a pending invocation and
-  requests the cancellation of a started one. The caller's durable answer stays the call's
-  `Cancelled` entry. Arming the withdrawal spawns a store task of the caller's invocation, parked
-  until the guest drops the call in a passive suspension wait (`RuntimeStore::promise`), so a
-  caller still suspends while it awaits the call; the drop wakes it, and it counts as the
-  invocation's work while it sends, so `AgentInvocationSettled` follows the target's answer and a
-  slow target delays the caller's settlement. A crash before the answer therefore leaves the invocation's anchor open.
-  This holds for a call attributed to an invocation that is still open; a call of agent-level
-  work holds only idle, and a crash loses its cancel. Every replayed awaited call to a target
-  whose fingerprint is known without a preparation (`recorded_target_fingerprint`) arms the same
-  withdrawal through the `arm_replayed` argument of `open_rpc_call`, as soon as it claims its
-  `Start`, because the guest's replayed drop can come before the opening finishes; a recorded
-  result disarms it, and a `Cancelled` terminal parks until the guest drops the call again. A drop
-  there sends again once the Store is live, when the recorded history leaves the invocation open:
-  no `AgentInvocationSettled` and no terminal that settles it
-  (`ReplayState::invocation_open_in_history`). The task waits parked for live publication: a
-  single replayed invocation goes live only after its drain at the replay tail
-  (`on_agent_invocation_settled`), so a counted wait would deadlock that drain. Then the
-  invocation settles before the resend, which counts on agent-level work, and a second crash
-  before the target answered loses it; when the Store goes live earlier (overlapping replay), the
-  resend holds the settlement. Ephemeral targets and entity bodies get no replayed send. The target's request is idempotent, so a repeated send
-  records nothing. A drop by a torn-down caller sends nothing (`TeardownProbe`).
+- *RPC.* A durable source commits an immutable `AwaitedRpcRecord::Bound` before dispatch escapes. It binds the typed awaited `Start`, exact source and target incarnations, dispatch identity and verified starter principals. A guest drop commits `Cancelled` with its binding pointer through the worker state actor (`worker/state_actor/dropped_rpc.rs`). Registration in the persistent cancellation `RecoveryIndex` precedes that commit. The call retains its original receipt across a torn drain, so settlement waits for the durable intent, not the target reply. Recorded replay terminals and structural teardown arm no new cancellation. Incomplete opening cleanup can continue only at the natural live tail.
+- *RPC recovery.* The executor supervisor (`services/worker/cancellation_recovery.rs`) discovers exact source incarnations independently of `RunningWorkers`, guest traffic, Store restoration and source invocation settlement. It loads the retained obligations without starting a Store. Scan and source futures remain independently pollable; an outstanding actor receipt stays in its original future across scans, not in an external-I/O slot or a repeatedly submitted job. External attempts are bounded and failed sources receive capped backoff without a lifetime cap. Shard ownership and the immutable oplog epoch fence old-owner writes. Existing-source registration, fresh reconciliation, acknowledgement and removal use the source actor under the cross-shell recovery guard. Stale-incarnation cleanup uses the same guard and authoritative identity checks; lookup errors preserve membership. Backend retries keep the guard.
+- *RPC authority and acknowledgement.* Local and remote relays use the same proof validation. The proof names committed retained source evidence, not credentials or asserted target authority. Live shard-manager epoch reads bracket the retained source read. The target serializes cancellation with admission: it commits a same-key fence before admission, withdraws matching pending work, requests cooperative cancellation of running or settling work, or detaches a read-only observer without cancelling its execution owner. Only a recognized definitive disposition permits an exact durable source `AwaitedRpcRecord::Acknowledged`. Lost replies retain the intent and retry against target deduplication. An existing exact source loses discovery membership only after a fresh guarded retained fold finds no pending intent. Ephemeral sources retain best-effort invocation cancellation; unbound stream cleanup remains separate. A drop by a torn-down caller sends nothing (`TeardownProbe`).
   `invocation-handle.cancel` answers `true` for a withdrawal and for a recorded request.
 - *Rust SDK.* `InvocationContext::signal()` returns a `CancelSignal` (sticky `is_requested()`,
   `check()`, `cancelled().await`). A method returning `Err(Cancelled)`, or an `Err(e)` with

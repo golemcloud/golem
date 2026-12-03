@@ -279,20 +279,22 @@ impl Fixture {
 
     async fn restart(&mut self) {
         self.actor.stop_handle().stop_and_wait().await.unwrap();
-        let status = calculate_last_known_status_for_existing_worker(
-            &self.deps,
-            &self.binding.target,
-            self.mode,
-            None,
-        )
-        .await
-        .unwrap();
+        let owner = self.actor.commit.owned_agent_id.clone();
+        let fingerprint = if owner == self.binding.source.owner {
+            self.binding.source.fingerprint
+        } else {
+            self.binding.target_fingerprint
+        };
+        let status =
+            calculate_last_known_status_for_existing_worker(&self.deps, &owner, self.mode, None)
+                .await
+                .unwrap();
         let current = Arc::new(ArcSwap::from_pointee(status.clone()));
         let detached = Arc::new(AtomicBool::new(false));
         self.lifecycle = Arc::new(Mutex::new(WorkerLifecycle::unresolved()));
         let flusher = AgentStatusFlusher::new(
-            self.binding.target.clone(),
-            self.binding.target_fingerprint,
+            owner.clone(),
+            fingerprint,
             false,
             true,
             self.deps.worker_service(),
@@ -304,8 +306,8 @@ impl Fixture {
         );
         self.actor = WorkerStateActor::new(
             self.deps.clone(),
-            self.binding.target.clone(),
-            self.binding.target_fingerprint,
+            owner,
+            fingerprint,
             self.mode,
             self.account,
             None,
@@ -487,6 +489,151 @@ async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable
         "a repeated operation cannot append a second terminal"
     );
     assert_eq!(fixture.oplog.current_oplog_index().await, cancelled);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
+    use golem_common::model::{ShardEpoch, ShardId};
+
+    for disposition in [
+        DroppedRpcCancelDisposition::Fenced,
+        DroppedRpcCancelDisposition::Withdrawn,
+        DroppedRpcCancelDisposition::Requested,
+        DroppedRpcCancelDisposition::Finished,
+        DroppedRpcCancelDisposition::ObserverDetached,
+    ] {
+        let (mut fixture, bound) = Fixture::source().await;
+        fixture.drop_source(bound).await.unwrap();
+        fixture.restart().await;
+        let pending = fixture
+            .actor
+            .reconcile_dropped_rpcs(ShardEpoch(0))
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let pending = pending.into_iter().next().unwrap();
+        let before = fixture.oplog.current_oplog_index().await;
+        for field in ["binding", "terminal", "epoch", "target"] {
+            let mut wrong = pending.clone();
+            match field {
+                "binding" => wrong.binding_index = wrong.binding_index.next(),
+                "terminal" => wrong.proof.cancelled_index = wrong.proof.cancelled_index.next(),
+                "epoch" => wrong.proof.source_epoch = ShardEpoch(1),
+                "target" => {
+                    wrong.binding.target_fingerprint = AgentFingerprint(uuid::Uuid::new_v4())
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                fixture
+                    .actor
+                    .acknowledge_dropped_rpc(wrong, disposition)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.oplog.current_oplog_index().await, before);
+        }
+        let mut acknowledgement = Box::pin(
+            fixture
+                .actor
+                .acknowledge_dropped_rpc(pending.clone(), disposition),
+        );
+        assert!(futures::poll!(acknowledgement.as_mut()).is_pending());
+        drop(acknowledgement);
+        let status = fixture.actor.repaired_status().await.unwrap();
+        assert!(status.awaited_rpc.pending_cancellations.is_empty());
+        assert_eq!(
+            status
+                .awaited_rpc
+                .acknowledgements
+                .get(&pending.proof.cancelled_index),
+            Some(&(bound, disposition))
+        );
+        let committed = fixture.oplog.current_oplog_index().await;
+        assert_eq!(committed, before.next());
+        assert!(
+            fixture
+                .deps
+                .worker_service()
+                .cancellation_recovery_index()
+                .members(ShardId::new(0), ShardEpoch(0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fixture.restart().await;
+        fixture
+            .actor
+            .acknowledge_dropped_rpc(pending.clone(), disposition)
+            .await
+            .unwrap();
+        assert_eq!(fixture.oplog.current_oplog_index().await, committed);
+        assert!(
+            fixture
+                .actor
+                .reconcile_dropped_rpcs(ShardEpoch(0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let conflict = if disposition == DroppedRpcCancelDisposition::Requested {
+            DroppedRpcCancelDisposition::Finished
+        } else {
+            DroppedRpcCancelDisposition::Requested
+        };
+        assert!(
+            fixture
+                .actor
+                .acknowledge_dropped_rpc(pending, conflict)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.oplog.current_oplog_index().await, committed);
+        fixture.close().await;
+    }
+}
+
+#[test]
+#[timeout("60s")]
+async fn a_reassigned_sources_old_actor_cannot_acknowledge_or_remove_recovery() {
+    use golem_common::model::{ShardEpoch, ShardId};
+
+    let (fixture, bound) = Fixture::source().await;
+    fixture.drop_source(bound).await.unwrap();
+    let pending = fixture
+        .actor
+        .reconcile_dropped_rpcs(ShardEpoch(0))
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let committed = fixture.oplog.current_oplog_index().await;
+    let index = fixture.deps.worker_service().cancellation_recovery_index();
+    index.claim(ShardId::new(0), ShardEpoch(1)).await.unwrap();
+    crate::services::HasShardService::shard_service(&fixture.deps)
+        .install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(1))]));
+    assert!(matches!(
+        fixture
+            .actor
+            .acknowledge_dropped_rpc(pending, DroppedRpcCancelDisposition::Requested,)
+            .await,
+        Err(WorkerExecutorError::ShardingNotReady)
+    ));
+    assert!(matches!(
+        fixture.actor.reconcile_dropped_rpcs(ShardEpoch(1)).await,
+        Err(WorkerExecutorError::ShardingNotReady)
+    ));
+    assert_eq!(fixture.oplog.current_oplog_index().await, committed);
+    assert_eq!(
+        index.members(ShardId::new(0), ShardEpoch(1)).await.unwrap(),
+        vec![(
+            fixture.binding.source.owner.clone(),
+            fixture.binding.source.fingerprint
+        )]
+    );
     fixture.close().await;
 }
 

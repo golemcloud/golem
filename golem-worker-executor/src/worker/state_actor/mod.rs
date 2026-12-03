@@ -95,6 +95,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 mod dropped_rpc;
+pub(crate) use dropped_rpc::PendingRpcCancellation;
 
 /// The last owner releases actor accounting, including when a detached admission task ends.
 /// Its sender addresses only the actor generation that issued the grant.
@@ -310,6 +311,15 @@ enum StatusJob {
         entry: Box<OplogEntry>,
         expected_binding: Option<OplogIndex>,
         _worker_keepalive: Arc<dyn Any + Send + Sync>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    ReconcileDroppedRpcs {
+        epoch: golem_common::model::ShardEpoch,
+        done: oneshot::Sender<Result<Vec<PendingRpcCancellation>, WorkerExecutorError>>,
+    },
+    AcknowledgeDroppedRpc {
+        pending: PendingRpcCancellation,
+        disposition: DroppedRpcCancelDisposition,
         done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     CancelAwaitedRpc {
@@ -836,6 +846,17 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         let result = state.record_dropped_rpc(*entry, expected_binding).await;
                         let _ = done.send(result);
+                    }
+                    StatusJob::ReconcileDroppedRpcs { epoch, done } => {
+                        let _ = done.send(state.reconcile_dropped_rpcs(epoch).await);
+                    }
+                    StatusJob::AcknowledgeDroppedRpc {
+                        pending,
+                        disposition,
+                        done,
+                    } => {
+                        let _ =
+                            done.send(state.acknowledge_dropped_rpc(pending, disposition).await);
                     }
                     StatusJob::BindAwaitedRpc { binding, done } => {
                         let result = async {
@@ -1525,6 +1546,31 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         self.commit
             .run_status_job(|done| StatusJob::BindAwaitedRpc { binding, done })
             .await
+    }
+
+    pub(super) async fn reconcile_dropped_rpcs(
+        &self,
+        epoch: golem_common::model::ShardEpoch,
+    ) -> Result<Vec<PendingRpcCancellation>, WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::ReconcileDroppedRpcs { epoch, done })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
+    }
+
+    pub(super) async fn acknowledge_dropped_rpc(
+        &self,
+        pending: PendingRpcCancellation,
+        disposition: DroppedRpcCancelDisposition,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .try_run_status_job(|done| StatusJob::AcknowledgeDroppedRpc {
+                pending,
+                disposition,
+                done,
+            })
+            .await
+            .ok_or_else(|| WorkerExecutorError::runtime("Source cancellation actor stopped"))?
     }
 
     pub(super) fn enqueue_dropped_rpc(

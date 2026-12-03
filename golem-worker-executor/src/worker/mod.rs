@@ -103,6 +103,7 @@ pub use invocation_loop::RecoveredInvocation;
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
+pub(crate) use state_actor::PendingRpcCancellation;
 
 use self::agent_config::{
     effective_agent_config, ensure_required_agent_secrets_are_configured,

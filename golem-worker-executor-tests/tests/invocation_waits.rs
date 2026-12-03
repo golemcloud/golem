@@ -28,10 +28,14 @@ struct Interest {
     send: oneshot::Sender<()>,
 }
 
+type WaitSpans = HashMap<tracing::span::Id, (Identity, Arc<()>)>;
+type RecoveryInterests = HashMap<String, (Arc<()>, [usize; 2])>;
+
 #[derive(Clone, Default)]
 struct Collector(
     Arc<Mutex<HashMap<Identity, Interest>>>,
-    Arc<Mutex<HashMap<tracing::span::Id, (Identity, Arc<()>)>>>,
+    Arc<Mutex<WaitSpans>>,
+    Arc<Mutex<RecoveryInterests>>,
 );
 
 fn collector() -> &'static Collector {
@@ -51,13 +55,70 @@ fn is_read_only_join(metadata: &tracing::Metadata<'_>) -> bool {
         && metadata.name() == "wait_for_read_only_invocation"
 }
 
+fn recovery_operation(metadata: &tracing::Metadata<'_>) -> Option<usize> {
+    if !metadata.is_span() || metadata.target() != "golem_worker_executor::worker::ingress" {
+        return None;
+    }
+    match metadata.name() {
+        "reconcile_dropped_rpcs" => Some(0),
+        "acknowledge_dropped_rpc" => Some(1),
+        _ => None,
+    }
+}
+
 pub fn layer() -> Box<dyn Layer<Registry> + Send + Sync> {
     collector()
         .clone()
         .with_filter(crate::test_observer_filter(|metadata| {
-            is_result_wait(metadata) || is_read_only_join(metadata)
+            is_result_wait(metadata)
+                || is_read_only_join(metadata)
+                || recovery_operation(metadata).is_some()
         }))
         .boxed()
+}
+
+pub struct RecoveryActivity {
+    collector: Collector,
+    agent: String,
+    token: Arc<()>,
+}
+
+impl RecoveryActivity {
+    /// Counts only operations submitted during this subscription, without retaining span history.
+    pub fn counts(&self) -> [usize; 2] {
+        self.collector.2.lock().unwrap()[&self.agent].1
+    }
+}
+
+impl Drop for RecoveryActivity {
+    fn drop(&mut self) {
+        let mut interests = self.collector.2.lock().unwrap();
+        if interests
+            .get(&self.agent)
+            .is_some_and(|(token, _)| Arc::ptr_eq(token, &self.token))
+        {
+            interests.remove(&self.agent);
+        }
+    }
+}
+
+pub fn cancellation_recovery(agent: &AgentId) -> RecoveryActivity {
+    let agent = agent.to_string();
+    let token = Arc::new(());
+    assert!(
+        collector()
+            .2
+            .lock()
+            .unwrap()
+            .insert(agent.clone(), (token.clone(), [0, 0]))
+            .is_none(),
+        "duplicate recovery interest"
+    );
+    RecoveryActivity {
+        collector: collector().clone(),
+        agent,
+        token,
+    }
 }
 
 pub struct Subscription {
@@ -157,6 +218,16 @@ impl<S: tracing::Subscriber> Layer<S> for Collector {
         id: &tracing::span::Id,
         _ctx: Context<'_, S>,
     ) {
+        if let Some(operation) = recovery_operation(attrs.metadata()) {
+            let mut fields = IdentityFields::default();
+            attrs.record(&mut fields);
+            if let Some(agent) = fields.agent
+                && let Some((_, counts)) = self.2.lock().unwrap().get_mut(&agent)
+            {
+                counts[operation] += 1;
+            }
+            return;
+        }
         let boundary = if is_result_wait(attrs.metadata()) {
             Boundary::ResultWait
         } else if is_read_only_join(attrs.metadata()) {
