@@ -1094,6 +1094,54 @@ async fn installed_component_config_keeps_package_origins_without_agent_provisio
 
 #[test]
 #[timeout("2m")]
+async fn package_pack_refuses_a_tool_plugin_installation_without_a_source() {
+    let source = crate::workspace_path()
+        .join("test-components/golem_it_tool_runtime_bypass_provider_release.wasm");
+    let pack = |plugin: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("golem.yaml"),
+            format!(
+                r#"manifestVersion: {}
+app: packaged-tool-plugin
+package: {{ name: packaged-tool-plugin, version: 1.0.0 }}
+environments:
+  local:
+    server: local
+components:
+  app:tool:
+    componentWasm: tool.wasm
+tools:
+  permission-probe: {{}}
+  validation-probe: {{}}
+  chain-probe:
+    component: app:tool
+    plugins:
+    - {plugin}
+"#,
+                versions::sdk::MANIFEST
+            ),
+        )
+        .unwrap();
+        fs::copy(&source, dir.path().join("tool.wasm")).unwrap_or_else(|e| {
+            panic!(
+                "Build the tool-runtime-bypass provider fixture first ({}): {e}",
+                source.display()
+            )
+        });
+        dir
+    };
+
+    let valid = pack("{installationName: audit, name: audit-plugin, version: 1.0.0}");
+    cli(valid.path(), &["package", "pack"]).await;
+
+    let invalid = pack("{installationName: audit}");
+    assert_cli_error(invalid.path(), &["package", "pack"], "must set either").await;
+    assert!(!invalid.path().join("golem-package.tar").exists());
+}
+
+#[test]
+#[timeout("2m")]
 async fn package_cli_is_reproducible_and_publish_dry_run_is_offline() {
     let endpoint = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     endpoint.set_nonblocking(true).unwrap();

@@ -198,19 +198,7 @@ impl ComponentRevisionRecord {
             plugins_by_installation_name: provision
                 .plugins
                 .iter()
-                .map(|plugin| {
-                    (
-                        plugin.installation_name.clone(),
-                        diff::PluginInstallation {
-                            installation_name: plugin.installation_name.clone(),
-                            priority: plugin.priority.0,
-                            name: plugin.plugin_name.clone(),
-                            version: plugin.plugin_version.clone(),
-                            grant_id: plugin.environment_plugin_grant_id.0,
-                            parameters: plugin.parameters.clone(),
-                        },
-                    )
-                })
+                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                 .collect(),
         }
         .into();
@@ -268,14 +256,7 @@ impl ComponentRevisionRecord {
                                 .map(|plugin| {
                                     (
                                         plugin.installation_name.clone(),
-                                        diff::PluginInstallation {
-                                            installation_name: plugin.installation_name.clone(),
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
+                                        plugin.to_diff(),
                                     )
                                 })
                                 .collect(),
@@ -331,19 +312,7 @@ impl ComponentRevisionRecord {
                             .provision
                             .plugins
                             .iter()
-                            .map(|plugin| {
-                                (
-                                    plugin.installation_name.clone(),
-                                    diff::PluginInstallation {
-                                        installation_name: plugin.installation_name.clone(),
-                                        priority: plugin.priority.0,
-                                        name: plugin.plugin_name.clone(),
-                                        version: plugin.plugin_version.clone(),
-                                        grant_id: plugin.environment_plugin_grant_id.0,
-                                        parameters: plugin.parameters.clone(),
-                                    },
-                                )
-                            })
+                            .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
                         environment_binding: metadata.environment_binding.clone(),
                         component_bindings: metadata
@@ -411,19 +380,7 @@ impl ComponentRevisionRecord {
                                 .provision
                                 .plugins
                                 .iter()
-                                .map(|plugin| {
-                                    (
-                                        plugin.installation_name.clone(),
-                                        diff::PluginInstallation {
-                                            installation_name: plugin.installation_name.clone(),
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
-                                    )
-                                })
+                                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                                 .collect(),
                         }
                         .into(),
