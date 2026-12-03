@@ -35,6 +35,7 @@ import {
   type VariantCaseType,
 } from "./internal/schema-model/model.js"
 import { validateSchemaGraph } from "./internal/schema-model/validation.js"
+import { hasDeclaredField, readDeclaredField } from "./internal/schema-model/fields.js"
 import { PrincipalRef } from "./InvocationContext.js"
 import {
   GuestQuotaTokenHandle,
@@ -646,21 +647,6 @@ const encodedShapeOf = (a: SchemaAST.AST): EncodedShape => {
 const variantCaseNameOf = (a: SchemaAST.AST): string | undefined =>
   annotationOf<string>(a, variantCaseNameAnnotationKey)
 
-const hasDeclaredField = (value: unknown, name: string): boolean => {
-  if (value === null || typeof value !== "object") return false
-  for (
-    let owner = value;
-    owner !== null && owner !== Object.prototype;
-    owner = Object.getPrototypeOf(owner)
-  ) {
-    if (Object.hasOwn(owner, name)) return true
-  }
-  return false
-}
-
-const readDeclaredField = (value: unknown, name: string): unknown =>
-  hasDeclaredField(value, name) ? (value as Record<string, unknown>)[name] : undefined
-
 const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown): boolean => {
   switch (rule.tag) {
     case "prefix":
@@ -1115,11 +1101,16 @@ const walk = (
                 ),
                 pair: {
                   toValue: (value: { _tag: string; value?: unknown }) => {
-                    const index = entries.findIndex(([name]) => name === value._tag)
+                    const index = entries.findIndex(
+                      ([name]) => name === readDeclaredField(value, "_tag"),
+                    )
                     if (index < 0) throw new Error("Unknown variant case")
-                    if (!payloads[index] && "value" in value)
+                    if (!payloads[index] && hasDeclaredField(value, "value"))
                       throw new Error("Unexpected variant payload")
-                    return v.variant(index, payloads[index]?.pair.toValue(value.value))
+                    return v.variant(
+                      index,
+                      payloads[index]?.pair.toValue(readDeclaredField(value, "value")),
+                    )
                   },
                   fromValue: (value) => {
                     if (value.tag !== "variant" || !entries[value.caseIndex])
@@ -1759,9 +1750,7 @@ const walk = (
               const c = cases[i]!
               if (isEnum) return v.enum(i)
               if (c.payloadPair === undefined) return v.variant(i, undefined)
-              const { _tag, ...rest } = obj
-              void _tag
-              return v.variant(i, c.payloadPair.toValue(rest))
+              return v.variant(i, c.payloadPair.toValue(obj))
             },
             fromValue: (sv) => {
               const vv = sv as { caseIndex: number; payload?: SchemaValue }

@@ -1,11 +1,115 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Result, Schema } from "effect"
 import { compile, toWitCodec, UnsupportedSchemaError } from "../src/WitCodec.js"
-import { DiscriminatedUnion, Flags } from "../src/WitTypes.js"
+import { DiscriminatedUnion, Flags, Variant } from "../src/WitTypes.js"
 
 const run = Effect.runPromise
 
 describe("public flags and discriminated-union schemas", () => {
+  it("preserves Variant record and excess-property validation in both directions", () => {
+    const schema = Variant({ off: undefined, count: Schema.Number })
+    const input = { _tag: "count", value: 7, extra: true }
+    const array = Object.assign([], { _tag: "count", value: 7 })
+    const empty = { _tag: "off", extra: true }
+    const symbol = { _tag: "count", value: 7, [Symbol("extra")]: true }
+    const hidden = Object.defineProperty({ _tag: "count", value: 7 }, "extra", { value: true })
+    const getter = {
+      _tag: "count",
+      value: 7,
+      get extra() {
+        throw new Error("undeclared getter")
+      },
+    }
+    for (const parse of [Schema.decodeUnknownEffect(schema), Schema.encodeUnknownEffect(schema)]) {
+      expect(Effect.runSync(parse(input))).toEqual({ _tag: "count", value: 7 })
+      expect(Effect.runSync(parse(getter))).toEqual({ _tag: "count", value: 7 })
+      expect(Result.isFailure(Effect.runSync(Effect.result(parse(array))))).toBe(true)
+    }
+    for (const parse of [
+      Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" }),
+      Schema.encodeUnknownEffect(schema, { onExcessProperty: "error" }),
+    ]) {
+      expect(Result.isFailure(Effect.runSync(Effect.result(parse(input))))).toBe(true)
+      expect(Result.isFailure(Effect.runSync(Effect.result(parse(empty))))).toBe(true)
+      expect(Result.isFailure(Effect.runSync(Effect.result(parse(symbol))))).toBe(true)
+      expect(Effect.runSync(parse(hidden))).toEqual({ _tag: "count", value: 7 })
+      expect(Effect.runSync(parse({ _tag: "count", value: 7 }))).toEqual({
+        _tag: "count",
+        value: 7,
+      })
+    }
+  })
+
+  it("reads declared Variant getters but ignores ambient selectors and payloads", () => {
+    const schema = Variant({
+      off: undefined,
+      count: Schema.Number,
+      maybe: Schema.UndefinedOr(Schema.Number),
+    })
+    const ordinary = Effect.runSync(toWitCodec(schema))
+    const compiled = Effect.runSync(compile(schema))
+    class Count {
+      get _tag() {
+        return "count" as const
+      }
+      get value() {
+        return 7
+      }
+    }
+    expect(Effect.runSync(compiled.decode(Effect.runSync(compiled.encode(new Count()))))).toEqual({
+      _tag: "count",
+      value: 7,
+    })
+    const probe = (encode: (input: never) => Effect.Effect<unknown, Schema.SchemaError>) => ({
+      missing: Effect.runSync(Effect.result(encode({} as never))),
+      off: Effect.runSync(Effect.result(encode({ _tag: "off" } as never))),
+      count: Effect.runSync(Effect.result(encode({ _tag: "count" } as never))),
+      maybe: Effect.runSync(Effect.result(encode({ _tag: "maybe", value: undefined } as never))),
+    })
+    const encoders = [
+      Schema.encodeEffect(schema),
+      Schema.encodeEffect(ordinary.codec),
+      compiled.encode,
+    ]
+    for (const [name, value] of [
+      ["_tag", "off"],
+      ["value", 42],
+    ] as const) {
+      const original = Object.getOwnPropertyDescriptor(Object.prototype, name)
+      let outcomes: ReturnType<typeof probe>[]
+      try {
+        Object.defineProperty(Object.prototype, name, { configurable: true, writable: true, value })
+        outcomes = encoders.map(probe)
+      } finally {
+        if (original) Object.defineProperty(Object.prototype, name, original)
+        else Reflect.deleteProperty(Object.prototype, name)
+      }
+      for (const outcome of outcomes) {
+        expect(Result.isFailure(outcome.missing)).toBe(true)
+        expect(Result.isSuccess(outcome.off)).toBe(true)
+        expect(Result.isFailure(outcome.count)).toBe(true)
+        expect(Result.isSuccess(outcome.maybe)).toBe(true)
+      }
+      const direct = outcomes[2]!.maybe
+      if (Result.isSuccess(direct))
+        expect(Effect.runSync(compiled.decode(direct.success as never))).toEqual({
+          _tag: "maybe",
+          value: undefined,
+        })
+    }
+    const transformed = Variant({ text: Schema.NumberFromString })
+    expect(Effect.runSync(Schema.encodeEffect(transformed)({ _tag: "text", value: 7 }))).toEqual({
+      _tag: "text",
+      value: "7",
+    })
+    expect(
+      Effect.runSync(Schema.decodeUnknownEffect(transformed)({ _tag: "text", value: "7" })),
+    ).toEqual({
+      _tag: "text",
+      value: 7,
+    })
+  })
+
   it("preserves prototype-declared tagged-variant payloads", async () => {
     const schema = Schema.Union([
       Schema.Struct({ _tag: Schema.Literal("Ready"), name: Schema.String }),

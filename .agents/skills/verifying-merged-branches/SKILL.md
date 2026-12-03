@@ -21,8 +21,8 @@ after it lands.
   (`git log -p <merge-base>..<side> -- <path>`). When one side migrated an API, start from the
   migrated side and re-apply the other side's change to it.
 - Take one side whole only for generated files, then rerun the owning generator
-  (`cargo make wit`, `cargo make generate-openapi`, `cargo make generate-sdk-go-bindings`, the
-  SDK `generate-dts` scripts, MoonBit codegen).
+  (`cargo make wit`, `cargo make generate-openapi`, the SDK `generate-dts` scripts, MoonBit
+  codegen).
 - Search-and-replace migrations (for example `get` to `upsert`) can hit unrelated names, such as
   an agent method called `get`. Review every replaced line.
 
@@ -82,7 +82,7 @@ Prepare the inputs first, because stale local artifacts produce false failures:
   for `build-components.sh`. A CLI built before the merge can generate stale bindings.
 - Prepare each SDK that a selected component group uses, with `WASI_SDK_PATH` set (for example
   `/opt/wasi-sdk`): `cargo make prepare-sdk-ts`, `prepare-sdk-effect`, `prepare-sdk-scala`,
-  `prepare-sdk-moonbit`.
+  `prepare-sdk-moonbit`, `prepare-sdk-go`.
 - Test components that depend on an SDK through `file:` can hold a copied package in
   `node_modules`. When the build reports exports missing from the SDK source, reinstall that
   package (`rm -rf node_modules/@golemcloud/<pkg> && npm install`).
