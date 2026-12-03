@@ -1515,7 +1515,12 @@ impl AgentCommandHandler {
                         &name.0,
                         Some(&agent_type.implemented_by.component_name),
                         &WorkersMetadataRequest {
-                            filter: Some(AgentFilter::new_id(FilterComparator::Equal, agent_id)),
+                            // Without a mode, the executor scans only durable agents; an
+                            // ephemeral agent has no key, so its ID is its only address.
+                            filter: Some(
+                                AgentFilter::new_id(FilterComparator::Equal, agent_id)
+                                    .and(all_modes_filter()),
+                            ),
                             cursor,
                             count: Some(self.ctx.http_batch_size()),
                             precise: Some(false),
