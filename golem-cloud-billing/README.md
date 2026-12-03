@@ -179,7 +179,10 @@ plan.
   new checkout. While a settlement checkout is open, a click goes back to it when it charges the
   same orders, amount and currency as the offer. Otherwise the click redirects to
   `/?settlement_open_until=...`, where the page says until when the earlier checkout is open and
-  not to pay it, and the route starts no new checkout until Polar expires it. After the webhook of
+  not to pay it, and the route starts no new checkout until Polar expires it. Polar reports a
+  checkout `open` after its expiry until its job closes it, every 15 minutes. Then a click
+  redirects to `/?settlement_closing_until=...`, where the page asks the person to settle again
+  after 15 minutes (`EXPIRED_CHECKOUT_CLOSE_MS`). After the webhook of
   its settlement order, also one that settles nothing, the checkout is handled, and the next click
   starts a new checkout of the debt. After the payment Polar redirects to `/?settlement_orders=...`, with the IDs of the orders that
   the settlement pays. While one of them is unpaid, the page says that Golem records the payment.

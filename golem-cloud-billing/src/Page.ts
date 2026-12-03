@@ -216,6 +216,11 @@ export interface SignedInPageOptions {
    * another amount than the settlement offers now. Until then, the page offers no settlement.
    */
   readonly settlementOpenUntil?: Date | undefined
+  /**
+   * When the person can settle again: an earlier settlement checkout is past its expiry, and
+   * Polar has not closed it yet. Until then, the page offers no settlement.
+   */
+  readonly settlementClosingUntil?: Date | undefined
   readonly cliCommand: string
   /**
    * The monthly usage mode and the usage of an account on the paid, free or default plan;
@@ -284,6 +289,18 @@ const planHero = (options: SignedInPageOptions) => {
         return html`<span class="eyebrow">Your plan</span>
         <h1>Suspended</h1>
         <p class="alert" role="alert">An earlier checkout for paid overage is open until ${longDateTime.format(options.settlementOpenUntil)} UTC. It is for other invoices or another amount than you owe now, so do not pay it. After that time, settle ${minorUnits(options.settlement.currency, options.settlement.amount)} here.</p>
+        <div class="actions">
+          ${portalForm("Billing history")}
+        </div>`
+      }
+      if (
+        options.settlementClosingUntil !== undefined &&
+        options.settlement !== undefined &&
+        canSettle(options.plan, options.settlement)
+      ) {
+        return html`<span class="eyebrow">Your plan</span>
+        <h1>Suspended</h1>
+        <p class="alert" role="alert">An earlier checkout for paid overage has expired, and Polar has not closed it yet. Settle ${minorUnits(options.settlement.currency, options.settlement.amount)} here after ${longDateTime.format(options.settlementClosingUntil)} UTC.</p>
         <div class="actions">
           ${portalForm("Billing history")}
         </div>`
