@@ -15,12 +15,10 @@ use bindings::golem::agent::common::*;
 use bindings::golem::core::types::*;
 use bindings::golem::core::types::{MetadataEnvelope, SchemaGraph, SchemaValueTree};
 use std::cell::Cell;
-use std::io::Write;
 
 thread_local! {
     static COUNT: Cell<u32> = const { Cell::new(0) };
     static DECLINE: Cell<bool> = const { Cell::new(true) };
-    static TRAP: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Component;
@@ -52,7 +50,7 @@ fn definition() -> AgentType {
             prompt_hint: None,
             input_schema: InputSchema::Parameters(vec![]),
         },
-        methods: ["increment", "allow", "decline", "trap", "get"]
+        methods: ["increment", "allow", "decline", "get"]
             .into_iter()
             .map(|name| AgentMethod {
                 name: name.into(),
@@ -104,10 +102,6 @@ impl guest::Guest for Component {
                 DECLINE.set(true);
                 COUNT.get()
             }
-            "trap" => {
-                TRAP.set(true);
-                COUNT.get()
-            }
             "get" => COUNT.get(),
             _ => return Err(AgentError::InvalidInput(method)),
         };
@@ -120,15 +114,6 @@ impl guest::Guest for Component {
 
 impl save_snapshot::Guest for Component {
     async fn save() -> Result<save_snapshot::Snapshot, String> {
-        if TRAP.get() {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/saves")
-                .and_then(|mut saves| saves.write_all(b"save\n"))
-                .expect("the save must be recorded");
-            panic!("snapshot save trapped");
-        }
         if DECLINE.get() {
             println!("snapshot deliberately declined");
             Err("snapshot deliberately declined".into())
