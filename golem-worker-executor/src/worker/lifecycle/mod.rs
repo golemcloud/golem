@@ -518,9 +518,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         ),
                     }
                     // A start that is refused whatever the agent's work records nothing: a
-                    // reconstructed ephemeral agent is never started again, and a shell whose
-                    // cleanup failed is not started before the failure is repaired.
+                    // reconstructed ephemeral agent is never started again, a shell whose
+                    // cleanup failed is not started before the failure is repaired, and a
+                    // never-live agent starts only for a pending update.
                     worker.ensure_may_start(&instance_guard)?;
+                    if !status.may_start() {
+                        return Err(WorkerExecutorError::AgentNeverLive {
+                            agent_id: owned_agent_id.agent_id,
+                        });
+                    }
                     if let super::WorkerInstance::Inactive(error) = instance_guard.state() {
                         return Err(error.clone());
                     }

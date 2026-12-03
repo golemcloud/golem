@@ -17,17 +17,21 @@
 //! requests, concurrent requests and a concurrent revert.
 
 use crate::Tracing;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ResumeWorkerRequest, resume_worker_response,
+};
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::caller::Caller;
 use golem_common::model::oplog::{ControlAction, OplogEntry};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentStatus, IdempotencyKey, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::worker::ManagementControlHook;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, callers, start,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, callers, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -538,6 +542,150 @@ async fn refused_and_ignored_controls_write_no_record(
         vec![]
     );
     Ok(())
+}
+
+/// A never-live agent starts only for a pending update. So it refuses a resume, also a forced
+/// one, with `AgentNeverLive`, and the refused resume records nothing. A resume that the status
+/// refuses first, without `force` on a `Running` agent, records nothing either. The fork that
+/// publishes the agent resumes nothing: the agent holds only the `Control` entries that the fork
+/// copied from the source.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_never_live_agent_refuses_a_resume_and_records_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    // The parked wait of `sleep_p3` must not suspend, so that a cut inside it folds to `Running`.
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.suspend.wait_suspend_grace = Duration::from_secs(300);
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let source = agent_key!("Clock", "never-live-resume");
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &source, "healthcheck", data_value!())
+        .await?;
+    executor
+        .wait_for_status(&source_id, AgentStatus::Idle, Duration::from_secs(20))
+        .await?;
+    let idle_cut = last_index(&executor, &source_id).await;
+    let sleeping = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let source = source.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(&component, &source, "sleep_p3", data_value!(60u64))
+                .await
+        }
+    });
+    executor
+        .wait_for_status(&source_id, AgentStatus::Running, Duration::from_secs(20))
+        .await?;
+    let running_cut = last_index(&executor, &source_id).await;
+    executor.as_requester(carol()).interrupt(&source_id).await?;
+    assert!(sleeping.await?.is_err());
+    executor
+        .wait_for_status(
+            &source_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(10),
+        )
+        .await?;
+    let interrupted_cut = last_index(&executor, &source_id).await;
+    let source_oplog = executor.stored_oplog(&source_id.agent_id).await;
+
+    for (name, cut) in [
+        ("idle", idle_cut),
+        ("running", running_cut),
+        ("interrupted", interrupted_cut),
+    ] {
+        for force in [false, true] {
+            let fork = executor.fork_worker_never_live(&source_id, cut).await?;
+            let forked = executor.stored_oplog(&fork.agent_id).await;
+            assert_eq!(
+                requested(&controls(&forked)),
+                requested(&controls(&source_oplog[..u64::from(cut) as usize])),
+                "{name}: the fork records only the copied controls"
+            );
+
+            let refusal = resume_refusal(&executor.as_requester(alice()), &fork, force).await?;
+            if name == "running" && !force {
+                assert!(
+                    matches!(refusal, WorkerExecutorError::InvalidRequest { .. }),
+                    "{name}, force {force}: {refusal:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        refusal,
+                        WorkerExecutorError::AgentNeverLive { agent_id } if agent_id == fork.agent_id
+                    ),
+                    "{name}, force {force}: {refusal:?}"
+                );
+            }
+            assert_eq!(
+                executor.stored_oplog(&fork.agent_id).await,
+                forked,
+                "{name}, force {force}: a refused resume records nothing"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The requester and action of each record of `controls`.
+fn requested(records: &[(usize, Caller, ControlAction)]) -> Vec<(Caller, ControlAction)> {
+    records
+        .iter()
+        .map(|(_, requester, action)| (requester.clone(), action.clone()))
+        .collect()
+}
+
+async fn last_index(executor: &TestWorkerExecutor, worker_id: &OwnedAgentId) -> OplogIndex {
+    OplogIndex::from_u64(executor.stored_oplog(&worker_id.agent_id).await.len() as u64)
+}
+
+/// The error of a resume of `worker_id` that the executor refuses.
+async fn resume_refusal(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    force: bool,
+) -> anyhow::Result<WorkerExecutorError> {
+    let response = executor
+        .client
+        .clone()
+        .resume_worker(ResumeWorkerRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            force: Some(force),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(executor.requester().into()),
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(resume_worker_response::Result::Failure(error)) => {
+            WorkerExecutorError::try_from(error).map_err(|error| anyhow::anyhow!(error))
+        }
+        other => Err(anyhow::anyhow!("the resume was not refused: {other:?}")),
+    }
 }
 
 /// Concurrent interrupts give one record and one effect.
