@@ -217,9 +217,9 @@ func (g *GraphBuilder) projectConfigExamples(graph types.SchemaGraph) {
 		}
 		return body
 	}
-	// A discriminator names a field of its branch schema, not arbitrary data.
-	// Resolve it by field position so the ordinary Go plural rule does not
-	// hide the native identifier needed by the config projection.
+	// An absent-field discriminator can name a field declared by another branch.
+	// Resolve names by field position across the union, not by normalizing an
+	// already-normalized ordinary name.
 	for idx, codec := range g.origins {
 		node := &graph.TypeNodes[idx]
 		if node.Body.Tag() != types.SchemaTypeBodyUnionType {
@@ -229,28 +229,48 @@ func (g *GraphBuilder) projectConfigExamples(graph types.SchemaGraph) {
 		source := bodyAt(native, native.Root).UnionType()
 		union := node.Body.UnionType()
 		union.Branches = slices.Clone(union.Branches)
-		for i := range union.Branches {
-			branch := &union.Branches[i]
-			from := bodyAt(native, source.Branches[i].Body)
-			to := bodyAt(graph, branch.Body)
-			if from.Tag() != types.SchemaTypeBodyRecordType {
-				continue
-			}
-			rename := func(name string) string {
+		rename := func(name string) string {
+			var projected string
+			for i, branch := range union.Branches {
+				from := bodyAt(native, source.Branches[i].Body)
+				to := bodyAt(graph, branch.Body)
+				if from.Tag() != types.SchemaTypeBodyRecordType {
+					continue
+				}
 				for j, field := range from.RecordType() {
 					if field.Name == name {
-						return to.RecordType()[j].Name
+						candidate := to.RecordType()[j].Name
+						if projected != "" && projected != candidate {
+							g.configError(codec.Typ, fmt.Errorf("discriminator field %q has ambiguous config names %q and %q", name, projected, candidate))
+							return name
+						}
+						projected = candidate
 					}
 				}
-				return name
 			}
+			if projected != "" {
+				return projected
+			}
+			return name
+		}
+		for i := range union.Branches {
+			branch := &union.Branches[i]
 			switch branch.Discriminator.Tag() {
 			case types.DiscriminatorRuleFieldEquals:
 				field := branch.Discriminator.FieldEquals()
 				field.FieldName = rename(field.FieldName)
 				branch.Discriminator = types.MakeDiscriminatorRuleFieldEquals(field)
 			case types.DiscriminatorRuleFieldAbsent:
-				branch.Discriminator = types.MakeDiscriminatorRuleFieldAbsent(rename(branch.Discriminator.FieldAbsent()))
+				field := rename(branch.Discriminator.FieldAbsent())
+				body := bodyAt(graph, branch.Body)
+				if body.Tag() == types.SchemaTypeBodyRecordType {
+					for _, declared := range body.RecordType() {
+						if declared.Name == field {
+							g.configError(codec.Typ, fmt.Errorf("absent discriminator field %q is declared by its config branch", field))
+						}
+					}
+				}
+				branch.Discriminator = types.MakeDiscriminatorRuleFieldAbsent(field)
 			}
 		}
 		node.Body = types.MakeSchemaTypeBodyUnionType(union)

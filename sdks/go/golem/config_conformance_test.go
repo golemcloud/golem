@@ -319,6 +319,34 @@ func TestStaticConfigRejectsInvalidDeclarations(t *testing.T) {
 			check(t, register, "use a whole-record default or golemConfig:\"nested\"")
 		}
 	})
+	t.Run("hidden interface declarations", func(t *testing.T) {
+		for _, agentFirst := range []bool{false, true} {
+			for _, variant := range []bool{false, true} {
+				t.Run(fmt.Sprintf("agent-first=%t/variant=%t", agentFirst, variant), func(t *testing.T) {
+					check(t, func(d *definitions) {
+						agent := func() {
+							if variant {
+								cfgConfiguredAgent[struct{ Data configExampleCase }](d)
+							} else {
+								cfgConfiguredAgent[struct{ Data configExampleUnion }](d)
+							}
+						}
+						if agentFirst {
+							agent()
+						}
+						if variant {
+							defineVariantInto[configExampleCase](d, Case[configTaggedPayload]("tagged"))
+						} else {
+							defineUnionInto[configExampleUnion](d, Branch[configTaggedPayload]("tagged", ByFieldPresent("limit")))
+						}
+						if !agentFirst {
+							agent()
+						}
+					}, "use a whole-record default or golemConfig:\"nested\"")
+				})
+			}
+		}
+	})
 	t.Run("valid declarations", func(t *testing.T) {
 		withDefs(t, func(d *definitions) {
 			cfgConfiguredAgent[NoConfig](d)
@@ -569,10 +597,25 @@ type configExampleCase interface{ configExampleCase() }
 type configExampleUnion interface{ configExampleUnion() }
 type configExamplePayload struct{ XML2HTTP string }
 type configExampleEmpty struct{}
+type configPresencePayload struct {
+	XML2HTTP string
+	UserIDs  string
+}
+type configPresenceAlias struct{ UserIds string }
+type configAbsenceAlias struct{ Xml2http string }
+type configTaggedPayload struct {
+	Limit uint32 `golemDefault:"7"`
+}
 
-func (configExamplePayload) configExampleCase()  {}
-func (configExampleEmpty) configExampleCase()    {}
-func (configExamplePayload) configExampleUnion() {}
+func (configExamplePayload) configExampleCase()   {}
+func (configExampleEmpty) configExampleCase()     {}
+func (configExamplePayload) configExampleUnion()  {}
+func (configExampleEmpty) configExampleUnion()    {}
+func (configPresencePayload) configExampleUnion() {}
+func (configPresenceAlias) configExampleUnion()   {}
+func (configAbsenceAlias) configExampleUnion()    {}
+func (configTaggedPayload) configExampleCase()    {}
+func (configTaggedPayload) configExampleUnion()   {}
 
 type configExampleNode struct {
 	XML2HTTP string
@@ -580,6 +623,68 @@ type configExampleNode struct {
 }
 
 func TestStaticConfigCanonicalNestedExamples(t *testing.T) {
+	t.Run("union presence", func(t *testing.T) {
+		for _, field := range []string{"xml2Http", "userIds"} {
+			t.Run(field, func(t *testing.T) {
+				withDefs(t, func(d *definitions) {
+					defineUnionInto[configExampleUnion](d,
+						Branch[configPresencePayload]("present", ByFieldPresent(field)),
+						Branch[configExampleEmpty]("absent", ByFieldAbsent(field)),
+					)
+					codec := d.Compile(reflect.TypeFor[configExampleUnion]())
+					codec.Metadata = &types.MetadataEnvelope{Examples: []string{`{"xml2Http":"raw","userIds":"kept"}`, `{}`}}
+					cfgConfiguredAgent[struct {
+						Data configExampleUnion `golemDefault:"{\"xml2http\":\"raw\",\"userIDs\":\"kept\"}"`
+					}](d)
+					out, errs := d.discover()
+					if len(errs) != 0 {
+						t.Fatal(errs)
+					}
+					graph, err := witschema.GraphToCore(out[0].Schema)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ref, _ := graph.Ref(out[0].Config[0].ValueType)
+					for input, tag := range map[string]string{`{"xml2http":"raw","userIDs":"kept"}`: "present", `{}`: "absent"} {
+						value, err := ref.PackJSONBytes([]byte(input))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if value.(core.UnionValue).Tag != tag {
+							t.Fatalf("%s selected %s, want %s", input, value.(core.UnionValue).Tag, tag)
+						}
+					}
+					assertConfigExamples(t, out[0].Schema, out[0].Config[0].ValueType)
+				})
+			})
+		}
+	})
+	t.Run("ambiguous union field", func(t *testing.T) {
+		withDefs(t, func(d *definitions) {
+			defineUnionInto[configExampleUnion](d,
+				Branch[configPresencePayload]("first", ByFieldEquals("userIds", "first")),
+				Branch[configPresenceAlias]("second", ByFieldEquals("userIds", "second")),
+			)
+			cfgConfiguredAgent[struct{ Data configExampleUnion }](d)
+			_, errs := d.discover()
+			if !strings.Contains(fmt.Sprint(errs), "ambiguous config names") {
+				t.Fatalf("expected an ambiguous config discriminator, got %v", errs)
+			}
+		})
+	})
+	t.Run("colliding absent union field", func(t *testing.T) {
+		withDefs(t, func(d *definitions) {
+			defineUnionInto[configExampleUnion](d,
+				Branch[configExamplePayload]("present", ByFieldPresent("xml2Http")),
+				Branch[configAbsenceAlias]("absent", ByFieldAbsent("xml2Http")),
+			)
+			cfgConfiguredAgent[struct{ Data configExampleUnion }](d)
+			_, errs := d.discover()
+			if !strings.Contains(fmt.Sprint(errs), `absent discriminator field "xml2http" is declared by its config branch`) {
+				t.Fatalf("expected an unsatisfiable config discriminator to be rejected, got %v", errs)
+			}
+		})
+	})
 	for _, tc := range []struct {
 		name              string
 		typ               reflect.Type

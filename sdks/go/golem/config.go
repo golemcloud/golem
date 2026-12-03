@@ -464,9 +464,14 @@ func (d *definitions) buildConfigDecls(g *engine.GraphBuilder, cds []configDecl)
 
 // prepareConfigMetadata validates static data and decodes source defaults through the
 // owning schema. It never supplies a runtime value: the host resolves defaults.
-func prepareConfigMetadata(at *common.AgentType, sources []configDecl) error {
+func (d *definitions) prepareConfigMetadata(at *common.AgentType, sources []configDecl) error {
 	if len(at.Config) == 0 {
 		return nil
+	}
+	for _, source := range sources {
+		if err := validateConfigValueTags(d, source.typ, source.path, map[reflect.Type]bool{}); err != nil {
+			return err
+		}
 	}
 	converted, err := witschema.GraphToCore(at.Schema)
 	if err != nil {
