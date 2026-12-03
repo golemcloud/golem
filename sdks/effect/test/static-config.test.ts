@@ -4,7 +4,6 @@ import { Effect, Layer, Schema } from "effect"
 import * as Config from "../src/Config.js"
 import { ConfigClient } from "../src/host/ConfigClient.js"
 import { SecretsLive } from "../src/host/SecretsClient.js"
-import { ConfigOwner } from "../src/internal/compiledConfig.js"
 import { configGraph } from "../src/internal/configSchema.js"
 import { guest, loadSnapshot, saveSnapshot } from "../src/internal/guest.js"
 import { __resetAgents, defineAgent } from "../src/Agent.js"
@@ -702,9 +701,7 @@ describe("portable static config", () => {
         tree,
       })
       expect(entries.map((entry) => entry.path)).toEqual([["maxChars"], ["delivery"], ["tree"]])
-      const owner = {}
       const shape = yield* compiled.buildShape().pipe(
-        Effect.provideService(ConfigOwner, owner),
         Effect.provide(
           Layer.succeed(
             ConfigClient,
@@ -717,7 +714,7 @@ describe("portable static config", () => {
           ),
         ),
       ) as Effect.Effect<{ max_chars: Effect.Effect<number, Config.ConfigError> }>
-      expect(yield* shape.max_chars.pipe(Effect.provideService(ConfigOwner, owner))).toBe(0)
+      expect(yield* shape.max_chars).toBe(0)
       const metadata = guest
         .discoverAgentTypes()
         .find((agent) => agent.typeName === "NativeNamesAgent")!
@@ -815,15 +812,13 @@ describe("portable static config", () => {
   )
 
   it.effect(
-    "constructs explicit owner Layers, reads current captures and rejects a retained service for another",
+    "constructs explicit Layers without an owner token and retains service-local cached values",
     () =>
       Effect.gen(function* () {
         const Settings = Config.defineConfig("Static.Layer", {
           maxChars: Config.static(Int32, { defaultValue: 19 }),
         })
         const compiled = yield* Settings.__compile()
-        const owner = {}
-        const other = {}
         let supplied = 0
         const host = Layer.succeed(
           ConfigClient,
@@ -840,23 +835,14 @@ describe("portable static config", () => {
           const settings = yield* Settings
           return yield* settings.maxChars
         }).pipe(Effect.provide(layer))
-        expect(yield* get.pipe(Effect.provideService(ConfigOwner, owner))).toBe(0)
+        expect(yield* get).toBe(0)
         supplied = 7
-        expect(yield* get.pipe(Effect.provideService(ConfigOwner, owner))).toBe(7)
-        expect(yield* get.pipe(Effect.provideService(ConfigOwner, other))).toBe(7)
-        const retained = yield* Settings.pipe(
-          Effect.provide(layer),
-          Effect.provideService(ConfigOwner, owner),
-        )
-        expect(yield* retained.maxChars.pipe(Effect.provideService(ConfigOwner, owner))).toBe(7)
+        expect(yield* get).toBe(7)
+        const retained = yield* Settings.pipe(Effect.provide(layer))
+        expect(yield* retained.maxChars).toBe(7)
         supplied = 13
-        expect(yield* retained.maxChars.pipe(Effect.provideService(ConfigOwner, owner))).toBe(7)
-        const wrongOwner = yield* Effect.result(
-          retained.maxChars.pipe(Effect.provideService(ConfigOwner, other)),
-        )
-        expect(wrongOwner._tag).toBe("Failure")
-        expect((yield* Effect.result(retained.maxChars))._tag).toBe("Failure")
-        expect((yield* Effect.result(get))._tag).toBe("Failure")
+        expect(yield* retained.maxChars).toBe(7)
+        expect(yield* get).toBe(13)
       }),
   )
 
@@ -883,7 +869,6 @@ describe("portable static config", () => {
                 Layer.provide(SecretsLive),
               ),
             ),
-            Effect.provideService(ConfigOwner, {}),
           )
           const result = yield* Effect.result(read)
           expect(result._tag).toBe("Failure")
@@ -931,34 +916,26 @@ describe("portable static config", () => {
               ))._tag,
             ).toBe("Failure")
           }
-          const owner = {}
           let supplied = tree
           const shape = yield* compiled
             .buildShape()
             .pipe(
-              Effect.provideService(ConfigOwner, owner),
               Effect.provideService(
                 ConfigClient,
                 ConfigClient.of({ getConfigValue: () => supplied }),
               ),
             ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
-          expect(yield* shape.delivery.pipe(Effect.provideService(ConfigOwner, owner))).toEqual(
-            valid,
-          )
+          expect(yield* shape.delivery).toEqual(valid)
           supplied = schemaValueToWit(v.record([v.string("Other"), v.u32(7)]))
           const fresh = yield* compiled
             .buildShape()
             .pipe(
-              Effect.provideService(ConfigOwner, owner),
               Effect.provideService(
                 ConfigClient,
                 ConfigClient.of({ getConfigValue: () => supplied }),
               ),
             ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
-          expect(
-            (yield* Effect.result(fresh.delivery.pipe(Effect.provideService(ConfigOwner, owner))))
-              ._tag,
-          ).toBe("Failure")
+          expect((yield* Effect.result(fresh.delivery))._tag).toBe("Failure")
         }
         expect(calls).toBe(0)
       }),
@@ -1001,27 +978,35 @@ describe("portable static config", () => {
     expect(reads).toBeGreaterThan(materializedReads)
   })
 
-  it("rejects a retained Layer through the public dispatcher after owner replacement", async () => {
+  it("keeps a retained Layer's values separate from fresh invocation services", async () => {
     const Settings = Config.defineConfig("Static.Retained", { count: Config.static(Uint32) })
     let retained: typeof Settings.layer | undefined
     defineAgent({
       name: "RetainedStaticConfig",
       id: {},
       config: Settings,
-      methods: { read: method({ input: {}, success: Uint32 }) },
+      methods: {
+        read: method({ input: {}, success: Uint32 }),
+        freshRead: method({ input: {}, success: Uint32 }),
+      },
     }).implement({
       init: () =>
         Effect.gen(function* () {
           retained ??= Layer.succeed(Settings, yield* Settings.pipe(Effect.provide(Settings.layer)))
           return yield* Settings.pipe(Effect.provide(retained))
         }),
-      methods: (settings) => ({ read: () => settings.count }),
+      methods: (settings) => ({
+        read: () => settings.count,
+        freshRead: () => Effect.flatMap(Settings, (current) => current.count),
+      }),
     })
     __setGetConfigValueImpl(() => schemaValueToWit(v.u32(11)))
     await guest.initialize("RetainedStaticConfig", empty())
     expect(schemaValueFromWit((await guest.invoke("read", empty()))!)).toEqual(v.u32(11))
     await __resetAgents()
+    __setGetConfigValueImpl(() => schemaValueToWit(v.u32(29)))
     await guest.initialize("RetainedStaticConfig", empty())
-    await expect(guest.invoke("read", empty())).rejects.toBeDefined()
+    expect(schemaValueFromWit((await guest.invoke("read", empty()))!)).toEqual(v.u32(11))
+    expect(schemaValueFromWit((await guest.invoke("freshRead", empty()))!)).toEqual(v.u32(29))
   })
 })

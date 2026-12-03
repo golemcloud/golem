@@ -110,7 +110,6 @@ export interface ConfigLeaf {
   readonly codec: CompiledWitCodec<Schema.Top>
   readonly declarationGraph: SchemaGraph
   readonly required: boolean
-  readonly static?: boolean
   readonly defaultValue?: CoreTypes.SchemaValueTree
 }
 
@@ -269,7 +268,6 @@ export const compileConfig = (
             codec,
             declarationGraph: codec.graph,
             required: true,
-            static: true,
             defaultValue,
           })
           return
@@ -356,7 +354,7 @@ export const compileConfig = (
 
 export interface ConfigStatics<F extends ConfigFields> {
   readonly fields: F
-  /** Construct the service in the current owner context. @since 1.6.0 @category layers */
+  /** Construct the service from the provided config and secret hosts. @since 1.6.0 @category layers */
   readonly layer: Layer.Layer<ConfigShape<F>, UnsupportedSchemaError, ConfigClient | SecretsClient>
   readonly __compile: () => Effect.Effect<CompiledConfig, UnsupportedSchemaError>
   readonly __cfgTag: ConfigShape<F>

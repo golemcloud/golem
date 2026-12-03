@@ -373,13 +373,12 @@ positions retain their shape. Catalog paths are exact and are not recased by the
 
 `defineConfig` returns an explicit Context service and a `.layer`. Setting an agent's `config`
 provides that service during initialization, invocation and snapshot hooks. User Layers can depend
-on it normally; `.layer` can also construct the service within the current agent owner context.
+on it normally; `.layer` can also construct the service from the provided config and secret hosts,
+without an SDK owner token.
 Non-secret leaves, including `Config.static` values, cache their first read within that
 service. The dispatcher supplies a fresh service for each invocation; retaining a service also
-retains its cached values. Values saved by application code remain application state. Retaining a
-service or a memoized Layer and reading a `Config.static` value for another owner fails instead of
-returning the previous owner's value, including after a cache hit. Reading a `Config.static` value
-outside an agent owner context also fails.
+retains its cached values, including through a retained Layer. Secret reads remain fresh.
+Values saved by application code remain application state.
 
 Config is never stored in SDK snapshots. Restoration obtains the host's recorded owner capture,
 not a new SDK-local evaluation of defaults.
