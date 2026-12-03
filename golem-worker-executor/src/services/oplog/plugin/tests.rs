@@ -698,6 +698,19 @@ impl Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
         let gate = if matches!(entry, OplogEntry::OplogProcessorCheckpoint { .. }) {
             self.checkpoint_add_gate.lock().unwrap().take()
@@ -1790,6 +1803,73 @@ async fn cached_skipped_cached_range_uses_whole_range_fallback() {
 }
 
 #[test]
+#[test_r::timeout("60s")]
+async fn forwarded_ephemeral_atomic_batch_waits_for_its_isolated_storage_receipt() {
+    use crate::services::oplog::multilayer::OplogArchive;
+
+    let fixture = crate::services::oplog::ephemeral::tests::fixture(8192).await;
+    let grant_id = PluginInstallationId::new();
+    let (metadata, status_lock) = test_worker_metadata(HashSet::from([grant_id]));
+    let oplog = Arc::new(
+        ForwardingOplog::new(
+            fixture.oplog.clone(),
+            Arc::new(RecordingOplogProcessorPlugin::new()),
+            Arc::new(FakeComponentService::with_one_oplog_processor_plugin(
+                grant_id,
+            )),
+            metadata,
+            status_lock,
+            OplogIndex::NONE,
+            Box::new(|| {}),
+            usize::MAX,
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
+    oplog.add(grow_memory(17)).await.unwrap();
+    let entries = vec![grow_memory(29), grow_memory(43), grow_memory(61)];
+    let write = tokio::spawn({
+        let oplog = oplog.clone();
+        let entries = entries.clone();
+        async move { oplog.add_atomic_batch(entries).await }
+    });
+    fixture.archive.wait_for_appends(1).await;
+    assert!(!write.is_finished());
+    fixture.archive.release(1);
+    fixture.archive.wait_for_appends(2).await;
+    assert!(
+        !write.is_finished(),
+        "forwarding must not acknowledge a buffered authority batch"
+    );
+    let stored = fixture
+        .archive
+        .read_source(OplogIndex::INITIAL, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "the authority batch must not share the prefix write"
+    );
+    fixture.archive.release(1);
+    let added = write.await.unwrap().unwrap();
+    assert_eq!(
+        added
+            .iter()
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>(),
+        entries
+    );
+    let report = oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(report.len(), 4);
+    assert_eq!(
+        oplog.inspect_state().await.last_oplog_idx,
+        OplogIndex::from_u64(4)
+    );
+    oplog.stop_and_wait().await.unwrap();
+}
+
+#[test]
 async fn empty_uncached_batch_releases_cache_without_advancing_index() {
     let grant_id = PluginInstallationId::new();
     let (oplog, _inner, _recording_plugin, status_writer) =
@@ -2246,6 +2326,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
                 start_index: start,
                 partial: Some(payload),
                 span_finished: None,
+                awaited_rpc_binding: None,
             }
         } else {
             OplogEntry::End {

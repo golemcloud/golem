@@ -461,6 +461,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }

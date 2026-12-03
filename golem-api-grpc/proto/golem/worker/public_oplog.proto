@@ -93,7 +93,14 @@ message OplogEntry {
     ResumeRequestedParameters ResumeRequested = 81;
     InvocationCancelRequestedParameters InvocationCancelRequested = 82;
     InvocationCancelDeliveredParameters InvocationCancelDelivered = 83;
+    AwaitedRpcParameters AwaitedRpc = 84;
   }
+}
+
+message AwaitedRpcParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  string record_kind = 3;
 }
 
 message SecretStandInCreatedParameters {

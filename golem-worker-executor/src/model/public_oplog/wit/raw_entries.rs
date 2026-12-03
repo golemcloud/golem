@@ -116,6 +116,7 @@ before (value) {}
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
         partial: params.partial.map(oplog_payload_from_wit),
         span_finished: params.span_finished.map(raw_span_finished_from_wit).transpose()?,
+        awaited_rpc_binding: params.awaited_rpc_binding.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     AgentInvocationStarted { override (oplog::OplogEntry::AgentInvocationStarted(params)) => {
                     let trace_id = golem_common::model::invocation_context::TraceId::from_string(
@@ -563,6 +564,10 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
     } }
+    AwaitedRpc { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        record: oplog_payload_from_wit(params.record),
+    } }
     InvocationCancelDelivered { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
@@ -723,6 +728,7 @@ before (value) {}
         start_index: start_index.into(),
         partial: partial.map(oplog_payload_to_wit).transpose()?,
         span_finished: span_finished.map(raw_span_finished_to_wit),
+        awaited_rpc_binding: awaited_rpc_binding.map(Into::into),
     } }
     AgentInvocationStarted { record () => RawAgentInvocationStartedParameters {
         timestamp: timestamp.into(),
@@ -1079,6 +1085,10 @@ before (value) {}
     InvocationCancelRequested { record () => InvocationCancelRequestedParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+    } }
+    AwaitedRpc { record () => RawAwaitedRpcParameters {
+        timestamp: timestamp.into(),
+        record: oplog_payload_to_wit(record)?,
     } }
     InvocationCancelDelivered { record () => RawInvocationCancelDeliveredParameters {
         timestamp: timestamp.into(),

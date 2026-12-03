@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod awaited_rpc;
 pub mod call_link;
 pub mod matcher;
 pub mod payload;
@@ -29,6 +30,7 @@ pub use crate::base_model::oplog::{
     ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
     StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
 };
+pub use awaited_rpc::*;
 pub use payload::*;
 pub use public_types::*;
 pub use raw_types::*;
@@ -220,6 +222,7 @@ impl OplogEntry {
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -314,6 +317,7 @@ impl OplogEntry {
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::InvocationCancelDelivered { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -462,6 +466,7 @@ impl OplogScopeProjection {
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }

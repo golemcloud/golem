@@ -18,7 +18,7 @@ use golem_common::serialization::DecodeError;
 use std::ops::ControlFlow;
 
 use super::ingress::EnqueueInvocationOutcome;
-use super::state_actor::StoredAppend;
+use super::state_actor::{InvocationAdmission, StoredAppend};
 
 struct StreamRecoveryWake(WorkerExecutorError);
 
@@ -138,7 +138,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         mut acceptance: golem_common::model::durable_stream::StreamSessionAcceptance,
         attempt_id: AttemptId,
         committed: tokio::sync::oneshot::Sender<()>,
+        admission: Option<Arc<InvocationAdmission>>,
     ) -> Result<(StreamSessionAttachedRecord, bool), WorkerExecutorError> {
+        let admission = match admission {
+            Some(admission) => admission,
+            None => {
+                self.state_actor
+                    .begin_invocation_admission(&invocation, None)
+                    .await?
+            }
+        };
         let worker = self.clone();
         self.tasks.finish_on_drop(tokio::spawn(async move {
             let key = Self::require_idempotency_key(&invocation)?;
@@ -181,8 +190,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 };
                 worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
                     attached.acceptance.expiry_deadline_millis).await?;
-                match worker.enqueue_worker_invocation_with_attachment(invocation,
-                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone()), true).await? {
+                match worker.enqueue_worker_invocation_admitted(invocation,
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone()), Some(admission.clone()), true).await? {
                     EnqueueInvocationOutcome::Appended { stored: StoredAppend::Reported(index), .. } => {
                         attached.pending_invocation_oplog_index = index;
                         (attached, false)
@@ -513,6 +522,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         request: DurableStreamingInvocationRequest,
     ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
+        self.accept_durable_streaming_invocation_admitted(request, None)
+            .await
+    }
+
+    pub(crate) async fn accept_durable_streaming_invocation_admitted(
+        self: &Arc<Self>,
+        request: DurableStreamingInvocationRequest,
+        invocation_admission: Option<Arc<InvocationAdmission>>,
+    ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
         let worker = self.clone();
         let result = self
             .tasks
@@ -522,6 +540,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         request,
                         DurableStreamingAcceptanceMatch::ExactAttempt,
                         None,
+                        invocation_admission,
                     )
                     .await
             }))
@@ -555,6 +574,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             request,
             DurableStreamingAcceptanceMatch::StreamSlotSession,
             Some(creation_admission),
+            None,
         )
         .await
     }
@@ -563,7 +583,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         request: DurableStreamingInvocationRequest,
         acceptance_match: DurableStreamingAcceptanceMatch,
         creation_admission: Option<durable_stream_slots::StreamSessionCreationAdmission>,
+        invocation_admission: Option<Arc<InvocationAdmission>>,
     ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
+        let invocation_admission = match invocation_admission {
+            Some(admission) => admission,
+            None => {
+                self.state_actor
+                    .begin_invocation_admission(&request.invocation, None)
+                    .await?
+            }
+        };
         let producer = self.durable_stream_producer().await?;
         let instance_guard = self.lock_non_stopping_worker_owned().await;
         if self.owner_retirement_requested.is_cancelled() {
@@ -585,6 +614,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     creation_admission
                         .as_ref()
                         .map(|admission| admission.route_scope.clone()),
+                    invocation_admission,
                 )
                 .await;
             drop(creation_admission);
@@ -600,7 +630,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         producer: Arc<DurableStreamStore>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         route_scope: Option<String>,
+        invocation_admission: Arc<InvocationAdmission>,
     ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
+        // The lifecycle guard excludes cancellation and reservation until acceptance commits.
+        // Revalidate after acquiring it, since either decision may have won while it was queued.
+        self.state_actor
+            .validate_invocation_admission(invocation_admission.clone())
+            .await?;
         let projection_lease = self
             .durable_stream_producer
             .retain_projection()
