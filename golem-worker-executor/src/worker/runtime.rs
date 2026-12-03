@@ -778,34 +778,14 @@ impl RunningWorker {
                 Arc::downgrade(&parent.active_agents()),
                 crate::filesystem_pressure::FilesystemWritePressurePolicy::from_config(pressure),
             );
-        let created = match filesystems
+        let created = filesystems
             .create_fresh_with_pressure_recovery(
                 parent.owned_agent_id.clone(),
                 limits,
                 pressure_recovery,
             )
             .await
-        {
-            Ok(created) => created,
-            Err(failure) => {
-                let source = failure.source;
-                let filesystem_cleanup_failure = source.cleanup_failed().then(|| {
-                    UnloadCleanupFailure::Other(WorkerExecutorError::runtime(source.to_string()))
-                });
-                let error = crate::services::agent_filesystem::Error::Sandbox(source);
-                return Err(Self::end_failed_start(
-                    &parent,
-                    &start_filesystem.replay().role,
-                    pending_update_ref.as_ref(),
-                    start_outcome::RawStartError::Filesystem(&error),
-                    async move |error| CreateWorkerInstanceError::Failed {
-                        error,
-                        filesystem_cleanup_failure,
-                    },
-                )
-                .await);
-            }
-        };
+            .map_err(CreateWorkerInstanceError::from)?;
         created.observe_release(&parent.release_scope());
         let retained_memory_grant = parent.linear_memory_grant();
         let admitted_startup_bytes = retained_memory_grant.lock().unwrap().bytes();
@@ -1435,6 +1415,19 @@ pub(in crate::worker) fn shared_linear_memory_error<Ctx: WorkerCtx>(
         parent.owned_agent_id.agent_id(),
         SHARED_LINEAR_MEMORY_ERROR,
     )
+}
+
+impl From<crate::services::agent_filesystem::CreateFailure> for CreateWorkerInstanceError {
+    fn from(failure: crate::services::agent_filesystem::CreateFailure) -> Self {
+        Self::Failed {
+            error: WorkerExecutorError::recovery_required(failure.source.to_string()),
+            filesystem_cleanup_failure: failure.source.cleanup_failed().then(|| {
+                UnloadCleanupFailure::Other(WorkerExecutorError::runtime(
+                    failure.source.to_string(),
+                ))
+            }),
+        }
+    }
 }
 
 impl From<WorkerExecutorError> for CreateWorkerInstanceError {
