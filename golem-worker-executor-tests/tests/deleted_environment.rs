@@ -14,8 +14,9 @@
 
 //! The executor runs no agent of a deleted environment. A call to an agent that is not loaded
 //! fails before the start, because the component lookup finds no component. An agent that
-//! construction publishes after the deletion is retired before it starts. Recovery after a
-//! restart skips an agent of a deleted environment.
+//! construction publishes after the deletion is retired before it starts. A cursor expiry retires
+//! a loaded agent whose delete event the executor missed. Recovery after a restart skips an agent
+//! of a deleted environment.
 
 use crate::Tracing;
 use anyhow::anyhow;
@@ -751,7 +752,8 @@ async fn stop_the_executor_of_a_running_agent(
         .executor
         .wait_for_status(&agent, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
-    // The call holds a clone of the executor, so the test drops it before the executor stops.
+    // The call holds a clone of the executor. The test ends the call, so that the drop of the
+    // fixture below drops the last clone.
     call.abort();
     let _ = call.await;
     // The executor writes nothing more to the oplog after its invocation loops stop.

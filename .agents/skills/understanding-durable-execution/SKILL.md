@@ -1912,7 +1912,14 @@ environment is usable again without an event.
   revision under the worker lifecycle lock. On `ComponentNotFound` it records the retirement, then
   retires the generation before its completion reaches a caller. So no start of it runs, and it
   writes no `Error` entry. The retirement can record `Interrupted`, as the unload does. A caller
-  that starts the generation gets the retirement error.
+  that starts the generation gets the retirement error. Any other lookup result leaves the
+  generation as it is.
+- **Missed delete event.** A `CursorExpired` event means that the executor can have missed
+  `EnvironmentDeleted` or `ApplicationDeleted`. After the handler flushes the caches and checks
+  the tracked cards again, `ActiveAgents::unload_deleted_environments` looks up the revision of
+  each resolved agent. On `ComponentNotFound` it retires the agent through
+  `retire_for_deleted_environment`, as late construction does. Any other lookup result leaves
+  the agent as it is.
 - **Recovery.** After a restart, the recovery scan skips an agent whose revision lookup gives
   `ComponentNotFound` (`enum_workers_at_key`). Its member stays in the recovery index, with its
   oplog and filesystem snapshots. After a restore, an `Interrupted` agent runs again at its next
@@ -1921,7 +1928,11 @@ environment is usable again without an event.
 - **Failed unload.** A retirement whose stop failed keeps its generation cached. The retirement
   for a deleted environment tries the stop again (`StopRequest::RetryFailed`). The delay between
   two tries grows to 30 seconds. It tries until it succeeds, the generation is no longer cached,
-  the shard moves, or the executor stops.
+  the shard moves, or the executor stops. It does not try again a stop that ended in a failed
+  cleanup (`WorkerInstance::CleanupFailed`), because a retry cannot change that state. Then it
+  logs one warning and ends (`must_retry`). The recorded retirement refuses each start of the
+  generation (`startup.rs`), and a call that waits for its successor gets the cleanup error
+  (`successor_generation`).
 
 ## Oplog model
 
