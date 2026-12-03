@@ -188,11 +188,16 @@ async fn find(
     let others = record
         .link_groups
         .iter()
-        .flat_map(|group| group.others.iter().map(move |other| (other, &group.first)))
+        .flat_map(|group| {
+            group
+                .others
+                .iter()
+                .map(move |other| (&**other, &*group.first))
+        })
         .collect::<Vec<_>>();
     let is_file_of_record = |path: &Path| {
         record.left_out.iter().any(|left_out| &**left_out == path)
-            || others.iter().any(|(other, _)| &***other == path)
+            || others.iter().any(|(other, _)| *other == path)
     };
     // A name above the path that the record makes a file is no directory.
     if relative.ancestors().skip(1).any(is_file_of_record) {
@@ -318,12 +323,12 @@ async fn restore_saved(
     directory: &ScratchDirectory,
     snapshot: &impl RestoreFile,
     relative: &Path,
-    others: &[(&Box<Path>, &Box<Path>)],
+    others: &[(&Path, &Path)],
 ) -> Result<Found, SnapshotReadFailure> {
     let saved = others
         .iter()
-        .find(|(other, _)| &***other == relative)
-        .map_or(relative, |(_, first)| &***first);
+        .find(|(other, _)| *other == relative)
+        .map_or(relative, |(_, first)| *first);
     let into = directory.path().join("file");
     tokio::fs::create_dir(&into)
         .await
