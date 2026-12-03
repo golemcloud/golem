@@ -560,6 +560,7 @@ message GetFileContentsRequest {
   golem.component.Caller caller = 9;
   golem.worker.FileByteSelection selection = 7;
   optional golem.component.ComponentId component_id = 8;
+  golem.worker.FileReadMode mode = 10;
 }
 
 message GetFileContentsResponse {

@@ -3440,6 +3440,7 @@ async fn ordinary_traffic_lazy_openapi_corpus() {
     harness.file_reads.responses.lock().unwrap().push_back(
         std::future::ready(Ok(FileReadResponse {
             head: FileReadHead::Absent,
+            source: golem_common::model::filesystem::FileReadSource::Live,
             body: futures::stream::empty().boxed(),
         }))
         .boxed(),

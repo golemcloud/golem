@@ -1284,6 +1284,14 @@ paths:
       tags:
       - Worker
       summary: Get contents of a file in an agent
+      description: |-
+        A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest
+        filesystem snapshot, as a recovery of the agent restores it, without a start of the agent.
+        An unloaded agent without a snapshot is loaded and gives its live file. A failed agent
+        without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
+        run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+        `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
+        the snapshot.
       parameters:
       - name: environment_id
         schema:
@@ -1316,6 +1324,13 @@ paths:
         required: false
         deprecated: false
         explode: true
+      - name: latest
+        schema:
+          type: boolean
+        in: query
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
@@ -1324,6 +1339,19 @@ paths:
               schema:
                 type: string
                 format: binary
+          headers:
+            GOLEM-FILE-SOURCE:
+              description: '`live` for the live files of the agent, `snapshot` for a filesystem snapshot.'
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-FILE-SNAPSHOT-INDEX:
+              description: The oplog index of the filesystem snapshot, for a `snapshot` source.
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '400':
           description: ''
           content:

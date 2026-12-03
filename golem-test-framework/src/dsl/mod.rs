@@ -49,6 +49,7 @@ use golem_common::model::component::{
     ComponentRevision, ComponentUpdate, PluginComponentSource, PluginGrantSource,
     PluginInstallation, PluginInstallationSource, PluginPriority,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
 };
@@ -1255,8 +1256,23 @@ pub trait TestDsl {
         path: &str,
     ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
 
-    async fn get_file_contents(&self, agent_id: &OwnedAgentId, path: &str)
-    -> anyhow::Result<Bytes>;
+    /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
+    /// an unloaded or failed agent gives the file of its newest filesystem snapshot; with
+    /// `latest`, an agent that can run is loaded and gives its live file.
+    async fn read_file(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)>;
+
+    async fn get_file_contents(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+    ) -> anyhow::Result<Bytes> {
+        Ok(self.read_file(agent_id, path, false).await?.1)
+    }
 
     /// Forks the agent at `oplog_index` into a new agent of the same type and environment.
     /// Golem issues the ID of the new agent.

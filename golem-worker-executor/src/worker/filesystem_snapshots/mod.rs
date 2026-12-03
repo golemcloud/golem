@@ -1391,6 +1391,70 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map(|snapshot| snapshot.index),
         }
     }
+    /// The filesystem snapshot that a start of `status` restores now, with the oplog index of the
+    /// record that names it. It selects as [`Worker::select_start`] does and plans as
+    /// [`StartFilesystem::load_and_plan`] does, and it starts nothing and writes nothing. `None`
+    /// when the start restores no named snapshot, or this executor keeps no filesystem snapshots.
+    /// A record that a start would confirm first is not selected.
+    pub(crate) async fn filesystem_snapshot_of_start(
+        &self,
+        status: &AgentStatusRecord,
+    ) -> Result<Option<(OplogIndex, StoreRestore)>, WorkerExecutorError> {
+        let snapshots = self.agent_filesystem_snapshots();
+        if !snapshots.is_enabled() {
+            return Ok(None);
+        }
+        let selection = self.select_start(status).await?;
+        let (index, manual_name) = match &selection.baseline {
+            SelectedBaseline::Periodic(snapshot)
+            | SelectedBaseline::AssistedPending { snapshot, .. } => (snapshot.index, None),
+            SelectedBaseline::AssistedPromoted { index, .. } => (*index, None),
+            SelectedBaseline::ManualPending { head, .. } => (
+                head.oplog_index,
+                self.manual_update_filesystem_snapshot(head.oplog_index)
+                    .await?,
+            ),
+            SelectedBaseline::ManualPromoted { index, .. } => (
+                *index,
+                self.manual_update_filesystem_snapshot(*index).await?,
+            ),
+            SelectedBaseline::InitialFiles => return Ok(None),
+        };
+        let Ok(plan) = plan_start(&selection.baseline, manual_name.as_ref(), true) else {
+            return Ok(None);
+        };
+        let TreeSource::Store(name) = &plan.source else {
+            return Ok(None);
+        };
+        let agent_snapshots = AgentSnapshots::agent(
+            &self.owned_agent_id,
+            self.initial_worker_metadata.fingerprint,
+        );
+        Ok(snapshots
+            .restore(&agent_snapshots, name)
+            .ok()
+            .map(|restore| (index, restore)))
+    }
+    /// The filesystem snapshot name of the snapshot-based manual update whose `PendingUpdate`
+    /// entry is at `index`.
+    async fn manual_update_filesystem_snapshot(
+        &self,
+        index: OplogIndex,
+    ) -> Result<Option<FilesystemSnapshotName>, WorkerExecutorError> {
+        match self.oplog.read(index).await? {
+            OplogEntry::PendingUpdate {
+                description:
+                    UpdateDescription::SnapshotBased {
+                        filesystem_snapshot,
+                        ..
+                    },
+                ..
+            } => Ok(filesystem_snapshot),
+            other => Err(WorkerExecutorError::unknown(format!(
+                "Expected a snapshot-based PendingUpdate oplog entry at index {index}, but found {other:?}"
+            ))),
+        }
+    }
 }
 
 impl StartFilesystem {
@@ -1420,25 +1484,10 @@ impl StartFilesystem {
                     }
                 }
             }
-            snapshot_selection::SelectedBaseline::ManualPromoted { index, .. } => {
-                match parent.oplog.read(*index).await? {
-                    OplogEntry::PendingUpdate {
-                        description:
-                            UpdateDescription::SnapshotBased {
-                                filesystem_snapshot,
-                                ..
-                            },
-                        ..
-                    } => filesystem_snapshot,
-                    other => {
-                        return Err(StartFilesystemError::Other(WorkerExecutorError::unknown(
-                            format!(
-                                "Expected a snapshot-based PendingUpdate oplog entry at index {index}, but found {other:?}"
-                            ),
-                        )));
-                    }
-                }
-            }
+            snapshot_selection::SelectedBaseline::ManualPromoted { index, .. } => parent
+                .manual_update_filesystem_snapshot(*index)
+                .await
+                .map_err(StartFilesystemError::Other)?,
             _ => None,
         };
         let snapshots = parent.agent_filesystem_snapshots();

@@ -2009,7 +2009,8 @@
         "agentId",
         "path",
         "outputPath",
-        "bytes"
+        "bytes",
+        "source"
       ],
       "properties": {
         "$type": {
@@ -2031,6 +2032,40 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "source": {
+          "description": "Where the read found the file: the live files of the agent, or the filesystem snapshot whose record is at `oplogIndex`.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "live"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "oplogIndex"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "snapshot"
+                },
+                "oplogIndex": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
         }
       },
       "additionalProperties": false

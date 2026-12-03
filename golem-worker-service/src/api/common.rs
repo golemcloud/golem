@@ -280,6 +280,9 @@ impl From<WorkerServiceError> for ApiEndpointError {
                 golem_common::model::filesystem::FileReadError::InvalidTarget
                 | golem_common::model::filesystem::FileReadError::InvalidSelection,
             ) => Self::bad_request(api::error_code::VALIDATION_ERROR, error),
+            WorkerServiceError::FileRead(
+                golem_common::model::filesystem::FileReadError::FilesNotReconstructible,
+            ) => Self::conflict(api::error_code::AGENT_FILES_NOT_RECONSTRUCTIBLE, error),
             WorkerServiceError::FileRead(_) => {
                 Self::internal(api::error_code::INTERNAL_UNKNOWN, error)
             }

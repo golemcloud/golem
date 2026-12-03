@@ -1,0 +1,297 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Reads one file of an agent filesystem from a filesystem snapshot, as a start restores it,
+//! without a restore of the whole tree.
+
+use super::baseline::{CaptureRecord, RECORD_FILE, TREE_DIRECTORY};
+use crate::filesystem::host_directories::{HostDirectory, HostPath};
+use crate::filesystem_snapshot::SavedEntry;
+use crate::services::file_loader::FileLoader;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::filesystem::{
+    FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
+    FileReadMetadata, FileReadSource, validate_file_read_path,
+};
+use golem_service_base::model::FileReadResponse;
+use std::ffi::OsStr;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+/// Writes one regular file of the saved capture directory into an empty host directory, as
+/// [`crate::filesystem_snapshot::FilesystemSnapshotStore::restore_file`] does. The path is
+/// relative to the capture directory, which holds `tree/` and `record.json`.
+pub(crate) trait RestoreFile: Send + Sync {
+    fn restore_file(
+        &self,
+        path: &Path,
+        into: &Path,
+    ) -> impl Future<Output = Result<SavedEntry, anyhow::Error>> + Send;
+}
+
+/// Reads the file at the guest path `path` from the filesystem snapshot that `snapshot` restores,
+/// whose record is at the oplog index of `source`.
+///
+/// A start restores `tree/` and then adds what the record names: the other names of each file with
+/// more than one name, and each read-only declared file that the tree leaves out, from the
+/// initial-file cache. The read finds the file in the same way, so it gives the content that a
+/// start gives at the path. A left-out file has no saved modification time. The read writes into a
+/// new directory below `scratch`, which goes away when the body ends or drops. A failure of the
+/// store or of the cache gives `Storage`.
+pub(crate) async fn read_snapshot_file(
+    scratch: &HostPath,
+    loader: &FileLoader,
+    environment_id: EnvironmentId,
+    snapshot: &impl RestoreFile,
+    source: FileReadSource,
+    path: &str,
+    selection: FileByteSelection,
+) -> Result<FileReadResponse, FileReadError> {
+    validate_file_read_path(path)?;
+    selection.validate()?;
+    let relative = PathBuf::from(&path[1..]);
+    let directory = ScratchDirectory(Some(
+        HostDirectory::create_in(scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
+            .await
+            .map_err(|error| storage("make the directory of a snapshot read", error))?,
+    ));
+    let found = find(&directory, loader, environment_id, snapshot, &relative).await?;
+    let (file, modified) = match found {
+        Found::Rejected(head) => {
+            return Ok(FileReadResponse {
+                head,
+                source,
+                body: Box::pin(futures::stream::empty()),
+            });
+        }
+        Found::File { path, saved_time } => {
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|error| storage("open the file of a snapshot read", error))?;
+            (file, saved_time)
+        }
+    };
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|error| storage("read the metadata of a snapshot read", error))?;
+    let head = FileReadMetadata {
+        total_size: metadata.len(),
+        selection: selection.resolve(metadata.len())?,
+        modified_at: modified
+            .then(|| metadata.modified().ok())
+            .flatten()
+            .and_then(|time| jiff::Timestamp::try_from(time).ok()),
+    };
+    let (offset, length) = match head.selection {
+        FileReadExtent::Selected { offset, length } => (offset, length),
+        FileReadExtent::Unsatisfiable => (0, 0),
+    };
+    Ok(FileReadResponse {
+        head: FileReadHead::File(head),
+        source,
+        body: body(file, offset, length, directory),
+    })
+}
+
+/// What a read finds at a guest path.
+enum Found {
+    /// The path names no regular file.
+    Rejected(FileReadHead),
+    /// The host file with the content of the path. `saved_time` tells whether the file holds the
+    /// modification time of the save.
+    File { path: PathBuf, saved_time: bool },
+}
+
+/// Finds the file of the guest path `relative` as a start restores it.
+async fn find(
+    directory: &ScratchDirectory,
+    loader: &FileLoader,
+    environment_id: EnvironmentId,
+    snapshot: &impl RestoreFile,
+    relative: &Path,
+) -> Result<Found, FileReadError> {
+    if relative.as_os_str().is_empty() {
+        return Ok(Found::Rejected(FileReadHead::NotRegular));
+    }
+    let record = read_record(directory, snapshot).await?;
+    let others = record
+        .link_groups
+        .iter()
+        .flat_map(|group| group.others.iter().map(move |other| (other, &group.first)))
+        .collect::<Vec<_>>();
+    let is_file_of_record = |path: &Path| {
+        record.left_out.iter().any(|left_out| &**left_out == path)
+            || others.iter().any(|(other, _)| &***other == path)
+    };
+    // A name above the path that the record makes a file is no directory.
+    if relative.ancestors().skip(1).any(is_file_of_record) {
+        return Ok(Found::Rejected(FileReadHead::NotRegular));
+    }
+    if record
+        .left_out
+        .iter()
+        .any(|left_out| &**left_out == relative)
+    {
+        let declared = record
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter())
+            .find(|file| Path::new(&file.path.to_rel_string()) == relative)
+            .ok_or_else(|| {
+                tracing::warn!("The record of a filesystem snapshot leaves out an undeclared path");
+                FileReadError::Storage
+            })?;
+        let loaded = loader
+            .get_source(environment_id, declared.content_hash, declared.size)
+            .await
+            .map_err(|error| storage("load a left-out initial file", error))?;
+        let path = directory.path().join("left-out");
+        tokio::fs::copy(loaded.path().as_path(), &path)
+            .await
+            .map_err(|error| storage("copy a left-out initial file", error))?;
+        return Ok(Found::File {
+            path,
+            saved_time: false,
+        });
+    }
+    let saved = others
+        .iter()
+        .find(|(other, _)| &***other == relative)
+        .map_or(relative, |(_, first)| &***first);
+    let into = directory.path().join("file");
+    tokio::fs::create_dir(&into)
+        .await
+        .map_err(|error| storage("make the directory of a snapshot file", error))?;
+    let entry = snapshot
+        .restore_file(&Path::new(TREE_DIRECTORY).join(saved), &into)
+        .await
+        .map_err(|error| storage("restore a file of a filesystem snapshot", error))?;
+    Ok(match entry {
+        SavedEntry::File => Found::File {
+            path: into.join(saved.file_name().unwrap_or_default()),
+            saved_time: true,
+        },
+        SavedEntry::Absent => Found::Rejected(FileReadHead::Absent),
+        SavedEntry::Symlink => Found::Rejected(FileReadHead::Symlink),
+        SavedEntry::NotRegular => Found::Rejected(FileReadHead::NotRegular),
+    })
+}
+
+/// Reads the record of the capture.
+async fn read_record(
+    directory: &ScratchDirectory,
+    snapshot: &impl RestoreFile,
+) -> Result<CaptureRecord, FileReadError> {
+    let into = directory.path().join("record");
+    tokio::fs::create_dir(&into)
+        .await
+        .map_err(|error| storage("make the directory of a snapshot record", error))?;
+    match snapshot
+        .restore_file(Path::new(RECORD_FILE), &into)
+        .await
+        .map_err(|error| storage("restore the record of a filesystem snapshot", error))?
+    {
+        SavedEntry::File => {}
+        other => {
+            tracing::warn!(?other, "A filesystem snapshot has no record");
+            return Err(FileReadError::Storage);
+        }
+    }
+    let bytes = tokio::fs::read(into.join(RECORD_FILE))
+        .await
+        .map_err(|error| storage("read the record of a filesystem snapshot", error))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| storage("decode the record of a filesystem snapshot", error))
+}
+
+/// The body of a read of `length` bytes from `offset` of `file`. The directory of the read goes
+/// away when the body ends or drops.
+fn body(
+    file: tokio::fs::File,
+    offset: u64,
+    length: u64,
+    directory: ScratchDirectory,
+) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, FileReadError>> + Send>> {
+    let directory = Arc::new(directory);
+    futures::stream::unfold(
+        Some((file, offset, length, directory)),
+        |state| async move {
+            let (mut file, offset, remaining, directory) = state?;
+            if remaining == 0 {
+                return None;
+            }
+            let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
+            let read = async {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+                let mut bytes = vec![0; chunk];
+                file.read_exact(&mut bytes).await?;
+                std::io::Result::Ok(bytes)
+            }
+            .await;
+            match read {
+                Ok(bytes) => Some((
+                    Ok(Bytes::from(bytes)),
+                    Some((
+                        file,
+                        offset + chunk as u64,
+                        remaining - chunk as u64,
+                        directory,
+                    )),
+                )),
+                Err(error) => Some((
+                    Err(storage("read the file of a snapshot read", error)),
+                    None,
+                )),
+            }
+        },
+    )
+    .boxed()
+}
+
+/// The directory of one read, which a blocking task removes when the read drops it.
+struct ScratchDirectory(Option<HostDirectory>);
+
+impl ScratchDirectory {
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .map(|directory| directory.path().as_path())
+            .unwrap_or(Path::new(""))
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        if let Some(directory) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || {
+                if let Err(error) = directory.discard_blocking() {
+                    tracing::warn!(%error, "Failed to remove the directory of a snapshot read");
+                }
+            });
+        }
+    }
+}
+
+/// Logs the failure of `operation` and gives `Storage`.
+fn storage(operation: &str, error: impl std::fmt::Display) -> FileReadError {
+    tracing::warn!(%error, operation, "A read from a filesystem snapshot failed");
+    FileReadError::Storage
+}

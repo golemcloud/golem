@@ -445,6 +445,9 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Stream the raw file bytes to stdout
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
 
+  # Load an unloaded agent and read its live file instead of its newest snapshot
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
+
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 

@@ -30,10 +30,10 @@ use super::registry::{JobRuns, JobTicket, Registry};
 use super::transitions::{self, CallKind};
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore, ReadError,
-    RestoreFailure, RunSlots, SaveError, Slot, SnapshotInfo, SnapshotName, Withdrawal,
+    RestoreFailure, RunSlots, SaveError, SavedEntry, Slot, SnapshotInfo, SnapshotName, Withdrawal,
 };
 use crate::metrics::filesystem_snapshots::{DeleteOperation, DeleteOutcome};
-use crate::services::agent_filesystem::{RestoreClass, RestoreError, RestoreTree};
+use crate::services::agent_filesystem::{RestoreClass, RestoreError, RestoreFile, RestoreTree};
 use crate::services::golem_config::{
     FilesystemSnapshotStoreConfig, FilesystemSnapshotUploadConfig,
 };
@@ -997,6 +997,22 @@ pub(crate) fn restore_class(failure: &RestoreFailure) -> RestoreClass {
             RestoreClass::DiskFull
         }
         RestoreFailure::Destination(_) => RestoreClass::Fixed,
+    }
+}
+
+impl RestoreFile for StoreRestore {
+    /// Each call takes a slot of the restores, as a restore of the tree does.
+    async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
+        let name = super::store_name(&self.name)?;
+        self.store
+            .restore_file(&self.agent, &name, path, into, &self.slots)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "restore a file of the filesystem snapshot {}",
+                    self.name
+                ))
+            })
     }
 }
 
