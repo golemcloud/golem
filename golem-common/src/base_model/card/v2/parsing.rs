@@ -41,6 +41,11 @@ pub enum ParseError {
     PlaceholderInResource,
     #[error("invalid resource {resource} for class {class}")]
     InvalidResource { class: String, resource: String },
+    #[error(
+        "a filesystem path pattern has more than {} segments",
+        super::grant::MAX_PATH_SEGMENTS
+    )]
+    PathTooLong,
 }
 
 /// Splits only outside quoted strings and nested delimiters. Colons in an issuer and commas

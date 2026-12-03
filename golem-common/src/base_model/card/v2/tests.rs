@@ -182,6 +182,17 @@ fn malformed_and_removed_forms_have_named_errors() {
     ] {
         assert_eq!(text.parse::<Grant>().unwrap_err(), expected, "{text}");
     }
+    let path = |segments: usize| {
+        format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(segments - 1)
+        )
+    };
+    assert!(path(256).parse::<Grant>().is_ok());
+    assert_eq!(
+        path(257).parse::<Grant>().unwrap_err(),
+        ParseError::PathTooLong
+    );
     for text in [
         "agent(acme/shop/prod/component/Support(*)) @ * : invoke : *",
         "agent(/acme/-/shop/prod/component/Support(*)) @ * : invoke : *",

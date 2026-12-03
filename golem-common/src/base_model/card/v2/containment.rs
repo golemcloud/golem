@@ -711,7 +711,10 @@ pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePatter
     }
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
-        (R::Filesystem(a), R::Filesystem(b)) => Subsumes::subsumes(a, b),
+        (
+            R::Filesystem(FilesystemResourcePattern::Path(a)),
+            R::Filesystem(FilesystemResourcePattern::Path(b)),
+        ) => path_contains(&a.segments, &b.segments),
         (R::Network(a), R::Network(b)) => Subsumes::subsumes(a, b),
         (R::Secret(a), R::Secret(b)) => Subsumes::subsumes(a, b),
         (R::Tool(a), R::Tool(b)) => Subsumes::subsumes(a, b),
@@ -1089,6 +1092,25 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
     resolve_for_holder(grant, holder, Recipient::Set(vec![recipient]))
 }
 
+/// The recipient with each placeholder of its selectors replaced by the holder's value, or
+/// `None` when a placeholder has no value for the holder.
+fn resolve_recipient(recipient: &Recipient, holder: &Holder) -> Option<Recipient> {
+    Some(match recipient {
+        Recipient::Any => Recipient::Any,
+        Recipient::Set(patterns) => Recipient::Set(
+            patterns
+                .iter()
+                .map(|pattern| match pattern {
+                    PrincipalPattern::Selector(selector) => {
+                        resolve_owner(selector, holder).map(PrincipalPattern::Selector)
+                    }
+                    pair => Some(pair.clone()),
+                })
+                .collect::<Option<_>>()?,
+        ),
+    })
+}
+
 /// The grant with each placeholder of its owner replaced by the holder's value, and with
 /// `recipient` as its recipient.
 fn resolve_for_holder(
@@ -1178,31 +1200,60 @@ pub(super) fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bo
     }
 }
 
-/// Whether two path patterns match a common path. Each pair of positions is checked once, so
-/// the cost grows with the product of the path lengths, whatever the number of globstars.
+/// Whether two path patterns match a common path. The table holds one answer for each pair
+/// of positions, so the work is the product of the path lengths and needs no recursion.
 fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentPattern]) -> bool {
     use FilesystemPathSegmentPattern as S;
-    fn from(
-        a: &[FilesystemPathSegmentPattern],
-        b: &[FilesystemPathSegmentPattern],
-        (i, j): (usize, usize),
-        checked: &mut HashSet<(usize, usize)>,
-    ) -> bool {
-        // A pair checked before gave no overlap: an overlap ends the whole search at once.
-        if !checked.insert((i, j)) {
-            return false;
+    // `below[j]` answers for the positions (i + 1, j), and `row[j]` for (i, j).
+    let mut below = vec![false; b.len() + 1];
+    for i in (0..=a.len()).rev() {
+        let mut row = vec![false; b.len() + 1];
+        for j in (0..=b.len()).rev() {
+            row[j] = match (a.get(i), b.get(j)) {
+                (None, None) => true,
+                (Some(S::GlobStar), _) => below[j] || (j < b.len() && row[j + 1]),
+                (_, Some(S::GlobStar)) => row[j + 1] || (i < a.len() && below[j]),
+                (None, _) | (_, None) => false,
+                (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
+                _ => below[j + 1],
+            };
         }
-        let mut next = |position| from(a, b, position, checked);
-        match (a.get(i), b.get(j)) {
-            (None, None) => true,
-            (Some(S::GlobStar), _) => next((i + 1, j)) || (j < b.len() && next((i, j + 1))),
-            (_, Some(S::GlobStar)) => next((i, j + 1)) || (i < a.len() && next((i + 1, j))),
-            (None, _) | (_, None) => false,
-            (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
-            _ => next((i + 1, j + 1)),
-        }
+        below = row;
     }
-    from(a, b, (0, 0), &mut HashSet::new())
+    below[0]
+}
+
+/// Whether the path pattern `parent` matches every path that `child` matches, with the same
+/// answers as the 1.6 subsumption of filesystem paths. The table holds one answer for each
+/// pair of positions, so the work is the product of the path lengths and needs no recursion.
+fn path_contains(
+    parent: &[FilesystemPathSegmentPattern],
+    child: &[FilesystemPathSegmentPattern],
+) -> bool {
+    use FilesystemPathSegmentPattern as S;
+    // `below[j]` answers for the positions (i + 1, j), and `row[j]` for (i, j).
+    let mut below = vec![false; child.len() + 1];
+    for i in (0..=parent.len()).rev() {
+        let mut row = vec![false; child.len() + 1];
+        for j in (0..=child.len()).rev() {
+            row[j] = match parent.get(i) {
+                None => j == child.len(),
+                Some(S::GlobStar) => {
+                    i + 1 == parent.len() || below[j] || (j < child.len() && row[j + 1])
+                }
+                Some(segment) => {
+                    let covers = match (segment, child.get(j)) {
+                        (S::Star, Some(S::Literal(_) | S::Star)) => true,
+                        (S::Literal(x), Some(S::Literal(y))) => x == y,
+                        _ => false,
+                    };
+                    covers && below[j + 1]
+                }
+            };
+        }
+        below = row;
+    }
+    below[0]
 }
 
 /// Whether no account matches both patterns. An account that the holder decides may match
@@ -1263,8 +1314,10 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal: with its placeholders resolved for the principal, and with its recipient
-/// unchanged or, when the recipient admits the principal, narrowed to the principal.
+/// that principal: with the placeholders of its owner and recipient resolved for the
+/// principal, or, when the recipient admits the principal, with the recipient narrowed to the
+/// principal. The child grant admits only that principal, and a recipient placeholder takes
+/// the requesting principal's value, so each form gives the principal the same answer.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1284,11 +1337,11 @@ fn except_kept(
     single_holder(child_grant, directory).is_some_and(|holder| {
         let form_kept =
             |form: Result<Grant, ContainmentError>| form.is_ok_and(|form| kept_in_child(&form));
-        form_kept(resolve_for_holder(
-            except,
-            &holder,
-            except.recipient().clone(),
-        )) || (recipient_admits(except, &holder, directory)
+        form_kept(
+            resolve_recipient(except.recipient(), &holder)
+                .ok_or(ContainmentError::PlaceholderHasNoValue)
+                .and_then(|recipient| resolve_for_holder(except, &holder, recipient)),
+        ) || (recipient_admits(except, &holder, directory)
             && form_kept(narrow_for_holder(except, &holder)))
     })
 }

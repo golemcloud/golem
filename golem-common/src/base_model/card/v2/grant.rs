@@ -263,6 +263,10 @@ pub enum ResourcePattern {
     Text(String),
 }
 
+/// The most segments that a filesystem path pattern may have. The limit bounds the work of
+/// comparing two path patterns.
+pub const MAX_PATH_SEGMENTS: usize = 256;
+
 impl ResourcePattern {
     pub fn parse(class: Class, text: &str) -> Result<Self, ParseError> {
         let invalid = || ParseError::InvalidResource {
@@ -275,9 +279,15 @@ impl ResourcePattern {
             _ => {}
         }
         match class {
-            Class::Filesystem => FilesystemResourcePattern::parse_resource(text)
-                .map(Self::Filesystem)
-                .map_err(|_| invalid()),
+            Class::Filesystem => {
+                let pattern =
+                    FilesystemResourcePattern::parse_resource(text).map_err(|_| invalid())?;
+                let FilesystemResourcePattern::Path(path) = &pattern;
+                if path.segments.len() > MAX_PATH_SEGMENTS {
+                    return Err(ParseError::PathTooLong);
+                }
+                Ok(Self::Filesystem(pattern))
+            }
             Class::Network => NetworkResourcePattern::parse_resource(text)
                 .map(Self::Network)
                 .map_err(|_| invalid()),
