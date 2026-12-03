@@ -173,20 +173,23 @@ plan.
   the account, the route reads the plan and the orders, records the settlement checkout in
   `settlement_checkouts` with the orders, the amount and the currency that it charges, and places
   the [deletion hold](#deletion-hold) of the checkout before it redirects. Polar has no API that
-  closes a checkout, so the route keeps at most one settlement checkout of the account that can
-  take a payment. While Polar has the payment of a settlement checkout and the webhook of its
-  settlement order has not come, each click redirects to `/?settlement_orders=...` and starts no
-  new checkout. While a settlement checkout is open, a click goes back to it when it charges the
-  same orders, amount and currency as the offer. Otherwise the click redirects to
-  `/?settlement_open_until=...`, where the page says until when the earlier checkout is open and
-  not to pay it, and the route starts no new checkout until Polar expires it. Polar reports a
-  checkout `open` after its expiry until its job closes it, every 15 minutes. Then a click
-  redirects to `/?settlement_closing_until=...`, where the page asks the person to settle again
-  after 15 minutes (`EXPIRED_CHECKOUT_CLOSE_MS`). After the webhook of
-  its settlement order, also one that settles nothing, the checkout is handled, and the next click
-  starts a new checkout of the debt. After the payment Polar redirects to `/?settlement_orders=...`, with the IDs of the orders that
-  the settlement pays. While one of them is unpaid, the page says that Golem records the payment.
-  After the webhook, the page shows the plan and any remaining debt.
+  closes a checkout, so the account has at most one settlement checkout that can take a payment.
+  The page and the route read one state of the settlement checkouts of the account, from Polar,
+  under the lock of the account, so the page offers a settlement exactly when a click can start
+  one or go back to one:
+  - Polar has the payment of a settlement checkout, and the app has not handled the webhook of its
+    settlement order: the page says that Golem records the payment, also when Polar returns the
+    person to it after the payment.
+  - A settlement checkout is open and charges the orders, the amount and the currency of the
+    offer: a click goes back to it.
+  - A settlement checkout is open and charges other terms: the page says until when it is open and
+    not to pay it.
+  - A settlement checkout is past its expiry, and Polar still reports it `open` until its job
+    closes it, every 15 minutes: the page asks the person to reload later.
+  - Else a click starts a new settlement checkout. After the webhook of its settlement order, also
+    one that settles nothing, the checkout is handled.
+
+  While the page offers no settlement, a click redirects to `/` and starts no checkout.
 - **Webhooks.** Polar delivers `subscription.*`, `order.created`, `order.updated` and `order.paid`
   events to `POST /api/auth/polar/webhooks`. A request without the Standard Webhooks headers gets
   403 before the app reads its body, and a body above 1 MiB gets 413. The handler verifies the
