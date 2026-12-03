@@ -520,22 +520,16 @@ impl ReplayState {
                             RecordedBoundary {
                                 kind: BoundaryKind::Started,
                                 invocation_id,
-                                settles: false,
                             },
                         );
                         None
                     }
-                    OplogEntry::AgentInvocationFinished {
-                        invocation_id,
-                        awaits_settlement,
-                        ..
-                    } => {
+                    OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
                         invocation_boundaries.insert(
                             marker_idx,
                             RecordedBoundary {
                                 kind: BoundaryKind::Finished,
                                 invocation_id,
-                                settles: !awaits_settlement,
                             },
                         );
                         None
@@ -543,7 +537,6 @@ impl ReplayState {
                     OplogEntry::AgentInvocationFailed {
                         entity_parent_start_index: None,
                         invocation_id,
-                        awaits_settlement,
                         ..
                     } => {
                         invocation_boundaries.insert(
@@ -551,7 +544,6 @@ impl ReplayState {
                             RecordedBoundary {
                                 kind: BoundaryKind::LocalFailure,
                                 invocation_id,
-                                settles: !awaits_settlement,
                             },
                         );
                         None
@@ -562,7 +554,6 @@ impl ReplayState {
                             RecordedBoundary {
                                 kind: BoundaryKind::Settled,
                                 invocation_id,
-                                settles: false,
                             },
                         );
                         None
@@ -802,20 +793,6 @@ impl ReplayState {
                 BoundaryKind::Settled => Some(boundary.invocation_id) == invocation_id,
                 BoundaryKind::Finished | BoundaryKind::LocalFailure => false,
             })
-    }
-
-    /// Whether the recorded history leaves the invocation anchored at `start` open at the replay
-    /// tail: it records neither the invocation's `AgentInvocationSettled` nor a terminal that
-    /// settles it.
-    pub(crate) fn invocation_open_in_history(&self, start: OplogIndex) -> bool {
-        let boundaries = self.cursor.invocation_boundaries.lock().unwrap();
-        let Some(invocation_id) = started_invocation(&boundaries, start) else {
-            return false;
-        };
-        !boundaries.range(start.next()..).any(|(_, boundary)| {
-            boundary.invocation_id == invocation_id
-                && (boundary.kind == BoundaryKind::Settled || boundary.settles)
-        })
     }
 
     pub(crate) fn transaction_marker(

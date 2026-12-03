@@ -17,6 +17,10 @@ use super::*;
 
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
+    fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
+        self.cancellation_recovery_index.clone()
+    }
+
     async fn lookup_durable_stream_producer_metadata(
         &self,
         owned_agent_id: &OwnedAgentId,

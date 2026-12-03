@@ -51,14 +51,13 @@ pub async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
     method_name: String,
     input: core_wire::SchemaValueTree,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
-    match open_rpc_call::<_, _, GolemRpcWasmRpcTrigger, _>(
+    match open_rpc_call::<_, _, GolemRpcWasmRpcTrigger>(
         accessor,
         &this,
         RpcCallKind::Triggered,
         method_name,
         input,
         None,
-        |_, _| Ok(()),
     )
     .await?
     {
