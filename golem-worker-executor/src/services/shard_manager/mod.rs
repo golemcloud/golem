@@ -20,6 +20,7 @@ use crate::services::shutdown::{self, Shutdown};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use golem_common::base_model::shard_lease;
+use golem_common::model::NUMBER_OF_SHARDS;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::{
     ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision,
@@ -569,22 +570,6 @@ impl GrpcShardManagerService {
             .register(endpoint, pod_name, self.executor_id())
             .await?;
 
-        let number_of_shards: usize = registration.number_of_shards.try_into().map_err(|_| {
-            ShardManagerError::ConversionError(format!(
-                "RegisterSuccess.number_of_shards {} does not fit a usize",
-                registration.number_of_shards
-            ))
-        })?;
-
-        // `ShardId::from_agent_id` divides by it, so a zero would abort this executor on its
-        // first routing decision rather than fail the registration. `AssignShards` refuses one
-        // for the same reason; this is the other door the count comes through.
-        if number_of_shards == 0 {
-            return Err(ShardManagerError::ConversionError(
-                "RegisterSuccess.number_of_shards must not be 0".to_string(),
-            ));
-        }
-
         // Started here rather than by the caller because this is the first
         // point at which a lease exists, and started unconditionally so that a
         // graceful shutdown always deregisters (a termination signal trips the
@@ -611,7 +596,7 @@ impl GrpcShardManagerService {
             return Err(error);
         }
 
-        Ok((number_of_shards, registration.lease))
+        Ok((NUMBER_OF_SHARDS, registration.lease))
     }
 
     /// [`ShardManagerService::renew_shard_lease`], minus running the announcement it can end up

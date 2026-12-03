@@ -1491,7 +1491,6 @@ async fn filesystem_full_replay_survives_lifecycle_transitions_impl(
             // A lease TTL is required on the wire; one long enough that this
             // round trip does not depend on timing.
             revision: 1,
-            number_of_shards: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
         .await?

@@ -105,7 +105,6 @@ pub struct EnvBasedTestDependenciesConfig {
     pub service_inputs: TestServiceInputs,
     pub worker_executor_cluster_size: usize,
     pub environment_state_cache_capacity: Option<usize>,
-    pub number_of_shards_override: Option<usize>,
     pub oplog_archive_interval: Option<Duration>,
     pub shared_client: bool,
     pub db_type: DbType,
@@ -357,7 +356,6 @@ impl Default for EnvBasedTestDependenciesConfig {
             service_inputs: TestServiceInputs::Suite,
             worker_executor_cluster_size: 4,
             environment_state_cache_capacity: None,
-            number_of_shards_override: None,
             oplog_archive_interval: None,
             shared_client: false,
             db_type: DbType::Postgres,
@@ -419,7 +417,6 @@ impl EnvBasedTestDependencies {
         }
         assert!(
             config.environment_state_cache_capacity.is_none()
-                && config.number_of_shards_override.is_none()
                 && config.oplog_archive_interval.is_none(),
             "supported-settings fixture cannot override service policy"
         );
@@ -720,7 +717,6 @@ impl EnvBasedTestDependencies {
             SpawnedShardManager::new(
                 &config.service_binaries_dir().join("golem-shard-manager"),
                 &config.golem_repo_root.join("golem-shard-manager"),
-                config.number_of_shards_override,
                 None,
                 true,
                 config.shard_manager_http_port,
@@ -1382,7 +1378,7 @@ pub trait WorkerExecutorClusterControl {
     async fn cluster_size(&self) -> u16;
 
     async fn stop_shard_manager(&self);
-    async fn start_shard_manager(&self, number_of_shards: Option<u16>);
+    async fn start_shard_manager(&self);
     async fn restart_shard_manager(&self);
 
     async fn is_redis_healthy(&self) -> bool;
@@ -1496,15 +1492,13 @@ impl WorkerExecutorClusterControl for EnvBasedTestDependencies {
         self.shard_manager.kill().await;
     }
 
-    async fn start_shard_manager(&self, number_of_shards: Option<u16>) {
-        self.shard_manager
-            .restart(number_of_shards.map(usize::from))
-            .await;
+    async fn start_shard_manager(&self) {
+        self.shard_manager.restart().await;
     }
 
     async fn restart_shard_manager(&self) {
         self.shard_manager.kill().await;
-        self.shard_manager.restart(None).await;
+        self.shard_manager.restart().await;
     }
 
     async fn is_redis_healthy(&self) -> bool {

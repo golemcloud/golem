@@ -10608,7 +10608,6 @@ async fn secret_disguise_refused_commit_publishes_no_token_or_success(
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: TAKEOVER_EPOCH,
             }],
-            number_of_shards: 1,
             revision: 1,
             incarnation_id: REASSIGNING_INCARNATION_ID.into(),
             executor_count: 1,

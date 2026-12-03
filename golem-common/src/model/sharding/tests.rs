@@ -16,11 +16,41 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use test_r::test;
-use uuid::Uuid;
+use uuid::{Uuid, uuid};
 
-use super::{ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision};
+use super::{
+    NUMBER_OF_SHARDS, ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId,
+    ShardLeaseRevision,
+};
+use crate::model::AgentId;
 
 test_r::enable!();
+
+/// The shard of an agent is bits 27 to 36 of its 90-bit H: the routing hash is the top 63 bits
+/// of H, and 1,024 shards take its low 10 bits. Each expected shard is computed by hand from the
+/// UUID layout of 1.1, so that a change of the count or of the step from hash to shard moves
+/// keyed agents and fails here.
+#[test]
+fn agents_route_to_their_pinned_shards_at_the_fixed_count() {
+    let pinned = [
+        // The agent ID of `test_hash` in the executor model tests.
+        (AgentId::from_parts(7, 0x2C1_2379_4FFF_4FA2_AA09_A4D9), 85),
+        (AgentId(uuid!("00000007-6c95-8a53-a5e8-7638203fda27")), 772),
+        (AgentId(uuid!("00000003-1234-8567-89ab-cdef01234567")), 480),
+        // The lowest bit of H that reaches the routing hash.
+        (AgentId(uuid!("00000001-0000-8000-8000-000008000000")), 1),
+        // Every bit of H set.
+        (AgentId(uuid!("0000002a-ffff-8fff-bfff-ffffffffffff")), 1023),
+    ];
+
+    pinned.into_iter().for_each(|(agent_id, shard)| {
+        assert_eq!(
+            ShardId::from_agent_id(&agent_id, NUMBER_OF_SHARDS),
+            ShardId::new(shard),
+            "agent {agent_id} moved to another shard"
+        );
+    });
+}
 
 fn epochs(entries: impl IntoIterator<Item = (i64, u64)>) -> HashMap<ShardId, ShardEpoch> {
     entries

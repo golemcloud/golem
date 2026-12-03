@@ -389,7 +389,6 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            number_of_shards: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 1,
@@ -470,7 +469,6 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            number_of_shards: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 2,
@@ -513,7 +511,6 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            number_of_shards: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 1,
@@ -568,7 +565,6 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
                 let response = retirement_client
                     .assign_shards(AssignShardsRequest {
                         executor_count: 1,
-                        number_of_shards: 1,
                         shard_epochs: vec![],
                         revision,
                         incarnation_id: TEST_SHARD_MANAGER.to_string(),
@@ -637,7 +633,6 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
         let response = client
             .assign_shards(AssignShardsRequest {
                 executor_count: 1,
-                number_of_shards: 1,
                 shard_epochs: vec![ShardEpochEntry {
                     shard_id: Some(ShardId { value: 0 }),
                     epoch: cycle as u64 + 2,
@@ -741,69 +736,6 @@ async fn wait_until(message: &str, mut condition: impl AsyncFnMut() -> bool) -> 
     .await
 }
 
-/// `ShardId::from_agent_id` divides by the shard count, so a push carrying zero would abort this
-/// executor on its next routing decision rather than fail the call. Refused at the door, and the
-/// set it already holds is left alone.
-#[test]
-#[timeout("120s")]
-#[tracing::instrument]
-async fn a_push_of_zero_shards_is_refused_rather_than_applied(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let parsed_agent_id = agent_key!("Clock", "zero-shard-push");
-    let agent_id = executor
-        .start_agent(&component.id, parsed_agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &parsed_agent_id, "healthcheck", data_value!())
-        .await?;
-    let owned_agent_id = agent_id.clone();
-
-    let mut client = executor.client.clone();
-    let refused = client
-        .assign_shards(AssignShardsRequest {
-            executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 0,
-            }],
-            revision: 5,
-            number_of_shards: 0,
-            incarnation_id: TEST_SHARD_MANAGER.to_string(),
-        })
-        .await?
-        .into_inner();
-    assert!(
-        !matches!(
-            refused.result,
-            Some(assign_shards_response::Result::Success(_))
-        ),
-        "a push naming zero shards must be refused, not applied"
-    );
-
-    // The executor is still serving the set it had: the refusal happened before anything was
-    // installed, so its routing hash never sees a zero to divide by.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(executor.worker_is_loaded(&owned_agent_id).await);
-    executor
-        .invoke_and_await_agent(&component, &parsed_agent_id, "healthcheck", data_value!())
-        .await?;
-
-    drop(client);
-    drop(executor);
-    Ok(())
-}
-
 /// A revoke read from a state older than the last delivery this executor applied must be dropped
 /// whole - not merely ignored for bookkeeping, but *without sweeping*. The sweep is the part with
 /// teeth: it restarts every agent whose shard has gone, so a stale revoke that still swept would
@@ -849,7 +781,6 @@ async fn a_revoke_older_than_the_last_delivery_does_not_sweep_agents(
                 epoch: 0,
             }],
             revision: 5,
-            number_of_shards: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
         .await?
@@ -948,7 +879,6 @@ async fn a_delivery_that_raises_a_kept_shards_epoch_gives_its_agents_up(
             epoch,
         }],
         revision,
-        number_of_shards: 1,
         incarnation_id: TEST_SHARD_MANAGER.to_string(),
     };
 
@@ -1303,7 +1233,6 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            number_of_shards: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 2,

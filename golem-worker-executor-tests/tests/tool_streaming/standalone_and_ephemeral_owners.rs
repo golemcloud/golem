@@ -641,7 +641,6 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
                 shard_id: Some(ProtoShardId { value: 0 }),
                 epoch: 1,
             }],
-            number_of_shards: 1,
             revision: 1,
             incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
             executor_count: 1,

@@ -28,7 +28,9 @@ use golem_common::model::oplog::{
     PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::ToolFilesystemAccess;
-use golem_common::model::{AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
+use golem_common::model::{
+    AgentFingerprint, AgentStatus, IdempotencyKey, NUMBER_OF_SHARDS, OplogIndex, PromiseId,
+};
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
@@ -166,7 +168,6 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     }
     let config = EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 1,
-        number_of_shards_override: Some(1),
         db_type: DbType::Sqlite,
         redis_host: "127.0.0.1".to_string(),
         redis_port: 23100,
@@ -210,7 +211,6 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .unwrap();
     let manager_config = ConfigLoader::<ShardManagerConfig>::new(&manager_config)
         .figment()
-        .merge(("number_of_shards", 1usize))
         .extract::<ShardManagerConfig>()
         .expect("the effective shard manager configuration must load");
     assert_eq!(
@@ -342,12 +342,9 @@ impl Tracing {
 
 #[test_dep(scope = Hosted, worker = both(WorkerExecutorClusterControl))]
 pub async fn create_deps() -> EnvBasedTestDependencies {
-    let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
-        number_of_shards_override: Some(16),
-        ..EnvBasedTestDependenciesConfig::new()
-    })
-    .await
-    .unwrap();
+    let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig::new())
+        .await
+        .unwrap();
 
     deps.redis_monitor().assert_valid();
 
@@ -431,7 +428,6 @@ async fn coordinated_scenario_01_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         4,
         vec![
             Scenario::case_1(Duration::from_secs(3)),
@@ -456,7 +452,6 @@ async fn coordinated_scenario_01_02(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         30,
         vec![
             Scenario::case_1(Duration::from_secs(5)),
@@ -481,7 +476,6 @@ async fn coordinated_scenario_02_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         10,
         vec![
             Scenario::case_2(),
@@ -506,7 +500,6 @@ async fn coordinated_scenario_03_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         10,
         vec![
             Scenario::case_3(Duration::from_secs(3)),
@@ -529,7 +522,7 @@ async fn service_is_responsive_to_shard_changes(
     _tracing: &Tracing,
 ) {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(16).await;
+    cluster.reset().await;
     let workers = cluster.create_component_and_start_workers(4).await;
 
     let chaos_cluster = cluster.clone();
@@ -557,15 +550,55 @@ async fn service_is_responsive_to_shard_changes(
     chaos.await.unwrap();
 }
 
+/// A setting path that is left behind would start the cluster with another shard count.
+#[test]
+#[timeout(240000)]
+async fn the_executors_together_hold_each_of_the_1024_shards_once(
+    deps: &EnvBasedTestDependencies,
+    cluster_control: &WorkerExecutorClusterControlStub,
+    _tracing: &Tracing,
+) {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    cluster.reset().await;
+    let executors = cluster_control.started_indices().await.len();
+
+    let shard_ids = poll_until(
+        ROUTING_TABLE_TIMEOUT,
+        Duration::from_millis(200),
+        "every executor to hold shards",
+        || async {
+            let table = deps.shard_manager().get_routing_table().await?;
+            if table.shards_per_pod().len() < executors {
+                return Ok(Err(format!("{table}")));
+            }
+            let table: golem_api_grpc::proto::golem::shardmanager::RoutingTable = table.into();
+            Ok(Ok(table
+                .shard_assignments
+                .iter()
+                .map(|entry| entry.shard_id.as_ref().unwrap().value)
+                .collect::<Vec<_>>()))
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut shard_ids = shard_ids;
+    shard_ids.sort_unstable();
+    assert_eq!(
+        shard_ids,
+        (0..NUMBER_OF_SHARDS as i64).collect::<Vec<_>>(),
+        "the assignment sets must together hold ids 0 to 1023, each id in exactly one set"
+    );
+}
+
 async fn coordinated_scenario(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
-    number_of_shard: usize,
     number_of_workers: usize,
     steps: Vec<Step>,
 ) {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(number_of_shard).await;
+    cluster.reset().await;
     let workers = Arc::new(
         cluster
             .create_component_and_start_workers(number_of_workers)
@@ -679,14 +712,14 @@ impl ShardingCluster {
     }
 
     /// Stops every service of the cluster, clears the shard manager's state and Redis, and
-    /// starts the shard manager with `number_of_shards` and every executor again.
-    async fn reset(&self, number_of_shards: usize) {
+    /// starts the shard manager and every executor again.
+    async fn reset(&self) {
         info!("Reset started");
         self.stop_all_worker_executors().await;
         self.stop_shard_manager().await;
         self.clean_shard_manager_state().await;
         self.flush_redis_db().await;
-        self.start_shard_manager(Some(number_of_shards)).await;
+        self.start_shard_manager().await;
         self.start_all_worker_executors().await;
         info!("Reset done");
     }
@@ -828,13 +861,8 @@ impl ShardingCluster {
         }
     }
 
-    async fn start_shard_manager(&self, number_of_shards: Option<usize>) {
-        self.cluster_control
-            .start_shard_manager(
-                number_of_shards
-                    .map(|n| u16::try_from(n).expect("number_of_shards does not fit into u16")),
-            )
-            .await;
+    async fn start_shard_manager(&self) {
+        self.cluster_control.start_shard_manager().await;
     }
 
     async fn stop_shard_manager(&self) {
@@ -1054,7 +1082,7 @@ async fn coordinated_environment(
                 cluster.stop_all_worker_executors().await;
             }
             EnvCommand::StartShardManager => {
-                cluster.start_shard_manager(None).await;
+                cluster.start_shard_manager().await;
             }
             EnvCommand::StopShardManager => {
                 cluster.stop_shard_manager().await;
@@ -1162,7 +1190,7 @@ struct ProcessorCounterFixture {
 
 impl ProcessorCounterFixture {
     async fn new(cluster: &ShardingCluster) -> anyhow::Result<Self> {
-        cluster.reset(16).await;
+        cluster.reset().await;
 
         let user = cluster.deps.admin().await;
         let (_, env) = user.app_and_env().await?;
@@ -1396,7 +1424,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(16).await;
+    cluster.reset().await;
     let user = deps.admin().await;
     let (_, env) = user.app_and_env().await?;
     let mut checkpoints = ProviderCheckpoints::start().await?;
@@ -1776,7 +1804,7 @@ mod unix {
         _tracing: &Tracing,
     ) {
         let cluster = ShardingCluster::new(deps, cluster_control);
-        cluster.reset(16).await;
+        cluster.reset().await;
         let admin = deps.admin().await;
         let fenced = start_fenced_agents(&admin).await;
 

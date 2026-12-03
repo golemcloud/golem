@@ -11,7 +11,7 @@ The shard manager assigns shards to worker executors, publishes the routing tabl
 | Local | `Sqlite` or `Postgres` | Shard and quota state in SQL | Exactly one; no leader election |
 | Distributed | `Etcd` | Shard and quota state in etcd | Multiple replicas, with one elected leader |
 
-All replicas of a distributed shard manager must use the same etcd cluster and shard count. The default `number_of_shards` is `1024`. A shard manager refuses to start if its configured count differs from the stored state.
+All replicas of a distributed shard manager must use the same etcd cluster. Every cluster has 1024 shards, and the count is not a setting. A shard manager refuses to start if the stored state has another shard count, in both modes. It does not convert such a state.
 
 Keep the persistence store across restarts. Changing from SQL to etcd does not transfer quota state: executors acquire new quota leases, and capacity budgets start from their full limit.
 

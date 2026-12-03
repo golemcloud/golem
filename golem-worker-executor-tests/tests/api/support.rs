@@ -282,7 +282,6 @@ pub(super) async fn assign_shard_zero(
                 shard_id: Some(ShardId { value: 0 }),
                 epoch,
             }],
-            number_of_shards: 1,
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })

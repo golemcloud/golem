@@ -899,7 +899,6 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
     let mut client = executor.client.clone();
     let assignment = client
         .assign_shards(AssignShardsRequest {
-            number_of_shards: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 1,

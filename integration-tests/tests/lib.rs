@@ -503,8 +503,7 @@ mod supported_settings {
         live(executor, endpoint, generation + 2, witness).await
     }
 
-    /// The shard manager refuses a restart with a policy override, restarts with its own
-    /// policy, and the executor registers with it again.
+    /// The shard manager restarts with its own policy, and the executor registers with it again.
     #[cfg(target_os = "linux")]
     async fn restart_shard_manager(owner: &EnvBasedTestDependencies) -> anyhow::Result<()> {
         let shard = owner.shard_manager();
@@ -512,21 +511,10 @@ mod supported_settings {
         let shard_port = shard.grpc_port();
         within(SHARD_KILL_TIMEOUT, "the shard manager kill", shard.kill()).await?;
         assert!(!is_serving_grpc(&shard_host, shard_port, GRPC_PROBE).await);
-        let refused = within(
-            REFUSAL_TIMEOUT,
-            "the shard manager restart with a policy override to fail",
-            AssertUnwindSafe(shard.restart(Some(17))).catch_unwind(),
-        )
-        .await?;
-        anyhow::ensure!(
-            refused.is_err(),
-            "supported shard manager accepted policy override"
-        );
-        assert!(!is_serving_grpc(&shard_host, shard_port, GRPC_PROBE).await);
         within(
             RESTART_TIMEOUT,
             "the shard manager restart",
-            shard.restart(None),
+            shard.restart(),
         )
         .await?;
         assert!(is_serving_grpc(&shard_host, shard_port, GRPC_PROBE).await);

@@ -150,6 +150,5 @@ mod tests {
             .expect("old-shape bytes must decode, not error");
 
         assert!(decoded.shard_epochs.is_empty());
-        assert_eq!(decoded.number_of_shards, 0);
     }
 }

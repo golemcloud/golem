@@ -48,7 +48,7 @@ impl ShardManager for UnavailableShardManager {
 
     async fn kill(&self) {}
 
-    async fn restart(&self, _number_of_shards_override: Option<usize>) {}
+    async fn restart(&self) {}
 
     async fn get_routing_table(&self) -> crate::Result<RoutingTable> {
         Err(anyhow::anyhow!(

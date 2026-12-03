@@ -361,7 +361,6 @@ fn supported_settings_refuse_suite_policy_overrides() {
         let suite = EnvBasedTestDependenciesConfig {
             service_inputs: TestServiceInputs::Suite,
             environment_state_cache_capacity: Some(17),
-            number_of_shards_override: Some(23),
             oplog_archive_interval: Some(std::time::Duration::from_secs(31)),
             ..EnvBasedTestDependenciesConfig::default()
         };
@@ -380,11 +379,6 @@ fn supported_settings_refuse_suite_policy_overrides() {
             EnvBasedTestDependenciesConfig {
                 service_inputs: TestServiceInputs::SupportedSettings,
                 environment_state_cache_capacity: Some(37),
-                ..EnvBasedTestDependenciesConfig::default()
-            },
-            EnvBasedTestDependenciesConfig {
-                service_inputs: TestServiceInputs::SupportedSettings,
-                number_of_shards_override: Some(41),
                 ..EnvBasedTestDependenciesConfig::default()
             },
             EnvBasedTestDependenciesConfig {

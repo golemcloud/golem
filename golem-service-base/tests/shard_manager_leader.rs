@@ -113,7 +113,6 @@ impl ShardManagerService for FakeLeader {
         Ok(Response::new(GetRoutingTableResponse {
             result: Some(get_routing_table_response::Result::Success(
                 GrpcRoutingTable {
-                    number_of_shards: 1,
                     shard_assignments: vec![],
                 },
             )),
@@ -138,7 +137,6 @@ impl ShardManagerService for FakeLeader {
             result: Some(
                 golem_api_grpc::proto::golem::shardmanager::v1::register_response::Result::Success(
                     golem_api_grpc::proto::golem::shardmanager::v1::RegisterSuccess {
-                        number_of_shards: 8,
                         shard_epochs: vec![],
                         executor_count: 2,
                         lease_ttl: Some(prost_types::Duration {
@@ -613,7 +611,6 @@ async fn registration_decodes_the_installation_issuer_and_refuses_invalid_issuer
             .await
             .unwrap();
         assert_eq!(registration.golem_issuer.as_str(), issuer);
-        assert_eq!(registration.number_of_shards, 8);
         assert_eq!(registration.lease.executor_count.get(), 2);
     }
 

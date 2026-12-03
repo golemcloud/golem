@@ -231,7 +231,6 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
                 shard_id: Some(shard),
                 epoch: 0,
             }],
-            number_of_shards: 1,
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -256,7 +255,6 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
                 shard_id: Some(shard),
                 epoch: 0,
             }],
-            number_of_shards: 1,
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -1610,7 +1608,6 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
                             shard_id: Some(shard),
                             epoch: 0,
                         }],
-                        number_of_shards: 1,
                         revision: 2,
                         incarnation_id: TEST_SHARD_MANAGER.to_string(),
                     })

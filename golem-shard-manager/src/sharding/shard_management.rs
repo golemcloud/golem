@@ -358,7 +358,7 @@ impl ShardManagement {
         let now = Timestamp::now();
         let lease_ttl = self.lease_ttl;
 
-        let ((already_known, replaced, number_of_shards, pending), stored_at) = self
+        let ((already_known, replaced, pending), stored_at) = self
             .persist_for_request(move |shard_state| {
                 let already_known = shard_state.has_executor(executor_id);
                 let replaced =
@@ -368,18 +368,12 @@ impl ShardManagement {
                         "executor {executor_id} holds no lease right after being registered"
                     ))
                 })?;
-                Ok((
-                    already_known,
-                    replaced,
-                    shard_state.number_of_shards,
-                    pending,
-                ))
+                Ok((already_known, replaced, pending))
             })
             .await?;
         // The grant was read off the clone before the persist bumped its revision; the ack names
         // the revision the state holding this set was actually stored under.
         let ack = RegisterAck {
-            number_of_shards,
             grant: pending.stamp(stored_at),
         };
 
@@ -967,7 +961,7 @@ impl ShardManagement {
             );
         }
 
-        let pushes = pushes_for(shard_state, push_to.iter().copied())?;
+        let pushes = pushes_for(shard_state, push_to.iter().copied());
         let failed_assignments = if pushes.is_empty() {
             BTreeSet::new()
         } else {
@@ -982,31 +976,17 @@ impl ShardManagement {
 }
 
 /// The full-replace payloads for `executor_ids`, read off `shard_state`.
-///
-/// The one place a push is built, so the never-zero `number_of_shards` guard has a single home.
-/// An executor's `set_shards` divides by that count, so a push that latched zero would make it
-/// divide by zero on its next routing decision. The count is validated against the configuration
-/// at startup, which makes a zero here an impossible state rather than a bad request - hence an
-/// error that stops the loop rather than a skipped push.
 fn pushes_for(
     shard_state: &ShardLeaseState,
     executor_ids: impl Iterator<Item = ExecutorId>,
-) -> Result<BTreeMap<ExecutorId, ShardAssignmentPush>, ShardManagerError> {
-    let pushes: BTreeMap<ExecutorId, ShardAssignmentPush> = executor_ids
+) -> BTreeMap<ExecutorId, ShardAssignmentPush> {
+    executor_ids
         .filter_map(|executor_id| {
             shard_state
                 .assignment_push_for(executor_id)
                 .map(|push| (executor_id, push))
         })
-        .collect();
-
-    if !pushes.is_empty() && shard_state.number_of_shards == 0 {
-        return Err(ShardManagerError::Internal(
-            "refusing to push a shard assignment with number_of_shards = 0".to_string(),
-        ));
-    }
-
-    Ok(pushes)
+        .collect()
 }
 
 /// Applies the executor removals queued since the last pass and returns the executors that must

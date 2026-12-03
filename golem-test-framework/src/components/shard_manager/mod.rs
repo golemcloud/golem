@@ -39,7 +39,7 @@ pub trait ShardManager: Send + Sync {
 
     async fn kill(&self);
 
-    async fn restart(&self, number_of_shards_override: Option<usize>);
+    async fn restart(&self);
 
     async fn get_routing_table(&self) -> crate::Result<RoutingTable> {
         // Retry with backoff to tolerate transient port-forward reconnects.
@@ -90,7 +90,6 @@ async fn try_get_routing_table(client: &GrpcShardManager) -> crate::Result<Routi
 }
 
 async fn env_vars(
-    number_of_shards_override: Option<usize>,
     state_write_timeout_override: Option<Duration>,
     http_port: u16,
     grpc_port: u16,
@@ -123,12 +122,6 @@ async fn env_vars(
         )
         .with_optional_otlp("shard_manager", otlp);
 
-    if let Some(number_of_shards) = number_of_shards_override {
-        builder = builder.with(
-            "GOLEM_ADVANCED__SHARD_MANAGER__NUMBER_OF_SHARDS",
-            number_of_shards.to_string(),
-        );
-    }
     if let Some(state_write_timeout) = state_write_timeout_override {
         builder = builder.with(
             "GOLEM_ADVANCED__SHARD_MANAGER__STATE_WRITE_TIMEOUT",
