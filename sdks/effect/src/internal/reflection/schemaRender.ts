@@ -940,7 +940,7 @@ function attachMetadata(
       : { description: metadata.doc }),
     ...(metadata.examples.length === 0 || schema.examples !== undefined
       ? {}
-      : { examples: metadata.examples }),
+      : { examples: metadata.examples.map(parseJsonValue) }),
     ...(metadata.deprecated === undefined
       ? {}
       : {

@@ -78,7 +78,7 @@ import {
 } from "./internal/schema-model/permissionCardHandle.js"
 import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCardInternal.js"
 import { SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
-import { packJson, unpackJson } from "./internal/reflection/schemaRender.js"
+import { packJson, unpackJson, toCanonicalJson } from "./internal/reflection/schemaRender.js"
 import { parseJsonValue, stringifyJsonValue } from "./internal/schema-model/json.js"
 import { schemaValueConforms } from "./internal/reflection/schemaValidation.js"
 
@@ -466,18 +466,13 @@ const annotationOf = <T = unknown>(a: SchemaAST.AST, key: string): T | undefined
 const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
   const annotations = (a.annotations ?? {}) as Record<string, unknown>
   const explicit = annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey) ?? {}
-  const examples =
-    explicit.examples ??
-    (Array.isArray(annotations.examples)
-      ? annotations.examples.map((example) => JSON.stringify(example))
-      : [])
   return {
     ...emptyMetadata(),
     ...(typeof annotations.description === "string" ? { doc: annotations.description } : {}),
     ...(typeof annotations.deprecated === "string" ? { deprecated: annotations.deprecated } : {}),
     ...explicit,
     aliases: explicit.aliases ? [...explicit.aliases] : [],
-    examples: [...examples],
+    examples: [...(explicit.examples ?? [])],
   }
 }
 
@@ -813,12 +808,119 @@ const walk = (
     active: boolean
     recursive: boolean
     pair?: ValuePair
+    type?: SchemaType
   }
   const entries = new WeakMap<object, Entry>()
   const defs = new Map<string, { name?: string; body: SchemaType }>()
+  const examples: Array<{ type: SchemaType; pair: ValuePair; values: readonly unknown[] }> = []
   let nextId = 0
   return Effect.gen(function* () {
     const unsupported = (reason: string) => Effect.fail(new UnsupportedSchemaError(reason))
+
+    function* children(a: SchemaAST.AST): Generator<SchemaAST.AST> {
+      const native = annotationOf<WitSchemaNode>(a, witSchemaNodeAnnotationKey)
+      if (native?.tag === "variant") {
+        for (const schema of Object.values(native.cases)) if (schema !== undefined) yield schema.ast
+      } else if (native?.tag === "discriminated-union") {
+        for (const branch of native.branches) yield branch.schema.ast
+      } else if (native?.tag === "stream" && native.elementSchema !== undefined) {
+        yield native.elementSchema.ast
+      }
+      switch (a._tag) {
+        case "Objects":
+          for (const property of a.propertySignatures) yield property.type
+          for (const index of a.indexSignatures) {
+            yield index.parameter
+            yield index.type
+          }
+          break
+        case "Arrays":
+          yield* a.elements
+          yield* a.rest
+          break
+        case "Union":
+          yield* a.types
+          break
+        case "Declaration":
+          yield* a.typeParameters
+          break
+        case "Suspend":
+          yield a.thunk()
+          break
+      }
+    }
+
+    const containsTransformation = (a: SchemaAST.AST, seen = new Set<SchemaAST.AST>()): boolean => {
+      if (seen.has(a)) return false
+      seen.add(a)
+      if (a.encoding !== undefined) return true
+      for (const child of children(a)) if (containsTransformation(child, seen)) return true
+      return false
+    }
+
+    // Inspect the decoded AST before toEncoded removes transformation information.
+    const pending = [ast]
+    const inspected = new Set<SchemaAST.AST>()
+    while (pending.length > 0) {
+      const a = pending.pop()!
+      if (inspected.has(a)) continue
+      inspected.add(a)
+      if (
+        (annotationOf<readonly unknown[]>(a, "examples")?.length ?? 0) > 0 &&
+        annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey)?.examples ===
+          undefined &&
+        containsTransformation(a)
+      )
+        return yield* unsupported(
+          "Native schema examples containing transformations require explicit canonical examples " +
+            "via WitTypes.metadata({ examples: [canonicalJsonText] }); metadata export does not execute transformations",
+        )
+      pending.push(...children(a))
+      if (a.encoding !== undefined) for (const link of a.encoding) pending.push(link.to)
+    }
+
+    const encodedNodes = new WeakMap<SchemaAST.AST, SchemaAST.AST>()
+    const toEncoded = (raw: SchemaAST.AST): SchemaAST.AST => {
+      const cached = encodedNodes.get(raw)
+      if (cached !== undefined) return cached
+      // Preserve metadata inside encoded carriers before Effect drops the decoded annotations.
+      const a =
+        raw.encoding === undefined
+          ? raw
+          : SchemaAST.toEncoded(
+              (
+                SchemaAST as unknown as {
+                  replaceEncoding: (a: SchemaAST.AST, links: SchemaAST.Encoding) => SchemaAST.AST
+                }
+              ).replaceEncoding(
+                raw,
+                raw.encoding.map(
+                  (link) => new SchemaAST.Link(toEncoded(link.to), link.transformation),
+                ) as unknown as SchemaAST.Encoding,
+              ),
+            )
+      const composite = a as SchemaAST.AST & {
+        recur?: (f: (child: SchemaAST.AST) => SchemaAST.AST) => SchemaAST.AST
+      }
+      const encoded = composite.recur?.(toEncoded) ?? SchemaAST.toEncoded(a)
+      const metadata = annotationOf<Partial<MetadataEnvelope>>(raw, witMetadataAnnotationKey)
+      const result =
+        metadata === undefined
+          ? encoded
+          : Schema.make<Schema.Top>(encoded).pipe(
+              Schema.annotate({
+                [witMetadataAnnotationKey]: {
+                  ...annotationOf<Partial<MetadataEnvelope>>(encoded, witMetadataAnnotationKey),
+                  ...Object.fromEntries(
+                    Object.entries(metadata).filter(([, value]) => value !== undefined),
+                  ),
+                },
+              }),
+            ).ast
+      encodedNodes.set(raw, result)
+      encodedNodes.set(result, result)
+      return result
+    }
 
     /** Recurse into a child AST, returning its type + pair. */
     const child = (
@@ -1153,7 +1255,7 @@ const walk = (
                 pair: ValuePair
               }> = []
               for (const branch of native.branches) {
-                const compiled = yield* child(SchemaAST.toEncoded(branch.schema.ast))
+                const compiled = yield* child(toEncoded(branch.schema.ast))
                 branches.push({
                   model: {
                     tag: branch.tag,
@@ -1479,7 +1581,7 @@ const walk = (
               },
             }
           }
-          return yield* buildNode(alreadyEncoded ? raw : SchemaAST.toEncoded(raw))
+          return { type: existing.type!, pair: existing.pair! }
         }
         const entry: Entry = {
           id: `effect-schema-${nextId++}`,
@@ -1487,12 +1589,21 @@ const walk = (
           recursive: false,
         }
         entries.set(key, entry)
-        const a = alreadyEncoded ? raw : SchemaAST.toEncoded(raw)
+        const a = alreadyEncoded ? raw : toEncoded(raw)
         entries.set(a as object, entry)
         const built = yield* buildNode(a)
         entry.active = false
         entry.pair = built.pair
         const type = { ...built.type, metadata: metadataOf(a) }
+        entry.type = type
+        const nativeExamples = annotationOf<readonly unknown[]>(a, "examples")
+        if (
+          annotationOf<Partial<MetadataEnvelope>>(a, witMetadataAnnotationKey)?.examples ===
+            undefined &&
+          nativeExamples !== undefined
+        ) {
+          examples.push({ type, pair: built.pair, values: nativeExamples })
+        }
         if (entry.recursive) {
           const title = (a.annotations as { title?: unknown } | undefined)?.title
           defs.set(entry.id, {
@@ -1872,6 +1983,24 @@ const walk = (
     // Walk on the *encoded* AST so user-defined `decodeTo` chains (Schema.Option,
     // Schema.Result, custom record↔class bridges, …) surface their wire shape.
     const root = yield* nodeFor(ast)
+    const graph = { root: root.type, defs }
+    for (const example of examples) {
+      const canonical = yield* Effect.try({
+        try: () =>
+          example.values.map((value) => {
+            const encoded = example.pair.toValue(value)
+            assertValueShape(graph, example.type, encoded)
+            if (!schemaValueConforms(graph, example.type, encoded))
+              throw new Error("example does not conform to its schema")
+            return stringifyJsonValue(toCanonicalJson(graph, example.type, encoded))
+          }),
+        catch: (error) =>
+          new UnsupportedSchemaError(
+            `Invalid schema example: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+      })
+      example.type.metadata.examples.push(...canonical)
+    }
     return { ...root, defs }
   })
 }
