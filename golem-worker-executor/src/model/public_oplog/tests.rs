@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::reading::{GuestSearchBatch, guest_oplog_read_error, guest_search_batch};
+use super::reading::{GuestSearchBatch, guest_search_batch, search_public_oplog};
 use super::*;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::retention::OplogRetention;
@@ -75,6 +75,28 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use test_r::test;
 use uuid::Uuid;
+
+/// The component revision at `start` for a new guest read, from a scan of the retained entries
+/// before `start`, as a public read finds it.
+async fn scanned_revision(
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    start: OplogIndex,
+) -> Result<ComponentRevision, String> {
+    let retention = oplog_service
+        .retention(owned_agent_id, AgentMode::Durable)
+        .await
+        .map_err(|error| error.to_string())?;
+    find_component_revision_at(
+        oplog_service.clone(),
+        owned_agent_id,
+        AgentMode::Durable,
+        retention,
+        start,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
 
 #[test]
 fn tool_attachment_read_contract_roundtrips() {
@@ -792,6 +814,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         source_revision,
         ClaimVisibility::Hidden,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -821,6 +844,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         None,
         updated_revision,
         ClaimVisibility::Hidden,
+        None,
         None,
     )
     .await
@@ -998,6 +1022,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             revision,
             ClaimVisibility::Hidden,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1031,6 +1056,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             None,
             revision,
             ClaimVisibility::Hidden,
+            None,
             None,
         )
         .await;
@@ -1073,6 +1099,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         None,
         ComponentRevision::new(9).unwrap(),
         ClaimVisibility::Hidden,
+        None,
         None,
     )
     .await
@@ -1951,9 +1978,9 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     assert_eq!(page_context.invocation.start_index, tool_start);
     assert_eq!(page_context.ancestors[0].start_index, middleware_start);
 
-    let search = search_public_oplog(
-        components,
-        oplog_service,
+    let search = search_public_oplog_page(
+        components.clone(),
+        oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
         OplogRetention::FULL,
@@ -1962,21 +1989,330 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         None,
         ComponentRevision::INITIAL,
         OplogIndex::INITIAL,
-        None,
-        1,
-        &Query::parse("last-entity-attribution-needle").unwrap(),
+        PublicOplogPageLimits {
+            count: 1,
+            max_bytes: 1_000_000,
+            max_entry_bytes: 1_000_000,
+        },
+        "last-entity-attribution-needle",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
     )
     .await
     .unwrap();
-    assert_eq!(search.entries.len(), 1);
-    assert_eq!(search.entries[0].oplog_index, final_log);
-    let PublicOplogEntryAttribution::Entity(search_context) = &search.entries[0].attribution else {
+    let [PublicOplogPageEntry::Included(search_entry)] = &public_page_entries(&search.entries)[..]
+    else {
+        panic!("expected one included search result");
+    };
+    assert_eq!(search_entry.oplog_index, final_log);
+    let PublicOplogEntryAttribution::Entity(search_context) = &search_entry.attribution else {
         panic!("search result without its Start must retain entity attribution");
     };
     assert_eq!(search_context.invocation.start_index, tool_start);
     assert_eq!(search_context.ancestors[0].start_index, middleware_start);
+
+    // A guest batch that starts inside the nested tool gets the same attribution. The owning
+    // `Start` entries of the log entry are outside the batch: the tool, the custom child of the
+    // middleware, and the middleware. The batch reads each of them only after its access allows
+    // it, and fails at the first one that the access refuses, without reading further owners.
+    let nested_tool = |attribution: &PublicOplogEntryAttribution| {
+        let PublicOplogEntryAttribution::Entity(context) = attribution else {
+            panic!("expected the nested tool, got {attribution:?}");
+        };
+        (
+            context.invocation.start_index,
+            context
+                .ancestors
+                .iter()
+                .map(|ancestor| ancestor.start_index)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let owners = vec![tool_start, child_start, middleware_start];
+    let guest_chunk = async |access: &mut RecordingOwnerStarts| {
+        get_guest_oplog_chunk(
+            components.clone(),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            log_index,
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            1,
+            ClaimVisibility::Hidden,
+            access,
+        )
+        .await
+    };
+    let mut access = RecordingOwnerStarts::default();
+    let chunk = guest_chunk(&mut access).await.unwrap();
+    assert_eq!(chunk.entries.len(), 1);
+    assert_eq!(
+        nested_tool(&chunk.entries[0].attribution),
+        (tool_start, vec![middleware_start])
+    );
+    assert_eq!(access.checked, owners);
+    let mut access = RecordingOwnerStarts::denying(child_start);
+    assert_eq!(
+        guest_chunk(&mut access)
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(RecordingOwnerStarts::DENIED.to_string())
+    );
+    assert_eq!(access.checked, vec![tool_start, child_start]);
+
+    let guest_search = async |access: &mut RecordingOwnerStarts| {
+        search_guest_oplog(
+            components.clone(),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            final_log,
+            None,
+            1,
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            "last-entity-attribution-needle",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+            access,
+        )
+        .await
+    };
+    let mut access = RecordingOwnerStarts::default();
+    let search = guest_search(&mut access).await.unwrap();
+    assert_eq!(search.entries.len(), 1);
+    assert_eq!(search.entries[0].oplog_index, final_log);
+    assert_eq!(
+        nested_tool(&search.entries[0].attribution),
+        (tool_start, vec![middleware_start])
+    );
+    assert_eq!(access.checked, owners);
+    let mut access = RecordingOwnerStarts::denying(middleware_start);
+    assert_eq!(
+        guest_search(&mut access)
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(RecordingOwnerStarts::DENIED.to_string())
+    );
+    assert_eq!(access.checked, owners);
+
+    // Enrichment takes the entries that the guest passes in place of the oplog at their indexes,
+    // and reads only the owners outside them.
+    let log_entry = oplog_service
+        .read_exact(&owned_agent_id, AgentMode::Durable, log_index, 1)
+        .await
+        .unwrap()
+        .remove(&log_index)
+        .unwrap();
+    let tool_entry = oplog_service
+        .read_exact(&owned_agent_id, AgentMode::Durable, tool_start, 1)
+        .await
+        .unwrap()
+        .remove(&tool_start)
+        .unwrap();
+    let entries = vec![
+        (
+            tool_start.as_u64(),
+            golem_common::model::oplog::OplogEnrichmentEntry::Other(tool_entry),
+        ),
+        (
+            log_index.as_u64(),
+            golem_common::model::oplog::OplogEnrichmentEntry::Other(log_entry),
+        ),
+    ];
+    let mut access = RecordingOwnerStarts::default();
+    let attributions = enrichment_attributions(
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        &entries,
+        &mut access,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        attributions.iter().map(nested_tool).collect::<Vec<_>>(),
+        vec![(tool_start, vec![middleware_start]); 2]
+    );
+    assert_eq!(access.checked, vec![child_start, middleware_start]);
+    let mut access = RecordingOwnerStarts::denying(middleware_start);
+    assert_eq!(
+        enrichment_attributions(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            &entries,
+            &mut access,
+        )
+        .await
+        .err()
+        .map(guest_oplog_read_error),
+        Some(RecordingOwnerStarts::DENIED.to_string())
+    );
+}
+
+/// Allows the reads of owning `Start` entries other than `denied`, and records each index that it
+/// checks.
+#[derive(Default)]
+struct RecordingOwnerStarts {
+    denied: Option<OplogIndex>,
+    checked: Vec<OplogIndex>,
+}
+
+impl RecordingOwnerStarts {
+    const DENIED: &str = "owner start denied";
+
+    fn denying(index: OplogIndex) -> Self {
+        Self {
+            denied: Some(index),
+            checked: Vec::new(),
+        }
+    }
+}
+
+impl OwnerStartAccess for RecordingOwnerStarts {
+    async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.checked.push(index);
+        if self.denied == Some(index) {
+            Err(Self::DENIED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The attribution of enriched entries does not go back past the retained start, also when the
+/// guest passes a `Start` below it: the passed `Start` does not stand in for an entry that the
+/// oplog no longer keeps. A tool whose middleware `Start` is below the retained start has no
+/// ancestor, and the passed middleware `Start` is attributed to the agent.
+#[test]
+async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+
+    let key_value_storage = Arc::new(InMemoryKeyValueStorage::new());
+    let primary = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog_service: Arc<dyn OplogService> = Arc::new(RetentionOplogService::new(
+        Arc::new(primary),
+        key_value_storage.clone(),
+    ));
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 5);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let entity_start = |parent_start_index, entity| OplogEntry::Start {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index,
+        function_name: HostFunctionName::GolemEntityInvoke,
+        invocation_id: None,
+        observational_owner: None,
+        request: Some(OplogPayload::Inline(Box::new(test_entity_request(
+            &owned_agent_id,
+            entity,
+            EntityCallMode::Synchronous,
+            None,
+            "input".to_string().into_typed_schema_value().unwrap(),
+        )))),
+        durable_function_type: DurableFunctionType::WriteLocal,
+        span_started: None,
+        denial: None,
+    };
+    let middleware_start = oplog
+        .add(entity_start(
+            None,
+            AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("audit").unwrap()),
+        ))
+        .await
+        .unwrap();
+    let tool_start = oplog
+        .add(entity_start(
+            Some(middleware_start),
+            AgentEntity::Tool(ToolName::try_from("lookup").unwrap()),
+        ))
+        .await
+        .unwrap();
+    let log_index = oplog
+        .add(OplogEntry::Log {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: Some(tool_start),
+            level: LogLevel::Info,
+            context: "tool".to_string(),
+            message: "retained".to_string(),
+            trace_context: None,
+        })
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let mut entries = Vec::new();
+    for index in [middleware_start, log_index] {
+        let entry = oplog_service
+            .read_exact(&owned_agent_id, AgentMode::Durable, index, 1)
+            .await
+            .unwrap()
+            .remove(&index)
+            .unwrap();
+        entries.push((
+            index.as_u64(),
+            golem_common::model::oplog::OplogEnrichmentEntry::Other(entry),
+        ));
+    }
+    advance_oplog_retention(
+        key_value_storage.as_ref(),
+        oplog_service.as_ref(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        tool_start,
+    )
+    .await
+    .unwrap();
+
+    let mut access = RecordingOwnerStarts::default();
+    let attributions = enrichment_attributions(
+        oplog_service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        &entries,
+        &mut access,
+    )
+    .await
+    .unwrap();
+    assert_eq!(attributions[0], PublicOplogEntryAttribution::agent());
+    let PublicOplogEntryAttribution::Entity(context) = &attributions[1] else {
+        panic!("the retained log keeps the attribution of its tool, got {attributions:?}");
+    };
+    assert_eq!(context.invocation.start_index, tool_start);
+    assert!(context.ancestors.is_empty(), "{:?}", context.ancestors);
+    assert_eq!(access.checked, vec![tool_start]);
 }
 
 #[test]
@@ -2504,6 +2840,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             ComponentRevision::new(1).unwrap(),
             ClaimVisibility::Hidden,
             None,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("rendering oplog entry {index} failed: {err}"));
@@ -2762,6 +3099,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
         ComponentRevision::INITIAL,
         ClaimVisibility::Hidden,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -3010,6 +3348,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
                 None,
+                None,
             )
             .await;
             if invalid {
@@ -3225,6 +3564,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 ComponentRevision::INITIAL,
                 ClaimVisibility::Hidden,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3297,6 +3637,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
             None,
         )
         .await
@@ -3653,7 +3994,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
 
     // A guest search has the same limit, and still reads no entry after its pinned end.
     let query = Query::parse("needle").unwrap();
-    let guest = |from: OplogIndex| {
+    let guest = async |from: OplogIndex| {
         search_public_oplog(
             Arc::new(PanicComponentService),
             oplog_service.clone(),
@@ -3665,12 +4006,15 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
             None,
             ComponentRevision::INITIAL,
             from,
+            from,
             Some(matching[2]),
             2,
             &query,
             ScanBudget::default(),
             ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
         )
+        .await
     };
     let first = guest(OplogIndex::INITIAL).await.unwrap();
     let indices = |entries: &[PublicOplogEntryWithIndex]| {
@@ -4286,6 +4630,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         ComponentRevision::INITIAL,
         ClaimVisibility::Hidden,
         Some(&[plugin]),
+        None,
     )
     .await
     .unwrap();
@@ -4895,6 +5240,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             None,
             ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
+            None,
             None,
         )
         .await
@@ -5536,40 +5882,29 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
 
     // A new guest search starts at the retained start: it moves its start there and reads no
     // entry below it. A search that read a page before keeps its position.
-    let (search_start, search_revision) = guest_search_start(
-        oplog_service.clone(),
-        &owned_agent_id,
-        AgentMode::Durable,
-        retention,
-        OplogIndex::INITIAL,
-        None,
-    )
-    .await
-    .unwrap();
+    let (search_start, search_revision) =
+        guest_search_start(retention, OplogIndex::INITIAL, None, |start| {
+            scanned_revision(&oplog_service, &owned_agent_id, start)
+        })
+        .await
+        .unwrap();
     assert_eq!(
         (search_start, search_revision),
         (retained_start, ComponentRevision::INITIAL)
     );
     assert_eq!(
-        guest_search_start(
-            oplog_service.clone(),
-            &owned_agent_id,
-            AgentMode::Durable,
-            retention,
-            OplogIndex::from_u64(7),
-            None,
-        )
+        guest_search_start(retention, OplogIndex::from_u64(7), None, |start| {
+            scanned_revision(&oplog_service, &owned_agent_id, start)
+        },)
         .await,
         Ok((OplogIndex::from_u64(7), updated_revision))
     );
     assert_eq!(
         guest_search_start(
-            oplog_service.clone(),
-            &owned_agent_id,
-            AgentMode::Durable,
             retention,
             OplogIndex::from_u64(2),
             Some(updated_revision),
+            |start| scanned_revision(&oplog_service, &owned_agent_id, start),
         )
         .await,
         Ok((OplogIndex::from_u64(2), updated_revision)),
@@ -5589,7 +5924,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     );
     // The guest `get-oplog` reads the retention itself. A new resource at the start finds the
     // revision there and reads from the start; at index 1 it is expired.
-    let new_guest_chunk = |from: u64| {
+    let new_guest_chunk = async |from: u64| {
         get_guest_oplog_chunk(
             Arc::new(PanicComponentService),
             oplog_service.clone(),
@@ -5600,9 +5935,12 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             None,
             OplogIndex::from_u64(from),
             None,
+            |start| scanned_revision(&oplog_service, &owned_agent_id, start),
             2,
             ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
         )
+        .await
     };
     assert_eq!(
         new_guest_chunk(1).await.err(),
@@ -5632,9 +5970,11 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
         Some(OplogIndex::from_u64(5)),
         10,
         None,
+        |start| scanned_revision(&oplog_service, &owned_agent_id, start),
         "context",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -6326,7 +6666,7 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     retained.advance(start).await;
     retained.indexed_storage.reset();
 
-    let search = |query| {
+    let search = async |query| {
         search_guest_oplog(
             Arc::new(PanicComponentService),
             retained.oplog_service.clone(),
@@ -6339,10 +6679,13 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
             None,
             2,
             None,
+            |start| scanned_revision(&retained.oplog_service, &retained.owned_agent_id, start),
             query,
             ScanBudget::default(),
             ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
         )
+        .await
     };
     let invalid = "field:(";
     assert_eq!(
@@ -6385,11 +6728,13 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
         None,
         ComponentRevision::INITIAL,
         start,
+        start,
         Some(OplogIndex::from_u64(4)),
         10,
         &Query::parse("context").unwrap(),
         ScanBudget::default(),
         ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -6402,4 +6747,625 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
         Vec::<OplogIndex>::new()
     );
     assert_eq!(search.next_oplog_index, start);
+}
+
+/// The public form of a `FailedUpdate` reads the recorded `Start` at the index of its divergence
+/// for the expected request. A guest batch reads that request itself only when the batch covers
+/// the index of the divergence. It names a divergence outside it, so that the caller can check
+/// the grant for the index before it reads the request, unless the index is below the retained
+/// start. A remote reader always holds it.
+#[test]
+async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests_on_demand() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("divergence-window").await;
+    let function_name = HostFunctionName::Custom("divergent-call".to_string());
+    let divergence_start = oplog
+        .add(OplogEntry::Start {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            function_name: function_name.clone(),
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(OplogPayload::Inline(Box::new(HostRequestNoInput {}.into()))),
+            durable_function_type: DurableFunctionType::ReadLocal,
+            span_started: None,
+            denial: None,
+        })
+        .await
+        .unwrap();
+    let after_start = oplog.add(log_entry(0)).await.unwrap();
+    let failed_update = oplog
+        .add(OplogEntry::FailedUpdate {
+            timestamp: Timestamp::now_utc(),
+            target_revision: ComponentRevision::new(2).unwrap(),
+            details: None,
+            snapshot_assisted_details: None,
+            update_attempt_index: None,
+            snapshot_fault: None,
+            failure_class: golem_common::model::oplog::UpdateFailureClass::Divergence,
+            divergence: Some(Box::new(golem_common::model::oplog::ReplayDivergence {
+                oplog_index: divergence_start,
+                expected: golem_common::model::oplog::ReplayStep::HostCall(
+                    golem_common::model::oplog::ReplayHostCall {
+                        function_name: function_name.to_string(),
+                        durable_function_type: DurableFunctionType::ReadLocal.into(),
+                        parent_start_index: None,
+                        invocation_id: None,
+                        observational_owner: None,
+                        carries_request: true,
+                        request: None,
+                    },
+                ),
+                actual: golem_common::model::oplog::ReplayStep::EndOfHistory(
+                    golem_schema::Empty {},
+                ),
+                mismatched: vec![],
+                replay_start: None,
+            })),
+        })
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let has_expected_request = |entry: &PublicOplogEntry| {
+        let PublicOplogEntry::FailedUpdate(params) = entry else {
+            panic!("expected a failed update, got {entry:?}");
+        };
+        let divergence = params
+            .divergence
+            .as_ref()
+            .expect("the failed update keeps its divergence");
+        assert_eq!(divergence.oplog_index, divergence_start);
+        match &divergence.expected {
+            golem_common::model::oplog::ReplayStep::HostCall(call) => call.request.is_some(),
+            other => panic!("expected a host call, got {other:?}"),
+        }
+    };
+    let guest_chunk = async |from: OplogIndex, count: usize| {
+        get_guest_oplog_chunk(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            from,
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            count,
+            ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
+        )
+        .await
+    };
+    let failed_update_of = |entries: &[PublicOplogEntryWithIndex]| {
+        entries
+            .iter()
+            .find(|entry| entry.oplog_index == failed_update)
+            .map(|entry| entry.entry.clone())
+            .expect("the batch holds the failed update")
+    };
+
+    let mut outside = guest_chunk(after_start, 2).await.unwrap();
+    assert!(!has_expected_request(&failed_update_of(&outside.entries)));
+    let unread = unread_expected_requests(&outside.entries, after_start, 2, OplogRetention::FULL);
+    assert_eq!(unread, vec![divergence_start]);
+    // A divergence below the retained start is not named, so the caller neither checks the
+    // grant for it nor reads it.
+    assert!(
+        unread_expected_requests(
+            &outside.entries,
+            after_start,
+            2,
+            OplogRetention::at_boundary(after_start, ComponentRevision::INITIAL),
+        )
+        .is_empty()
+    );
+    read_expected_requests(
+        &mut outside.entries,
+        &unread,
+        &(oplog_service.clone() as Arc<dyn OplogService>),
+        &owned_agent_id,
+        AgentMode::Durable,
+    )
+    .await;
+    assert!(has_expected_request(&failed_update_of(&outside.entries)));
+    let inside = guest_chunk(divergence_start, 3).await.unwrap();
+    assert!(has_expected_request(&failed_update_of(&inside.entries)));
+    assert!(
+        unread_expected_requests(&inside.entries, divergence_start, 3, OplogRetention::FULL)
+            .is_empty()
+    );
+
+    let search = async |from: OplogIndex, count: usize| {
+        search_guest_oplog(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            from,
+            None,
+            count,
+            None,
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            "failed-update",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
+        )
+        .await
+    };
+    let mut outside = search(after_start, 2).await.unwrap();
+    assert!(!has_expected_request(&failed_update_of(&outside.entries)));
+    let unread = unread_expected_requests(&outside.entries, after_start, 2, OplogRetention::FULL);
+    assert_eq!(unread, vec![divergence_start]);
+    read_expected_requests(
+        &mut outside.entries,
+        &unread,
+        &(oplog_service.clone() as Arc<dyn OplogService>),
+        &owned_agent_id,
+        AgentMode::Durable,
+    )
+    .await;
+    assert!(has_expected_request(&failed_update_of(&outside.entries)));
+    let inside = search(divergence_start, 3).await.unwrap();
+    assert!(has_expected_request(&failed_update_of(&inside.entries)));
+    assert!(
+        unread_expected_requests(&inside.entries, divergence_start, 3, OplogRetention::FULL)
+            .is_empty()
+    );
+
+    // A search whose cursor is below the retained start scans from the retained start, but its
+    // window still covers the divergence. The divergence is below the retained start, so the
+    // search does not read its `Start`, although this oplog still holds it.
+    let expired = search_public_oplog(
+        Arc::new(PanicComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::at_boundary(after_start, ComponentRevision::INITIAL),
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        divergence_start,
+        after_start,
+        None,
+        3,
+        &Query::parse("failed-update").unwrap(),
+        ScanBudget::default(),
+        ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    assert!(!has_expected_request(&failed_update_of(&expired.entries)));
+
+    let remote = get_public_oplog_chunk(
+        Arc::new(PanicComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        failed_update,
+        1,
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    assert!(has_expected_request(&remote.entries[0].entry));
+}
+
+/// Answers the metadata of any revision, which the public form of a `SuccessfulUpdate` reads for
+/// its target revision.
+struct AnyRevisionComponentService;
+
+#[async_trait]
+impl ComponentService for AnyRevisionComponentService {
+    async fn get(
+        &self,
+        _engine: &wasmtime::Engine,
+        _component_id: ComponentId,
+        _component_revision: ComponentRevision,
+    ) -> Result<(wasmtime::component::Component, Component), WorkerExecutorError> {
+        panic!("rendering must not load executable components")
+    }
+
+    async fn get_metadata(
+        &self,
+        component_id: ComponentId,
+        forced_revision: Option<ComponentRevision>,
+    ) -> Result<Component, WorkerExecutorError> {
+        Ok(Component {
+            id: component_id,
+            revision: forced_revision.unwrap(),
+            environment_id: EnvironmentId::new(),
+            component_name: ComponentName("reverted".to_string()),
+            hash: golem_common::model::diff::Hash::empty(),
+            application_id: golem_common::model::application::ApplicationId::new(),
+            account_id: AccountId::new(),
+            account_email: AccountEmail::new("test@golem"),
+            application_name: "test-app".parse().unwrap(),
+            environment_name: "test-env".parse().unwrap(),
+            component_size: 100,
+            metadata: golem_common::model::component_metadata::ComponentMetadata::from_parts(
+                Default::default(),
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            ),
+            created_at: jiff::Timestamp::now(),
+            wasm_hash: golem_common::model::diff::Hash::empty(),
+            package_metadata: None,
+            object_store_key: String::new(),
+        })
+    }
+
+    async fn resolve_component(
+        &self,
+        _component_reference: String,
+        _resolving_environment: EnvironmentId,
+        _resolving_application: golem_common::model::application::ApplicationId,
+        _resolving_account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        panic!("rendering must use the supplied component identity")
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<Component> {
+        Vec::new()
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
+}
+
+fn successful_update_entry(target_revision: ComponentRevision) -> OplogEntry {
+    OplogEntry::SuccessfulUpdate {
+        timestamp: Timestamp::now_utc(),
+        target_revision,
+        new_component_size: 100,
+        new_total_linear_memory_size: None,
+        new_active_plugins: HashSet::new(),
+        snapshot_assisted_details: None,
+        bootstrap: None,
+    }
+}
+
+/// The oplog index and the decoding revision of each entry of a remote page whose entry limit
+/// omits every entry.
+fn omitted_revisions(
+    entries: &[golem_api_grpc::proto::golem::worker::OplogPageEntry],
+) -> Vec<(OplogIndex, ComponentRevision)> {
+    public_page_entries(entries)
+        .into_iter()
+        .map(|entry| match entry {
+            PublicOplogPageEntry::Omitted(omitted) => {
+                (omitted.oplog_index, omitted.component_revision)
+            }
+            PublicOplogPageEntry::Included(entry) => {
+                panic!("expected an omitted entry, got {entry:?}")
+            }
+        })
+        .collect()
+}
+
+/// The agent runs the entries of a region that a revert later drops with the revision of the
+/// update in the region, and the entries after the revert with the revision that the revert
+/// restores. Every read walks the oplog in order and decodes each entry with the revision that
+/// the agent ran it with: a remote page, a remote range page and a guest batch, from index 1 and
+/// from a later start.
+#[test]
+async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_agent_ran_it_with() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("revert-deleted-update").await;
+    let initial = ComponentRevision::INITIAL;
+    let updated = ComponentRevision::new(5).unwrap();
+    let first = oplog.add(log_entry(0)).await.unwrap();
+    let update = oplog.add(successful_update_entry(updated)).await.unwrap();
+    let inside = oplog.add(log_entry(0)).await.unwrap();
+    let revert = oplog
+        .add(OplogEntry::revert(
+            OplogRegion {
+                start: update,
+                end: inside,
+            },
+            initial,
+        ))
+        .await
+        .unwrap();
+    let after = oplog.add(log_entry(0)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(
+        [first, update, inside, revert, after],
+        [1, 2, 3, 4, 5].map(OplogIndex::from_u64)
+    );
+    // The update at 2 switches the entries at 2 and 3 to the updated revision, and the revert at
+    // 4 switches the entries from 4 back to the initial one.
+    let ran_with = [
+        (first, initial),
+        (update, updated),
+        (inside, updated),
+        (revert, initial),
+        (after, initial),
+    ];
+
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for start in [first, update, inside, revert, after] {
+        let (page_start, page_revision) = oplog_page_start(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            None,
+            Some(start),
+        )
+        .await
+        .unwrap();
+        let page = get_public_oplog_page(
+            Arc::new(AnyRevisionComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            page_revision,
+            page_start,
+            page_limits(1_000_000, 0),
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap();
+        let mut page_revisions = omitted_revisions(&page.entries);
+        page_revisions.push((page.next_oplog_index, page.current_component_revision));
+        observed.push(("remote page", start, page_revisions));
+
+        let range = get_public_oplog_range_page(
+            Arc::new(AnyRevisionComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            None,
+            Some(start),
+            after,
+            page_limits(1_000_000, 0),
+            OplogScanAllowance {
+                entries: 100,
+                millis: 600_000,
+            },
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap();
+        observed.push(("remote range", start, omitted_revisions(&range.entries)));
+
+        // A guest batch holds the revision after its last entry for its next batch.
+        let guest = get_guest_oplog_chunk(
+            Arc::new(AnyRevisionComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            start,
+            Some(page_revision),
+            |_| async { Ok(page_revision) },
+            10,
+            ClaimVisibility::Hidden,
+            &mut UnrestrictedOwnerStarts,
+        )
+        .await
+        .unwrap();
+        observed.push((
+            "guest batch",
+            start,
+            vec![(guest.next_oplog_index, guest.current_component_revision)],
+        ));
+
+        let entries = ran_with
+            .iter()
+            .copied()
+            .filter(|(index, _)| *index >= start)
+            .collect::<Vec<_>>();
+        let next = (after.next(), initial);
+        expected.push((
+            "remote page",
+            start,
+            entries.iter().copied().chain([next]).collect(),
+        ));
+        expected.push(("remote range", start, entries));
+        expected.push(("guest batch", start, vec![next]));
+    }
+    assert_eq!(observed, expected);
+}
+
+/// A read that stops after an update holds the updated revision for its continuation: the cursor
+/// of a remote page or range page, and the next batch of a guest resource. A revert that drops
+/// the update arrives before the continuation, which then decodes the entry of the dropped region
+/// with the updated revision and the entries after the revert with the revision that the revert
+/// restores.
+#[test]
+async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with_the_restored_revision()
+ {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("revert-after-cursor").await;
+    let initial = ComponentRevision::INITIAL;
+    let updated = ComponentRevision::new(5).unwrap();
+    oplog.add(log_entry(0)).await.unwrap();
+    let update = oplog.add(successful_update_entry(updated)).await.unwrap();
+    let inside = oplog.add(log_entry(0)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let page = get_public_oplog_page(
+        Arc::new(AnyRevisionComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        initial,
+        OplogIndex::INITIAL,
+        PublicOplogPageLimits {
+            count: 2,
+            ..page_limits(1_000_000, 0)
+        },
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    let cursor = OplogCursor {
+        next_oplog_index: page.next_oplog_index.as_u64(),
+        current_component_revision: page.current_component_revision.into(),
+        query_hash: OplogCursor::query_hash(None),
+    };
+    let guest = get_guest_oplog_chunk(
+        Arc::new(AnyRevisionComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        OplogIndex::INITIAL,
+        Some(initial),
+        |_| async { Ok(initial) },
+        2,
+        ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        [
+            (page.next_oplog_index, page.current_component_revision),
+            (guest.next_oplog_index, guest.current_component_revision),
+        ],
+        [(inside, updated); 2]
+    );
+
+    let revert = oplog
+        .add(OplogEntry::revert(
+            OplogRegion {
+                start: update,
+                end: inside,
+            },
+            initial,
+        ))
+        .await
+        .unwrap();
+    let after = oplog.add(log_entry(0)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let (page_start, page_revision) = oplog_page_start(
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        Some(cursor.clone()),
+        Some(OplogIndex::INITIAL),
+    )
+    .await
+    .unwrap();
+    let next_page = get_public_oplog_page(
+        Arc::new(AnyRevisionComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        page_revision,
+        page_start,
+        page_limits(1_000_000, 0),
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    let mut page_revisions = omitted_revisions(&next_page.entries);
+    page_revisions.push((
+        next_page.next_oplog_index,
+        next_page.current_component_revision,
+    ));
+    let next_range = get_public_oplog_range_page(
+        Arc::new(AnyRevisionComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        Some(cursor),
+        Some(OplogIndex::INITIAL),
+        after,
+        page_limits(1_000_000, 0),
+        OplogScanAllowance {
+            entries: 100,
+            millis: 600_000,
+        },
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    let next_guest = get_guest_oplog_chunk(
+        Arc::new(AnyRevisionComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        guest.next_oplog_index,
+        Some(guest.current_component_revision),
+        |_| async { Ok(guest.current_component_revision) },
+        10,
+        ClaimVisibility::Hidden,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        [
+            ("remote page", page_revisions),
+            ("remote range", omitted_revisions(&next_range.entries)),
+            (
+                "guest batch",
+                vec![(
+                    next_guest.next_oplog_index,
+                    next_guest.current_component_revision
+                )],
+            ),
+        ],
+        [
+            (
+                "remote page",
+                vec![
+                    (inside, updated),
+                    (revert, initial),
+                    (after, initial),
+                    (after.next(), initial),
+                ],
+            ),
+            (
+                "remote range",
+                vec![(inside, updated), (revert, initial), (after, initial)],
+            ),
+            ("guest batch", vec![(after.next(), initial)]),
+        ]
+    );
 }
