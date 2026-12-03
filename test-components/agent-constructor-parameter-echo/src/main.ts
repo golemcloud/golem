@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineAgent, method, openBucket } from '@golemcloud/golem-ts-sdk';
 import { DatabaseSync } from 'node:sqlite';
+import { trap } from 'golem:api/host@1.5.0';
 import { mkdirSync } from 'node:fs';
 
 export const EchoAgent = defineAgent({
@@ -142,9 +143,10 @@ export const SqliteSnapshotAgentImpl = SqliteSnapshotAgent.implement({
 });
 
 // `save` reads the key `fault` of the bucket `save-fault` to decide whether to fail. On "oom" it
-// allocates until the executor refuses to grow the memory of the agent; on "throw" it throws an
-// error. The save runs read-only and in snapshotting mode, so this read is neither recorded nor
-// replayed: the key-value service alone decides each attempt.
+// allocates until the executor refuses to grow the memory of the agent; on "trap" it traps through
+// the host. A thrown error would not do: the SDK returns it as the error of the save, which
+// declines the snapshot instead of failing it. The save runs read-only and in snapshotting mode,
+// so this read is neither recorded nor replayed: the key-value service alone decides each attempt.
 export const SaveFaultAgent = defineAgent({
     name: 'SaveFaultAgent',
     id: { id: z.string() },
@@ -170,8 +172,8 @@ export const SaveFaultAgentImpl = SaveFaultAgent.implement({
         async save() {
             const stored = (await openBucket('save-fault')).get('fault');
             const fault = stored === undefined ? 'ok' : new TextDecoder().decode(stored);
-            if (fault === 'throw') {
-                throw new Error('save fault');
+            if (fault === 'trap') {
+                trap('save fault');
             }
             if (fault === 'oom') {
                 const chunks: Uint8Array[] = [];

@@ -1004,15 +1004,14 @@ async fn a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds(
     agent.retried_update_succeeds().await
 }
 
-/// A save hook that throws traps the guest (the SDK turns the uncaught error into a panic), and
-/// it throws on every save: a restart would not heal it. So the agent keeps its instance after the
-/// failed update, and a second update requested right after it fails without running the hook
-/// again, as before the out-of-memory restart. The key-value service counts each save that reached
-/// the hook.
+/// A save hook that traps fails the manual update, and it traps on every save: a restart would not
+/// heal it. So the agent keeps its instance after the failed update, and a second update requested
+/// right after it fails without running the hook again, as before the out-of-memory restart. The
+/// key-value service counts each save that reached the hook.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
+async fn a_manual_update_whose_save_hook_trapped_keeps_the_instance(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
@@ -1023,7 +1022,7 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         deps,
         &context,
         constructor_parameter_echo,
-        &["throw", "throw"],
+        &["trap", "trap"],
     )
     .await?;
     let failure = agent.failed_update().await?;
