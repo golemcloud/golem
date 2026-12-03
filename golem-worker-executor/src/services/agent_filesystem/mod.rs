@@ -246,10 +246,7 @@ impl AgentFilesystems {
         source: golem_common::model::filesystem::FileReadSource,
         path: &str,
         selection: golem_common::model::filesystem::FileByteSelection,
-    ) -> Result<
-        golem_service_base::model::FileReadResponse,
-        golem_common::model::filesystem::FileReadError,
-    > {
+    ) -> Result<golem_service_base::model::FileReadResponse, SnapshotReadFailure> {
         let _work = self
             .admission
             .enter()

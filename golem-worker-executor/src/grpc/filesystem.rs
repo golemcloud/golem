@@ -19,6 +19,7 @@ use super::{
     GetFileSystemNodeResult, HasActiveAgents, HasAll, UsesAllDeps, WorkerCtx, WorkerExecutorError,
     WorkerExecutorImpl, golem, validate_file_read_path,
 };
+use crate::services::agent_filesystem::SnapshotReadFailure;
 use crate::worker::Worker;
 use golem_common::base_model::RESERVED_TYPE_TAG;
 use golem_common::model::filesystem::{FileReadMode, FileReadSource};
@@ -121,7 +122,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     /// an agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot.
     /// `None` leaves the read to the live files, which a start loads: the agent is starting, it is
     /// loaded and has not failed, it is ephemeral or reserved, or it can run and has no snapshot to
-    /// read. A failed agent can stay loaded, but its instance refuses all work.
+    /// read. A failed agent can stay loaded, but its instance refuses all work. As a start does,
+    /// the read skips a periodic record whose snapshot the store cannot restore and selects again;
+    /// the skip holds for this read only.
     async fn read_file_without_start(
         &self,
         request: &GetFileContentsRequest,
@@ -179,35 +182,58 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         {
             return Ok(None);
         }
-        let snapshot = Self::not_found_if_deleting(
-            &worker,
-            worker.filesystem_snapshot_of_start(&status).await,
-        )
-        .await?;
-        let Some((index, restore)) = snapshot else {
-            return Ok(failed.then_some(Err(FileReadError::FilesNotReconstructible)));
-        };
-        let result = self
-            .active_agents()
-            .agent_filesystems()
-            .read_snapshot_file(
-                owned_agent_id.environment_id,
-                &restore,
-                FileReadSource::Snapshot { index },
-                path.as_abs_str(),
-                selection,
+        let mut unavailable = Vec::new();
+        loop {
+            let snapshot = Self::not_found_if_deleting(
+                &worker,
+                worker
+                    .filesystem_snapshot_of_start(&status, &unavailable)
+                    .await,
             )
-            .await;
-        match result {
-            Err(FileReadError::Storage | FileReadError::Lifecycle)
-                if worker.answers_as_deleted().await =>
-            {
-                Err(WorkerExecutorError::worker_not_found(worker.agent_id()))
+            .await?;
+            let Some(snapshot) = snapshot else {
+                return Ok(failed.then_some(Err(FileReadError::FilesNotReconstructible)));
+            };
+            let result = self
+                .active_agents()
+                .agent_filesystems()
+                .read_snapshot_file(
+                    owned_agent_id.environment_id,
+                    &snapshot.restore,
+                    FileReadSource::Snapshot {
+                        index: snapshot.index,
+                    },
+                    path.as_abs_str(),
+                    selection,
+                )
+                .await;
+            match result {
+                Err(
+                    SnapshotReadFailure::Restore
+                    | SnapshotReadFailure::Read(FileReadError::Storage | FileReadError::Lifecycle),
+                ) if worker.answers_as_deleted().await => {
+                    return Err(WorkerExecutorError::worker_not_found(worker.agent_id()));
+                }
+                // A start skips a periodic record that it cannot restore, and selects again.
+                Err(SnapshotReadFailure::Restore)
+                    if snapshot.periodic && unavailable.len() < MOST_SKIPPED_SNAPSHOT_READS =>
+                {
+                    unavailable.push(snapshot.index);
+                }
+                result => {
+                    return Ok(Some(result.map_err(|failure| match failure {
+                        SnapshotReadFailure::Read(error) => error,
+                        SnapshotReadFailure::Restore => FileReadError::Storage,
+                    })));
+                }
             }
-            result => Ok(Some(result)),
         }
     }
 }
+
+/// The most periodic records that one read from a filesystem snapshot skips because the store
+/// cannot restore them.
+const MOST_SKIPPED_SNAPSHOT_READS: usize = 8;
 
 /// The agent failed or exited, so it cannot be loaded and has no live files to read. Its resident
 /// instance, if any, refuses all work.

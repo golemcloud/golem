@@ -387,3 +387,67 @@ async fn an_exited_agent_without_a_snapshot_has_no_readable_files(
     })
     .await
 }
+
+#[test]
+#[timeout("4m")]
+async fn a_read_skips_a_periodic_snapshot_that_does_not_restore_for_this_read_only(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "skips-unrestorable",
+            &[],
+        )
+        .await?;
+        let (older_index, older_name) = agent
+            .apply_and_confirm(
+                &executor,
+                Operation::Write {
+                    path: "a.txt",
+                    content: "older",
+                },
+            )
+            .await?;
+        let (_, newer_name) = agent
+            .apply_and_confirm(
+                &executor,
+                Operation::Write {
+                    path: "a.txt",
+                    content: "newer",
+                },
+            )
+            .await?;
+        store.fail_restores_of(&newer_name);
+        agent.stop(&executor, &context).await?;
+
+        let (source, bytes) = executor
+            .read_file(&agent.worker_id, "/a.txt", false)
+            .await?;
+        assert_eq!(
+            (source, bytes.as_ref()),
+            (
+                FileReadSource::Snapshot { index: older_index },
+                b"older".as_slice()
+            )
+        );
+        // The read restores the record of the newer snapshot, which fails, then the record and
+        // the file of the older one.
+        assert_eq!(
+            store.file_read_names(),
+            vec![newer_name.clone(), older_name.clone(), older_name.clone()]
+        );
+        // A start after the read still tries the newer snapshot first.
+        executor.read_file(&agent.worker_id, "/a.txt", true).await?;
+        assert_eq!(store.restored_names(), vec![newer_name, older_name]);
+        Ok(())
+    })
+    .await
+}

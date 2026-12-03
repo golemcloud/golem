@@ -330,7 +330,8 @@ impl TestFilesystemSnapshotStore {
         }
     }
 
-    /// Makes each restore of the snapshot `name` give `Corrupt`, which a new try does not change.
+    /// Makes each restore of the snapshot `name`, and each restore of one of its files, give
+    /// `Corrupt`, which a new try does not change.
     pub fn fail_restores_of(&self, name: &str) {
         self.faults
             .failing_restore_names
@@ -677,6 +678,17 @@ impl FilesystemSnapshotStore for TestFilesystemSnapshotStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Box::from(name.as_str()));
+        if self
+            .faults
+            .failing_restore_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name.as_str())
+        {
+            return Err(RestoreFailure::Corrupt(anyhow::anyhow!(
+                "an injected restore failure"
+            )));
+        }
         self.inner
             .restore_file(agent, name, path, into, slots)
             .await
