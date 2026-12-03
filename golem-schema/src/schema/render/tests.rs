@@ -29,6 +29,17 @@ use std::collections::HashSet;
 use test_r::test;
 
 #[test]
+fn json_schema_examples_are_json_values() {
+    let mut child = SchemaType::string();
+    child.metadata_mut().examples = vec![r#""keep_me""#.to_string()];
+    let mut ty = SchemaType::record(vec![field("name", child)]);
+    ty.metadata_mut().examples = vec![r#"{"name":"keep_me"}"#.to_string()];
+    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+    assert_eq!(schema["examples"], json!([{"name": "keep_me"}]));
+    assert_eq!(schema["properties"]["name"]["examples"], json!(["keep_me"]));
+}
+
+#[test]
 fn union_discriminator_is_combined_with_branch_body() {
     use crate::schema::{DiscriminatorRule, UnionBranch, UnionSpec};
 
