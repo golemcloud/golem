@@ -27,8 +27,8 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
-    ComponentUpdate, PluginInstallation, PluginInstallationAction, PluginInstallationUpdate,
-    PluginPriority, PluginUninstallation,
+    ComponentUpdate, ConfigBindingDto, PluginInstallation, PluginInstallationAction,
+    PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
 use golem_common::model::environment::Environment;
@@ -359,6 +359,14 @@ fn provision<'a>(component: &'a ComponentDto, agent: &str) -> Option<&'a AgentTy
         .get(&AgentTypeName(agent.to_string()))
 }
 
+fn config_binding(path: &[&str], value: serde_json::Value) -> ConfigBindingDto {
+    ConfigBindingDto {
+        path: path.iter().map(|segment| segment.to_string()).collect(),
+        value: value.into(),
+        origins: None,
+    }
+}
+
 /// The config entries of the agent type `agent` in `component`, as paths and values.
 fn config_values(component: &ComponentDto, agent: &str) -> Vec<(Vec<String>, SchemaValue)> {
     provision(component, agent)
@@ -624,8 +632,8 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["var1"], json!("value11")),
-                        config_entry(&["var2"], json!("value2")),
+                        config_binding(&["var1"], json!("value11")),
+                        config_binding(&["var2"], json!("value2")),
                     ]),
                     ..Default::default()
                 },
@@ -1840,8 +1848,8 @@ async fn add_new_agent_config_entry_during_update(
             AgentTypeName("ConfigAgent".to_string()),
             AgentTypeProvisionConfigUpdate {
                 config: Some(vec![
-                    config_entry(&["foo"], json!(2)),
-                    config_entry(&["bar"], json!("value")),
+                    config_binding(&["foo"], json!(2)),
+                    config_binding(&["bar"], json!("value")),
                 ]),
                 ..Default::default()
             },
@@ -1877,8 +1885,8 @@ async fn updating_agent_with_invalid_config_entry_fails_with_409(
                 AgentTypeName("ConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["foo"], json!(2)),
-                        config_entry(&["bar"], json!(1)),
+                        config_binding(&["foo"], json!(2)),
+                        config_binding(&["bar"], json!(1)),
                     ]),
                     ..Default::default()
                 },
