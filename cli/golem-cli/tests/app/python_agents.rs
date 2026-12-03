@@ -511,6 +511,33 @@ async fn test_python_build_rejects_an_output_inside_the_sources() {
         "the rejected build wrote into the sources"
     );
 
+    // The paths reach the source directory only through a directory alias.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&src, component.join("alias")).unwrap();
+        std::fs::create_dir(src.join("pkg")).unwrap();
+        std::os::unix::fs::symlink(src.join("pkg"), component.join("nested")).unwrap();
+        for into in [
+            r#"into: "{{ componentDir }}/alias/main.wasm""#,
+            r#"into: "{{ componentDir }}/missing/../alias/main.wasm""#,
+            r#"into: "{{ componentDir }}/nested/../main.wasm""#,
+        ] {
+            configure(into);
+            let rejected = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
+            let text = format!("{}\n{}", rejected.stdout_text(), rejected.stderr_text());
+            assert!(!rejected.success(), "{into}\n{text}");
+            assert!(
+                text.contains("is inside the source directory"),
+                "{into}\n{text}"
+            );
+            assert!(!ran_assembly(&text), "{into}\n{text}");
+            assert!(
+                !src.join("main.wasm").exists(),
+                "the rejected build wrote into the sources"
+            );
+        }
+    }
+
     configure(default_into);
     let built = build(&ctx).await;
     assert!(ran_assembly(&built), "{built}");

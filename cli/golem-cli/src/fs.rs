@@ -88,6 +88,40 @@ pub fn path_starts_with_normalized(path: &Path, prefix: &Path) -> bool {
     normalize_for_comparison(path).starts_with(normalize_for_comparison(prefix))
 }
 
+/// The absolute path that the filesystem reaches through `path`, also when its last components
+/// do not exist yet: each existing component is resolved with its symbolic links, and `..`
+/// steps back from the resolved path, as it does when the missing directories are created.
+/// Fails on a symbolic link whose target does not exist.
+pub fn resolve_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path)
+        .with_context(|| anyhow!("Failed to resolve {}", path.log_color_highlight()))?;
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match std::fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            && std::fs::symlink_metadata(&resolved).is_err() => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            anyhow!("Failed to resolve {}", resolved.log_color_highlight())
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub fn normalize_path_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
 
@@ -822,6 +856,40 @@ mod test {
                     "foo.wasm".to_string()
                 )
             );
+        }
+
+        #[test]
+        fn resolve_path_follows_symlinks_also_after_missing_directories() {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = std::fs::canonicalize(temp_dir.path()).unwrap();
+            std::fs::create_dir_all(dir.join("src/pkg")).unwrap();
+            std::os::unix::fs::symlink(dir.join("src"), dir.join("alias")).unwrap();
+            std::os::unix::fs::symlink(dir.join("src/pkg"), dir.join("nested")).unwrap();
+
+            for (path, expected) in [
+                ("alias/main.wasm", "src/main.wasm"),
+                ("missing/../alias/main.wasm", "src/main.wasm"),
+                ("alias/../alias/out/../main.wasm", "src/main.wasm"),
+                ("missing/a/../b/main.wasm", "missing/b/main.wasm"),
+                // `..` steps back from the link's target, not from the link.
+                ("nested/../main.wasm", "src/main.wasm"),
+                ("nested/../../src/x", "src/x"),
+            ] {
+                assert_eq!(
+                    fs::resolve_path(&dir.join(path)).unwrap(),
+                    dir.join(expected),
+                    "{path}"
+                );
+            }
+        }
+
+        #[test]
+        fn resolve_path_rejects_a_symlink_to_a_missing_target() {
+            let temp_dir = TempDir::new().unwrap();
+            let dir = temp_dir.path();
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("alias")).unwrap();
+
+            assert!(fs::resolve_path(&dir.join("alias/main.wasm")).is_err());
         }
     }
 

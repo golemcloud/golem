@@ -87,8 +87,12 @@ async fn execute_assemble_python(
     let pyproject = base_build_dir.join(&command.pyproject);
     let output = base_build_dir.join(&command.into);
     // An output inside the source directory would become one of the inputs
-    // of the next build.
-    if fs::path_starts_with_normalized(output.as_std_path(), source_dir.as_std_path()) {
+    // of the next build. Symbolic links are resolved, so that a directory
+    // alias of the sources does not hide the overlap.
+    if fs::path_starts_with_normalized(
+        &fs::resolve_path(output.as_std_path())?,
+        &fs::resolve_path(source_dir.as_std_path())?,
+    ) {
         bail!(
             "the `assemblePython` output {output} is inside the source directory {source_dir}; \
              set `into` to a path outside it, such as one in the golem-temp directory"
