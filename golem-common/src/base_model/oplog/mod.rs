@@ -44,6 +44,7 @@ use uuid::Uuid;
 /// Imports only used by the raw oplog entries - not generated unless the 'full' feature is enabled.
 #[cfg(feature = "full")]
 mod raw_imports {
+    pub use crate::base_model::AgentFingerprint;
     pub use crate::base_model::caller::Caller;
     pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
@@ -1165,6 +1166,19 @@ oplog_entry! {
         }
         public {
             secret: String,
+        }
+    },
+    /// Replaces the rejected periodic snapshot indexes of this agent incarnation.
+    PeriodicSnapshotRejections {
+        hint: true
+        wit_raw_type: "raw-periodic-snapshot-rejections-parameters"
+        wit_public_type: "periodic-snapshot-rejections-parameters"
+        raw {
+            fingerprint: AgentFingerprint,
+            indexes: Vec<OplogIndex>,
+        }
+        public {
+            indexes: Vec<OplogIndex>,
         }
     }
 }

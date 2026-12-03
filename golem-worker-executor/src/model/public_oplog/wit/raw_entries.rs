@@ -563,6 +563,14 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
+    PeriodicSnapshotRejections { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u64_pair(
+            params.fingerprint.high_bits,
+            params.fingerprint.low_bits,
+        )),
+        indexes: params.indexes.into_iter().map(golem_common::base_model::OplogIndex::from_u64).collect(),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1029,5 +1037,10 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    PeriodicSnapshotRejections { record () => RawPeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        fingerprint: fingerprint.0.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
     } }
 });

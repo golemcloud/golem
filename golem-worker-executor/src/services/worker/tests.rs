@@ -460,32 +460,6 @@ fn index_test_service_with(
 }
 
 #[test]
-fn rejections_to_store_are_in_index_order_keep_only_candidates_and_nothing_when_unchanged() {
-    let index = OplogIndex::from_u64;
-    let status = with_candidates(7, Some(3));
-    assert_eq!(
-        [
-            rejections_to_store(vec![index(7)], &status, &HashSet::from([index(3)])),
-            rejections_to_store(
-                vec![index(3), index(7)],
-                &status,
-                &HashSet::from([index(7), index(3)])
-            ),
-            rejections_to_store(Vec::new(), &status, &HashSet::new()),
-            rejections_to_store(Vec::new(), &status, &HashSet::from([index(5)])),
-            rejections_to_store(vec![index(3), index(5)], &status, &HashSet::new()),
-        ],
-        [
-            Some(vec![index(3), index(7)]),
-            None,
-            None,
-            None,
-            Some(vec![index(3)]),
-        ]
-    );
-}
-
-#[test]
 async fn get_recovers_non_agent_external_tool_owner() {
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();
@@ -542,172 +516,6 @@ async fn get_recovers_non_agent_external_tool_owner() {
 
     assert_eq!(result.initial_worker_metadata.agent_id, agent_id);
     assert!(result.last_known_status.is_some());
-}
-
-/// A status whose two candidates for a start are the automatic snapshot entries `last` and
-/// `previous`.
-fn with_candidates(last: u64, previous: Option<u64>) -> AgentStatusRecord {
-    AgentStatusRecord {
-        last_automatic_snapshot: Some(golem_common::model::AutomaticSnapshot {
-            index: OplogIndex::from_u64(last),
-            timestamp: Timestamp::from(1_000),
-            component_revision: ComponentRevision::INITIAL,
-            files: golem_common::model::SnapshotFiles::Unnamed,
-            bootstrap: None,
-        }),
-        previous_usable_automatic_snapshot: previous.map(|previous| {
-            golem_common::model::UsableAutomaticSnapshot {
-                index: OplogIndex::from_u64(previous),
-                component_revision: ComponentRevision::INITIAL,
-                filesystem_snapshot: None,
-                bootstrap: None,
-            }
-        }),
-        ..AgentStatusRecord::default()
-    }
-}
-
-#[test]
-async fn the_stored_rejections_keep_only_the_candidates_of_the_status_of_the_write() {
-    let (service, _, owned_agent_id) = index_test_service(BTreeMap::new());
-    let fingerprint = AgentFingerprint::new();
-    let stored = || service.get_rejected_periodic_snapshots(&owned_agent_id, fingerprint);
-
-    service
-        .reject_periodic_snapshots(
-            &owned_agent_id,
-            fingerprint,
-            &with_candidates(12, Some(7)),
-            &HashSet::from([OplogIndex::from_u64(7), OplogIndex::from_u64(3)]),
-        )
-        .await
-        .unwrap();
-    let before = stored().await.unwrap();
-    service
-        .reject_periodic_snapshots(
-            &owned_agent_id,
-            fingerprint,
-            &with_candidates(20, Some(12)),
-            &HashSet::from([OplogIndex::from_u64(20)]),
-        )
-        .await
-        .unwrap();
-    let after = stored().await.unwrap();
-
-    assert_eq!(before, HashSet::from([OplogIndex::from_u64(7)]));
-    assert_eq!(after, HashSet::from([OplogIndex::from_u64(20)]));
-}
-
-#[test]
-async fn rejected_periodic_snapshots_are_exact_indexes_and_incarnation_scoped() {
-    let (service, _, owned_agent_id) = index_test_service(BTreeMap::new());
-    let first = AgentFingerprint::new();
-    let second = AgentFingerprint::new();
-    let expected = HashSet::from([OplogIndex::from_u64(7), OplogIndex::from_u64(12)]);
-    let status = with_candidates(12, Some(7));
-
-    service
-        .reject_periodic_snapshots(
-            &owned_agent_id,
-            first,
-            &status,
-            &HashSet::from([OplogIndex::from_u64(12)]),
-        )
-        .await
-        .unwrap();
-    service
-        .reject_periodic_snapshots(
-            &owned_agent_id,
-            first,
-            &status,
-            &HashSet::from([OplogIndex::from_u64(7)]),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, first)
-            .await
-            .unwrap(),
-        expected
-    );
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, second)
-            .await
-            .unwrap(),
-        HashSet::new()
-    );
-
-    service
-        .remove_cached_status(&owned_agent_id, invocation_index_fingerprint())
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, first)
-            .await
-            .unwrap(),
-        expected
-    );
-
-    service
-        .remove_split_status(
-            &owned_agent_id,
-            DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, first)
-            .await
-            .unwrap(),
-        HashSet::new()
-    );
-}
-
-/// The stored rejections are a hint that a start can lose: a set that does not decode is a miss,
-/// not a failed start, and the next rejection replaces it.
-#[test]
-async fn undecodable_stored_rejections_are_a_miss_that_the_next_rejection_replaces() {
-    let (service, _, owned_agent_id) = index_test_service(BTreeMap::new());
-    let fingerprint = AgentFingerprint::new();
-    service
-        .key_value_storage
-        .with_entity("test", "corrupt_rejections", "oplog_indexes")
-        .set_raw(
-            DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
-            &DefaultWorkerService::rejected_periodic_snapshots_field(fingerprint),
-            &[0xff, 0x13, 0x37],
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
-            .await
-            .unwrap(),
-        HashSet::new()
-    );
-    service
-        .reject_periodic_snapshots(
-            &owned_agent_id,
-            fingerprint,
-            &with_candidates(12, Some(7)),
-            &HashSet::from([OplogIndex::from_u64(12)]),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
-            .await
-            .unwrap(),
-        HashSet::from([OplogIndex::from_u64(12)])
-    );
 }
 
 #[test]
@@ -2208,15 +2016,6 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
             .set_assignment_tracking(&owned_agent_id, fingerprint, status)
             .await
             .unwrap();
-        service
-            .reject_periodic_snapshots(
-                &owned_agent_id,
-                fingerprint,
-                &with_candidates(status.oplog_idx.into(), None),
-                &HashSet::from([status.oplog_idx]),
-            )
-            .await
-            .unwrap();
         storage
             .with_entity("test", "seed_invocation_index", "entry")
             .set_raw(
@@ -2317,20 +2116,6 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
             expected
         );
     }
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, first)
-            .await
-            .unwrap(),
-        HashSet::new()
-    );
-    assert_eq!(
-        service
-            .get_rejected_periodic_snapshots(&owned_agent_id, second)
-            .await
-            .unwrap(),
-        HashSet::from([second_status.oplog_idx])
-    );
     assert_eq!(
         service
             .read_cached_agent_mode(&owned_agent_id)

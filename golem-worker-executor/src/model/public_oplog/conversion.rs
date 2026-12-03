@@ -1090,6 +1090,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     filesystem_snapshot: filesystem_snapshot.into(),
                 },
             )),
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp, indexes, ..
+            } => Ok(PublicOplogEntry::PeriodicSnapshotRejections(
+                PeriodicSnapshotRejectionsParams { timestamp, indexes },
+            )),
             OplogEntry::SpanClosed {
                 timestamp,
                 resource_start_index,

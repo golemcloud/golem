@@ -14,7 +14,6 @@
 
 use super::running_workers::stale_reason;
 use super::*;
-use golem_common::serialization::DecodeError;
 
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
@@ -358,14 +357,6 @@ impl WorkerService for DefaultWorkerService {
             .clear(owned_agent_id, fingerprint)
             .await
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        self.key_value_storage
-            .with("worker", "remove_rejected_periodic_snapshot")
-            .del(
-                Self::rejected_periodic_snapshots_namespace(owned_agent_id),
-                &Self::rejected_periodic_snapshots_field(fingerprint),
-            )
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
 
         // Only this incarnation's oplog: a recreated agent's is not the deleting one's to remove.
         if delete_current_oplog {
@@ -438,72 +429,6 @@ impl WorkerService for DefaultWorkerService {
         .await?;
         self.remove_cached_agent_mode_if_fingerprint(owned_agent_id, fingerprint)
             .await
-    }
-
-    async fn get_rejected_periodic_snapshots(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<HashSet<OplogIndex>, WorkerExecutorError> {
-        let value: Option<Result<Vec<OplogIndex>, DecodeError>> = self
-            .key_value_storage
-            .with_entity("worker", "get_rejected_periodic_snapshots", "oplog_indexes")
-            .get_attempt_deserialize(
-                Self::rejected_periodic_snapshots_namespace(owned_agent_id),
-                &Self::rejected_periodic_snapshots_field(fingerprint),
-            )
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
-        // The stored rejections are a hint: a set that does not decode is a miss. A start can
-        // select a rejected entry again and reject it again.
-        Ok(value.and_then(Result::ok).into_iter().flatten().collect())
-    }
-
-    async fn reject_periodic_snapshots(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-        status: &AgentStatusRecord,
-        oplog_indexes: &HashSet<OplogIndex>,
-    ) -> Result<(), WorkerExecutorError> {
-        let namespace = Self::rejected_periodic_snapshots_namespace(owned_agent_id);
-        let field = Self::rejected_periodic_snapshots_field(fingerprint);
-        loop {
-            let current = self
-                .key_value_storage
-                .with_entity(
-                    "worker",
-                    "read_rejected_periodic_snapshots",
-                    "oplog_indexes",
-                )
-                .get_raw(namespace.clone(), &field)
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
-            // A stored set that does not decode is a miss, and this write replaces it.
-            let current_indexes = current
-                .as_deref()
-                .and_then(|current| decode::<Vec<OplogIndex>>(current).ok())
-                .unwrap_or_default();
-            let Some(to_store) = rejections_to_store(current_indexes, status, oplog_indexes) else {
-                return Ok(());
-            };
-            let encoded = serialize(&to_store).map_err(WorkerExecutorError::runtime)?;
-            let updated = self
-                .key_value_storage
-                .with_entity("worker", "reject_periodic_snapshots", "oplog_indexes")
-                .compare_and_set_many_raw(
-                    namespace.clone(),
-                    &field,
-                    current.as_deref(),
-                    &[],
-                    &[(field.as_str(), encoded.as_slice())],
-                )
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
-            if updated {
-                return Ok(());
-            }
-        }
     }
 
     async fn lookup_durable_stream_session(

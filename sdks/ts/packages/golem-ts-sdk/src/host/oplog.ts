@@ -108,6 +108,7 @@ export type BeginRemoteTransactionParameters = OplogTypes.BeginRemoteTransaction
 export type RemoteTransactionParameters = OplogTypes.RemoteTransactionParameters;
 export type SnapshotParameters = OplogTypes.SnapshotParameters;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
+export type PeriodicSnapshotRejectionsParameters = OplogTypes.PeriodicSnapshotRejectionsParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
 export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type Timestamp = OplogTypes.Timestamp;
@@ -222,6 +223,7 @@ export type PublicOplogEntry =
   | { tag: 'rolled-back-remote-transaction'; val: RemoteTransactionParameters }
   | { tag: 'snapshot'; val: SnapshotParameters }
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
+  | { tag: 'periodic-snapshot-rejections'; val: PeriodicSnapshotRejectionsParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
   | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }

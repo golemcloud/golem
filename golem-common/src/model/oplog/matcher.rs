@@ -612,6 +612,10 @@ impl PublicOplogEntry {
                 Self::string_match("snapshotconfirmed", &[], query_path, query)
                     || Self::string_match("snapshot-confirmed", &[], query_path, query)
             }
+            PublicOplogEntry::PeriodicSnapshotRejections(_) => {
+                Self::string_match("periodicsnapshotrejections", &[], query_path, query)
+                    || Self::string_match("periodic-snapshot-rejections", &[], query_path, query)
+            }
             PublicOplogEntry::SpanClosed(_params) => {
                 Self::string_match("spanclosed", &[], query_path, query)
                     || Self::string_match("span-closed", &[], query_path, query)

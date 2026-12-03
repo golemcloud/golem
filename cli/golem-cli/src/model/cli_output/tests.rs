@@ -3618,6 +3618,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
             filesystem_snapshot: "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string(),
         }),
+        PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+            timestamp: timestamp(),
+            indexes: vec![OplogIndex::from_u64(3), OplogIndex::from_u64(5)],
+        }),
         PublicOplogEntry::SpanClosed(SpanClosedParams {
             timestamp: timestamp(),
             resource_start_index: Some(OplogIndex::from_u64(12)),

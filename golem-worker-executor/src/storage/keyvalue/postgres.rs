@@ -125,12 +125,6 @@ impl PostgresKeyValueStorage {
                     owned_agent_id.storage_key()
                 )
             }
-            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id } => {
-                format!(
-                    "agent:rejected_periodic_snapshots:{}",
-                    owned_agent_id.storage_key()
-                )
-            }
             KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => {
                 format!("agent:oplog_retention:{}", owned_agent_id.storage_key())
             }

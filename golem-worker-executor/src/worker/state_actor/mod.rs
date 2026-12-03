@@ -50,6 +50,7 @@
 //! lock-free.
 
 use super::owner_wallet::{CardEventBoundary, OwnerWallet, WalletCommit, WalletPublicationFailure};
+use super::snapshot_selection::{kept_rejections, persisted_rejections};
 use super::status::{
     StatusError, StatusOplogReader, calculate_status_with_reader, fold_committed_status,
 };
@@ -83,7 +84,7 @@ use golem_common::model::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -285,6 +286,10 @@ enum StatusJob {
     /// again, so no decision is taken from a status that is not a fold of the oplog.
     RepairedStatus {
         done: oneshot::Sender<Result<Arc<AgentStatusRecord>, OplogRefusal>>,
+    },
+    RecordPeriodicSnapshotRejections {
+        rejected: HashSet<OplogIndex>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     /// Writes the confirmation record of a filesystem snapshot when the last automatic snapshot
     /// record still has the name. The check and the append run in this one job, so no other
@@ -667,6 +672,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 }
                                 Ok(state.last_known_status.load_full())
                             },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::RecordPeriodicSnapshotRejections { rejected, done } => {
+                        complete_status_job(
+                            state.record_periodic_snapshot_rejections(rejected),
                             done,
                         )
                         .await;
@@ -1135,6 +1147,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .unwrap_or(ConfirmOutcome::Deferred)
     }
 
+    pub(super) async fn record_periodic_snapshot_rejections(
+        &self,
+        rejected: HashSet<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::RecordPeriodicSnapshotRejections { rejected, done })
+            .await
+    }
+
     pub fn queue_ordered_oplog_entry(
         &self,
         worker: Arc<Worker<Ctx>>,
@@ -1347,6 +1368,38 @@ async fn complete_status_job<R>(transaction: impl Future<Output = R>, done: ones
 }
 
 impl<Ctx: WorkerCtx> StatusState<Ctx> {
+    async fn record_periodic_snapshot_rejections(
+        &self,
+        rejected: HashSet<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit_and_update_state(CommitLevel::Always, None)
+            .await
+            .map_err(|refusal| refused_error(&refusal))?;
+        let status = self.last_known_status.load_full();
+        let current = persisted_rejections(&status, self.fingerprint);
+        let indexes: Vec<_> = kept_rejections(&status, current.iter().copied().chain(rejected))
+            .into_iter()
+            .collect();
+        if indexes == current {
+            return Ok(());
+        }
+        self.oplog
+            .add(OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint: self.fingerprint,
+                indexes,
+            })
+            .await
+            .map_err(|error| match error.into_refusal() {
+                Ok(refusal) => refused_error(&self.refused(refusal)),
+                Err(error) => WorkerExecutorError::from(error),
+            })?;
+        self.commit_and_update_state(CommitLevel::Always, None)
+            .await
+            .map_err(|refusal| refused_error(&refusal))?;
+        Ok(())
+    }
+
     /// The confirmation job of a filesystem snapshot. It commits, checks that the status is
     /// attached and that the last automatic snapshot record has `name`, checks that this executor
     /// still admits work of the agent, appends the confirmation record, commits, and decides from

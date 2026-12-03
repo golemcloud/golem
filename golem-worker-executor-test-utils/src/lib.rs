@@ -1450,28 +1450,13 @@ impl TestWorkerExecutor {
         indexes: impl IntoIterator<Item = OplogIndex>,
     ) -> anyhow::Result<()> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
-            .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
         let worker = self
             .additional_test_deps
             .try_get_worker(&owned_agent_id)
             .await
             .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
-        let status = worker.get_last_known_status().await;
-        worker_service
-            .reject_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-                &status,
-                &indexes.into_iter().collect(),
-            )
+        worker
+            .record_periodic_snapshot_rejections(indexes.into_iter().collect())
             .await?;
         Ok(())
     }
@@ -1505,23 +1490,19 @@ impl TestWorkerExecutor {
         agent_id: &AgentId,
     ) -> anyhow::Result<std::collections::BTreeSet<OplogIndex>> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker_service = self
-            .services
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(&owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
+        let metadata = worker.get_latest_worker_metadata().await;
+        Ok(metadata
+            .last_known_status
+            .rejected_periodic_snapshots
             .as_ref()
-            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
-            .worker_service();
-        let metadata = worker_service
-            .get(&owned_agent_id)
-            .await?
-            .ok_or_else(|| anyhow!("no metadata for {owned_agent_id}"))?;
-        Ok(worker_service
-            .get_rejected_periodic_snapshots(
-                &owned_agent_id,
-                metadata.initial_worker_metadata.fingerprint,
-            )
-            .await?
-            .into_iter()
-            .collect())
+            .filter(|(owner, _)| *owner == metadata.fingerprint)
+            .map(|(_, indexes)| indexes.iter().copied().collect())
+            .unwrap_or_default())
     }
 
     pub fn fail_next_oplog_download(&self, agent_id: &AgentId) {

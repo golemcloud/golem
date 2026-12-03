@@ -1048,11 +1048,6 @@ pub enum KeyValueStorageNamespace {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
-    /// Per-agent periodic snapshot rejection watermarks, with one hash field per agent
-    /// incarnation fingerprint.
-    AgentRejectedPeriodicSnapshots {
-        owned_agent_id: OwnedAgentId,
-    },
     /// Per-agent retained start of the oplog, with one hash field per agent mode. It has no
     /// expiry: the start of an oplog is a fact about its stored entries, not a cache.
     AgentOplogRetention {

@@ -3428,7 +3428,7 @@ is an interim restriction, not the permanent contract of the hooks: tool calls f
 functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
-`create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
+`create_instance`, through `Worker::decide_start`, which uses the folded rejections and calls
 the pure `worker/snapshot_selection.rs::decide_start`). The status keeps two automatic snapshot
 records: the last one, `last_automatic_snapshot` (an `AutomaticSnapshot` with its index, time,
 revision, filesystem snapshot name and confirmation), and `previous_usable_automatic_snapshot`,
@@ -3701,10 +3701,12 @@ exact index of that record (`Worker::reject_periodic`, which applies
 `SnapshotExclusions::rejecting`) and returns `RetryDecision::Immediate`. The outer loop recreates
 the entire Store, component metadata, revision, and plugin context, and selects again: the other
 usable record, the authoritative baseline, or a full replay. It never replays pre-migration
-history. Only after preparation succeeds, and before readiness is published, is the rejected set
-merged into the persisted set under the worker's `AgentFingerprint`
-(`Worker::settle_exclusions_after_prepare`, through `WorkerService::reject_periodic_snapshots`).
-The set holds exact indexes, so a newer record stays selectable.
+history. Only after preparation succeeds, and before readiness is published, does the state actor
+merge the rejected indexes with the folded set and keep only current candidates. A changed set is
+committed as a `PeriodicSnapshotRejections` hint and folded into `AgentStatusRecord` before the
+actor replies. The latest physical hint wins even after a revert; a fork does not adopt the
+source's rejections because the hint carries the source's `AgentFingerprint`. The set holds exact
+indexes, so a newer record stays selectable.
 
 An automatic snapshot payload-download failure, or a failed restore of its filesystem snapshot,
 instead adds the index to the unavailable set of that startup attempt

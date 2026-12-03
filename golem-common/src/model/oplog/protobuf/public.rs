@@ -53,11 +53,12 @@ use crate::model::oplog::public_oplog_entry::{
     DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
     FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
-    StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
+    PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
+    PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
+    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
+    SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::raw_types::{
     CreateProjectionParameters, DurableStreamEventSummary, OplogEnrichmentEntry,
@@ -624,6 +625,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                 PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
                     filesystem_snapshot: value.filesystem_snapshot,
+                }),
+            ),
+            oplog_entry::Entry::PeriodicSnapshotRejections(value) => Ok(
+                PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    indexes: value
+                        .indexes
+                        .into_iter()
+                        .map(OplogIndex::from_u64)
+                        .collect(),
                 }),
             ),
             oplog_entry::Entry::SecretStandInCreated(value) => {
@@ -1410,6 +1421,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SnapshotConfirmedParameters {
                             timestamp: Some(params.timestamp.into()),
                             filesystem_snapshot: params.filesystem_snapshot,
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::PeriodicSnapshotRejections(
+                        golem_api_grpc::proto::golem::worker::PeriodicSnapshotRejectionsParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            indexes: params.indexes.into_iter().map(Into::into).collect(),
                         },
                     )),
                 }
@@ -2394,6 +2415,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 timestamp: p.timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            PublicOplogEntry::PeriodicSnapshotRejections(_) => {
+                Err("Converting public periodic snapshot rejections to raw requires the agent fingerprint".into())
+            }
             PublicOplogEntry::SecretStandInCreated(_) => {
                 Err("Converting a public secret stand-in to a raw mapping is not supported".into())
             }

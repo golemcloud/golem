@@ -22837,6 +22837,7 @@ components:
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+          PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -22900,6 +22901,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -23417,6 +23419,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#PendingUpdateParams'
+    PublicOplogEntry_r#PeriodicSnapshotRejectionsParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: PeriodicSnapshotRejections
+            type: string
+            enum:
+            - PeriodicSnapshotRejections
+        required:
+        - type
+      - $ref: '#/components/schemas/r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntry_r#PreCommitRemoteTransactionParams:
       allOf:
       - type: object
@@ -27813,6 +27827,21 @@ components:
       - description
       - updateAttemptIndex
       - requester
+    r#PeriodicSnapshotRejectionsParams:
+      title: r#PeriodicSnapshotRejectionsParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        indexes:
+          type: array
+          items:
+            type: integer
+            format: uint64
+      required:
+      - timestamp
+      - indexes
     r#PreCommitRemoteTransactionParams:
       title: r#PreCommitRemoteTransactionParams
       type: object

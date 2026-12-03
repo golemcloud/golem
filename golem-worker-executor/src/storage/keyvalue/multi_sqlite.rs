@@ -93,7 +93,6 @@ impl MultiSqliteKeyValueStorage {
             | KeyValueStorageNamespace::AgentInvocationResultIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentStatusCheckpoint { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
-            | KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id }
             | KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id }
             | KeyValueStorageNamespace::Promise { owned_agent_id, .. } => format!(
                 "kv-worker-{}_{}.db",
