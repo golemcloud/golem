@@ -1381,6 +1381,89 @@ describe('static config', () => {
     expect(calls).toBe(2);
   });
 
+  it.each([
+    [
+      'Zod',
+      (tag: () => boolean, payload: () => boolean) =>
+        z.discriminatedUnion('kind', [
+          z.object({ kind: z.literal('deliver').refine(tag), address: z.string().refine(payload) }),
+          z.object({ kind: z.literal('idle') }),
+        ]),
+    ],
+    [
+      'Valibot',
+      (tag: () => boolean, payload: () => boolean) =>
+        valibot.variant('kind', [
+          valibot.object({
+            kind: valibot.pipe(valibot.literal('deliver'), valibot.check(tag)),
+            address: valibot.pipe(valibot.string(), valibot.check(payload)),
+          }),
+          valibot.object({ kind: valibot.literal('idle') }),
+        ]),
+    ],
+    [
+      'ArkType',
+      (tag: () => boolean, payload: () => boolean) =>
+        type({ kind: "'deliver'", address: 'string' })
+          .narrow(() => payload() && tag())
+          .or({ kind: "'idle'" }),
+    ],
+    [
+      'Effect',
+      (tag: () => boolean, payload: () => boolean) =>
+        EffectSchema.standardSchemaV1(
+          EffectSchema.Union(
+            EffectSchema.Struct({
+              _tag: EffectSchema.Literal('deliver').pipe(EffectSchema.filter(tag)),
+              address: EffectSchema.String.pipe(EffectSchema.filter(payload)),
+            }),
+            EffectSchema.Struct({ _tag: EffectSchema.Literal('idle') }),
+          ),
+        ),
+    ],
+  ] as const)('%s validates selected Variant tag and payload constraints once', (_, build) => {
+    let allowed = false;
+    const tag = vi.fn(() => allowed);
+    const payload = vi.fn(() => true);
+    const schema = build(tag, payload);
+    const value = { deliver: { address: 'kept' } };
+    expect(() => compileConfig({ value: s.default(schema, value) })).toThrow(
+      /Invalid static config default/,
+    );
+    tag.mockClear();
+    payload.mockClear();
+    allowed = true;
+    const [declaration] = compileConfig({ value: s.default(schema, value) });
+    expect(new SchemaRef(declaration.graph).unpackJson(declaration.defaultValue!)).toEqual(value);
+    expect(tag).toHaveBeenCalledTimes(1);
+    expect(payload).toHaveBeenCalledTimes(1);
+    tag.mockClear();
+    payload.mockClear();
+    allowed = false;
+    expect(() => compileConfig({ value: s.default(schema, 'idle') })).not.toThrow();
+    expect(tag).not.toHaveBeenCalled();
+    expect(payload).not.toHaveBeenCalled();
+  });
+
+  it('rejects discriminator transforms without executing them', () => {
+    const transform = vi.fn((value: string) => value);
+    const schemas = [
+      z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('deliver').transform(transform), address: z.string() }),
+        z.object({ kind: z.literal('idle') }),
+      ]),
+      valibot.variant('kind', [
+        valibot.object({
+          kind: valibot.pipe(valibot.literal('deliver'), valibot.transform(transform)),
+          address: valibot.string(),
+        }),
+        valibot.object({ kind: valibot.literal('idle') }),
+      ]),
+    ];
+    for (const schema of schemas) expect(() => compileConfig({ value: schema })).toThrow();
+    expect(transform).not.toHaveBeenCalled();
+  });
+
   it('validates refined discriminators of payloadless inferred sums', () => {
     const schema = z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('a').refine(() => false) }),

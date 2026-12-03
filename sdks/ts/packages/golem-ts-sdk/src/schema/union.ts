@@ -84,6 +84,13 @@ export function buildDiscriminatedVariantCodec(
         ),
     validateConfigContainer: (value) => {
       const index = names.indexOf(readDeclaredField(value, key) as string);
+      const source = members[index]?.fields?.find((field) => field.name === key)?.codec
+        .sourceSchema;
+      if (source) {
+        const result = source['~standard'].validate(readDeclaredField(value, key));
+        if (result instanceof Promise || result?.issues)
+          throw new TypeError('Invalid static config default');
+      }
       members[index]?.validateConfigContainer?.(value);
       validateContainer?.(value);
     },
