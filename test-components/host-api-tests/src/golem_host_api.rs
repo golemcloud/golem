@@ -290,10 +290,11 @@ pub trait GolemHostApi {
         entry_index: u64,
         divergence_index: u64,
     ) -> Result<(), String>;
-    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the agent's own oplog,
-    /// whose result refers to the `AgentInvocationReturned` at `returned_index`.
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
+    /// `agent_id`, whose result refers to the `AgentInvocationReturned` at `returned_index`.
     fn enrich_forged_finished_result(
         &self,
+        agent_id: AgentId,
         entry_index: u64,
         returned_index: u64,
     ) -> Result<(), String>;
@@ -1234,6 +1235,7 @@ impl GolemHostApi for GolemHostApiImpl {
 
     fn enrich_forged_finished_result(
         &self,
+        agent_id: AgentId,
         entry_index: u64,
         returned_index: u64,
     ) -> Result<(), String> {
@@ -1255,7 +1257,7 @@ impl GolemHostApi for GolemHostApiImpl {
         );
         oplog::enrich_oplog_entries(
             metadata.environment_id,
-            metadata.agent_id,
+            wire_agent_id(agent_id),
             vec![(entry_index, entry)],
             metadata.component_revision,
         )

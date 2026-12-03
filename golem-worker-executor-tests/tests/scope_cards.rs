@@ -7042,7 +7042,7 @@ async fn oplog_enrichment_requires_the_grant_for_a_referred_result(
             &component,
             &agent,
             "enrich_forged_finished_result",
-            data_value!(3u64, 2u64),
+            data_value!(worker.agent_id(), 3u64, 2u64),
         )
         .await?;
     assert_eq!(
@@ -7285,11 +7285,118 @@ async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
     Ok(())
 }
 
+/// A target agent whose oplog starts at its last index, and a reader agent whose grant covers
+/// only that index of the oplog of the target. The executor runs on storage that keeps the
+/// retained start of the target.
+struct ExpiredOplogReader {
+    executor: TestWorkerExecutor,
+    target: OwnedAgentId,
+    retained_start: u64,
+    reader: ComponentDto,
+    reader_agent: ParsedAgentKey,
+}
+
+impl ExpiredOplogReader {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let ScopeCardTest {
+            authority,
+            executor,
+            ..
+        } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+            overrides.with_agent_sockets()
+        })
+        .await?;
+        let target_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let target_agent = agent_key!("GolemHostApi", format!("{name}-target"));
+        configure_scope_card_root(&authority, &target_component, &target_agent)?;
+        let target = executor
+            .start_agent(&target_component.id, target_agent)
+            .await?;
+        let retained_start = executor.get_oplog_last_index(&target).await?;
+        assert!(retained_start > 2);
+        executor.release().await?;
+        force_oplog_retained_start(
+            deps,
+            &context,
+            &target,
+            OplogIndex::from_u64(retained_start),
+        )
+        .await?;
+
+        let ScopeCardTest {
+            authority,
+            executor,
+            ..
+        } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+            overrides.with_agent_sockets()
+        })
+        .await?;
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(&format!("{name}-reader"))
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                parse_grants(&[
+                    "agent(?agent) @ * : view : *",
+                    &format!(
+                        "oplog(?env/*/*) @ * : read : start={retained_start}:end={retained_start}"
+                    ),
+                ]),
+            )
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", format!("{name}-reader"));
+        start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
+        Ok(Self {
+            executor,
+            target,
+            retained_start,
+            reader,
+            reader_agent,
+        })
+    }
+
+    /// Invokes `method` of the reader with `parameters`, and returns its result with the reads of
+    /// the oplog of the target that the invocation started.
+    async fn invoke(
+        &self,
+        method: &str,
+        parameters: TypedSchemaValue,
+    ) -> anyhow::Result<(Result<(), String>, Vec<(OplogIndex, u64)>)> {
+        let reads = self
+            .executor
+            .oplog_service_reads(&self.target.agent_id)
+            .len();
+        let result = self
+            .executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &self.reader,
+                &self.reader_agent,
+                method,
+                parameters,
+            )
+            .await?;
+        let reads = self.executor.oplog_service_reads(&self.target.agent_id)[reads..].to_vec();
+        Ok((result, reads))
+    }
+}
+
 /// `enrich-oplog-entries` does not read the recorded `Start` at a divergence index below the
 /// retained start of the oplog, so the grant need not cover that index. The oplog of the target
 /// starts at its last index. A forged failed update at that index, whose divergence names the
-/// index before it, enriches with a grant for the index of the failed update alone. A divergence
-/// at or after the retained start still needs the grant.
+/// index before it, enriches with a grant for the index of the failed update alone, and the call
+/// does not read the index of the divergence. A divergence at or after the retained start still
+/// needs the grant.
 #[test]
 #[timeout("3m")]
 #[tracing::instrument]
@@ -7299,78 +7406,70 @@ async fn oplog_enrichment_needs_no_grant_for_a_divergence_below_the_retained_sta
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let ScopeCardTest {
-        authority,
-        executor,
-        ..
-    } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
-        overrides.with_agent_sockets()
-    })
-    .await?;
-    let target_component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let target_agent = agent_key!("GolemHostApi", "expired-divergence-target");
-    configure_scope_card_root(&authority, &target_component, &target_agent)?;
-    let target = executor
-        .start_agent(&target_component.id, target_agent)
-        .await?;
-    let retained_start = executor.get_oplog_last_index(&target).await?;
-    assert!(retained_start > 2);
-    executor.release().await?;
-    force_oplog_retained_start(
-        deps,
-        &context,
-        &target,
-        OplogIndex::from_u64(retained_start),
-    )
-    .await?;
-
-    let ScopeCardTest {
-        authority,
-        executor,
-        ..
-    } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
-        overrides.with_agent_sockets()
-    })
-    .await?;
-    let reader = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .name("expired-divergence-reader")
-        .without_default_host_permissions("GolemHostApi")
-        .grant(
-            "GolemHostApi",
-            parse_grants(&[
-                "agent(?agent) @ * : view : *",
-                &format!(
-                    "oplog(?env/*/*) @ * : read : start={retained_start}:end={retained_start}"
-                ),
-            ]),
-        )
-        .store()
-        .await?;
-    let reader_agent = agent_key!("GolemHostApi", "expired-divergence-reader");
-    start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
+    let reader =
+        ExpiredOplogReader::start(deps, last_unique_id, host_api_tests, "expired-divergence")
+            .await?;
+    let retained_start = reader.retained_start;
 
     let mut results = Vec::new();
     for divergence_index in [retained_start - 1, retained_start + 1] {
-        results.push(
-            executor
-                .invoke_and_await_typed::<Result<(), String>>(
-                    &reader,
-                    &reader_agent,
-                    "enrich_forged_failed_update_of",
-                    data_value!(target.agent_id(), retained_start, divergence_index),
-                )
-                .await?,
-        );
+        let (result, reads) = reader
+            .invoke(
+                "enrich_forged_failed_update_of",
+                data_value!(reader.target.agent_id(), retained_start, divergence_index),
+            )
+            .await?;
+        let read_divergence = reads
+            .iter()
+            .any(|(index, _)| *index == OplogIndex::from_u64(divergence_index));
+        results.push((result, read_divergence));
     }
     assert_eq!(
         results,
-        vec![Ok(()), Err("agent operation permission denied".to_string())]
+        vec![
+            (Ok(()), false),
+            (Err("agent operation permission denied".to_string()), false),
+        ]
     );
+    Ok(())
+}
+
+/// `enrich-oplog-entries` neither checks the grant for nor reads an `AgentInvocationReturned`
+/// below the retained start of the oplog that a forged `AgentInvocationFinished` refers to, also
+/// at index 1, which the oplog lets a reader read alone. The call fails as expired, not as
+/// refused, although the grant does not cover that index.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_reads_no_referred_result_below_the_retained_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader =
+        ExpiredOplogReader::start(deps, last_unique_id, host_api_tests, "expired-result").await?;
+    let retained_start = reader.retained_start;
+
+    for returned_index in [1, retained_start - 1] {
+        let (result, reads) = reader
+            .invoke(
+                "enrich_forged_finished_result",
+                data_value!(reader.target.agent_id(), retained_start, returned_index),
+            )
+            .await?;
+        let error = result.expect_err("the referred result is expired");
+        assert!(
+            error.contains(&format!("expired: it starts at index {retained_start}")),
+            "returned index {returned_index}: {error}"
+        );
+        assert!(
+            !reads
+                .iter()
+                .any(|(index, _)| *index == OplogIndex::from_u64(returned_index)),
+            "returned index {returned_index}: the call reads no expired entry: {reads:?}"
+        );
+    }
     Ok(())
 }
 
