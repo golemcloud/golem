@@ -119,6 +119,11 @@ type ArgvBoundedArgs struct {
 	Site  golem.Option[golem.URL]
 }
 
+type ArgvPayloadArgs struct {
+	Data  golem.Option[json.RawMessage]
+	Names golem.Option[[]string]
+}
+
 type ArgvFixture struct{}
 
 func handle[A any](_ *tool.Context, _ A) (golem.Unit, error) { return golem.Unit{}, nil }
@@ -227,6 +232,13 @@ func argvFixture(t *testing.T, name string) reflection.Tool {
 				s.Option(&a.File).Doc("File")
 				s.Option(&a.Site).Doc("Site")
 			}).Handle(handle[ArgvBoundedArgs])
+		})
+	case "payload":
+		meta = tool.DeclaredMetadata(t, name, spec("Read a payload"), enums, func(d *tool.Definition[ArgvFixture]) {
+			d.Body[ArgvPayloadArgs, golem.Unit](func(a *ArgvPayloadArgs, s *tool.CommandSpec) {
+				s.Option(&a.Data).Doc("Data")
+				s.Option(&a.Names).Doc("Names")
+			}).Handle(handle[ArgvPayloadArgs])
 		})
 	default:
 		t.Fatalf("unknown argv conformance fixture %s", name)

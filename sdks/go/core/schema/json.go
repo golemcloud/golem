@@ -471,6 +471,26 @@ func (r Ref) PackJSONUnrestricted(value any) (SchemaValue, error) {
 
 // PackJSONBytes is [Ref.PackJSON] over serialised JSON.
 func (r Ref) PackJSONBytes(data []byte) (SchemaValue, error) {
+	value, err := decodeJSONBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	return r.PackJSON(value)
+}
+
+// PackJSONBytesUnrestricted is [Ref.PackJSONUnrestricted] over serialised
+// JSON.
+func (r Ref) PackJSONBytesUnrestricted(data []byte) (SchemaValue, error) {
+	value, err := decodeJSONBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	return r.PackJSONUnrestricted(value)
+}
+
+// decodeJSONBytes checks one serialised JSON value and keeps its text, so
+// the packer reads it through the schema.
+func decodeJSONBytes(data []byte) (json.RawMessage, error) {
 	var value json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&value); err != nil {
@@ -482,7 +502,7 @@ func (r Ref) PackJSONBytes(data []byte) (SchemaValue, error) {
 	if err := checkJSONUnicode(string(data), ""); err != nil {
 		return nil, err
 	}
-	return r.PackJSON(value)
+	return value, nil
 }
 
 // decodePackJSON retains child text until its schema is known. JSON leaves
