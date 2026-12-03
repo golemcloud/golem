@@ -21,7 +21,7 @@ use golem_common::model::component::AgentTypeProvisionConfigUpdate;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::api_error::assert_api_error;
-use integration_tests::registry::config_entry;
+use integration_tests::registry::{config_binding, config_entry};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -243,8 +243,8 @@ async fn agent_with_mixed_agent_config_update(
                 AgentTypeName("LocalConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["foo"], json!(3)),
-                        config_entry(&["bar"], json!("baz")),
+                        config_binding(&["foo"], json!(3)),
+                        config_binding(&["bar"], json!("baz")),
                     ]),
                     ..Default::default()
                 },
