@@ -349,7 +349,7 @@ mod tests {
                 .unwrap(),
                 projected_settings()
             );
-            let rendered = to_json_schema(&whole.value_type, &whole.value_type.root);
+            let rendered = to_json_schema(&whole.value_type, &whole.value_type.root).unwrap();
             for expected in [
                 projected_settings(),
                 json!({"displayName":"Keep_THIS","next":null}),
