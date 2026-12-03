@@ -1261,6 +1261,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                         .invocation_results
                         .insert(idempotency_key, status.oplog_idx);
                     status.current_idempotency_key = None;
+                    status.invocations_since_snapshot += 1;
                     status
                 }
             },

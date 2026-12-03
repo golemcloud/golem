@@ -5116,6 +5116,13 @@ async fn a_skipped_invocation_snapshot_retries_after_the_next_call(
     captures_reach(&executor, "changed", 1).await?;
     assert!(agent.records(&executor).await?.snapshots.is_empty());
 
+    let updated = agent.new_revision(&executor).await?;
+    executor
+        .manual_update_worker(&agent.worker_id, updated.revision, false)
+        .await?;
+    let failed = agent.failed_updates(&executor).await?;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+
     agent
         .apply_all(&executor, &[Operation::Remove { path: "data.txt" }])
         .await?;
@@ -5126,6 +5133,10 @@ async fn a_skipped_invocation_snapshot_retries_after_the_next_call(
     })
     .await?;
     assert_eq!(&*agent.records(&executor).await?.snapshots, &[None]);
+    // The failed update checks the changed tree once, but is not a completion that retries
+    // the automatic save. The removal runs after any wrongly queued save and makes its
+    // extra check observable without a timing-based assertion that no save happened.
+    assert_eq!(executor.filesystem_captures("changed"), 2);
     Ok(())
 }
 
