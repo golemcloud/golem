@@ -220,7 +220,7 @@ func TestExtractSecretHandle(t *testing.T) {
 // reads — the pure half of AgentConfig.Get, tested with a fake reader (the real
 // reader hits the host).
 func TestMaterializeConfig(t *testing.T) {
-	got, err := materializeConfig[demoAppConfig](func(lf configLeaf) (reflect.Value, error) {
+	got, err := materializeConfig[demoAppConfig](newDefinitions(), func(lf configLeaf) (reflect.Value, error) {
 		switch strings.Join(lf.path, "/") {
 		case "greeting":
 			return reflect.ValueOf("hello"), nil
@@ -244,6 +244,30 @@ func TestMaterializeConfig(t *testing.T) {
 	}
 	if pw, err := got.Db.Password.Get(); err != nil || pw != "s3cr3t" {
 		t.Errorf("Db.Password.Get() = %q", pw)
+	}
+}
+
+func TestConfigCacheHit(t *testing.T) {
+	prev := active
+	defer func() { active = prev }()
+
+	active = nil
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("miss expected with no active instance")
+	}
+	active = &instance{}
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("miss expected before the first materialize")
+	}
+
+	active.config = demoAppConfig{Greeting: "cached", Db: demoDBConfig{Url: "db://x"}}
+	got, ok := cachedAgentConfig[demoAppConfig]()
+	if !ok || got.Greeting != "cached" || got.Db.Url != "db://x" {
+		t.Fatalf("cached config = %+v, hit = %v", got, ok)
+	}
+	active = &instance{}
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("new instance must not inherit the previous config")
 	}
 }
 

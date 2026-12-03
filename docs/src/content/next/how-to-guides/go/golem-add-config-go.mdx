@@ -2,7 +2,7 @@
 
 ## Overview
 
-A Go agent's configuration is a single **config struct** attached to the agent's type. Each exported field becomes one whole config value unless it has a `golemConfig:"nested"` tag. The host resolves static values from deployment config, creation overrides, and code defaults. Each `ctx.Config(...)` call reads static fields from the host's selected owner revision; the SDK does not cache them. Secret fields are lazy handles and read the host only when revealed.
+A Go agent's configuration is a single **config struct** attached to the agent's type. Each exported field becomes one whole config value unless it has a `golemConfig:"nested"` tag. The host resolves static values from deployment config, creation overrides, and code defaults. The first `ctx.Config(...)` call materializes the config; later calls on that instance reuse it. Secret fields are lazy handles and read the host only when revealed.
 
 Two things change versus a plain agent:
 
@@ -62,7 +62,7 @@ type Config struct {
 }
 ```
 
-A nested group must be a struct. Put defaults and restrictions on its fields, not on the group itself. Both forms use nested YAML maps, but only the tagged form declares `tax.ratePct` as an independent config key.
+A nested group must have a record schema and declare at least one field. A registered flags struct is not a record. Put defaults and restrictions on the group's fields, not on the group itself. Inside a whole value, `golemConfig` and `golemDefault` tags are rejected, including through collections; use a whole-record default or an explicit nested group instead. Schema restriction tags remain valid. Both forms use nested YAML maps, but only the tagged form declares `tax.ratePct` as an independent config key.
 
 ## Code Defaults
 
@@ -112,7 +112,7 @@ func init() {
 
 `ctx.Config(shop.Agent)` returns the whole `shop.Config` value; `ctx` is the running method's `*golem.Context[state]` (requiring it means config is only readable from inside a running method). The constructor reads the same config via `ctx.Config()` on its `InitContext`.
 
-Each call reads the static fields again from the host's selected owner revision and builds lazy secret handles. Saving a returned value in application state, as the constructor does with `greeting`, preserves that saved value; later config reads do not update it automatically.
+The constructor and methods share the instance's materialized config. Static values do not refresh on later reads. Each `.Get()` on a config-backed secret still reads its current value.
 
 A config field takes the same `golem` restriction tag as a method parameter (see [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go)), which publishes it in the config's declared type:
 
@@ -156,7 +156,7 @@ client, err := shop.Agent.Create(
 
 - Config is **agent-attached and instance-bound** — read only from within that agent's own constructor or methods, never from free-floating code.
 - Reading an **undeclared** key, or an unset **required** key, traps. Declare a field as a pointer (`*T`) to read an absent value back as `nil` instead of trapping.
-- Each config read fetches static fields from the host's selected owner revision. The SDK does not cache them across reads; secret handles defer host reads until `.Get()` or `.MustGet()` (see [`golem-add-secret-go`](/next/how-to-guides/go/golem-add-secret-go)).
+- Static fields are cached on the running instance. Secret handles defer host reads until `.Get()` or `.MustGet()`, and each reveal reads the current config-backed secret (see [`golem-add-secret-go`](/next/how-to-guides/go/golem-add-secret-go)).
 - Use `golem.DefineAgent[ID]` (no config) for agents that need none; `golem.NoConfig` is the empty config type and never needs naming.
 
 ### Related Guides

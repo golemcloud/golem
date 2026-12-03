@@ -122,7 +122,7 @@ func TestStaticConfigCorpus(t *testing.T) {
 				continue
 			}
 			t.Run(tc.ID, func(t *testing.T) {
-				got, err := materializeConfig[staticReference](func(lf configLeaf) (reflect.Value, error) {
+				got, err := materializeConfig[staticReference](d, func(lf configLeaf) (reflect.Value, error) {
 					for _, decl := range at.Config {
 						if !pathsEqual(decl.Path, lf.path) {
 							continue
@@ -229,13 +229,13 @@ func TestStaticConfigDoesNotFallbackAtRead(t *testing.T) {
 		Label    string   `golemDefault:"\"from-code\""`
 		Optional *string  `golemDefault:"\"from-code\""`
 	}
-	got, err := materializeConfig[config](func(lf configLeaf) (reflect.Value, error) {
+	got, err := materializeConfig[config](newDefinitions(), func(lf configLeaf) (reflect.Value, error) {
 		return reflect.Zero(lf.typ), nil
 	})
 	if err != nil || got.Enabled || len(got.Names) != 0 || got.Label != "" || got.Optional != nil {
 		t.Fatalf("host's explicit empty values were replaced: %+v, %v", got, err)
 	}
-	_, err = materializeConfig[config](func(lf configLeaf) (reflect.Value, error) {
+	_, err = materializeConfig[config](newDefinitions(), func(lf configLeaf) (reflect.Value, error) {
 		return reflect.Value{}, fmt.Errorf("host rejected supplied value")
 	})
 	if err == nil || !strings.Contains(err.Error(), "host rejected supplied value") {
@@ -279,5 +279,58 @@ func TestStaticConfigRejectsInvalidDeclarations(t *testing.T) {
 		check(t, func(d *definitions) {
 			cfgConfiguredAgent[struct{ Payload *[]Secret[string] }](d)
 		}, "static data cannot contain Secret")
+	})
+	t.Run("nested flags", func(t *testing.T) {
+		type flags struct{ Enabled bool }
+		check(t, func(d *definitions) {
+			defineFlagsInto[flags](d)
+			cfgConfiguredAgent[struct {
+				Settings flags `golemConfig:"nested"`
+			}](d)
+		}, "nested config must have a record schema")
+	})
+	t.Run("empty nested record", func(t *testing.T) {
+		check(t, func(d *definitions) {
+			cfgConfiguredAgent[struct {
+				Settings struct{} `golemConfig:"nested"`
+			}](d)
+		}, "nested config must declare at least one field")
+	})
+	t.Run("hidden declarations", func(t *testing.T) {
+		type inner struct {
+			Limit uint32 `golemDefault:"7"`
+		}
+		type grouped struct {
+			Inner inner `golemConfig:"nested"`
+		}
+		for _, register := range []func(*definitions){
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data inner }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data *inner }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data []inner }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data map[string]inner }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data Option[inner] }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data Result[string, inner] }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data Tuple2[string, inner] }](d) },
+			func(d *definitions) { cfgConfiguredAgent[struct{ Data grouped }](d) },
+		} {
+			check(t, register, "use a whole-record default or golemConfig:\"nested\"")
+		}
+	})
+	t.Run("valid declarations", func(t *testing.T) {
+		withDefs(t, func(d *definitions) {
+			cfgConfiguredAgent[NoConfig](d)
+			noDefErrs(t, d)
+		})
+		withDefs(t, func(d *definitions) {
+			cfgConfiguredAgent[struct {
+				Data struct {
+					Limit uint32 `golem:"max=9"`
+				} `golemDefault:"{\"limit\":7}"`
+			}](d)
+			_, errs := d.discover()
+			if len(errs) != 0 {
+				t.Fatal(errs)
+			}
+		})
 	})
 }

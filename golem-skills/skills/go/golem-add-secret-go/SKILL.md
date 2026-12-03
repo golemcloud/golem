@@ -53,7 +53,7 @@ This declares `endpoint`, `apiKey`, `db.host`, and `db.password`. Without the `g
 
 ## Reading a Secret at Runtime
 
-Read the config, then call `.MustGet()` on the config-backed secret field to reveal the current plaintext. Each `ctx.Config(...)` call reads static fields from the host's selected owner revision and creates lazy secret handles without fetching the secrets. Each `.Get()` or `.MustGet()` on a config-backed secret resolves a fresh handle and reveals it, so live reads observe rotation; retry/replay uses the recorded revision. A received RPC handle instead stays pinned to its transferred revision. `.Get()` returns `(T, error)` instead, for a secret that may be unavailable:
+Read the config, then call `.MustGet()` on the config-backed secret field to reveal the current plaintext. The first `ctx.Config(...)` call materializes static fields and lazy secret handles without fetching the secrets; later calls reuse that config on the running instance. Each `.Get()` or `.MustGet()` on a config-backed secret resolves a fresh handle and reveals it, so live reads observe rotation; retry/replay uses the recorded revision. A received RPC handle instead stays pinned to its transferred revision. `.Get()` returns `(T, error)` instead, for a secret that may be unavailable:
 
 ```go
 // Package impl is the IMPLEMENTATION of the API-client agent.

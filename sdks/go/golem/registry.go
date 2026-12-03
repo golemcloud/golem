@@ -69,8 +69,9 @@ type agentEntry struct {
 // many agent types, but a worker is initialized as exactly one of them — so the
 // live state is held here rather than on the (shared, immutable) type entry.
 type instance struct {
-	def   *agentEntry
-	state any
+	def    *agentEntry
+	state  any
+	config any
 }
 
 // active is the running instance this worker was initialized as, or nil before

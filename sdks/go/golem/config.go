@@ -18,7 +18,9 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
+	"github.com/golemcloud/golem/sdks/go/core/values"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
@@ -52,9 +54,8 @@ import (
 //	_ = cfg.Greeting                // static field — resolved by the selected owner revision
 //	_ = cfg.APIKey.MustGet()        // secret field — re-reads the host each call (live)
 //
-// Each Config call reads static fields from the host's selected owner revision.
-// The SDK does not cache values read during replay across a revision update.
-// Values saved in application state remain the application's responsibility.
+// The first Config call materializes static fields and retains them on the
+// running instance. Later calls return that same configuration.
 // A [Secret] field is a lazy handle whose [Secret.Get] re-reads the host on every
 // call, so a rotated secret is observed when the application reads it.
 //
@@ -156,7 +157,7 @@ func isSecretType(t reflect.Type) bool { return t.Implements(secretishType) }
 
 // configLeaves describes the config fields. A golemConfig:"nested" field groups
 // declarations under its path; every other field is one schema value.
-func configLeaves(cfgType reflect.Type) ([]configLeaf, error) {
+func configLeaves(d *definitions, cfgType reflect.Type) ([]configLeaf, error) {
 	if cfgType.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("config type must be a struct, got %s", cfgType)
 	}
@@ -179,11 +180,23 @@ func configLeaves(cfgType reflect.Type) ([]configLeaf, error) {
 				if f.Type.Kind() != reflect.Struct || isSecretType(f.Type) {
 					return fmt.Errorf("config %v: nested config must be a struct", path)
 				}
+				graph := d.GraphForType(f.Type)
+				body := graph.TypeNodes[graph.Root].Body
+				if body.Tag() == types.SchemaTypeBodyRefType {
+					body = graph.TypeNodes[graph.Defs[body.RefType()].Body].Body
+				}
+				if body.Tag() != types.SchemaTypeBodyRecordType {
+					return fmt.Errorf("config %v: nested config must have a record schema", path)
+				}
 				if lf.defaultJSON.IsSome() || lf.tag != "" {
 					return fmt.Errorf("config %v: declare defaults and restrictions on the nested fields", path)
 				}
+				before := len(leaves)
 				if err := walk(path, index, f.Type); err != nil {
 					return err
+				}
+				if len(leaves) == before {
+					return fmt.Errorf("config %v: nested config must declare at least one field", path)
 				}
 				continue
 			case "":
@@ -195,6 +208,8 @@ func configLeaves(cfgType reflect.Type) ([]configLeaf, error) {
 				if lf.defaultJSON.IsSome() {
 					return fmt.Errorf("config %v: Secret fields cannot declare code defaults", path)
 				}
+			} else if err := validateConfigValueTags(d, f.Type, path, map[reflect.Type]bool{}); err != nil {
+				return err
 			}
 			leaves = append(leaves, lf)
 		}
@@ -204,10 +219,77 @@ func configLeaves(cfgType reflect.Type) ([]configLeaf, error) {
 	return leaves, err
 }
 
+func validateConfigValueTags(d *definitions, typ reflect.Type, path []string, seen map[reflect.Type]bool) error {
+	if seen[typ] || isSecretType(typ) {
+		return nil
+	}
+	seen[typ] = true
+	walk := func(child reflect.Type) error { return validateConfigValueTags(d, child, path, seen) }
+	switch typ.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice:
+		return walk(typ.Elem())
+	case reflect.Map:
+		if err := walk(typ.Key()); err != nil {
+			return err
+		}
+		return walk(typ.Elem())
+	case reflect.Interface:
+		if variant, ok := d.Variants[typ]; ok {
+			for _, c := range variant.Cases {
+				if err := walk(c.Typ); err != nil {
+					return err
+				}
+			}
+		}
+		if union, ok := d.Unions[typ]; ok {
+			for _, branch := range union.Branches {
+				if err := walk(branch.Typ); err != nil {
+					return err
+				}
+			}
+		}
+	case reflect.Struct:
+		zero := reflect.Zero(typ).Interface()
+		if elem, ok := values.OptionElem(zero); ok {
+			return walk(elem)
+		}
+		if okType, errType, ok := values.ResultElems(zero); ok {
+			if err := walk(okType); err != nil {
+				return err
+			}
+			return walk(errType)
+		}
+		if elems, ok := values.TupleElems(zero); ok {
+			for _, elem := range elems {
+				if err := walk(elem); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			childPath := append(clonePath(path), field.Name)
+			for _, tag := range []string{"golemConfig", "golemDefault"} {
+				if _, ok := field.Tag.Lookup(tag); ok {
+					return fmt.Errorf("config %s: %s inside a whole value is not supported; use a whole-record default or golemConfig:\"nested\" on the containing declaration", strings.Join(childPath, "."), tag)
+				}
+			}
+			if err := validateConfigValueTags(d, field.Type, childPath, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // flattenConfigStruct records every leaf of a config struct on the entry. The
 // empty [NoConfig] struct yields no leaves and records nothing.
 func flattenConfigStruct(d *definitions, e *agentEntry, agentName string, cfgType reflect.Type) {
-	leaves, err := configLeaves(cfgType)
+	leaves, err := configLeaves(d, cfgType)
 	if err != nil {
 		d.RecordErr(agentName, "", "config: %v", err)
 		return
@@ -244,7 +326,7 @@ func flattenConfigStruct(d *definitions, e *agentEntry, agentName string, cfgTyp
 //
 //	cfg := ctx.Config(shopagent.Agent)
 //
-// Each call reads static fields from the host's selected owner revision.
+// Static fields are materialized once and retained on the running instance.
 // Secret fields are lazy handles whose [Secret.Get] reads the host each time.
 // A read failure has no in-band recovery, so it panics rather than returning an
 // error; the panic traps the component, as in Rust.
@@ -271,29 +353,43 @@ func checkConfigDefinition(running *instance, name string) error {
 }
 
 // Config reads the agent's config from within its constructor. It behaves like
-// [Context.Config]; saving the result in application state preserves that value.
+// [Context.Config] and populates the same per-instance cache the methods reuse.
 func (c *InitContext[Id, S, Cfg]) Config() Cfg {
 	return materializeAgentConfig[Cfg]()
 }
 
-// materializeAgentConfig reads static leaves from the host and builds lazy
-// handles for secret leaves. The host owns static-value revision selection.
+func cachedAgentConfig[Cfg any]() (Cfg, bool) {
+	if active != nil && active.config != nil {
+		return active.config.(Cfg), true
+	}
+	var zero Cfg
+	return zero, false
+}
+
+// materializeAgentConfig retains static values and lazy secret handles on the
+// running instance. Secret.Get still reads the current secret each time.
 func materializeAgentConfig[Cfg any]() Cfg {
-	cfg, err := materializeConfig[Cfg](func(lf configLeaf) (reflect.Value, error) {
+	if cfg, ok := cachedAgentConfig[Cfg](); ok {
+		return cfg
+	}
+	cfg, err := materializeConfig[Cfg](defs, func(lf configLeaf) (reflect.Value, error) {
 		return readConfigLeaf(defs, lf)
 	})
 	if err != nil {
 		panic(err)
+	}
+	if active != nil {
+		active.config = cfg
 	}
 	return cfg
 }
 
 // materializeConfig assembles a Cfg value by reading each declared leaf through
 // readLeaf; [Context.Config] / [InitContext.Config] supply the host-backed reader.
-func materializeConfig[Cfg any](readLeaf func(lf configLeaf) (reflect.Value, error)) (Cfg, error) {
+func materializeConfig[Cfg any](d *definitions, readLeaf func(lf configLeaf) (reflect.Value, error)) (Cfg, error) {
 	var zero Cfg
 	cfgType := reflect.TypeFor[Cfg]()
-	leaves, err := configLeaves(cfgType)
+	leaves, err := configLeaves(d, cfgType)
 	if err != nil {
 		return zero, err
 	}
@@ -519,7 +615,7 @@ func WithConfigEntries(entries ...ConfigEntry) CreateOpt {
 // override. Secret leaves are platform-provisioned, so they are skipped rather
 // than sent. Pure.
 func encodeConfigOverrides[Cfg any](d *definitions, value Cfg) ([]common.TypedAgentConfigValue, error) {
-	leaves, err := configLeaves(reflect.TypeFor[Cfg]())
+	leaves, err := configLeaves(d, reflect.TypeFor[Cfg]())
 	if err != nil {
 		return nil, err
 	}
