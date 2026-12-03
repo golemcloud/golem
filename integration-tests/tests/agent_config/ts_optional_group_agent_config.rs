@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::context::{TestContext, echoed_config};
+use super::with_required_static_config;
 use crate::Tracing;
 use golem_common::agent_key;
 use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{StoreComponentBuilder, TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
@@ -33,51 +34,6 @@ inherit_test_dep!(
     Arc<dyn TestContext>
 );
 
-fn with_required_static_config<Dsl: TestDsl + ?Sized>(
-    mut component: StoreComponentBuilder<'_, Dsl>,
-) -> StoreComponentBuilder<'_, Dsl> {
-    // Deployment validates required static config for every agent in the component.
-    for (agent_type, config) in [
-        (
-            "NativeConfigAgent",
-            vec![
-                config_entry(&["maxChars"], json!(32)),
-                config_entry(&["displayRecord"], json!({ "displayName": "fixture" })),
-            ],
-        ),
-        (
-            "ConfigAgent",
-            vec![
-                config_entry(&["foo"], json!(1)),
-                config_entry(&["bar"], json!("fixture")),
-                config_entry(&["nested", "a"], json!(true)),
-                config_entry(&["nested", "b"], json!([])),
-                config_entry(&["aliasedNested"], json!({})),
-            ],
-        ),
-        (
-            "LocalConfigAgent",
-            vec![
-                config_entry(&["foo"], json!(1)),
-                config_entry(&["bar"], json!("fixture")),
-                config_entry(&["nested"], json!({ "a": true, "b": [] })),
-                config_entry(&["aliasedNested"], json!({})),
-            ],
-        ),
-        (
-            "RpcLocalConfigAgent",
-            vec![config_entry(&["foo"], json!(1))],
-        ),
-        (
-            "OptionalGroupConfigAgent",
-            vec![config_entry(&["required"], json!("deployment"))],
-        ),
-    ] {
-        component = component.with_agent_config(agent_type, config);
-    }
-    component
-}
-
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
@@ -91,6 +47,8 @@ async fn optional_group_present_with_all_fields(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
@@ -139,6 +97,8 @@ async fn optional_group_present_with_required_field_only(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
@@ -186,6 +146,8 @@ async fn all_optional_group_is_absent_when_not_provided(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
@@ -215,6 +177,8 @@ async fn all_optional_group_present_when_child_provided(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
@@ -251,6 +215,8 @@ async fn optional_group_rejects_a_record_missing_a_required_nested_field(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
@@ -287,6 +253,8 @@ async fn optional_group_present_when_required_nested_child_provided(
     let component = with_required_static_config(
         user.component(&env.id, ctx.test_component_file())
             .name(ctx.test_component_name()),
+        ctx,
+        &[],
     )
     .store()
     .await?;
