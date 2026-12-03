@@ -35,8 +35,10 @@ fn read(config: &Config<AppConfig>) -> Result<u32, ConfigValueError> {
 }
 ```
 
-`Config::get()` reads the host's captured values. It does not evaluate a factory
-or supply an SDK-local default. A `default` attribute is a string containing
+Each `Config::get()` calls the whole config loader and reads the host's captured
+values. It returns a `Result` and adds no SDK value cache. It does not evaluate a factory
+or supply an SDK-local default. Config-backed `Secret::get()` still fetches and
+reveals a fresh secret. A `default` attribute is a string containing
 canonical schema JSON data. Metadata discovery validates it against the field's
 schema and exports it in both native and wire declarations. An invalid default
 fails discovery explicitly. Serde enum tagging is not the canonical schema codec;
@@ -56,17 +58,32 @@ becomes `requestTimeout` in manifest keys, CLI paths and Secret paths; the Rust
 field remains `request_timeout`.
 `rename_all` accepts `preserve`, `camelCase`, `PascalCase`, `snake_case`,
 `kebab-case` and `SCREAMING_SNAKE_CASE`; a field's `rename` wins. Names must be
-nonempty, cannot contain dots or start with `$`, and cannot collide after
-renaming. The same canonical paths appear in metadata, host reads and creation
+nonempty, cannot contain dots, double quotes or backslashes or start with `$`,
+and cannot collide after lowerCamelCase normalization, even when explicit
+spellings differ. A slash is not a path separator. The same declared paths appear in metadata, host reads and creation
 parameters. Catalog lookup uses its exact path; these attributes do not recase
-catalog selectors. Within a field's record or union schema, use the ordinary
-`#[schema(...)]` attributes, independently of Serde output names.
+catalog selectors.
+
+Config data schemas project record fields and Enum/Variant case names to
+lowerCamelCase after ordinary `#[schema(...)]` naming. They reject projected
+name collisions throughout the graph, including in recursive definitions and
+collection elements. Schema examples follow those names at roots and nested
+nodes. Arbitrary string map keys and string data stay unchanged. Ordinary
+method schemas and their examples keep their native names; Serde names are
+independent of both schema representations. See the shared
+[type mapping](https://learn.golem.cloud/next/type-mapping) for canonical sum
+values, including explicitly declared unions.
 
 The generated `AppConfigRpc` carries creation fills. Its fields retain Rust
 identifiers and use `Option<T>`: `None` omits a fill, while `Some(None)` supplies
 null for an optional field. `#[config_schema(nested)]` flattens another config
-schema under the field's canonical path. Static record fields, recursive types
-and discriminated unions use the existing schema and wire derives.
+schema under the field's declared path. A group derives `ConfigSchema`; a whole
+data record such as `Settings` uses the schema and wire derives shown above
+(`Schema` is shorthand for these five derives), not only `ConfigSchema`.
+Without `nested`, `settings` is one whole value, not separate declarations for
+`settings.label` and `settings.count`. Give it a whole-record default or creation
+fill, for example `--config 'settings={"label":"creation","count":0}'`.
+Recursive types and discriminated unions use the same schema and wire derives.
 
 The runnable [`agent-sdk-rust` config agents](../../../test-components/agent-sdk-rust/src/config.rs)
 and the SDK's `config_conformance` tests use the independent

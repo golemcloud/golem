@@ -14,6 +14,7 @@
 
 test_r::enable!();
 
+#[allow(clippy::disallowed_names)]
 #[path = "../../../../test-components/agent-sdk-rust/src/config.rs"]
 mod guest;
 
@@ -24,9 +25,10 @@ mod tests {
         AgentTypeName, Config, ConfigSchema, ExtendedAgentType, IntoRpcConfigParam,
         get_agent_type_by_name,
     };
-    use golem_rust::schema::render::{from_untrusted_json_value, to_json_value};
-    use golem_rust::schema::validation::is_equivalent_cross_graph;
+    use golem_rust::schema::render::{from_untrusted_json_value, to_json_schema, to_json_value};
+    use golem_rust::schema::validation::{is_equivalent_cross_graph, validate_value};
     use golem_rust::schema::wit::direct::{self, FromWire, IntoWire, WireSchema};
+    use golem_rust::schema::wit::wire;
     use golem_rust::schema::{SchemaGraph, SchemaType};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -229,6 +231,312 @@ mod tests {
         }
         .into_rpc_param(&[]);
         assert_eq!(tree[0].path, ["tree"]);
+    }
+
+    fn projected_settings() -> Value {
+        json!({
+            "httpDetail": {"displayName": "Keep_THIS", "next": null},
+            "state": "httpReady",
+            "choice": {"queuedUp": {"displayName": "Keep_THIS", "next": null}},
+            "labels": [["Exact.Key/\"\\", "Keep_THIS"]],
+        })
+    }
+
+    fn native_settings() -> Value {
+        json!({
+            "http_detail": {"display_name": "Keep_THIS", "next": null},
+            "state": "HTTP_READY",
+            "choice": {"Queued_UP": {"display_name": "Keep_THIS", "next": null}},
+            "labels": [["Exact.Key/\"\\", "Keep_THIS"]],
+        })
+    }
+
+    fn root_examples(graph: &SchemaGraph) -> Vec<Value> {
+        graph
+            .resolve_ref(&graph.root)
+            .unwrap()
+            .metadata()
+            .examples
+            .iter()
+            .map(|example| serde_json::from_str(example).unwrap())
+            .collect()
+    }
+
+    fn has_rendered_example(schema: &Value, expected: &Value) -> bool {
+        match schema {
+            Value::Object(object) => {
+                object
+                    .get("examples")
+                    .and_then(Value::as_array)
+                    .is_some_and(|examples| examples.contains(expected))
+                    || object
+                        .values()
+                        .any(|value| has_rendered_example(value, expected))
+            }
+            Value::Array(values) => values
+                .iter()
+                .any(|value| has_rendered_example(value, expected)),
+            _ => false,
+        }
+    }
+
+    fn validate_exported_examples(graph: &wire::SchemaGraph) {
+        let validate = |metadata: &wire::MetadataEnvelope, root| {
+            if metadata.examples.is_empty() {
+                return;
+            }
+            let mut graph = graph.clone();
+            graph.root = root;
+            let graph = golem_rust::decode_schema_graph(&graph).unwrap();
+            for example in &metadata.examples {
+                let json = serde_json::from_str(example).unwrap();
+                let value = from_untrusted_json_value(&graph, &graph.root, &json).unwrap();
+                validate_value(&graph, &graph.root, &value).unwrap();
+            }
+        };
+        for (index, node) in graph.type_nodes.iter().enumerate() {
+            validate(&node.metadata, index as wire::TypeNodeIndex);
+            match &node.body {
+                wire::SchemaTypeBody::RecordType(fields) => {
+                    for field in fields {
+                        validate(&field.metadata, field.body);
+                    }
+                }
+                wire::SchemaTypeBody::VariantType(cases) => {
+                    for case in cases {
+                        if let Some(payload) = case.payload {
+                            validate(&case.metadata, payload);
+                        }
+                    }
+                }
+                wire::SchemaTypeBody::UnionType(spec) => {
+                    for branch in &spec.branches {
+                        validate(&branch.metadata, branch.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn config_projection_preserves_native_method_names_and_canonical_examples() {
+        let native =
+            golem_rust::decode_schema_graph(&direct::schema::<guest::StaticProjectedSettings>())
+                .unwrap();
+        assert_eq!(root_examples(&native), [native_settings()]);
+
+        let wire = get_agent_type_by_name(&AgentTypeName("StaticProjectedAgent".into())).unwrap();
+        validate_exported_examples(&wire.schema);
+        let reflected = ExtendedAgentType::from_agent_type(wire).unwrap();
+        let entries = Config::<guest::StaticProjectedFields>::config_entries();
+        for declarations in [&entries, &reflected.config] {
+            assert_eq!(
+                declarations
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<Vec<_>>(),
+                [vec!["wholeRecord"], vec!["connectionGroup", "http2Port"]]
+            );
+            let whole = &declarations[0];
+            assert_eq!(root_examples(&whole.value_type), [projected_settings()]);
+            assert_eq!(
+                to_json_value(
+                    &whole.value_type,
+                    &whole.value_type.root,
+                    whole.default_value.as_ref().unwrap()
+                )
+                .unwrap(),
+                projected_settings()
+            );
+            let rendered = to_json_schema(&whole.value_type, &whole.value_type.root);
+            for expected in [
+                projected_settings(),
+                json!({"displayName":"Keep_THIS","next":null}),
+                json!({"displayName":"Keep_THIS","next":{"displayName":"Inner_VALUE","next":null}}),
+                json!("httpReady"),
+                json!({"queuedUp":{"displayName":"Keep_THIS","next":null}}),
+            ] {
+                assert!(
+                    has_rendered_example(&rendered, &expected),
+                    "{expected}: {rendered}"
+                );
+            }
+        }
+
+        let echo = reflected
+            .methods
+            .iter()
+            .find(|method| method.name == "echo")
+            .unwrap();
+        assert_eq!(root_examples(&echo.output_schema[0].1), [native_settings()]);
+        let ordinary =
+            golem_rust::decode_schema_graph(&direct::schema::<guest::StaticProjectedSettings>())
+                .unwrap();
+        assert_eq!(native, ordinary);
+
+        let value = from_untrusted_json_value(&native, &native.root, &native_settings()).unwrap();
+        let settings = direct::decode(golem_rust::encode_schema_value(&value).unwrap()).unwrap();
+        let overrides = guest::StaticProjectedFieldsRpc {
+            whole_record: Some(settings),
+            ..Default::default()
+        }
+        .into_rpc_param(&[]);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].path, ["wholeRecord"]);
+        for entry in overrides {
+            validate_exported_examples(&entry.value.graph);
+            let graph = golem_rust::decode_schema_graph(&entry.value.graph).unwrap();
+            let value = golem_rust::decode_schema_value(entry.value.value).unwrap();
+            assert_eq!(
+                to_json_value(&graph, &graph.root, &value).unwrap(),
+                projected_settings()
+            );
+            let typed = direct::decode::<guest::StaticProjectedSettings>(
+                golem_rust::encode_schema_value(&value).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(typed.http_detail.display_name, "Keep_THIS");
+            assert!(matches!(typed.state, guest::StaticProjectedState::Ready));
+            assert!(matches!(
+                typed.choice,
+                guest::StaticProjectedChoice::Queued(_)
+            ));
+            assert_eq!(typed.labels["Exact.Key/\"\\"], "Keep_THIS");
+        }
+    }
+
+    #[test]
+    fn config_projection_rejects_nested_record_enum_and_variant_collisions() {
+        #[derive(golem_rust::Schema)]
+        struct RecordCollision {
+            #[schema(rename = "HTTPServer")]
+            first: String,
+            #[schema(rename = "http_server")]
+            second: String,
+        }
+        #[derive(golem_rust::Schema)]
+        #[schema(kind = "enum")]
+        enum EnumCollision {
+            #[schema(rename = "Ready_NOW")]
+            First,
+            #[schema(rename = "readyNow")]
+            Second,
+        }
+        #[derive(golem_rust::Schema)]
+        enum VariantCollision {
+            #[schema(rename = "Send_HTTP")]
+            First(String),
+            #[schema(rename = "sendHttp")]
+            Second(String),
+        }
+        #[derive(golem_rust::ConfigSchema)]
+        struct Records {
+            _records: Vec<RecordCollision>,
+        }
+        #[derive(golem_rust::ConfigSchema)]
+        struct Enums {
+            _cases: Option<EnumCollision>,
+        }
+        #[derive(golem_rust::ConfigSchema)]
+        struct Variants {
+            _cases: BTreeMap<String, VariantCollision>,
+        }
+
+        for (describe, wire_describe, diagnostic) in [
+            (
+                Config::<Records>::config_entries as fn() -> _,
+                Config::<Records>::wire_config_entries as fn(&mut direct::WireSchemaBuilder) -> _,
+                "record field",
+            ),
+            (
+                Config::<Enums>::config_entries as fn() -> _,
+                Config::<Enums>::wire_config_entries as fn(&mut direct::WireSchemaBuilder) -> _,
+                "enum case",
+            ),
+            (
+                Config::<Variants>::config_entries as fn() -> _,
+                Config::<Variants>::wire_config_entries as fn(&mut direct::WireSchemaBuilder) -> _,
+                "variant case",
+            ),
+        ] {
+            for panic in [
+                std::panic::catch_unwind(describe)
+                    .err()
+                    .expect("native config collision must fail"),
+                std::panic::catch_unwind(|| {
+                    wire_describe(&mut direct::WireSchemaBuilder::default())
+                })
+                .expect_err("wire config collision must fail"),
+            ] {
+                let error = panic.downcast_ref::<String>().unwrap();
+                assert!(error.contains("duplicate canonical config"), "{error}");
+                assert!(error.contains(diagnostic), "{error}");
+            }
+        }
+        // These are valid ordinary schemas; config projection must not reject their derives.
+        assert!(
+            golem_rust::schema::validation::validate_graph(
+                &golem_rust::decode_schema_graph(&direct::schema::<RecordCollision>()).unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            golem_rust::schema::validation::validate_graph(
+                &golem_rust::decode_schema_graph(&direct::schema::<EnumCollision>()).unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            golem_rust::schema::validation::validate_graph(
+                &golem_rust::decode_schema_graph(&direct::schema::<VariantCollision>()).unwrap()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn config_get_calls_the_whole_loader_each_time_and_propagates_errors() {
+        use golem_rust::agentic::{ConfigValueError, ExtendedAgentConfigDeclaration};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static LOADS: AtomicU32 = AtomicU32::new(0);
+        struct Loaded(u32);
+        impl ConfigSchema for Loaded {
+            type RpcType = ();
+
+            fn describe_config(_: &[String]) -> Vec<ExtendedAgentConfigDeclaration> {
+                Vec::new()
+            }
+
+            fn describe_wire_config(
+                _: &[String],
+                _: &mut direct::WireSchemaBuilder,
+            ) -> Vec<golem_rust::golem_agentic::golem::agent::common::AgentConfigDeclaration>
+            {
+                Vec::new()
+            }
+
+            fn load(path: &[String]) -> Result<Self, ConfigValueError> {
+                assert!(path.is_empty());
+                let count = LOADS.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 2 {
+                    Err(ConfigValueError::PermissionDenied)
+                } else {
+                    Ok(Self(count))
+                }
+            }
+        }
+
+        LOADS.store(0, Ordering::SeqCst);
+        let config = Config::<Loaded>::new();
+        assert_eq!(config.get().unwrap().0, 1);
+        assert!(matches!(
+            config.get(),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+        assert_eq!(config.get().unwrap().0, 3);
+        assert_eq!(LOADS.load(Ordering::SeqCst), 3);
     }
 
     #[expect(

@@ -104,16 +104,20 @@ fn config_fields(ast: &DeriveInput) -> syn::Result<Vec<ConfigField<'_>>> {
                 })?;
             }
         }
-        if config.name.is_empty() || config.name.contains('.') || config.name.starts_with('$') {
+        if config.name.is_empty()
+            || config.name.contains(['.', '"', '\\'])
+            || config.name.starts_with('$')
+        {
             return Err(syn::Error::new_spanned(
                 field,
-                "config fields must have nonempty names without '.' or a leading '$'",
+                "config fields must have nonempty names without '.', double quotes, backslashes or a leading '$'",
             ));
         }
-        if !names.insert(config.name.clone()) {
+        let canonical_name = config.name.to_lower_camel_case();
+        if canonical_name.is_empty() || !names.insert(canonical_name) {
             return Err(syn::Error::new_spanned(
                 field,
-                "duplicate canonical config field name",
+                "empty or duplicate canonical config field name after lowerCamelCase normalization",
             ));
         }
         if config.secret && config.nested
@@ -190,7 +194,7 @@ fn generate_config_schema_impl(
                 (
                     quote::quote! { Secret },
                     quote::quote! {{
-                        let inner = <<#field_ty as #golem_rust_crate_ident::agentic::InnerTypeHelper>::Type as #golem_rust_crate_ident::WireSchema>::append_schema(builder);
+                        let inner = #golem_rust_crate_ident::agentic::append_config_schema::<<#field_ty as #golem_rust_crate_ident::agentic::InnerTypeHelper>::Type>(builder);
                         builder.push(#golem_rust_crate_ident::schema::wit::wire::SchemaTypeBody::SecretType(
                             #golem_rust_crate_ident::schema::wit::wire::SecretSpec { inner, category: None }
                         ))
@@ -199,7 +203,7 @@ fn generate_config_schema_impl(
             } else {
                 (
                     quote::quote! { Local },
-                    quote::quote! { <#field_ty as #golem_rust_crate_ident::WireSchema>::append_schema(builder) },
+                    quote::quote! { #golem_rust_crate_ident::agentic::append_config_schema::<#field_ty>(builder) },
                 )
             };
             quote::quote! {
@@ -247,8 +251,7 @@ fn generate_config_schema_impl(
                     let config_entry = #golem_rust_crate_ident::agentic::ExtendedAgentConfigDeclaration {
                         source: #golem_rust_crate_ident::golem_agentic::golem::agent::common::AgentConfigSource::Secret,
                         path: field_path,
-                        value_type: #golem_rust_crate_ident::agentic::secret_schema_graph::<<#field_ty as #golem_rust_crate_ident::agentic::InnerTypeHelper>::Type>()
-                            .expect("failed to build config schema graph"),
+                        value_type: #golem_rust_crate_ident::agentic::config_secret_schema_graph::<<#field_ty as #golem_rust_crate_ident::agentic::InnerTypeHelper>::Type>(),
                         default_value: None,
                     };
                     config_entries.push(config_entry);
@@ -269,8 +272,9 @@ fn generate_config_schema_impl(
                     let config_entry = #golem_rust_crate_ident::agentic::ExtendedAgentConfigDeclaration {
                         source: #golem_rust_crate_ident::golem_agentic::golem::agent::common::AgentConfigSource::Local,
                         path: field_path,
-                        value_type: #golem_rust_crate_ident::schema::try_into_schema_graph::<#field_ty>()
-                            .expect("failed to build config schema graph"),
+                        value_type: #golem_rust_crate_ident::decode_schema_graph(
+                            &#golem_rust_crate_ident::agentic::config_schema::<#field_ty>()
+                        ).expect("failed to build config schema graph"),
                         default_value: #default_value,
                     };
                     config_entries.push(config_entry);
@@ -280,7 +284,7 @@ fn generate_config_schema_impl(
                 #field_ident: {
                     let mut field_path = path.to_vec();
                     field_path.push(#field_name_str.to_string());
-                    let graph = #golem_rust_crate_ident::schema::wit::direct::schema::<#field_ty>();
+                    let graph = #golem_rust_crate_ident::agentic::config_schema::<#field_ty>();
                     let value = #golem_rust_crate_ident::golem_agentic::golem::agent::host::get_config_value(
                         &field_path,
                         &graph,
@@ -384,7 +388,7 @@ fn generate_into_rpc_config_param_impl(
                         result.push(#golem_rust_crate_ident::golem_agentic::golem::agent::common::TypedAgentConfigValue {
                             path: field_path,
                             value: #golem_rust_crate_ident::schema::wit::wire::TypedSchemaValue {
-                                graph: #golem_rust_crate_ident::schema::wit::direct::schema::<#field_ty>(),
+                                graph: #golem_rust_crate_ident::agentic::config_schema::<#field_ty>(),
                                 value: #golem_rust_crate_ident::schema::wit::direct::encode(&value)
                                     .expect("failed to encode config value"),
                             },
@@ -435,8 +439,32 @@ mod tests {
                 "without '.'",
             ),
             (
+                r#"struct Config { #[config_schema(rename = "a\"b")] value: u32 }"#,
+                "double quotes",
+            ),
+            (
+                r#"struct Config { #[config_schema(rename = "a\\b")] value: u32 }"#,
+                "backslashes",
+            ),
+            (
+                r#"struct Config { #[config_schema(rename = "")] value: u32 }"#,
+                "nonempty",
+            ),
+            (
+                r#"struct Config { #[config_schema(rename = "---")] value: u32 }"#,
+                "empty or duplicate canonical",
+            ),
+            (
                 r#"#[config_schema(rename_all = "camelCase")] struct Config { max_chars: u32, maxChars: u32 }"#,
                 "duplicate canonical",
+            ),
+            (
+                r#"#[config_schema(rename_all = "preserve")] struct Config { max_chars: u32, maxChars: u32 }"#,
+                "after lowerCamelCase normalization",
+            ),
+            (
+                r#"struct Config { #[config_schema(nested, rename = "HTTPServer")] group: Group, #[config_schema(secret, rename = "http_server")] credential: Secret<String> }"#,
+                "after lowerCamelCase normalization",
             ),
             (
                 r#"#[config_schema(rename_all = "unknown")] struct Config {}"#,
@@ -449,5 +477,34 @@ mod tests {
                 .expect("declaration must be rejected");
             assert!(error.to_string().contains(diagnostic), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn config_schema_preserves_valid_declared_names_and_normalizes_default_names() {
+        let ast = syn::parse_quote! {
+            struct Config {
+                http_server: u32,
+                http2_port: u32,
+                r#type: String,
+                #[config_schema(rename = "Settings/Exact")]
+                settings: String,
+                #[config_schema(nested, rename = "ExplicitParent")]
+                group: Group,
+            }
+        };
+        let fields = config_fields(&ast).unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "httpServer",
+                "http2Port",
+                "type",
+                "Settings/Exact",
+                "ExplicitParent"
+            ]
+        );
     }
 }

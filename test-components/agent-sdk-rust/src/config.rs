@@ -132,6 +132,93 @@ pub struct StaticEmptyFields {
     pub label: String,
 }
 
+#[derive(Schema, Serialize)]
+#[schema(
+    example = r#"{"display_name":"Keep_THIS","next":{"display_name":"Inner_VALUE","next":null}}"#
+)]
+pub struct StaticProjectedDetail {
+    pub display_name: String,
+    pub next: Option<Box<StaticProjectedDetail>>,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(kind = "enum", example = r#""HTTP_READY""#)]
+pub enum StaticProjectedState {
+    #[schema(rename = "HTTP_READY")]
+    Ready,
+    Stopped,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(example = r#"{"Queued_UP":{"display_name":"Keep_THIS","next":null}}"#)]
+pub enum StaticProjectedChoice {
+    #[schema(
+        rename = "Queued_UP",
+        example = r#"{"display_name":"Keep_THIS","next":null}"#
+    )]
+    Queued(StaticProjectedDetail),
+    Done,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(
+    example = r#"{"http_detail":{"display_name":"Keep_THIS","next":null},"state":"HTTP_READY","choice":{"Queued_UP":{"display_name":"Keep_THIS","next":null}},"labels":[["Exact.Key/\"\\","Keep_THIS"]]}"#
+)]
+pub struct StaticProjectedSettings {
+    #[schema(example = r#"{"display_name":"Keep_THIS","next":null}"#)]
+    pub http_detail: StaticProjectedDetail,
+    pub state: StaticProjectedState,
+    pub choice: StaticProjectedChoice,
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(ConfigSchema)]
+pub struct StaticProjectedGroup {
+    #[config_schema(default = "23")]
+    pub http2_port: u32,
+}
+
+#[derive(ConfigSchema)]
+pub struct StaticProjectedFields {
+    #[config_schema(
+        default = r#"{"httpDetail":{"displayName":"Keep_THIS","next":null},"state":"httpReady","choice":{"queuedUp":{"displayName":"Keep_THIS","next":null}},"labels":[["Exact.Key/\"\\","Keep_THIS"]]}"#
+    )]
+    pub whole_record: StaticProjectedSettings,
+    #[config_schema(nested)]
+    pub connection_group: StaticProjectedGroup,
+}
+
+#[agent_definition]
+pub trait StaticProjectedAgent {
+    fn new(name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self;
+    fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings;
+    fn read(&self) -> String;
+}
+
+struct StaticProjectedAgentImpl {
+    config: Config<StaticProjectedFields>,
+}
+
+#[agent_implementation]
+impl StaticProjectedAgent for StaticProjectedAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self {
+        Self { config }
+    }
+
+    fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings {
+        settings
+    }
+
+    fn read(&self) -> String {
+        let config = self.config.get().expect("static config is captured");
+        json!({
+            "wholeRecord": config.whole_record,
+            "connectionGroup": { "http2Port": config.connection_group.http2_port }
+        })
+        .to_string()
+    }
+}
+
 macro_rules! static_config_agent {
     ($agent:ident, $implementation:ident, $config:ty) => {
         #[agent_definition]
@@ -544,7 +631,7 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
             golem_rust::CreateOptions {
                 keyed: true,
                 config: LocalConfigAgentConfigRpc {
-                    foo: Some(config.foo.clone()),
+                    foo: Some(config.foo),
                     nested: NestedLocalAgentConfigRpc {
                         a: config.nested_a,
                         ..Default::default()
