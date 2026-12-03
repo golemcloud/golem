@@ -609,9 +609,9 @@ fn deleted_environment_retirement() -> (InterruptKind, RetirementReason) {
     )
 }
 
-/// Whether a retirement for a deleted environment is tried again: the try `failed`, the shard of
-/// the generation is not `lost`, the generation is still `cached`, and its cleanup did not fail.
-/// A retry cannot change a stop that ended in a failed cleanup.
+/// Whether a retirement for a deleted environment is tried again. A retry needs four conditions:
+/// the try `failed`, the shard is not `lost`, the generation is still `cached`, and its cleanup
+/// did not fail. A retry cannot change a stop that ended in a failed cleanup.
 fn must_retry(failed: bool, lost: bool, cached: bool, cleanup_failed: bool) -> bool {
     failed && !lost && cached && !cleanup_failed
 }

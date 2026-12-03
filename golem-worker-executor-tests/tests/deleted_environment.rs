@@ -56,8 +56,8 @@ inherit_test_dep!(
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The number of revision lookups of a call to a cold agent before the last lookup of
-/// construction: two reads of the agent's metadata by the invocation session, and one by
-/// construction.
+/// construction. The invocation session reads the metadata of the agent two times, and
+/// construction reads it one time.
 const LOOKUPS_BEFORE_CONSTRUCTION_HYDRATES: usize = 3;
 /// A sleep that is still running when the test deletes the environment. After the restore, the
 /// call to the agent comes after the interrupted sleep, which runs again.

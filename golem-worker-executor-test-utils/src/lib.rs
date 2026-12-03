@@ -3301,8 +3301,8 @@ impl TestExecutorOverrides {
         }
     }
 
-    /// Points the executor's registry client at `registry`, after any `configure` already set, and
-    /// starts the production registry invalidation handler, which handles the events that
+    /// Points the executor's registry client at `registry`, after any `configure` already set. It
+    /// also starts the production registry invalidation handler, which handles the events that
     /// `registry` sends. The card service does not change; [`Self::with_registry`] changes it.
     /// The other registry users of the test executor do not call this client. The test bootstrap
     /// builds most of them without the registry. The agent types service and the resource limits
