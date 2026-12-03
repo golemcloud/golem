@@ -221,7 +221,7 @@ export function decodeSnapshotDatabases(
 /** What a load finds in one field of the restored state. */
 type LoadedField =
   | { kind: 'empty' }
-  | { kind: 'database'; instance: number; open: boolean; location: string | null }
+  | { kind: 'database'; warming?: { instance: number; location: string | null } }
   | { kind: 'other' };
 
 /**
@@ -237,8 +237,8 @@ type RestorePlan = {
  * Decides how a load puts the snapshot databases into the restored state. A field that holds a
  * database keeps it. An empty field gets a new database: in memory for an in-memory entry, at
  * its location for a file entry, whose file must exist. A field that holds any other value fails
- * the load. Each open database is then warmed once: it reads its schema, and a file-backed one
- * (`allPages`) also reads every page when all its pages stay in its page cache.
+ * the load. SDK-opened databases and open databases that the loader opts into warming are warmed
+ * once each. A file-backed one (`allPages`) also reads every page when it fits in its page cache.
  */
 export function planRestore(
   fields: ReadonlyArray<readonly [string, LoadedField]>,
@@ -258,16 +258,16 @@ export function planRestore(
     }
     if (field.kind === 'empty') {
       plan.open.push({ name, location });
-      byName.set(name, { kind: 'database', instance: -plan.open.length, open: true, location });
+      byName.set(name, { kind: 'database', warming: { instance: -plan.open.length, location } });
       names.push(name);
     }
   }
   const warmed = new Set<number>();
   for (const name of names) {
     const field = byName.get(name);
-    if (field?.kind === 'database' && field.open && !warmed.has(field.instance)) {
-      warmed.add(field.instance);
-      plan.warm.push({ name, allPages: field.location !== null });
+    if (field?.kind === 'database' && field.warming && !warmed.has(field.warming.instance)) {
+      warmed.add(field.warming.instance);
+      plan.warm.push({ name, allPages: field.warming.location !== null });
     }
   }
   return { tag: 'ok', val: plan };
@@ -296,10 +296,17 @@ export function missingDatabaseFile(
  * recorded statements after the load match a live connection that holds its pages in cache;
  * otherwise snapshot recovery falls back to an older snapshot or a full replay.
  */
-export function restoreDatabases(state: Record<string, unknown>, databases: SnapshotDatabases) {
+export function restoreDatabases(
+  state: Record<string, unknown>,
+  databases: SnapshotDatabases,
+  warmExistingDatabases: boolean,
+) {
   const instances = new Map<DatabaseSync, number>();
   const plan = planRestore(
-    Object.entries(state).map(([name, value]) => [name, loadedField(value, instances)]),
+    Object.entries(state).map(([name, value]) => [
+      name,
+      loadedField(value, instances, warmExistingDatabases),
+    ]),
     databases,
   );
   if (plan.tag === 'err') {
@@ -334,7 +341,7 @@ export function restoreDatabases(state: Record<string, unknown>, databases: Snap
 /** Warms the database in field `name`; an error names the field. */
 function warmDatabase(name: string, database: DatabaseSync, allPages: boolean) {
   try {
-    database.prepare('SELECT count(*) FROM sqlite_master').get();
+    database.prepare('SELECT name FROM main.sqlite_master LIMIT 1').get();
     if (allPages && fitsInPageCache(pageCacheOf(database))) {
       serializeDatabaseSync(database);
     }
@@ -412,19 +419,21 @@ function setField(state: Record<string, unknown>, name: string, value: unknown) 
   });
 }
 
-function loadedField(value: unknown, instances: Map<DatabaseSync, number>): LoadedField {
+function loadedField(
+  value: unknown,
+  instances: Map<DatabaseSync, number>,
+  warmExistingDatabases: boolean,
+): LoadedField {
   if (value === undefined) {
     return { kind: 'empty' };
   }
   if (!isDatabaseSync(value)) {
     return { kind: 'other' };
   }
+  if (!warmExistingDatabases || !value.isOpen) {
+    return { kind: 'database' };
+  }
   const instance = instances.get(value) ?? instances.size;
   instances.set(value, instance);
-  return {
-    kind: 'database',
-    instance,
-    open: value.isOpen,
-    location: value.isOpen ? value.location() : null,
-  };
+  return { kind: 'database', warming: { instance, location: value.location() } };
 }
