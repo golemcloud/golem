@@ -847,8 +847,9 @@ fn builtin_packaging_failure_precedes_every_publication() {
     let repo = fixture.path();
     copy_makefiles(repo);
     fs::rename(repo.join("Makefile.toml"), repo.join("Release.toml")).unwrap();
-    // Replace source validation and expensive compilation, not packaging or publication.
-    fs::write(repo.join("Makefile.toml"), "extend = 'Release.toml'\n[tasks.validate-builtin-release]\nclear = true\nscript_runner = '@duckscript'\nscript = 'echo validated'\n[tasks.ensure-builtin-artifacts]\nclear = true\nscript_runner = '@duckscript'\nscript = '''\nmkdir plugins\nmkdir builtin-tools\nwritefile plugins/otlp-exporter.wasm plugin\nwritefile builtin-tools/filesystem-tools.wasm tools\n'''\n").unwrap();
+    // Replace source validation and expensive compilation, not packaging or publication. The
+    // optional built-in is built only when publication selects every optional built-in.
+    fs::write(repo.join("Makefile.toml"), "extend = 'Release.toml'\n[tasks.validate-builtin-release]\nclear = true\nscript_runner = '@duckscript'\nscript = 'echo validated'\n[tasks.ensure-builtin-artifacts]\nclear = true\nscript_runner = '@duckscript'\nscript = '''\nmkdir plugins\nmkdir builtin-tools\nwritefile plugins/otlp-exporter.wasm plugin\noptional = get_env GOLEM_OPTIONAL_BUILTINS\nif equals ${optional} all\n    writefile builtin-tools/filesystem-tools.wasm tools\nend\n'''\n").unwrap();
     fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     fs::write(repo.join("LICENSE"), "test license").unwrap();
     fs::write(
@@ -858,7 +859,7 @@ fn builtin_packaging_failure_precedes_every_publication() {
     .unwrap();
     fs::write(repo.join("builtin-artifacts.json"), json!({
         "otlp_exporter": {"component": "otlp-exporter", "path": "plugins/otlp-exporter.wasm"},
-        "filesystem_tools": {"component": "filesystem-tools", "path": "builtin-tools/filesystem-tools.wasm"}
+        "filesystem_tools": {"component": "filesystem-tools", "path": "builtin-tools/filesystem-tools.wasm", "optional": true}
     }).to_string()).unwrap();
     git(repo, &["init"]);
     git(repo, &["config", "user.name", "release-test"]);
@@ -901,6 +902,7 @@ fn builtin_packaging_failure_precedes_every_publication() {
         ])
         .env_remove("CI")
         .env_remove("BUILTIN_DRY_RUN")
+        .env_remove("GOLEM_OPTIONAL_BUILTINS")
         .env("PATH", &path)
         .env("CARGO_TARGET_DIR", &target)
         .env("BUILTIN_VERSION", "9.8.7-rc1")
@@ -989,6 +991,7 @@ cp "public/$relative" "$output"
         ])
         .env_remove("CI")
         .env_remove("BUILTIN_DRY_RUN")
+        .env_remove("GOLEM_OPTIONAL_BUILTINS")
         .env("PATH", &path)
         .env("CARGO_TARGET_DIR", &target)
         .env("RELEASE_TEST_TARGET", &target)

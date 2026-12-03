@@ -2846,6 +2846,8 @@ for id in ${ids}
 end
 unset_env GOLEM_BUILTIN_ARTIFACTS_PREBUILT
 unset_env GOLEM_BUILTIN_RELEASE
+# A release publishes every built-in, including optional ones.
+set_env GOLEM_OPTIONAL_BUILTINS all
 cm_run_task ensure-builtin-artifacts
 cm_run_task validate-builtin-release
 set_env BUILTIN_SKIP_BUILD 1
