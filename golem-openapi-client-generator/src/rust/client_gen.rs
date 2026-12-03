@@ -126,6 +126,9 @@ struct Method {
     http_method: String,
     params: Vec<Param>,
     result: DataType,
+    /// The success response is binary and declares response headers, so the method gives the
+    /// headers with the bytes.
+    result_headers: bool,
     result_status_code: StatusCode,
     errors: MethodErrors,
 }
@@ -152,7 +155,16 @@ impl Method {
             .reduce(|acc, e| acc + e)
             .unwrap_or_else(unit);
 
-        let result = self.result.render_declaration(false);
+        let result = if self.result_headers {
+            unit()
+                + "("
+                + self.result.render_declaration(false)
+                + ", "
+                + rust_name("reqwest::header", "HeaderMap")
+                + ")"
+        } else {
+            self.result.render_declaration(false)
+        };
 
         #[rustfmt::skip]
         let code = unit() + "async fn " + &self.name + "(&self" + params + ") -> Result<" + result + ", " + client_error() + "<" + error_name(&self.name, error_kind) + ">>";
@@ -537,10 +549,17 @@ fn response_type(response: &ReferenceOr<Response>, ref_cache: &mut RefCache) -> 
     }
 }
 
+/// Whether the success response `response` of type `result` gives its headers: a binary response
+/// that declares response headers.
+fn result_headers(response: &ReferenceOr<Response>, result: &DataType) -> bool {
+    *result == DataType::Binary
+        && matches!(response, ReferenceOr::Item(response) if !response.headers.is_empty())
+}
+
 fn method_result(
     responses: &IndexMap<StatusCode, ReferenceOr<Response>>,
     ref_cache: &mut RefCache,
-) -> Result<(StatusCode, DataType)> {
+) -> Result<(StatusCode, DataType, bool)> {
     let code_res = responses
         .iter()
         .filter(|(code, _)| is_success_code(code))
@@ -549,7 +568,9 @@ fn method_result(
     let res = code_res.or_else(|| responses.iter().find(|(code, _)| is_success_range(code)));
 
     if let Some((code, resp)) = res {
-        Ok((code.clone(), response_type(resp, ref_cache)?))
+        let result = response_type(resp, ref_cache)?;
+        let headers = result_headers(resp, &result);
+        Ok((code.clone(), result, headers))
     } else {
         Err(Error::unimplemented("No success results in API."))
     }
@@ -574,7 +595,8 @@ fn trait_methods_specific_to_content_type(
     prefix_length: usize,
     ref_cache: &mut RefCache,
 ) -> Result<Vec<Method>> {
-    let (result_code, result_type) = method_result(&op.op.responses.responses, ref_cache)?;
+    let (result_code, result_type, result_headers) =
+        method_result(&op.op.responses.responses, ref_cache)?;
 
     let name = op
         .op
@@ -595,6 +617,7 @@ fn trait_methods_specific_to_content_type(
                 op,
                 &main_params,
                 result_type,
+                result_headers,
                 result_code,
                 ref_cache,
             )?]);
@@ -609,6 +632,7 @@ fn trait_methods_specific_to_content_type(
                 op,
                 &new_params,
                 result_type.clone(),
+                result_headers,
                 result_code.clone(),
                 ref_cache,
             )?);
@@ -621,6 +645,7 @@ fn trait_methods_specific_to_content_type(
             op,
             &main_params,
             result_type,
+            result_headers,
             result_code,
             ref_cache,
         )?])
@@ -632,6 +657,7 @@ fn create_method(
     op: &PathOperation,
     params: &[Param],
     result_type: DataType,
+    result_headers: bool,
     result_code: StatusCode,
     ref_cache: &mut RefCache,
 ) -> Result<Method> {
@@ -642,6 +668,7 @@ fn create_method(
         http_method: op.method.to_string(),
         params: params.to_vec(),
         result: result_type,
+        result_headers,
         result_status_code: result_code.clone(),
         errors: method_errors(&op.op.responses.responses, result_code, ref_cache)?,
     })
@@ -1744,7 +1771,12 @@ fn render_method_implementation(method: &Method, error_kind: &ErrorKind) -> Rust
     let success_result_case = unit() +
         line(status_match(range_results, &method.result_status_code) +  " => {") +
         indented(
-            line(unit() + "Ok(" + response_body_parsing(&method.result) + ")")
+            if method.result_headers {
+                line("let headers = response.headers().clone();") +
+                line(unit() + "Ok((" + response_body_parsing(&method.result) + ", headers))")
+            } else {
+                line(unit() + "Ok(" + response_body_parsing(&method.result) + ")")
+            }
         ) +
         line("}");
 
@@ -2034,6 +2066,80 @@ paths:
             }
             api.paths.paths.reverse();
         }
+    }
+
+    #[test]
+    fn binary_results_with_response_headers_give_the_headers() {
+        let api: OpenAPI = serde_yaml::from_str(
+            r#"
+openapi: 3.0.0
+info: {title: Files, version: '1'}
+paths:
+  /plain:
+    get:
+      operationId: get_plain
+      responses:
+        '200':
+          description: Bytes
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+  /described:
+    get:
+      operationId: get_described
+      responses:
+        '200':
+          description: Bytes
+          headers:
+            Golem-File-Source:
+              required: true
+              schema: {type: string}
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+  /json:
+    get:
+      operationId: get_json
+      responses:
+        '200':
+          description: Text
+          headers:
+            Golem-Invocation-Id:
+              required: true
+              schema: {type: string}
+          content:
+            application/json: {schema: {type: string}}
+"#,
+        )
+        .unwrap();
+        let generated = client_gen(&api, None, &mut RefCache::new(), &[])
+            .unwrap()
+            .code;
+        let declaration = |name: &str| {
+            generated
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with(&format!("async fn {name}(")))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            declaration("get_plain").contains("-> Result<Bytes, "),
+            "{generated}"
+        );
+        assert!(
+            declaration("get_described").contains("-> Result<(Bytes, HeaderMap), "),
+            "{generated}"
+        );
+        assert!(
+            declaration("get_json").contains("-> Result<String, "),
+            "{generated}"
+        );
+        assert_eq!(
+            generated
+                .matches("let headers = response.headers().clone();")
+                .count(),
+            1,
+            "{generated}"
+        );
     }
 
     #[test]
