@@ -7224,7 +7224,7 @@ components:
           type: object
           description: |-
             Environment variables for the invocation and every tool call it makes. They apply over
-            the owner's `env` and never replace Golem's own variables. Forbidden for lookup.
+            the owner's `env` and never replace Golem's own variables.
           default: {}
           additionalProperties:
             type: string

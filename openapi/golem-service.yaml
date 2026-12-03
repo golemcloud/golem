@@ -21599,7 +21599,7 @@ components:
         envOverlay:
           description: |-
             Environment variables for the invocation and every tool call it makes. They apply over
-            the owner's `env` and never replace Golem's own variables. Forbidden for lookup.
+            the owner's `env` and never replace Golem's own variables.
           default: {}
           type: object
           additionalProperties:
