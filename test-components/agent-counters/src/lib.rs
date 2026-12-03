@@ -43,6 +43,23 @@ const PAGE_SIZE: usize = 4096;
 /// the monotonic clock between batches of work rather than on every iteration so
 /// the workload is CPU-bound, not clock-syscall-bound. Returns an accumulated
 /// value so the work cannot be optimised away.
+/// [`busy_loop`] that reads the clock only after about 50 million iterations, so a long run
+/// writes few oplog entries and a scan of a running ephemeral agent stays fast.
+fn quiet_busy_loop(millis: u32) -> u32 {
+    let deadline = std::time::Duration::from_millis(millis as u64);
+    let start = std::time::Instant::now();
+    let mut acc: u32 = 0;
+    loop {
+        for i in 0..50_000_000u32 {
+            acc = std::hint::black_box(acc.wrapping_add(i).wrapping_mul(31).wrapping_add(7));
+        }
+        if start.elapsed() >= deadline {
+            break;
+        }
+    }
+    acc
+}
+
 fn busy_loop(millis: u32) -> u32 {
     let deadline = std::time::Duration::from_millis(millis as u64);
     let start = std::time::Instant::now();
@@ -341,6 +358,9 @@ trait EphemeralCounter {
     /// See [`Counter::busy_for`].
     fn busy_for(&mut self, millis: u32) -> u32;
 
+    /// Like `busy_for`, but with few oplog entries: it reads the clock rarely.
+    fn spin_for(&mut self, millis: u32) -> u32;
+
     /// See [`Counter::allocate_memory`].
     fn allocate_memory(&mut self, bytes: u32) -> u32;
 
@@ -374,6 +394,12 @@ impl EphemeralCounter for EphemeralCounterImpl {
 
     fn busy_for(&mut self, millis: u32) -> u32 {
         let _ = busy_loop(millis);
+        self.count += 1;
+        self.count
+    }
+
+    fn spin_for(&mut self, millis: u32) -> u32 {
+        let _ = quiet_busy_loop(millis);
         self.count += 1;
         self.count
     }
