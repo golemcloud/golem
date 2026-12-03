@@ -290,7 +290,13 @@ fn schema_with_metadata(
     fields["x-golem-aliases"] = schema_strings(metadata.aliases)
   }
   if !metadata.examples.is_empty() {
-    fields["examples"] = schema_strings(metadata.examples)
+    fields["examples"] = Json::array(
+      metadata.examples.map(text => {
+        @json.parse(text) catch {
+          _ => Json::string(text)
+        }
+      }),
+    )
   }
   match metadata.deprecated {
     Some(note) => {

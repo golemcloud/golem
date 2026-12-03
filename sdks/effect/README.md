@@ -209,6 +209,22 @@ field and use `null` for an absent option. Wide integers are decimal strings: du
 `{ nanoseconds: "..." }` and quantity uses a decimal-string `mantissa`; integers through 32 bits
 remain numbers. Streams and opaque capabilities require `*Value` APIs and transfer ownership once.
 
+Native `Schema.annotate({ examples: [...] })` values are projected into canonical JSON during
+schema export. If an example covers a transformation, supply canonical JSON text through
+`WitTypes.metadata` instead. Export rejects transformed native examples without that explicit
+metadata; it never runs constructors, default factories or transformations to produce examples.
+For example, a native `NumberFromString` value is a number, but its canonical example is a string:
+
+```ts
+import { Schema } from "effect"
+import { WitTypes } from "@golemcloud/effect-golem"
+
+const Count = Schema.Struct({ n: Schema.NumberFromString }).pipe(
+  Schema.annotate({ examples: [{ n: 7 }] }),
+  WitTypes.metadata({ examples: ['{"n":"7"}'] }),
+)
+```
+
 ## Unstructured outputs and HTTP responses
 
 `Unstructured.UnstructuredText()` and `Unstructured.UnstructuredBinary()` declare unstructured
