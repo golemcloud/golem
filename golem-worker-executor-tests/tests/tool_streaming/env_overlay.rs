@@ -6,11 +6,26 @@
 //
 //     http://license.golem.cloud/LICENSE
 
-use super::*;
+use super::support::{RustProviderFixture, canonical_command_input, reach_awaiting_promise};
+use crate::Tracing;
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::entity::EnvOverlay;
-use golem_common::model::oplog::PublicEntityInvocationContext;
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::{OplogIndex, PublicAgentEntityKind, PublicOplogEntryAttribution};
+use golem_common::model::tool::ToolName;
+use golem_common::model::{AgentFingerprint, AgentInvocationResult, IdempotencyKey};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use test_r::test;
+use golem_test_framework::dsl::{CALL_TIMEOUT, TestDsl, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::{
+    LastUniqueId, PrecompiledComponent, PromiseCheckpointServer, Teardown, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, callers,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use test_r::{inherit_test_dep, test, timeout};
+use tokio::task::JoinHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -24,484 +39,345 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, FromSchema)]
-struct EnvOverlayObservation {
+const PROBE: &str = "env-overlay-probe";
+const LAYER: &str = "env-overlay-layer";
+const OBSERVE: &str = "observe";
+const SERIAL: &str = "EnvOverlayCaller";
+const CONCURRENT: &str = "OverlappingEnvOverlayCaller";
+const OWNER_TERM: &str = "owner-term";
+const RECOVERY_COLUMNS: &str = "99";
+type RecordedChain = Vec<Option<BTreeMap<String, String>>>;
+
+#[derive(Debug, PartialEq, Eq, FromSchema)]
+struct Observation {
     term: Option<String>,
     columns: Option<String>,
     lines: Option<String>,
     golem_agent_id: Option<String>,
 }
 
-fn overlay(entries: &[(&str, &str)]) -> EnvOverlay {
-    entries
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect()
-}
+type ProbeCall = JoinHandle<Result<AgentInvocationResult, WorkerExecutorError>>;
 
-fn start_probe(
-    executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::agent::OwnedAgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    key: &IdempotencyKey,
-    caller: &Caller,
-    env_overlay: EnvOverlay,
-) -> tokio::task::JoinHandle<Result<AgentInvocationResult, WorkerExecutorError>> {
-    let executor = executor.clone();
-    let worker_id = worker_id.clone();
-    let key = key.clone();
-    let caller = caller.clone();
-    tokio::spawn(async move {
-        executor
-            .invoke_external_tool_with_env_overlay(
-                executor.context.default_environment_id,
-                &worker_id.agent_id,
-                fingerprint,
-                key,
-                ToolName::try_from("env-overlay-probe").unwrap(),
-                vec!["observe".to_string()],
-                TypedSchemaValue::new(
-                    SchemaGraph::anonymous(SchemaType::record(vec![])),
-                    SchemaValue::Record { fields: vec![] },
-                ),
-                InvocationContextStack::fresh(),
-                caller,
-                None,
-                env_overlay,
-            )
-            .await
-            .map(|output| output.result)
-    })
-}
-
-fn observation(result: AgentInvocationResult) -> anyhow::Result<EnvOverlayObservation> {
-    let AgentInvocationResult::ExternalTool { result: Ok(result) } = result else {
-        anyhow::bail!("expected a successful env-overlay-probe result, got {result:?}");
-    };
-    let value = result
-        .result
-        .map(|value| value.into_parts().1)
-        .ok_or_else(|| anyhow::anyhow!("env-overlay-probe returned no value"))?;
-    EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
-}
-
-async fn release_checkpoint(
-    executor: &TestWorkerExecutor,
-    worker_id: &golem_common::model::agent::OwnedAgentId,
-    checkpoint: &PromiseCheckpointArrival,
-) -> anyhow::Result<()> {
-    executor
-        .complete_promise(
-            &worker_id.environment_id,
-            &executor.promise_id(worker_id, checkpoint.oplog_idx).await?,
-            vec![],
-        )
-        .await?;
-    Ok(())
-}
-
-/// A caller agent of `agent_type` whose `env-overlay-probe` calls go through two
-/// `env-overlay-layer` middleware layers, with the checkpoint server the layers wait at.
 struct OverlayFixture {
-    executor: TestWorkerExecutor,
-    overrides: TestExecutorOverrides,
-    caller_component: golem_common::model::component::ComponentDto,
-    owner_env: HashMap<String, String>,
-    caller: Caller,
-    checkpoints: tokio::sync::mpsc::UnboundedReceiver<PromiseCheckpointArrival>,
-    promise_server: tokio::task::JoinHandle<()>,
+    runtime: RustProviderFixture,
+    checkpoints: PromiseCheckpointServer,
+    input: TypedSchemaValue,
 }
 
-struct OverlayOwner {
-    agent_id: golem_common::model::agent::ParsedAgentKey,
-    worker_id: golem_common::model::agent::OwnedAgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
+struct Owner {
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+}
+
+impl Owner {
+    fn expected(&self, term: &str, columns: Option<&str>, lines: Option<&str>) -> Observation {
+        Observation {
+            term: Some(term.into()),
+            columns: columns.map(str::to_owned),
+            lines: lines.map(str::to_owned),
+            golem_agent_id: Some(self.id.agent_id.to_string()),
+        }
+    }
 }
 
 impl OverlayFixture {
-    async fn new(
+    async fn start(
         deps: &WorkerExecutorTestDependencies,
-        context: &TestContext,
+        last_unique_id: &LastUniqueId,
         provider: &PrecompiledComponent,
         caller: &PrecompiledComponent,
         agent_type: &str,
     ) -> anyhow::Result<Self> {
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
-        let overrides = TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        };
-        let executor = start_with_overrides(deps, context, overrides.clone()).await?;
-        let provider_component = executor
-            .component_dep(&context.default_environment_id, provider)
-            .store()
-            .await?;
-        let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
-            .store()
-            .await?;
-        let middleware_component = executor
-            .component(
-                &context.default_environment_id,
-                "golem_it_tool_streaming_rust_middleware_release",
-            )
-            .name("golem-it:tool-streaming-rust-middleware")
-            .store()
-            .await?;
-        let provider_metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", provider.wasm_name)),
-            false,
-            true,
+        let runtime = RustProviderFixture::start(
+            deps,
+            last_unique_id,
+            provider,
+            caller,
+            TestExecutorOverrides::default(),
         )
         .await?;
-        let middleware_metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-            false,
-            true,
-        )
-        .await?;
-        let layer = middleware_metadata
-            .tool_middlewares
+        let middleware = runtime
+            .store_middleware(deps, "golem-it:tool-streaming-rust-middleware")
+            .await?;
+        let mut deployment = runtime.provider_deployment_bound_to(agent_type);
+        middleware.install_for(&mut deployment, agent_type, PROBE, &[LAYER, LAYER]);
+        runtime.deploy(deployment);
+        let probe = runtime
+            .provider_metadata
+            .tools
             .iter()
-            .find(|definition| definition.name == "env-overlay-layer")
-            .unwrap();
-        let mut deployment = deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            agent_type,
-            provider_metadata.tools,
-        );
-        install_middleware_chain(
-            &mut deployment,
-            &AgentTypeName(agent_type.to_string()),
-            &ToolName::try_from("env-overlay-probe").unwrap(),
-            middleware_component.id,
-            middleware_component.revision,
-            "golem-it:tool-streaming-rust-middleware",
-            &middleware_metadata.tool_middlewares,
-            vec![
-                (layer.name.as_str(), empty_middleware_parameters(layer)),
-                (layer.name.as_str(), empty_middleware_parameters(layer)),
-            ],
-        );
-        environment_state.set_tool_deployment(
-            context.default_environment_id,
-            caller_component.id,
-            caller_component.revision,
-            Some(deployment),
-        );
-
-        let (promise_port, promise_server, checkpoints) = start_promise_checkpoint_server().await;
-        let owner_env = HashMap::from([
-            (
-                "MIDDLEWARE_PROMISE_CHECKPOINT_PORT".to_string(),
-                promise_port.to_string(),
-            ),
-            ("TERM".to_string(), "owner-term".to_string()),
-        ]);
+            .find(|tool| tool.name() == Some(PROBE))
+            .ok_or_else(|| anyhow::anyhow!("the Rust provider exports {PROBE}"))?;
+        let input = canonical_command_input(probe, OBSERVE, vec![])?;
         Ok(Self {
-            executor,
-            overrides,
-            caller_component,
-            owner_env,
-            caller: golem_worker_executor_test_utils::callers::account(context.account_id),
-            checkpoints,
-            promise_server,
+            runtime,
+            checkpoints: PromiseCheckpointServer::start().await?,
+            input,
         })
     }
 
-    async fn owner(
-        &self,
-        agent_id: golem_common::model::agent::ParsedAgentKey,
-    ) -> anyhow::Result<OverlayOwner> {
-        let worker_id = self
-            .executor
-            .start_agent_with(
-                &self.caller_component.id,
-                agent_id.clone(),
-                self.owner_env.clone(),
-                Vec::new(),
-            )
+    async fn owner(&self, key: ParsedAgentKey) -> anyhow::Result<Owner> {
+        let executor = &self.runtime.executor;
+        let mut env = self.checkpoints.agent_env("MIDDLEWARE");
+        env.insert("TERM".into(), OWNER_TERM.into());
+        let id = executor
+            .start_agent_with(&self.runtime.caller.id, key.clone(), env, vec![])
             .await?;
-        let fingerprint = self
-            .executor
-            .get_worker_metadata(&worker_id)
-            .await?
-            .fingerprint;
-        Ok(OverlayOwner {
-            agent_id,
-            worker_id,
+        let fingerprint = executor.get_worker_metadata(&id).await?.fingerprint;
+        Ok(Owner {
+            key,
+            id,
             fingerprint,
         })
     }
 
-    fn start_probe(
-        &self,
-        owner: &OverlayOwner,
-        key: &IdempotencyKey,
-        env_overlay: EnvOverlay,
-    ) -> tokio::task::JoinHandle<Result<AgentInvocationResult, WorkerExecutorError>> {
-        start_probe(
-            &self.executor,
-            &owner.worker_id,
-            owner.fingerprint,
-            key,
-            &self.caller,
-            env_overlay,
-        )
+    fn start_probe(&self, owner: &Owner, key: &IdempotencyKey, env: EnvOverlay) -> ProbeCall {
+        let executor = self.runtime.executor.clone();
+        let id = owner.id.clone();
+        let fingerprint = owner.fingerprint;
+        let key = key.clone();
+        let caller = callers::account(self.runtime.context.account_id);
+        let input = self.input.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_external_tool_with_env_overlay(
+                    id.environment_id,
+                    &id.agent_id,
+                    fingerprint,
+                    key,
+                    ToolName::try_from(PROBE).unwrap(),
+                    vec![OBSERVE.into()],
+                    input,
+                    InvocationContextStack::fresh(),
+                    caller,
+                    None,
+                    env,
+                )
+                .await
+                .map(|output| output.result)
+        })
     }
 
-    async fn observe_primary(&self, owner: &OverlayOwner) -> anyhow::Result<EnvOverlayObservation> {
-        self.executor
-            .invoke_and_await_agent(
-                &self.caller_component,
-                &owner.agent_id,
+    async fn observe_primary(&self, owner: &Owner) -> anyhow::Result<Observation> {
+        within(
+            CALL_TIMEOUT,
+            "primary probe to return without an overlay",
+            self.runtime.executor.invoke_and_await_typed(
+                &self.runtime.caller,
+                &owner.key,
                 "observe_env_overlay",
                 data_value!(),
-            )
-            .await?
-            .into_typed::<EnvOverlayObservation>()
+            ),
+        )
+        .await?
     }
 
-    /// Releases the overlaid invocation with `COLUMNS = columns` through both of its layers.
-    async fn release_both_layers(
+    async fn reach_layer(&mut self, columns: &str) -> anyhow::Result<OplogIndex> {
+        Ok(self
+            .checkpoints
+            .reach(&format!("{LAYER}-{columns}"))
+            .await?
+            .oplog_index)
+    }
+
+    async fn release_layers(
         &mut self,
-        owner: &OverlayOwner,
-        outer: &PromiseCheckpointArrival,
+        owner: &Owner,
+        outer: OplogIndex,
         columns: &str,
     ) -> anyhow::Result<()> {
-        let name = format!("env-overlay-layer-{columns}");
-        release_checkpoint(&self.executor, &owner.worker_id, outer).await?;
-        let inner = next_promise_checkpoint(&mut self.checkpoints, &name).await?;
-        release_checkpoint(&self.executor, &owner.worker_id, &inner).await
+        self.runtime
+            .executor
+            .complete_promise_at(&owner.id, outer)
+            .await?;
+        let inner = self.reach_layer(columns).await?;
+        self.runtime
+            .executor
+            .complete_promise_at(&owner.id, inner)
+            .await?;
+        Ok(())
+    }
+
+    async fn recorded_chains(&self, owner: &Owner) -> anyhow::Result<BTreeSet<RecordedChain>> {
+        let oplog = self.runtime.executor.committed_oplog(&owner.id).await?;
+        Ok(oplog
+            .entity_starts(PublicAgentEntityKind::Tool, PROBE)
+            .into_iter()
+            .map(|entry| {
+                let PublicOplogEntryAttribution::Entity(context) = &entry.attribution else {
+                    unreachable!("entity_starts selects entity attribution");
+                };
+                assert_eq!(
+                    oplog.call(entry.oplog_index).terminal_count(),
+                    1,
+                    "probe start {} must have exactly one terminal",
+                    entry.oplog_index
+                );
+                std::iter::once(&context.invocation)
+                    .chain(&context.ancestors)
+                    .map(|invocation| invocation.env_overlay.clone())
+                    .collect()
+            })
+            .collect())
     }
 }
 
-/// An env overlay given to an external tool start reaches every middleware layer and the leaf
-/// tool of that invocation only. The owner's primary instance never sees it, concurrent
-/// invocations on other owners keep their own overlay, the overlay survives an executor restart in
-/// the middle of the chain, and it is part of the invocation's idempotent identity.
+fn overlay(entries: &[(&str, &str)]) -> EnvOverlay {
+    entries
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn recorded(env: EnvOverlay) -> RecordedChain {
+    vec![Some(env.into_iter().collect()); 3]
+}
+
+async fn probe_result(call: ProbeCall) -> anyhow::Result<Observation> {
+    let result = within(CALL_TIMEOUT, "env overlay probe to return", call).await???;
+    let AgentInvocationResult::ExternalTool { result: Ok(result) } = result else {
+        anyhow::bail!("expected a successful {PROBE} result, got {result:?}");
+    };
+    let value = result
+        .result
+        .ok_or_else(|| anyhow::anyhow!("{PROBE} returned no value"))?;
+    Observation::from_value(&value.into_parts().1).map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
 #[test]
 #[tracing::instrument]
-#[timeout("5m")]
-async fn env_overlay_is_inherited_by_nested_calls_of_its_invocation_only(
+#[timeout("3m")]
+async fn nested_calls_of_two_serial_owners_inherit_only_their_own_overlay(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let fixture = OverlayFixture::new(deps, &context, provider, caller, "EnvOverlayCaller").await?;
+    let mut fixture = OverlayFixture::start(deps, last_unique_id, provider, caller, SERIAL).await?;
     let owner = fixture
         .owner(agent_key!("EnvOverlayCaller", "env-overlay"))
         .await?;
     let other = fixture
         .owner(agent_key!("EnvOverlayCaller", "env-overlay-other"))
         .await?;
-    let OverlayFixture {
-        executor,
-        overrides,
-        caller_component,
-        caller: principal,
-        mut checkpoints,
-        promise_server,
-        ..
-    } = fixture;
-    let agent_id = owner.agent_id.clone();
-    let (worker_id, fingerprint) = (owner.worker_id.clone(), owner.fingerprint);
-    let (other_worker_id, other_fingerprint) = (other.worker_id.clone(), other.fingerprint);
-    let observe_primary = || async {
-        executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &agent_id,
-                "observe_env_overlay",
-                data_value!(),
-            )
-            .await?
-            .into_typed::<EnvOverlayObservation>()
-    };
+    let primary = fixture.observe_primary(&owner).await?;
+    let first_env = overlay(&[
+        ("COLUMNS", "80"),
+        ("TERM", "xterm-256color"),
+        ("GOLEM_AGENT_ID", "spoofed"),
+    ]);
 
-    let primary = observe_primary().await?;
-    assert_eq!(primary.columns, None);
-    assert_eq!(primary.lines, None);
-
-    // Hold overlaid invocations of two owners inside their first middleware layer at once. One
-    // owner runs one invocation at a time, so concurrent overlays live on different owners.
-    let first_key = IdempotencyKey::fresh();
-    let first = start_probe(
-        &executor,
-        &worker_id,
-        fingerprint,
-        &first_key,
-        &principal,
-        overlay(&[
-            ("COLUMNS", "80"),
-            ("TERM", "xterm-256color"),
-            ("GOLEM_AGENT_ID", "spoofed"),
-        ]),
-    );
-    let first_outer = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-80").await?;
-    let second_key = IdempotencyKey::fresh();
-    let second = start_probe(
-        &executor,
-        &other_worker_id,
-        other_fingerprint,
-        &second_key,
-        &principal,
+    let first = fixture.start_probe(&owner, &IdempotencyKey::fresh(), first_env.clone());
+    let first_outer = fixture.reach_layer("80").await?;
+    let second = fixture.start_probe(
+        &other,
+        &IdempotencyKey::fresh(),
         overlay(&[("COLUMNS", "132"), ("LINES", "50")]),
     );
-    let second_outer = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-132").await?;
+    let second_outer = fixture.reach_layer("132").await?;
+    fixture.release_layers(&owner, first_outer, "80").await?;
+    let first_observed = probe_result(first).await?;
+    let primary_after = fixture.observe_primary(&owner).await?;
+    fixture.release_layers(&other, second_outer, "132").await?;
+    let second_observed = probe_result(second).await?;
 
-    release_checkpoint(&executor, &worker_id, &first_outer).await?;
-    let first_inner = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-80").await?;
-    release_checkpoint(&executor, &worker_id, &first_inner).await?;
-    let first_observed = observation(first.await??)?;
+    assert_eq!(primary, owner.expected(OWNER_TERM, None, None));
+    assert_eq!(
+        primary_after, primary,
+        "completed calls leave no overlay in the primary instance"
+    );
     assert_eq!(
         first_observed,
-        EnvOverlayObservation {
-            term: Some("xterm-256color".to_string()),
-            columns: Some("80".to_string()),
-            lines: None,
-            golem_agent_id: primary.golem_agent_id.clone(),
-        },
+        owner.expected("xterm-256color", Some("80"), None),
         "the overlay replaces owner variables but never Golem variables"
     );
-
     assert_eq!(
-        observe_primary().await?,
-        primary,
-        "the primary instance must not keep the overlay of an earlier invocation"
+        second_observed,
+        other.expected(OWNER_TERM, Some("132"), Some("50"))
     );
-
-    release_checkpoint(&executor, &other_worker_id, &second_outer).await?;
-    let second_inner = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-132").await?;
-    release_checkpoint(&executor, &other_worker_id, &second_inner).await?;
     assert_eq!(
-        observation(second.await??)?,
-        EnvOverlayObservation {
-            term: primary.term.clone(),
-            columns: Some("132".to_string()),
-            lines: Some("50".to_string()),
-            golem_agent_id: Some(other_worker_id.agent_id.to_string()),
-        },
-        "each invocation sees only its own overlay"
+        fixture.recorded_chains(&owner).await?,
+        BTreeSet::from([vec![None; 3], recorded(first_env)]),
+        "the two middleware layers and the leaf record the invocation overlay, never the primary chain"
     );
-
-    executor.commit_oplog(&worker_id.agent_id).await?;
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let leaf_chains = oplog
-        .iter()
-        .filter_map(|entry| match &entry.attribution {
-            PublicOplogEntryAttribution::Entity(PublicEntityInvocationContext {
-                invocation,
-                ancestors,
-            }) if invocation.entity.kind == PublicAgentEntityKind::Tool && ancestors.len() == 2 => {
-                Some(
-                    std::iter::once(invocation)
-                        .chain(ancestors.iter())
-                        .map(|invocation| invocation.env_overlay.clone())
-                        .collect::<Vec<_>>(),
-                )
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let recorded_first = Some(BTreeMap::from([
-        ("COLUMNS".to_string(), "80".to_string()),
-        ("GOLEM_AGENT_ID".to_string(), "spoofed".to_string()),
-        ("TERM".to_string(), "xterm-256color".to_string()),
-    ]));
-    assert_eq!(
-        leaf_chains,
-        BTreeSet::from([vec![None; 3], vec![recorded_first; 3]]),
-        "every entity of an overlaid chain records the overlay, and primary chains record none"
-    );
-
-    // Lose the executor while an overlaid invocation waits inside its first layer.
-    let restart_key = IdempotencyKey::fresh();
-    let restart_overlay = overlay(&[("COLUMNS", "99")]);
-    let interrupted = start_probe(
-        &executor,
-        &worker_id,
-        fingerprint,
-        &restart_key,
-        &principal,
-        restart_overlay.clone(),
-    );
-    let restart_outer = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-99").await?;
-    wait_for_promise_checkpoint_to_await(&executor, &worker_id.agent_id, &restart_outer).await?;
-    interrupted.abort();
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let resumed = start_probe(
-        &executor,
-        &worker_id,
-        fingerprint,
-        &restart_key,
-        &principal,
-        restart_overlay.clone(),
-    );
-    release_checkpoint(&executor, &worker_id, &restart_outer).await?;
-    let restart_inner = next_promise_checkpoint(&mut checkpoints, "env-overlay-layer-99")
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!("the inner layer must see the recovered overlay: {error}")
-        })?;
-    release_checkpoint(&executor, &worker_id, &restart_inner).await?;
-    let expected_restart = EnvOverlayObservation {
-        term: primary.term.clone(),
-        columns: Some("99".to_string()),
-        lines: None,
-        golem_agent_id: primary.golem_agent_id.clone(),
-    };
-    assert_eq!(observation(resumed.await??)?, expected_restart);
-
-    assert_eq!(
-        observation(
-            start_probe(
-                &executor,
-                &worker_id,
-                fingerprint,
-                &restart_key,
-                &principal,
-                restart_overlay,
-            )
-            .await??
-        )?,
-        expected_restart,
-        "a completed invocation returns its recorded result"
-    );
-    let conflict = start_probe(
-        &executor,
-        &worker_id,
-        fingerprint,
-        &restart_key,
-        &principal,
-        overlay(&[("COLUMNS", "100")]),
-    )
-    .await?
-    .expect_err("the same key with another overlay is a different request");
-    assert!(
-        conflict.to_string().contains("IdempotencyConflict"),
-        "unexpected error: {conflict}"
-    );
-
-    promise_server.abort();
     Ok(())
 }
 
-/// On an agent that is not serial, a primary call runs while an overlaid tool invocation of the
-/// same agent waits inside its first middleware layer, and it does not see that overlay. The
-/// overlaid invocation still sees its own overlay at both layers and in the leaf tool.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn env_overlay_survives_an_executor_restart_inside_the_outer_layer(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = OverlayFixture::start(deps, last_unique_id, provider, caller, SERIAL).await?;
+    let owner = fixture
+        .owner(agent_key!("EnvOverlayCaller", "env-overlay-restart"))
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let env = overlay(&[("COLUMNS", RECOVERY_COLUMNS)]);
+    let (mut fixture, outer) = restart_during_outer_layer(fixture, &owner, &key, &env).await?;
+    let resumed = fixture.start_probe(&owner, &key, env.clone());
+    fixture
+        .release_layers(&owner, outer, RECOVERY_COLUMNS)
+        .await?;
+
+    let expected = owner.expected(OWNER_TERM, Some(RECOVERY_COLUMNS), None);
+    assert_eq!(probe_result(resumed).await?, expected);
+    assert_eq!(
+        probe_result(fixture.start_probe(&owner, &key, env.clone())).await?,
+        expected,
+        "the same request returns its recorded result"
+    );
+    assert!(
+        fixture.checkpoints.try_next().is_none(),
+        "reading the recorded result does not announce another checkpoint"
+    );
+    assert_eq!(
+        fixture.recorded_chains(&owner).await?,
+        BTreeSet::from([recorded(env)])
+    );
+    let conflict = within(
+        CALL_TIMEOUT,
+        "same-key probe with a changed overlay to be refused",
+        fixture.start_probe(&owner, &key, overlay(&[("COLUMNS", "100")])),
+    )
+    .await??;
+    // The internal executor API represents this rejection as InvalidRequest with a detail code.
+    assert!(
+        matches!(&conflict, Err(WorkerExecutorError::InvalidRequest { details }) if details.starts_with("IdempotencyConflict:")),
+        "expected an idempotency conflict, got {conflict:?}"
+    );
+    Ok(())
+}
+
+async fn restart_during_outer_layer(
+    mut fixture: OverlayFixture,
+    owner: &Owner,
+    key: &IdempotencyKey,
+    env: &EnvOverlay,
+) -> anyhow::Result<(OverlayFixture, OplogIndex)> {
+    let interrupted = fixture.start_probe(owner, key, env.clone());
+    let outer = reach_awaiting_promise(
+        &mut fixture.checkpoints,
+        &fixture.runtime.executor,
+        &owner.id.agent_id,
+        &format!("{LAYER}-{RECOVERY_COLUMNS}"),
+    )
+    .await?;
+    fixture.runtime.executor = fixture
+        .runtime
+        .executor
+        .abort_and_restart(interrupted, Teardown::Drop)
+        .await?;
+    Ok((fixture, outer.oplog_index))
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -512,71 +388,39 @@ async fn a_primary_call_during_an_overlaid_invocation_does_not_see_its_overlay(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let mut fixture = OverlayFixture::new(
-        deps,
-        &context,
-        provider,
-        caller,
-        "OverlappingEnvOverlayCaller",
-    )
-    .await?;
+    let mut fixture =
+        OverlayFixture::start(deps, last_unique_id, provider, caller, CONCURRENT).await?;
     let owner = fixture
         .owner(agent_key!(
             "OverlappingEnvOverlayCaller",
             "primary-during-overlay"
         ))
         .await?;
-
     let overlaid = fixture.start_probe(
         &owner,
         &IdempotencyKey::fresh(),
         overlay(&[("COLUMNS", "80"), ("LINES", "24")]),
     );
-    let outer = next_promise_checkpoint(&mut fixture.checkpoints, "env-overlay-layer-80").await?;
+    let outer = fixture.reach_layer("80").await?;
 
-    // The primary call's own probe runs through the same layers, without COLUMNS, so it does
-    // not stop at a checkpoint.
     let primary = fixture.observe_primary(&owner).await?;
     assert!(
         !overlaid.is_finished(),
-        "the overlaid invocation still waits in its first layer"
+        "the overlaid invocation still waits in its outer layer"
     );
-    assert_eq!(
-        primary,
-        EnvOverlayObservation {
-            term: Some("owner-term".to_string()),
-            columns: None,
-            lines: None,
-            golem_agent_id: primary.golem_agent_id.clone(),
-        },
-        "a primary call overlapping an overlaid invocation sees only the owner's env"
-    );
+    fixture.release_layers(&owner, outer, "80").await?;
+    let overlaid = probe_result(overlaid).await?;
+    let primary_after = fixture.observe_primary(&owner).await?;
 
-    fixture.release_both_layers(&owner, &outer, "80").await?;
+    assert_eq!(primary, owner.expected(OWNER_TERM, None, None));
+    assert_eq!(overlaid, owner.expected(OWNER_TERM, Some("80"), Some("24")));
     assert_eq!(
-        observation(overlaid.await??)?,
-        EnvOverlayObservation {
-            term: Some("owner-term".to_string()),
-            columns: Some("80".to_string()),
-            lines: Some("24".to_string()),
-            golem_agent_id: primary.golem_agent_id.clone(),
-        },
-        "the overlaid invocation keeps its overlay after the primary call"
+        primary_after, primary,
+        "the primary keeps no overlay after the tool returns"
     );
-    assert_eq!(
-        fixture.observe_primary(&owner).await?,
-        primary,
-        "the primary instance keeps no overlay after the overlaid invocation"
-    );
-
-    fixture.promise_server.abort();
     Ok(())
 }
 
-/// On an agent that is not serial, two overlaid tool invocations of the same agent wait inside
-/// their first middleware layers at once. Each one, and every nested call it makes, sees only its
-/// own overlay. The one started second finishes first.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -587,114 +431,41 @@ async fn concurrent_overlaid_invocations_of_one_agent_keep_their_own_overlays(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let mut fixture = OverlayFixture::new(
-        deps,
-        &context,
-        provider,
-        caller,
-        "OverlappingEnvOverlayCaller",
-    )
-    .await?;
+    let mut fixture =
+        OverlayFixture::start(deps, last_unique_id, provider, caller, CONCURRENT).await?;
     let owner = fixture
         .owner(agent_key!("OverlappingEnvOverlayCaller", "two-overlays"))
         .await?;
+    let first_env = overlay(&[("COLUMNS", "80"), ("TERM", "xterm-256color")]);
+    let second_env = overlay(&[("COLUMNS", "132"), ("LINES", "50")]);
 
-    let first = fixture.start_probe(
-        &owner,
-        &IdempotencyKey::fresh(),
-        overlay(&[("COLUMNS", "80"), ("TERM", "xterm-256color")]),
-    );
-    let first_outer =
-        next_promise_checkpoint(&mut fixture.checkpoints, "env-overlay-layer-80").await?;
-    let second = fixture.start_probe(
-        &owner,
-        &IdempotencyKey::fresh(),
-        overlay(&[("COLUMNS", "132"), ("LINES", "50")]),
-    );
-    let second_outer =
-        next_promise_checkpoint(&mut fixture.checkpoints, "env-overlay-layer-132").await?;
-
-    // Each inner layer announces the COLUMNS it sees, so a leaked overlay fails the checkpoint
-    // name of the other invocation.
-    fixture
-        .release_both_layers(&owner, &second_outer, "132")
-        .await?;
-    let second_observed = observation(second.await??)?;
+    let first = fixture.start_probe(&owner, &IdempotencyKey::fresh(), first_env.clone());
+    let first_outer = fixture.reach_layer("80").await?;
+    let second = fixture.start_probe(&owner, &IdempotencyKey::fresh(), second_env.clone());
+    let second_outer = fixture.reach_layer("132").await?;
+    fixture.release_layers(&owner, second_outer, "132").await?;
+    let second_observed = probe_result(second).await?;
     assert!(
         !first.is_finished(),
-        "the first invocation still waits in its first layer"
+        "the second invocation returns while the first waits in its outer layer"
     );
-    fixture
-        .release_both_layers(&owner, &first_outer, "80")
-        .await?;
-    let first_observed = observation(first.await??)?;
+    fixture.release_layers(&owner, first_outer, "80").await?;
+    let first_observed = probe_result(first).await?;
+    let primary = fixture.observe_primary(&owner).await?;
 
-    let golem_agent_id = fixture.observe_primary(&owner).await?.golem_agent_id;
     assert_eq!(
         first_observed,
-        EnvOverlayObservation {
-            term: Some("xterm-256color".to_string()),
-            columns: Some("80".to_string()),
-            lines: None,
-            golem_agent_id: golem_agent_id.clone(),
-        },
-        "the first invocation sees only its own overlay"
+        owner.expected("xterm-256color", Some("80"), None)
     );
     assert_eq!(
         second_observed,
-        EnvOverlayObservation {
-            term: Some("owner-term".to_string()),
-            columns: Some("132".to_string()),
-            lines: Some("50".to_string()),
-            golem_agent_id,
-        },
-        "the second invocation sees only its own overlay"
+        owner.expected(OWNER_TERM, Some("132"), Some("50"))
     );
-
-    fixture
-        .executor
-        .commit_oplog(&owner.worker_id.agent_id)
-        .await?;
-    let oplog = fixture
-        .executor
-        .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
-        .await?;
-    let leaf_chains = oplog
-        .iter()
-        .filter_map(|entry| match &entry.attribution {
-            PublicOplogEntryAttribution::Entity(PublicEntityInvocationContext {
-                invocation,
-                ancestors,
-            }) if invocation.entity.kind == PublicAgentEntityKind::Tool && ancestors.len() == 2 => {
-                Some(
-                    std::iter::once(invocation)
-                        .chain(ancestors.iter())
-                        .map(|invocation| invocation.env_overlay.clone())
-                        .collect::<Vec<_>>(),
-                )
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let recorded = |entries: &[(&str, &str)]| {
-        Some(
-            entries
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect::<BTreeMap<_, _>>(),
-        )
-    };
+    assert_eq!(primary, owner.expected(OWNER_TERM, None, None));
     assert_eq!(
-        leaf_chains,
-        BTreeSet::from([
-            vec![None; 3],
-            vec![recorded(&[("COLUMNS", "80"), ("TERM", "xterm-256color")]); 3],
-            vec![recorded(&[("COLUMNS", "132"), ("LINES", "50")]); 3],
-        ]),
-        "each overlaid chain records its own overlay at every level, and primary chains none"
+        fixture.recorded_chains(&owner).await?,
+        BTreeSet::from([vec![None; 3], recorded(first_env), recorded(second_env)]),
+        "each call chain records only its own overlay at all three depths"
     );
-
-    fixture.promise_server.abort();
     Ok(())
 }

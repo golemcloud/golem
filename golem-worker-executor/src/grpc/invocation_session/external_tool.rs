@@ -100,7 +100,7 @@ where
         );
         let env_overlay: golem_common::model::entity::EnvOverlay =
             tool.env_overlay.clone().into_iter().collect();
-        golem_common::model::entity::validate_env_overlay(&env_overlay)
+        golem_common::model::invocation_session_public::validate_env_overlay(&env_overlay)
             .map_err(WorkerExecutorError::invalid_request)?;
         let mode = request.mode();
         let standalone_identity = standalone_invocation_identity(request, tool, agent_id)?;

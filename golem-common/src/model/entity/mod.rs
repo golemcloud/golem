@@ -921,48 +921,6 @@ pub struct EntityInvocationRequest {
 /// and the env merge applies them over the owner's `env`, below Golem's own variables.
 pub type EnvOverlay = BTreeMap<String, String>;
 
-/// The most entries an env overlay may have. Every entity `Start` of the invocation's call tree
-/// records the overlay again, so it stays small.
-pub const MAX_ENV_OVERLAY_ENTRIES: usize = 64;
-
-/// The most bytes of names and values together that an env overlay may have.
-pub const MAX_ENV_OVERLAY_BYTES: usize = 8 * 1024;
-
-/// Checks that every overlay name can be an environment variable name, and that the overlay is
-/// within [`MAX_ENV_OVERLAY_ENTRIES`] and [`MAX_ENV_OVERLAY_BYTES`].
-pub fn validate_env_overlay(overlay: &EnvOverlay) -> Result<(), String> {
-    if overlay.len() > MAX_ENV_OVERLAY_ENTRIES {
-        return Err(format!(
-            "env overlay has {} entries, more than the limit of {MAX_ENV_OVERLAY_ENTRIES}",
-            overlay.len()
-        ));
-    }
-    let bytes = overlay
-        .iter()
-        .map(|(name, value)| name.len() + value.len())
-        .sum::<usize>();
-    if bytes > MAX_ENV_OVERLAY_BYTES {
-        return Err(format!(
-            "env overlay has {bytes} bytes of names and values, more than the limit of {MAX_ENV_OVERLAY_BYTES}"
-        ));
-    }
-    for name in overlay.keys() {
-        if name.is_empty() || name.contains('=') || name.contains('\0') {
-            return Err(format!(
-                "invalid environment variable name in env overlay: {name:?}"
-            ));
-        }
-    }
-    for (name, value) in overlay {
-        if value.contains('\0') {
-            return Err(format!(
-                "env overlay value of {name:?} must not contain a NUL character"
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub type CallingAgentPrincipal = Principal;
 
 #[derive(Clone, Debug)]

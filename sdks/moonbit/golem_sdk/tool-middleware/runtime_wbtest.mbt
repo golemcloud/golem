@@ -191,7 +191,8 @@ fn run_component_async(body : async () -> Unit) -> Unit raise {
 }
 
 ///|
-priv suberror FakeBackendFailure derive(Debug)
+#derive(Debug)
+priv suberror FakeBackendFailure
 
 ///|
 extern "wasm" fn reset_resource_drop_counts() = "golem:test" "reset-resource-drop-counts"

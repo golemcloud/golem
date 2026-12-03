@@ -1318,6 +1318,46 @@ fn validate_canonical_uuid(
     Ok(())
 }
 
+/// The most entries an env overlay may have. Each entity `Start` records it again.
+pub const MAX_ENV_OVERLAY_ENTRIES: usize = 64;
+
+/// The most bytes of names and values together that an env overlay may have.
+pub const MAX_ENV_OVERLAY_BYTES: usize = 8 * 1024;
+
+/// Checks the env overlay limits and whether the names and values are valid environment data.
+pub fn validate_env_overlay(overlay: &BTreeMap<String, String>) -> Result<(), String> {
+    if overlay.len() > MAX_ENV_OVERLAY_ENTRIES {
+        return Err(format!(
+            "env overlay has {} entries, more than the limit of {MAX_ENV_OVERLAY_ENTRIES}",
+            overlay.len()
+        ));
+    }
+    let bytes = overlay
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum::<usize>();
+    if bytes > MAX_ENV_OVERLAY_BYTES {
+        return Err(format!(
+            "env overlay has {bytes} bytes of names and values, more than the limit of {MAX_ENV_OVERLAY_BYTES}"
+        ));
+    }
+    for name in overlay.keys() {
+        if name.is_empty() || name.contains('=') || name.contains('\0') {
+            return Err(format!(
+                "invalid environment variable name in env overlay: {name:?}"
+            ));
+        }
+    }
+    for (name, value) in overlay {
+        if value.contains('\0') {
+            return Err(format!(
+                "env overlay value of {name:?} must not contain a NUL character"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicProtocolError> {
     match message {
         PublicClientMessage::InvocationStart {
@@ -1371,7 +1411,7 @@ fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicPr
             ..
         } => {
             validate_uuid_v4(*attempt_id, "attempt ID")?;
-            crate::model::entity::validate_env_overlay(env_overlay).map_err(|message| {
+            validate_env_overlay(env_overlay).map_err(|message| {
                 PublicProtocolError::new(PublicErrorCode::ValidationError, message)
             })?;
             if application.is_empty()

@@ -20,6 +20,9 @@ use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::AgentTypeName;
 use crate::model::component::{ComponentName, InstalledPlugin, PluginPriority};
 use crate::model::environment::EnvironmentId;
+use crate::model::invocation_session_public::{
+    MAX_ENV_OVERLAY_BYTES, MAX_ENV_OVERLAY_ENTRIES, validate_env_overlay,
+};
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::{SecretKeyScope, ToolSource};
 use crate::schema::tool::CommandTree;

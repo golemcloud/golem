@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use golem_client::api::{AgentClient, AgentError, InvocationClient};
+use golem_client::api::{AgentClient, InvocationClient};
 use golem_client::invocation_session::{
     InvocationSession, InvocationSessionRequestProvider, InvocationSessionStateSnapshot,
     ReconnectPolicy, SessionTransportError, drive_native_tool_session,
@@ -24,21 +24,25 @@ use golem_client::model::{
 };
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
-use golem_common::model::IdempotencyKey;
+use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::environment::Environment;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
     PublicNativeToolTarget, PublicTypedValue,
 };
+use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::public_json::{
     PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     encode_public_schema_value,
 };
 use golem_common::schema::{
-    ExternalTypedSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue, TypedSchemaValue,
 };
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_error;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use test_r::{inherit_test_dep, test, timeout};
@@ -46,6 +50,13 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 inherit_test_dep!(EnvBasedTestDependencies);
+
+const PROBE: &str = "env-overlay-probe";
+const OBSERVE: &str = "observe";
+const OWNER_TERM: &str = "owner-term";
+
+#[derive(IntoSchema)]
+struct ProbeInput {}
 
 #[derive(Debug, PartialEq, Eq, FromSchema)]
 struct EnvOverlayObservation {
@@ -87,15 +98,12 @@ fn overlay(entries: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn empty_input() -> TypedSchemaValue {
-    TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::record(vec![])),
-        SchemaValue::Record { fields: vec![] },
-    )
+fn empty_input() -> anyhow::Result<TypedSchemaValue> {
+    Ok(ProbeInput {}.into_typed_schema_value()?)
 }
 
 fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
-    let (graph, value) = empty_input().into_parts();
+    let (graph, value) = empty_input()?.into_parts();
     let value = encode_public_schema_value(&graph, &graph.root, &value, |_, _| {
         Err(PublicSchemaValueError::new(
             PublicErrorCode::UnsupportedValue,
@@ -142,68 +150,88 @@ fn session_observation(result: PublicInvocationResult) -> anyhow::Result<EnvOver
     EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-/// The env overlay of `/invoke-tool` and of the session `toolStart` reaches the tool body of a
-/// hosted invocation. It is fixed at start: the same key with another overlay does not replace
-/// it, and reading the invocation later returns what the original overlay produced.
+struct HostedProbe {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    app: Application,
+    env: Environment,
+    agent: AgentId,
+}
+
+impl HostedProbe {
+    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let user = deps.user().await?;
+        let (app, env) = user.app_and_env().await?;
+        let caller = user
+            .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
+            .name("golem-it:tool-streaming-rust-caller")
+            .store()
+            .await?;
+        user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+            .name("golem-it:tool-streaming-rust-provider")
+            .with_tool_agent_binding(PROBE, "EnvOverlayCaller")?
+            .store()
+            .await?;
+
+        let agent = user
+            .start_agent_with(
+                &caller.id,
+                agent_key!("EnvOverlayCaller", "env-overlay-integration"),
+                HashMap::from([("TERM".to_string(), OWNER_TERM.to_string())]),
+                Vec::new(),
+            )
+            .await?
+            .agent_id;
+        Ok(Self {
+            user,
+            app,
+            env,
+            agent,
+        })
+    }
+
+    async fn read_invocation(
+        &self,
+        deps: &EnvBasedTestDependencies,
+        id: &str,
+    ) -> anyhow::Result<EnvOverlayObservation> {
+        let invocations = deps
+            .worker_service()
+            .invocation_http_client(&self.user.token)
+            .await;
+        let invocation = invocations.get_invocation(&self.env.id.0, id, None).await?;
+        let Some(InvocationOutcome::Tool(InvocationToolResult { result })) = invocation.result
+        else {
+            anyhow::bail!(
+                "expected a tool result for {id}, got {:?}",
+                invocation.result
+            );
+        };
+        rest_observation(Some(result))
+    }
+}
+
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-async fn env_overlay_of_external_tool_start_reaches_hosted_body(
+async fn rest_tool_env_overlay_is_fixed_at_start(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (app, env) = user.app_and_env().await?;
-    let caller = user
-        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-        .name("golem-it:tool-streaming-rust-caller")
-        .store()
-        .await?;
-    user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
-        .name("golem-it:tool-streaming-rust-provider")
-        .with_tool_agent_binding("env-overlay-probe", "EnvOverlayCaller")?
-        .store()
-        .await?;
-
-    let agent = user
-        .start_agent_with(
-            &caller.id,
-            agent_key!("EnvOverlayCaller", "env-overlay-integration"),
-            HashMap::from([("TERM".to_string(), "owner-term".to_string())]),
-            Vec::new(),
-        )
-        .await?
-        .agent_id;
-    let golem_agent_id = Some(agent.to_string());
+    let fixture = HostedProbe::deploy(deps).await?;
+    let HostedProbe {
+        user, env, agent, ..
+    } = &fixture;
     let client = deps.worker_service().agent_http_client(&user.token).await;
-    let invocations = deps
-        .worker_service()
-        .invocation_http_client(&user.token)
-        .await;
-    let rest_request = |env_overlay: HashMap<String, String>| NativeToolInvocationRequest {
+    let input = ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?;
+    let rest_request = |env_overlay| NativeToolInvocationRequest {
         agent_id: Some(agent.as_uuid()),
         component_id: None,
-        tool_name: "env-overlay-probe".to_string(),
-        command_path: vec!["observe".to_string()],
-        input: Some(ExternalTypedSchemaValue::try_from(empty_input()).expect("empty record input")),
+        tool_name: PROBE.to_string(),
+        command_path: vec![OBSERVE.to_string()],
+        input: Some(input.clone()),
         mode: NativeToolInvocationMode::Await,
         schedule_at: None,
         env_overlay: Some(env_overlay),
     };
-    let read_invocation = |id: String| {
-        let invocations = &invocations;
-        async move {
-            let invocation = invocations.get_invocation(&env.id.0, &id).await?;
-            let Some(InvocationOutcome::Tool(InvocationToolResult { result })) = invocation.result
-            else {
-                anyhow::bail!(
-                    "expected a tool result for {id}, got {:?}",
-                    invocation.result
-                );
-            };
-            rest_observation(Some(result))
-        }
-    };
-
     let rest_key = IdempotencyKey::fresh();
     let rest = client
         .invoke_tool(
@@ -216,14 +244,6 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
             ])),
         )
         .await?;
-    let expected_rest = EnvOverlayObservation {
-        term: Some("xterm-256color".to_string()),
-        columns: Some("132".to_string()),
-        lines: None,
-        golem_agent_id: golem_agent_id.clone(),
-    };
-    assert_eq!(rest_observation(rest.result)?, expected_rest);
-
     let changed = client
         .invoke_tool(
             &env.id.0,
@@ -231,16 +251,36 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
             &rest_request(overlay(&[("COLUMNS", "80")])),
         )
         .await;
-    match changed {
-        Err(golem_client::Error::Item(AgentError::Error422(body))) => {
-            assert_eq!(body.code, error_code::IDEMPOTENCY_CONFLICT);
-        }
-        other => anyhow::bail!(
-            "the same key with another overlay must be refused as an idempotency conflict, got {other:?}"
-        ),
-    }
-    assert_eq!(read_invocation(rest.invocation_id).await?, expected_rest);
+    let stored = fixture.read_invocation(deps, &rest.invocation_id).await?;
 
+    let expected_rest = EnvOverlayObservation {
+        term: Some("xterm-256color".to_string()),
+        columns: Some("132".to_string()),
+        lines: None,
+        golem_agent_id: Some(agent.to_string()),
+    };
+    assert_eq!(rest_observation(rest.result)?, expected_rest);
+    assert_api_error(&changed, 422, error_code::IDEMPOTENCY_CONFLICT);
+    assert_eq!(
+        stored, expected_rest,
+        "a same-key conflict does not change the recorded result"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn websocket_tool_env_overlay_reaches_hosted_body(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = HostedProbe::deploy(deps).await?;
+    let HostedProbe {
+        user,
+        app,
+        env,
+        agent,
+    } = &fixture;
     let worker_service = deps.worker_service();
     let session_key = IdempotencyKey::fresh();
     let session = InvocationSession::open(
@@ -263,11 +303,9 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
                 application: app.name.to_string(),
                 environment: env.name.to_string(),
                 idempotency_key: session_key.value.clone(),
-                tool_name: "env-overlay-probe".to_string(),
-                command_path: vec!["observe".to_string()],
-                target: PublicNativeToolTarget::Agent {
-                    agent_id: agent,
-                },
+                tool_name: PROBE.to_string(),
+                command_path: vec![OBSERVE.to_string()],
+                target: PublicNativeToolTarget::Agent { agent_id: *agent },
                 input: Box::new(public_empty_input()?),
                 stdin: false,
                 stdout: false,
@@ -293,22 +331,19 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
         &mut tokio::io::sink(),
     )
     .await?;
-    let expected_session = EnvOverlayObservation {
-        term: Some("owner-term".to_string()),
-        columns: Some("99".to_string()),
-        lines: Some("40".to_string()),
-        golem_agent_id,
-    };
-    assert_eq!(session_observation(result)?, expected_session);
-
     let accepted = deliveries
         .snapshot()
         .accepted_invocation
         .ok_or_else(|| anyhow::anyhow!("the tool session ended without an acceptance"))?;
-    assert_eq!(
-        read_invocation(accepted.to_string()).await?,
-        expected_session
-    );
+    let stored = fixture.read_invocation(deps, &accepted.to_string()).await?;
 
+    let expected_session = EnvOverlayObservation {
+        term: Some(OWNER_TERM.to_string()),
+        columns: Some("99".to_string()),
+        lines: Some("40".to_string()),
+        golem_agent_id: Some(agent.to_string()),
+    };
+    assert_eq!(session_observation(result)?, expected_session);
+    assert_eq!(stored, expected_session);
     Ok(())
 }
