@@ -104,6 +104,6 @@ cargo test -p golem-python-assembler
   different directories give the same bytes on the same host. Builds on
   different file systems or hosts are not yet checked: directory listing order
   and link counts still come from the host.
-- Because directory timestamps do not change during pre-initialization, call
-  `importlib.invalidate_caches()` before importing a module that a module
-  wrote during pre-initialization.
+- During pre-initialization, the SDK, application and runtime directories are
+  read-only. A write to them raises `PermissionError`, so a build does not
+  change its inputs.
