@@ -1826,7 +1826,7 @@ echo "Shared version stamping is idempotent, preserves version boundaries, and s
 '''
 
 [tasks.set-version]
-description = "Sets the version in all Cargo.toml files to the value of the VERSION environment variable"
+description = "Sets the version in all Cargo.toml files and the Python SDK's pyproject.toml to the value of the VERSION environment variable"
 condition = { env_set = ["VERSION"] }
 script_runner = "@duckscript"
 script = '''
@@ -1843,6 +1843,15 @@ for path in ${paths}
             trigger_error "Failed to set the Golem version in ${path}"
         end
     end
+end
+# The wheel build writes this version in its PEP 440 form, which
+# `golem_python_assembler::sdk_version` derives from the assembler's version.
+pyproject = set sdks/python/pyproject.toml
+text = readfile ${pyproject}
+text = replace ${text} "version = \"0.0.0\"" "version = \"${version}\""
+written = writefile ${pyproject} ${text}
+if not ${written}
+    trigger_error "Failed to set the Golem version in ${pyproject}"
 end
 '''
 
@@ -3336,4 +3345,17 @@ tools = set sdks/python/target/tools
 exec --fail-on-error cargo install --locked --git https://github.com/golemcloud/componentize-py --rev ${rev} --root ${tools} componentize-py
 rm -r sdks/python/target/prepared
 exec --fail-on-error ${tools}/bin/componentize-py -d sdks/python/wit -w agent-guest prepare sdks/python/target/prepared
+'''
+
+# Builds the `golem-py-sdk` wheel in sdks/python/target/wheel from the SDK
+# sources and the prepared assets. The fixed `SOURCE_DATE_EPOCH` makes the
+# wheel independent of file times, so identical inputs give identical bytes.
+[tasks.python-sdk-wheel]
+description = "Builds the golem-py-sdk wheel in sdks/python/target/wheel"
+dependencies = ["python-sdk-prepare"]
+script_runner = "@duckscript"
+script = '''
+set_env SOURCE_DATE_EPOCH 315532800
+rm -r sdks/python/target/wheel
+exec --fail-on-error uv build --wheel --no-cache --out-dir sdks/python/target/wheel sdks/python
 '''

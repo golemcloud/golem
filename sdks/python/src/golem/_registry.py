@@ -12,6 +12,7 @@ Finalization reports every invalid declaration together, each with the
 location of its definition.
 """
 
+import annotationlib
 import inspect
 import sys
 import typing
@@ -19,8 +20,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import FunctionType
 from typing import Any
-
-import annotationlib
 
 INT_MIN = -(2**63)
 INT_MAX = 2**63 - 1

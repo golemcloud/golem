@@ -4,10 +4,20 @@
 //! The prepared assets are a build output; `cargo make python-sdk-prepare`
 //! writes them to `sdks/python/target/prepared`.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
-use golem_python_assembler::{Application, build, read_prepared};
+use async_zip::{
+    Compression, ZipEntryBuilder,
+    tokio::{read::fs::ZipFileReader, write::ZipFileWriter},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use componentize_py::prepared::Prepared;
+use golem_python_assembler::{Application, build, read_sdk_wheel, sdk_version};
+use sha2::{Digest, Sha256};
 use test_r::test;
 use wasmtime::{
     Engine, Store,
@@ -37,9 +47,9 @@ fn python_sdk() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sdks/python")
 }
 
-fn prepared() -> Result<componentize_py::prepared::Prepared> {
+fn prepared() -> Result<Prepared> {
     let dir = python_sdk().join("target/prepared");
-    read_prepared(&dir).with_context(|| {
+    Prepared::read(&dir).with_context(|| {
         format!(
             "run `cargo make python-sdk-prepare` to write the prepared assets to {}",
             dir.display()
@@ -900,5 +910,224 @@ class Plain:
         );
     }
     assert!(!message.contains("Plain"), "{message}");
+    Ok(())
+}
+
+/// The wheel that `cargo make python-sdk-wheel` builds.
+fn sdk_wheel() -> PathBuf {
+    python_sdk().join(format!(
+        "target/wheel/golem_py_sdk-{}-py3-none-any.whl",
+        sdk_version()
+    ))
+}
+
+async fn wheel_files(wheel: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let reader = ZipFileReader::new(wheel).await.with_context(|| {
+        format!(
+            "run `cargo make python-sdk-wheel` to build {}",
+            wheel.display()
+        )
+    })?;
+    let mut files = Vec::new();
+    for index in 0..reader.file().entries().len() {
+        let name = reader.file().entries()[index]
+            .filename()
+            .as_str()?
+            .to_string();
+        let mut bytes = Vec::new();
+        reader
+            .reader_with_entry(index)
+            .await?
+            .read_to_end_checked(&mut bytes)
+            .await?;
+        files.push((name, bytes));
+    }
+    Ok(files)
+}
+
+async fn write_wheel(path: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
+    let mut writer = ZipFileWriter::with_tokio(tokio::fs::File::create(path).await?);
+    for (name, bytes) in files {
+        writer
+            .write_entry_whole(
+                ZipEntryBuilder::new(name.clone().into(), Compression::Deflate),
+                bytes,
+            )
+            .await?;
+    }
+    writer.close().await?;
+    Ok(())
+}
+
+/// Rewrites `RECORD` so that it lists the files as they are.
+fn fix_record(files: &mut [(String, Vec<u8>)]) {
+    let record = files
+        .iter()
+        .position(|(name, _)| name.ends_with(".dist-info/RECORD"))
+        .expect("RECORD");
+    let mut text = String::new();
+    for (name, bytes) in files.iter() {
+        if name.ends_with(".dist-info/RECORD") {
+            text.push_str(&format!("{name},,\n"));
+        } else {
+            text.push_str(&format!(
+                "{name},sha256={},{}\n",
+                URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
+                bytes.len()
+            ));
+        }
+    }
+    files[record].1 = text.into_bytes();
+}
+
+/// Replaces the `Version` header of METADATA and rewrites `RECORD`.
+fn set_metadata_version(files: &mut [(String, Vec<u8>)], version: &str) {
+    let metadata = file(files, ".dist-info/METADATA");
+    let text = String::from_utf8(metadata.clone()).unwrap();
+    let old = text
+        .lines()
+        .find(|line| line.starts_with("Version: "))
+        .expect("METADATA has a version");
+    *metadata = text
+        .replacen(old, &format!("Version: {version}"), 1)
+        .into_bytes();
+    fix_record(files);
+}
+
+fn file<'a>(files: &'a mut [(String, Vec<u8>)], suffix: &str) -> &'a mut Vec<u8> {
+    &mut files
+        .iter_mut()
+        .find(|(name, _)| name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("no {suffix}"))
+        .1
+}
+
+#[test]
+async fn builds_from_the_sdk_wheel() -> Result<()> {
+    let sdk = read_sdk_wheel(&sdk_wheel()).await?;
+    assert_eq!(sdk.prepared().identity(), prepared()?.identity());
+
+    let dir = tempfile::tempdir()?;
+    write_app(dir.path(), "counter", COUNTER)?;
+    let from_wheel = build(
+        sdk.prepared(),
+        &Application {
+            sdk_dir: sdk.sdk_dir(),
+            source_dir: dir.path(),
+            entry_modules: &["counter"],
+        },
+    )
+    .await?;
+    // The wheel holds the same SDK sources and prepared assets as the source
+    // tree, so the component is the same.
+    assert!(
+        from_wheel == build_counter().await?,
+        "the wheel and the source tree give different components"
+    );
+
+    let discovered = discover_agent_types(&from_wheel).await?;
+    let Val::Result(Ok(Some(types))) = &discovered else {
+        panic!("{discovered:?}");
+    };
+    let [counter] = list(types) else {
+        panic!("{types:?}");
+    };
+    assert_eq!(field(counter, "type-name"), &Val::String("Counter".into()));
+    Ok(())
+}
+
+#[test]
+async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
+    let original = wheel_files(&sdk_wheel()).await?;
+    type Edit = fn(&mut Vec<(String, Vec<u8>)>);
+    let cases: [(&str, Edit, String); 7] = [
+        (
+            "corrupt SDK source",
+            |files| file(files, "golem/_registry.py").push(b'#'),
+            "`golem/_registry.py` does not match RECORD".to_string(),
+        ),
+        (
+            "corrupt prepared blob, RECORD rewritten",
+            |files| {
+                let blob = files
+                    .iter_mut()
+                    .find(|(name, _)| name.contains("golem/_prepared/blobs/"))
+                    .unwrap();
+                blob.1[0] ^= 1;
+                fix_record(files);
+            },
+            "prepared assets".to_string(),
+        ),
+        (
+            "other SDK version",
+            |files| set_metadata_version(files, "9.9.9"),
+            format!(
+                "the wheel is golem-py-sdk 9.9.9, but this Golem CLI builds with golem-py-sdk {}",
+                sdk_version()
+            ),
+        ),
+        (
+            "file missing from RECORD",
+            |files| files.push(("golem/extra.py".into(), b"X = 1\n".to_vec())),
+            "RECORD does not list `golem/extra.py`".to_string(),
+        ),
+        (
+            "file listed in RECORD but missing",
+            |files| files.retain(|(name, _)| name != "golem/_dispatch.py"),
+            "RECORD lists `golem/_dispatch.py`, which the wheel does not contain".to_string(),
+        ),
+        (
+            "unsafe path",
+            |files| {
+                files.push(("golem/../../escape.py".into(), b"X = 1\n".to_vec()));
+                fix_record(files);
+            },
+            "the wheel contains the unsafe path `golem/../../escape.py`".to_string(),
+        ),
+        (
+            "names that differ only in case",
+            |files| {
+                let source = file(files, "golem/_registry.py").clone();
+                files.push(("golem/_REGISTRY.py".into(), source));
+                fix_record(files);
+            },
+            "the wheel contains `golem/_REGISTRY.py` twice, ignoring case".to_string(),
+        ),
+    ];
+    let dir = tempfile::tempdir()?;
+    for (case, edit, expected) in cases {
+        let mut files = original.clone();
+        edit(&mut files);
+        let wheel = dir
+            .path()
+            .join(format!("golem_py_sdk-{}-py3-none-any.whl", sdk_version()));
+        write_wheel(&wheel, &files).await?;
+        let message = match read_sdk_wheel(&wheel).await {
+            Ok(_) => panic!("{case}: the wheel was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(message.contains(&expected), "{case}: {message}");
+        assert!(
+            message.contains(&wheel.display().to_string()),
+            "{case}: {message}"
+        );
+    }
+    assert!(
+        !dir.path().join("escape.py").exists()
+            && !dir.path().parent().unwrap().join("escape.py").exists()
+    );
+
+    // The unmodified files, rewritten the same way, are accepted.
+    let wheel = dir.path().join("control.whl");
+    write_wheel(&wheel, &original).await?;
+    read_sdk_wheel(&wheel).await?;
+
+    // hatchling writes the metadata version as `pyproject.toml` states it,
+    // such as `1.6.4-rc.2` for the file name version `1.6.4rc2`.
+    let mut files = original.clone();
+    set_metadata_version(&mut files, &format!("v{}", env!("CARGO_PKG_VERSION")));
+    let wheel = dir.path().join("unnormalized.whl");
+    write_wheel(&wheel, &files).await?;
+    read_sdk_wheel(&wheel).await?;
     Ok(())
 }

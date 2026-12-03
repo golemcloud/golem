@@ -29,6 +29,10 @@ use wasmtime_wasi::{
 #[cfg(test)]
 test_r::enable!();
 
+mod wheel;
+
+pub use wheel::{DISTRIBUTION, Sdk, read_sdk_wheel, sdk_version};
+
 /// The SDK module that pre-initialization imports.
 pub const BOOTSTRAP_MODULE: &str = "golem._bootstrap";
 
@@ -185,11 +189,6 @@ fn validate_entry_module(module: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads and verifies prepared assets.
-pub fn read_prepared(dir: &Path) -> Result<Prepared> {
-    Prepared::read(dir)
-}
-
 /// Builds the component for `app` and returns its bytes.
 ///
 /// Fails before any application code runs when the entry modules are invalid.
@@ -270,5 +269,35 @@ mod tests {
         for invalid in ["", "1app", "app.", ".app", "a,b", "a-b", "a..b", "ä"] {
             assert!(validate_entry_module(invalid).is_err(), "{invalid}");
         }
+    }
+
+    /// `cargo make python-sdk-prepare` must install the componentize-py
+    /// revision that the assembler links, so that the prepared assets match
+    /// the assembler's initialization WIT.
+    #[test]
+    fn prepare_installs_the_linked_componentize_py() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let read = |file: &str| std::fs::read_to_string(format!("{root}/{file}")).unwrap();
+        let cargo = read("Cargo.toml");
+        let pins = cargo
+            .lines()
+            .filter(|line| line.contains("github.com/golemcloud/componentize-py"))
+            .collect::<Vec<_>>();
+        let [pin] = pins.as_slice() else {
+            panic!("{pins:?}");
+        };
+        let revision = pin
+            .split("rev = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{pin}"));
+        let makefile = read("Makefile.toml");
+        assert_eq!(
+            makefile
+                .lines()
+                .filter(|line| line.starts_with("rev = set "))
+                .collect::<Vec<_>>(),
+            [format!("rev = set {revision}")]
+        );
     }
 }
