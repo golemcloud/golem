@@ -116,3 +116,51 @@ fn the_retry_loop_stops_when_the_executor_stops() {
         );
     });
 }
+
+#[test]
+fn a_retry_replaces_a_failed_stop_and_a_shared_call_keeps_it() {
+    let stop = |result: Result<(), WorkerExecutorError>| -> RetirementStop {
+        futures::future::ready(result).boxed().shared()
+    };
+    // (request, whether it starts a new stop, whether the stop it awaits succeeds)
+    let cases = [
+        ("RetryFailed", StopRequest::RetryFailed, true, true),
+        ("Share", StopRequest::Share, false, false),
+    ];
+
+    cases
+        .into_iter()
+        .for_each(|(name, request, starts, succeeds)| {
+            let failed = stop(Err(WorkerExecutorError::runtime("the first stop failed")));
+            assert!(
+                failed
+                    .clone()
+                    .now_or_never()
+                    .is_some_and(|result| result.is_err()),
+                "the stop in the slot failed"
+            );
+            let retirement = OwnerRetirement {
+                kind: InterruptKind::Interrupt(Timestamp::now_utc()),
+                stop: std::sync::Mutex::new(Some(failed)),
+            };
+            let mut started = false;
+
+            let result = retirement
+                .stop_to_await(request, || {
+                    started = true;
+                    stop(Ok(()))
+                })
+                .now_or_never()
+                .expect("the stop is ready");
+
+            assert_eq!(
+                started, starts,
+                "{name} starts a new stop after a failed one"
+            );
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "{name} awaits a stop that succeeds"
+            );
+        });
+}
