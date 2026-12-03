@@ -78,7 +78,7 @@ object AgentDefinitionMacro {
   inline def generate[T]: AgentMetadata         = ${ impl[T] }
   inline def generateWire[T]: WireAgentMetadata = ${ wireImpl[T] }
 
-  private def wireImpl[T: Type](using Quotes): Expr[WireAgentMetadata] = {
+  private def wireImpl[T: Type](using Quotes): Expr[WireAgentMetadata] = ConfigMacro.checked {
     import quotes.reflect.*
     val core      = new ToolMacroCore
     val compiled  = new CompiledWireMetadata[core.type](core)

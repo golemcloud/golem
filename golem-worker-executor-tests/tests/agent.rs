@@ -1922,8 +1922,18 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
             .into_typed::<String>()?;
         assert_eq!(&actual, expected);
     }
-    for (label, count, config) in [
+    let peer = executor
+        .invoke_and_await_agent(&component, &deployed_agent_id, "readPeer", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(
+        peer,
+        "peer|typed-peer|UInt(71)|(None,Some(7),retained)|0|None|false"
+    );
+    let mut fresh_reads = Vec::new();
+    for (snapshot, label, count, config) in [
         (
+            false,
             "new-revision",
             0,
             Some(vec![ConfigBindingDto {
@@ -1932,8 +1942,8 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
                 origins: None,
             }]),
         ),
-        ("new-revision", 0, None),
-        ("code-default", 31, Some(vec![])),
+        (true, "new-revision", 0, None),
+        (true, "code-default", 31, Some(vec![])),
     ] {
         component = executor
             .update_component_with(
@@ -1950,13 +1960,21 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
                 vec![],
             )
             .await?;
-        reads[0].1 = format!(
-            "deployment|deployment|UInt(43)|(None,Some(7),retained)|4000|None|true;deployment|{label}|UInt({count})|(None,Some(7),retained)|4000|None|true"
-        );
+        if snapshot {
+            reads[0].1 = format!(
+                "deployment|deployment|UInt(43)|(None,Some(7),retained)|4000|None|true;deployment|{label}|UInt({count})|(None,Some(7),retained)|4000|None|true"
+            );
+        }
         for ((id, expected), worker) in reads.iter().zip(workers) {
-            executor
-                .auto_update_worker(worker, component.revision, false)
-                .await?;
+            if snapshot {
+                executor
+                    .manual_update_worker(worker, component.revision, false)
+                    .await?;
+            } else {
+                executor
+                    .auto_update_worker(worker, component.revision, false)
+                    .await?;
+            }
             let actual = executor
                 .invoke_and_await_agent(&component, id, "read", data_value!())
                 .await?
@@ -1970,11 +1988,29 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
                 component.revision
             );
         }
+        let name = format!("fresh-{}", component.revision);
+        let fresh_id = agent_key!("StaticConfigAgent", name.clone());
+        executor
+            .start_agent(&component.id, fresh_id.clone())
+            .await?;
+        let expected =
+            format!("{name}|{label}|UInt({count})|(None,Some(7),retained)|4000|None|true");
+        let expected = format!("{expected};{expected}");
+        let actual = executor
+            .invoke_and_await_agent(&component, &fresh_id, "read", data_value!())
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(actual, expected);
+        fresh_reads.push((fresh_id, expected));
     }
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
     let executor = start(deps, &context).await?;
-    for (id, expected) in &reads {
+    for (id, expected) in reads
+        .iter()
+        .map(|(id, expected)| (*id, expected))
+        .chain(fresh_reads.iter().map(|(id, expected)| (id, expected)))
+    {
         let actual = executor
             .invoke_and_await_agent(&component, id, "read", data_value!())
             .await?
@@ -1993,9 +2029,9 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
     assert_eq!(
         oplog
             .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished) if finished.method_name.as_deref() == Some("read")))
             .count(),
-        6,
+        5,
     );
     Ok(())
 }

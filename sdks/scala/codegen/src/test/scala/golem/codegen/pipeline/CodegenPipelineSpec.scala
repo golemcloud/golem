@@ -136,6 +136,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
       """package settings
         |import golem.schema.WrapperMapping
         |case class Detail(count: Int)
+        |case class Pair[A, B](first: A, second: B)
         |case class WrappedDetail(value: Detail)
         |object WrappedDetail { given mapping: WrapperMapping[WrappedDetail, Detail] = supplied }
         |type DetailAlias = Detail
@@ -146,6 +147,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
         |  pair: (Detail, Option[Detail]),
         |  nested: Option[List[(Detail, List[Option[Detail]])]],
         |  aliased: List[DetailAlias],
+        |  infix: Int Pair String,
         |  wrapped: WrappedDetail
         |)
         |case class WrappedValues(value: Values)
@@ -157,6 +159,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
       """package demo
         |case class Detail(label: String)
         |case class DetailAlias(label: String)
+        |case class Pair[A, B](second: B)
         |@agentDefinition()
         |trait ConfigAgent extends AgentConfig[settings.WrappedValues] {
         |  class Id()
@@ -174,6 +177,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
       "pair"     -> "(_root_.settings.Detail, Option[_root_.settings.Detail])",
       "nested"   -> "Option[List[(_root_.settings.Detail, List[Option[_root_.settings.Detail]])]]",
       "aliased"  -> "List[_root_.settings.DetailAlias]",
+      "infix"    -> "_root_.settings.Pair[Int, String]",
       "wrapped"  -> "_root_.settings.WrappedDetail"
     ).foreach { case (name, tpe) =>
       assert(content.contains(s"$name: _root_.scala.Option[$tpe] = _root_.scala.None"), content)

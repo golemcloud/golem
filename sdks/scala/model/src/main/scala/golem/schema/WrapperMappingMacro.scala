@@ -29,9 +29,12 @@ private[golem] object WrapperMappingMacro {
             if (seen(ty.show)) report.errorAndAbort(s"Cyclic WrapperMapping for ${ty.show}")
             val mapping   = found.tree
             val companion = ty.typeSymbol.companionModule
-            if (companion == Symbol.noSymbol || mapping.symbol.owner != companion.moduleClass)
+            if (
+              companion == Symbol.noSymbol || mapping.symbol.owner != companion.moduleClass ||
+              !mapping.symbol.flags.is(Flags.Given) || mapping.symbol.paramSymss.exists(_.exists(_.isType))
+            )
               report.errorAndAbort(
-                s"Declare WrapperMapping[${ty.show}, Representation] as an explicitly typed given in the wrapper companion"
+                s"Declare WrapperMapping[${ty.show}, Representation] as a non-generic explicitly typed given in the wrapper companion"
               )
             val repr = mapping.tpe.widen.dealias
               .baseType(Symbol.requiredClass("golem.schema.WrapperMapping"))

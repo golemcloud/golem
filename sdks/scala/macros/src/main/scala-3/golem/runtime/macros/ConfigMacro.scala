@@ -21,6 +21,10 @@ import golem.schema.WrapperMappingMacro
 import scala.quoted.*
 
 private[macros] object ConfigMacro {
+  def checked[A](body: => A)(using Quotes): A =
+    try body
+    catch { case error: IllegalArgumentException => quotes.reflect.report.errorAndAbort(error.getMessage) }
+
   def containsSecret(using Quotes)(tpe: quotes.reflect.TypeRepr, seen: Set[String] = Set.empty): Boolean = {
     import quotes.reflect.*
     val ty = tpe.dealias

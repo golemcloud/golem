@@ -547,6 +547,91 @@ class SourceDiscoverySpec extends munit.FunSuite {
     )
   }
 
+  test("config fields resolve wildcard imports before unrelated enclosing packages") {
+    val result = SourceDiscovery.discover(
+      Seq(
+        src("Parent.scala", "package company; case class Detail(wrong: Boolean)"),
+        src("Imported.scala", "package other; case class Detail(count: Int)"),
+        src("Values.scala", "package company.settings; import other.*; case class Values(detail: Detail)"),
+        src(
+          "Agent.scala",
+          "package demo; @agentDefinition() trait ConfigAgent extends AgentConfig[company.settings.Values] { class Id() }"
+        )
+      )
+    )
+    assertEquals(result.errors, Nil)
+    assertEquals(
+      result.traits.head.configFields,
+      List(SourceDiscovery.ConfigField(List("detail"), "_root_.other.Detail"))
+    )
+  }
+
+  test("config roots retain lexical package clauses without searching unrelated parent packages") {
+    List(
+      "package example { case class Values(label: String); package agents { @agentDefinition() trait ConfigAgent extends AgentConfig[Values] { class Id() } } }",
+      "package example; case class Values(label: String); package object agents { @agentDefinition() trait ConfigAgent extends AgentConfig[Values] { class Id() } }"
+    ).foreach { code =>
+      val result = SourceDiscovery.discover(Seq(src("Lexical.scala", code)))
+      assertEquals(result.errors, Nil)
+      assertEquals(result.traits.head.configFields, List(SourceDiscovery.ConfigField(List("label"), "String")))
+    }
+  }
+
+  test("secret-bearing generic records fail instead of exposing an undeclared whole-value override") {
+    val code = """package example
+                 |case class Pair[A, B](first: A, second: B)
+                 |case class Values(pair: Pair[golem.config.Secret[String], Int])
+                 |@agentDefinition() trait ConfigAgent extends AgentConfig[Values] { class Id() }
+                 |""".stripMargin
+    val result = SourceDiscovery.discover(Seq(src("Generic.scala", code)))
+    assert(result.errors.exists(_.message.contains("Secret-bearing generic config group")), result.errors)
+  }
+
+  test("secret-bearing containers stay whole while required record groups expand") {
+    val code =
+      """package example
+        |import golem.config.Secret
+        |case class Group(password: Secret[String], label: String)
+        |case class Values(group: Group, optional: Option[Group], secrets: List[Secret[String]], byName: Map[String, Secret[String]])
+        |@agentDefinition() trait ConfigAgent extends AgentConfig[Values] { class Id() }
+        |""".stripMargin
+    val result = SourceDiscovery.discover(Seq(src("Containers.scala", code)))
+    assertEquals(result.errors, Nil)
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("group", "label"), "String"),
+        SourceDiscovery.ConfigField(List("optional"), "Option[_root_.example.Group]"),
+        SourceDiscovery.ConfigField(List("secrets"), "List[_root_.golem.config.Secret[String]]"),
+        SourceDiscovery.ConfigField(List("byName"), "Map[String, _root_.golem.config.Secret[String]]")
+      )
+    )
+  }
+
+  test("secret-bearing variants expand their owning group but stay whole themselves") {
+    List(
+      "enum Choice { case Empty; case Present(password: Secret[String]) }",
+      "sealed trait Choice; object Choice { sealed trait Nested extends Choice; case class Present(password: Secret[String]) extends Nested; case object Empty extends Choice }"
+    ).foreach { variant =>
+      val code = s"""package example
+                    |import golem.config.Secret
+                    |$variant
+                    |case class Group(choice: Choice, label: String)
+                    |case class Values(group: Group)
+                    |@agentDefinition() trait ConfigAgent extends AgentConfig[Values] { class Id() }
+                    |""".stripMargin
+      val result = SourceDiscovery.discover(Seq(src("Variants.scala", code)))
+      assertEquals(result.errors, Nil)
+      assertEquals(
+        result.traits.head.configFields,
+        List(
+          SourceDiscovery.ConfigField(List("group", "choice"), "_root_.example.Choice"),
+          SourceDiscovery.ConfigField(List("group", "label"), "String")
+        )
+      )
+    }
+  }
+
   test("config discovery rejects misplaced duplicate cyclic and missing source mappings") {
     val variants = List(
       "object Elsewhere { given mapping: WrapperMapping[Wrapped, Values] = supplied }"                                                       -> "source-visible wrapper companion",

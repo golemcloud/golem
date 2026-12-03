@@ -30,7 +30,7 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
   final case class Values(
     @Modifier.config("golem.config.default", "{\"label\":\"code-default\",\"count\":31}") settings: Settings,
     @Modifier.config("golem.config.default", "[null,7,\"retained\"]") slots: (Option[Int], Option[Int], String),
-    @Modifier.config("golem.config.default", "null") cleared: Option[String],
+    @Modifier.config(value = "null", key = "golem.config.default") cleared: Option[String],
     omitted: Option[String],
     recursive_tree: Node
   ) derives Schema
@@ -43,6 +43,15 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
 
   final class StaticImpl(config: Config[Values]) extends StaticAgent {
     def read(): Future[String] = Future.successful(config.settings.label)
+  }
+
+  final case class FreshValues(label: String) derives Schema
+  @agentDefinition() trait FreshAgent extends AgentConfig[FreshValues] {
+    class Id()
+    def label(): String
+  }
+  final class FreshImpl(config: Config[FreshValues]) extends FreshAgent {
+    def label(): String = config.label
   }
 
   final case class BadInteger(@Modifier.config("golem.config.default", "\"bad\"") value: BigInt) derives Schema
@@ -113,6 +122,31 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
   private val wire  = AgentDefinitionMacro.generateWire[StaticAgent].reflected.config
 
   override def spec = suite("StaticConfigMetadataSpec")(
+    test("generated fresh constructors load before user access and retain the construction value") {
+      val global   = scala.scalajs.js.Dynamic.global.globalThis
+      val previous = global.selectDynamic("__golemScalaTestHost")
+      var current  = "construction"
+      var loaded   = false
+      global.updateDynamic("__golemScalaTestHost")(
+        scala.scalajs.js.Dynamic.literal(
+          "getConfigValue" -> scala.scalajs.js.Any.fromFunction2 { (_: scala.scalajs.js.Any, _: scala.scalajs.js.Any) =>
+            loaded = true
+            golem.host.SchemaWireInterop.valueTreeToJs(ConcreteCodec.string.encodeValue(current))
+          }
+        )
+      )
+      try {
+        val implementation = AgentImplementationMacro
+          .wireImplementationTypeFromClass[FreshAgent, FreshImpl]
+          .asInstanceOf[golem.runtime.WireAgentImplementationType[FreshAgent, Unit]]
+        val instance           = implementation.buildInstance((), golem.InvocationContext.anonymous)
+        val loadedBeforeAccess = loaded
+        current = "changed"
+        val first  = instance.label()
+        val second = instance.label()
+        assertTrue(loadedBeforeAccess, first == "construction", second == "construction")
+      } finally global.updateDynamic("__golemScalaTestHost")(previous)
+    },
     test("mapped config roots and method wrappers match native schemas") {
       val native     = AgentDefinitionMacro.generate[WrappedAgent]
       val direct     = AgentDefinitionMacro.generateWire[WrappedAgent].reflected
@@ -285,6 +319,44 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
         AgentDefinitionMacro.generateWire[BadAgent]
       """)
       assertTrue(errors.exists(_.message.contains("Invalid config default")))
+    },
+    test("invalid static field names produce config diagnostics rather than macro exceptions") {
+      val collisions: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.config.*
+        import golem.runtime.annotations.agentDefinition
+        import golem.runtime.macros.AgentDefinitionMacro
+        case class Detail(fooBar: Int, foo_bar: Int)
+        case class Values(detail: Detail)
+        @agentDefinition() trait CollisionAgent extends AgentConfig[Values] { class Id() }
+        AgentDefinitionMacro.generateWire[CollisionAgent]
+      """)
+      val invalid: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.config.*
+        import golem.runtime.annotations.agentDefinition
+        import golem.runtime.macros.AgentDefinitionMacro
+        case class Detail(`field.one`: Int)
+        case class Values(detail: Detail)
+        @agentDefinition() trait InvalidNameAgent extends AgentConfig[Values] { class Id() }
+        AgentDefinitionMacro.generateWire[InvalidNameAgent]
+      """)
+      assertTrue(
+        collisions.exists(_.message.contains("Duplicate canonical config fields")),
+        invalid.exists(_.message.contains("Invalid config field field.one")),
+        (collisions ++ invalid).forall(!_.message.contains("Exception occurred"))
+      )
+    },
+    test("named defaults inside a whole static value are rejected") {
+      val errors: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.config.*
+        import golem.runtime.annotations.agentDefinition
+        import golem.runtime.macros.AgentDefinitionMacro
+        import zio.blocks.schema.Modifier
+        case class Inner(@Modifier.config(value = "3", key = "golem.config.default") count: Int)
+        case class Values(inner: Inner)
+        @agentDefinition() trait NamedAgent extends AgentConfig[Values] { class Id() }
+        AgentDefinitionMacro.generateWire[NamedAgent]
+      """)
+      assertTrue(errors.exists(_.message.contains("owning static field")))
     }
   )
 }

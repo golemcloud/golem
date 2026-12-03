@@ -17,9 +17,10 @@
 package golem.schema
 
 /**
- * The wire representation of a wrapper. Declare one explicitly typed given in
- * the wrapper companion and use its conversions in the native Schema.transform.
- * wrap may throw to reject an invalid representation; unwrap must preserve it.
+ * The wire representation of a wrapper. Declare one non-generic, explicitly
+ * typed given in the wrapper companion and use its conversions in the native
+ * Schema.transform. wrap may throw to reject an invalid representation; unwrap
+ * must preserve it.
  */
 trait WrapperMapping[A, Representation] {
   def wrap(value: Representation): A

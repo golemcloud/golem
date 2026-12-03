@@ -98,7 +98,7 @@ mapped required group containing Secrets also exposes the representation's
 fields. Other mapped static values remain whole declarations. These rules do
 not change config loading or Secret access.
 
-Source discovery requires one explicitly typed mapping given in the wrapper's
+Source discovery requires one non-generic, explicitly typed mapping given in the wrapper's
 source-visible companion. Config roots and expanded groups also need their
 representation records in the scanned sources. Imported/local mappings,
 dependency-only config roots/groups and cyclic mappings are unsupported.

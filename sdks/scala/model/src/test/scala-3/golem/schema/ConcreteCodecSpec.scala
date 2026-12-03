@@ -139,6 +139,34 @@ object ConcreteCodecSpec extends ZIOSpecDefault {
       val codec = ConcreteCodec.derived[NoReflection]
       assertTrue(codec.graph == ConcreteCodec.string.graph)
     },
+    test("wrapper mappings require a non-generic explicitly typed companion given") {
+      val implicitValue: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.schema.*
+        case class Wrapped(value: String)
+        object Wrapped {
+          implicit val mapping: WrapperMapping[Wrapped, String] = new WrapperMapping[Wrapped, String] {
+            def wrap(value: String): Wrapped = Wrapped(value)
+            def unwrap(value: Wrapped): String = value.value
+          }
+        }
+        golem.schema.wire.ConcreteCodec.derived[Wrapped]
+      """)
+      val generic: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.schema.*
+        case class Wrapped[A](value: String)
+        object Wrapped {
+          given mapping[A]: WrapperMapping[Wrapped[A], String] with {
+            def wrap(value: String): Wrapped[A] = Wrapped[A](value)
+            def unwrap(value: Wrapped[A]): String = value.value
+          }
+        }
+        golem.schema.wire.ConcreteCodec.derived[Wrapped[Int]]
+      """)
+      assertTrue(
+        implicitValue.exists(_.message.contains("non-generic explicitly typed given")),
+        generic.exists(_.message.contains("non-generic explicitly typed given"))
+      )
+    },
     test("local and cyclic wrapper mappings fail with explicit diagnostics") {
       val local: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
         import golem.schema.*

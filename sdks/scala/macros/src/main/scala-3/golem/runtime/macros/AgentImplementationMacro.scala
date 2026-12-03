@@ -312,13 +312,12 @@ object AgentImplementationMacro {
                     val inputTerm   = lambdaParams.head.asInstanceOf[Term]
                     val contextTerm = lambdaParams(1).asInstanceOf[Term]
 
-                    // Generate: _root_.golem.config.ConfigLoader.createLazyConfig(builder)
                     // ConfigLoader is in core/js, not available in macros, so we construct the call via reflection
-                    val configLoaderModule     = Symbol.requiredModule("golem.config.ConfigLoader")
-                    val createLazyConfigMethod = configLoaderModule.methodMember("createLazyConfig").head
-                    val configTerm             = Apply(
+                    val configLoaderModule = Symbol.requiredModule("golem.config.ConfigLoader")
+                    val loadConfigMethod   = configLoaderModule.methodMember("loadConfig").head
+                    val configTerm         = Apply(
                       TypeApply(
-                        Select(Ref(configLoaderModule), createLazyConfigMethod),
+                        Select(Ref(configLoaderModule), loadConfigMethod),
                         List(TypeTree.of[configT])
                       ),
                       List(builderExpr.asTerm)
@@ -829,7 +828,7 @@ object AgentImplementationMacro {
     }
   }
 
-  private def wireConfigBuilder[A: Type](using Quotes): Expr[ConfigBuilder[A]] = {
+  private def wireConfigBuilder[A: Type](using Quotes): Expr[ConfigBuilder[A]] = ConfigMacro.checked {
     import quotes.reflect.*
     val core     = new ToolMacroCore
     val compiled = new CompiledWireMetadata[core.type](core)
