@@ -68,6 +68,10 @@ pub enum FileReadError {
         "The files of the agent are not reconstructible: the agent cannot run, and no filesystem snapshot holds its files"
     )]
     FilesNotReconstructible,
+    /// The executor runs as many reads from filesystem snapshots as it allows. A new try can
+    /// succeed.
+    #[error("The executor runs as many file reads from filesystem snapshots as it allows")]
+    Busy,
 }
 
 impl crate::metrics::api::ApiErrorDetails for FileReadError {
@@ -79,13 +83,17 @@ impl crate::metrics::api::ApiErrorDetails for FileReadError {
             Self::Storage => "Storage",
             Self::InvalidResponse => "InvalidResponse",
             Self::FilesNotReconstructible => "FilesNotReconstructible",
+            Self::Busy => "Busy",
         }
     }
 
     fn is_expected(&self) -> bool {
         matches!(
             self,
-            Self::InvalidTarget | Self::InvalidSelection | Self::FilesNotReconstructible
+            Self::InvalidTarget
+                | Self::InvalidSelection
+                | Self::FilesNotReconstructible
+                | Self::Busy
         )
     }
 
@@ -103,6 +111,7 @@ impl From<FileReadError> for proto::FileReadError {
             FileReadError::Storage => Self::Storage,
             FileReadError::InvalidResponse => Self::InvalidResponse,
             FileReadError::FilesNotReconstructible => Self::FilesNotReconstructible,
+            FileReadError::Busy => Self::Busy,
         }
     }
 }
@@ -118,6 +127,7 @@ impl TryFrom<i32> for FileReadError {
             Ok(proto::FileReadError::Storage) => Ok(Self::Storage),
             Ok(proto::FileReadError::InvalidResponse) => Ok(Self::InvalidResponse),
             Ok(proto::FileReadError::FilesNotReconstructible) => Ok(Self::FilesNotReconstructible),
+            Ok(proto::FileReadError::Busy) => Ok(Self::Busy),
             _ => Err(Self::InvalidResponse),
         }
     }

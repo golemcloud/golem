@@ -377,6 +377,9 @@ pub(super) struct StoreCalls {
     uploads: Arc<Semaphore>,
     /// The slots of the restores.
     restores: Arc<Semaphore>,
+    /// The slots of the management reads of one file from a filesystem snapshot. A read holds
+    /// its slot until its body ends or drops, and a read without a free slot does not wait.
+    snapshot_reads: Arc<Semaphore>,
     registry: Arc<Registry>,
     /// The tasks of the calls, and of the discards that follow a call whose caller stopped.
     jobs: TaskTracker,
@@ -412,6 +415,7 @@ impl StoreCalls {
             store,
             uploads: Arc::new(Semaphore::new(settings.max_concurrent_uploads().get())),
             restores: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
+            snapshot_reads: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
             registry,
             jobs,
             shutdown,
@@ -832,6 +836,7 @@ impl StoreCalls {
             store: Arc::clone(&self.store),
             agent: agent.clone(),
             name: name.clone(),
+            snapshot_reads: Arc::clone(&self.snapshot_reads),
             slots: self.slots(
                 &self.restores,
                 or_shutdown(
@@ -976,6 +981,8 @@ pub(crate) struct StoreRestore {
     store: Arc<dyn FilesystemSnapshotStore>,
     agent: AgentSnapshots,
     name: FilesystemSnapshotName,
+    /// The slots of the reads of one file, as [`RestoreFile::try_read_slot`] takes them.
+    snapshot_reads: Arc<Semaphore>,
     slots: ServiceSlots,
 }
 
@@ -1001,6 +1008,10 @@ pub(crate) fn restore_class(failure: &RestoreFailure) -> RestoreClass {
 }
 
 impl RestoreFile for StoreRestore {
+    fn try_read_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.snapshot_reads).try_acquire_owned().ok()
+    }
+
     /// Each call takes a slot of the restores, as a restore of the tree does.
     async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
         let name = super::store_name(&self.name)?;

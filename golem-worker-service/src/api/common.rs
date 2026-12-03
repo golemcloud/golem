@@ -71,6 +71,9 @@ pub enum ApiEndpointError {
     /// A limit was exceeded, or the idempotency key was already used for a different request.
     #[oai(status = 422)]
     UnprocessableEntity(Json<ErrorBody>),
+    /// The executor runs as many operations of this kind as it allows; a new try can succeed.
+    #[oai(status = 429)]
+    TooManyRequests(Json<ErrorBody>),
     #[oai(status = 500)]
     InternalError(Json<ErrorBodyWithOptionalWorkerError>),
     /// The audit record of the operation cannot be written; the operation did not run.
@@ -99,6 +102,7 @@ impl ApiErrorDetails for ApiEndpointError {
                 "CreateIdempotencyKeyConflict"
             }
             Self::UnprocessableEntity(_) => "LimitExceeded",
+            Self::TooManyRequests(_) => "TooManyRequests",
             Self::InternalError(_) => "InternalError",
             Self::ServiceUnavailable(..) => "ServiceUnavailable",
         }
@@ -112,6 +116,7 @@ impl ApiErrorDetails for ApiEndpointError {
             Self::PayloadTooLarge(_) => true,
             Self::UnsupportedMediaType(_) => true,
             Self::UnprocessableEntity(_) => true,
+            Self::TooManyRequests(_) => true,
             Self::ServiceUnavailable(..) => false,
             Self::Forbidden(_) => true,
             Self::Unauthorized(_) => true,
@@ -130,6 +135,7 @@ impl ApiErrorDetails for ApiEndpointError {
             Self::PayloadTooLarge(inner) => inner.cause.take(),
             Self::UnsupportedMediaType(inner) => inner.cause.take(),
             Self::UnprocessableEntity(inner) => inner.cause.take(),
+            Self::TooManyRequests(inner) => inner.cause.take(),
             Self::Conflict(inner) => inner.cause.take(),
         }
     }
@@ -283,6 +289,13 @@ impl From<WorkerServiceError> for ApiEndpointError {
             WorkerServiceError::FileRead(
                 golem_common::model::filesystem::FileReadError::FilesNotReconstructible,
             ) => Self::conflict(api::error_code::AGENT_FILES_NOT_RECONSTRUCTIBLE, error),
+            WorkerServiceError::FileRead(golem_common::model::filesystem::FileReadError::Busy) => {
+                Self::TooManyRequests(Json(ErrorBody {
+                    error: error.to_safe_string(),
+                    code: api::error_code::AGENT_FILE_READS_BUSY.to_string(),
+                    cause: None,
+                }))
+            }
             WorkerServiceError::FileRead(_) => {
                 Self::internal(api::error_code::INTERNAL_UNKNOWN, error)
             }
@@ -785,6 +798,16 @@ mod tests {
             Code::ResourceExhausted,
             "Error decompressing: size limit, of 4194304 bytes, exceeded while decompressing message",
         )
+    }
+
+    #[test]
+    async fn busy_file_reads_answer_too_many_requests() {
+        let error =
+            WorkerServiceError::FileRead(golem_common::model::filesystem::FileReadError::Busy);
+        let response = ApiEndpointError::from(error).into_response();
+        assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = response.into_body().into_json().await.unwrap();
+        assert_eq!(body["code"], api::error_code::AGENT_FILE_READS_BUSY);
     }
 
     #[test]

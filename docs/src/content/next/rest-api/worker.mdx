@@ -839,5 +839,6 @@ Status Code|Description|Body
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
+429|The executor runs as many operations of this kind as it allows; a new try can succeed.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
 503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

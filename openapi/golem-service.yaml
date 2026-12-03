@@ -130,6 +130,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -236,6 +242,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -348,6 +360,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -475,6 +493,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -581,6 +605,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -697,6 +727,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -880,6 +916,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1020,6 +1062,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1138,6 +1186,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1247,6 +1301,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1400,6 +1460,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1519,6 +1585,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1646,6 +1718,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1759,6 +1837,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -1882,6 +1966,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1984,6 +2074,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2147,6 +2243,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2266,6 +2368,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2370,6 +2478,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2480,6 +2594,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2612,6 +2732,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2752,6 +2878,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2876,6 +3008,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2971,6 +3109,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -3073,6 +3217,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:
@@ -3242,6 +3392,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3384,6 +3540,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3493,6 +3655,12 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3595,6 +3763,12 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: The executor runs as many operations of this kind as it allows; a new try can succeed.
           content:
             application/json; charset=utf-8:
               schema:

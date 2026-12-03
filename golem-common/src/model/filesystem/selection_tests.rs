@@ -393,11 +393,12 @@ fn file_read_errors_roundtrip_and_unknown_codes_fail_closed() {
         FileReadError::Storage,
         FileReadError::InvalidResponse,
         FileReadError::FilesNotReconstructible,
+        FileReadError::Busy,
     ] {
         let wire = proto::FileReadError::from(error) as i32;
         assert_eq!(FileReadError::try_from(wire), Ok(error));
     }
-    for code in [0, -1, 9, i32::MAX] {
+    for code in [0, -1, 10, i32::MAX] {
         assert_eq!(
             FileReadError::try_from(code),
             Err(FileReadError::InvalidResponse)
