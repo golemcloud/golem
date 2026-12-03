@@ -428,12 +428,13 @@ async fn static_config_reference_exports_corpus_metadata() -> anyhow::Result<()>
 
 #[test]
 async fn ts_static_config_exports_corpus_metadata() -> anyhow::Result<()> {
+    let corpus: Corpus = serde_json::from_str(CORPUS)?;
     check_reference_metadata(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test-components/golem_it_agent_sdk_ts.wasm"
         ),
-        "StaticDefaultsAgent",
+        &corpus.reference.agent_type,
     )
     .await
 }

@@ -480,6 +480,7 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         mapKind: 'record',
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Object.entries(value as Record<string, unknown>).map(([k, val]) => ({
@@ -506,6 +507,7 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         mapKind: 'map',
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Array.from((value as Map<unknown, unknown>).entries()).map(([k, val]) => ({

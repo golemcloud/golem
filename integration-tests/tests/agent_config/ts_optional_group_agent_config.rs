@@ -15,7 +15,6 @@
 use super::context::{TestContext, echoed_config};
 use crate::Tracing;
 use golem_common::agent_key;
-use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{StoreComponentBuilder, TestDsl, TestDslExtended};
@@ -37,37 +36,44 @@ inherit_test_dep!(
 fn with_required_static_config<Dsl: TestDsl + ?Sized>(
     mut component: StoreComponentBuilder<'_, Dsl>,
 ) -> StoreComponentBuilder<'_, Dsl> {
+    // Deployment validates required static config for every agent in the component.
     for (agent_type, config) in [
         (
             "NativeConfigAgent",
-            json!({ "maxChars": 32, "displayRecord": { "displayName": "fixture" } }),
+            vec![
+                config_entry(&["maxChars"], json!(32)),
+                config_entry(&["displayRecord"], json!({ "displayName": "fixture" })),
+            ],
         ),
         (
             "ConfigAgent",
-            json!({ "foo": 1, "bar": "fixture", "nested.a": true, "nested.b": [], "aliasedNested": {} }),
+            vec![
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["bar"], json!("fixture")),
+                config_entry(&["nested", "a"], json!(true)),
+                config_entry(&["nested", "b"], json!([])),
+                config_entry(&["aliasedNested"], json!({})),
+            ],
         ),
         (
             "LocalConfigAgent",
-            json!({ "foo": 1, "bar": "fixture", "nested": { "a": true, "b": [] }, "aliasedNested": {} }),
+            vec![
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["bar"], json!("fixture")),
+                config_entry(&["nested"], json!({ "a": true, "b": [] })),
+                config_entry(&["aliasedNested"], json!({})),
+            ],
         ),
-        ("RpcLocalConfigAgent", json!({ "foo": 1 })),
+        (
+            "RpcLocalConfigAgent",
+            vec![config_entry(&["foo"], json!(1))],
+        ),
         (
             "OptionalGroupConfigAgent",
-            json!({ "required": "deployment" }),
+            vec![config_entry(&["required"], json!("deployment"))],
         ),
     ] {
-        component = component.with_agent_config(
-            agent_type,
-            config
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, value)| AgentConfigEntryDto {
-                    path: name.split('.').map(str::to_string).collect(),
-                    value: value.clone().into(),
-                })
-                .collect(),
-        );
+        component = component.with_agent_config(agent_type, config);
     }
     component
 }

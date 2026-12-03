@@ -15,7 +15,11 @@
 import type { SchemaWalker } from './codec';
 
 // Registration must not depend on the compiler: vendor modules register during import.
-export const schemaWalkers = new Map<string, SchemaWalker>();
+const schemaWalkers = new Map<string, SchemaWalker>();
+
+export function getSchemaWalker(vendor: string): SchemaWalker | undefined {
+  return schemaWalkers.get(vendor);
+}
 
 export function registerSchemaWalker(vendor: string, walker: SchemaWalker): void {
   schemaWalkers.set(vendor, walker);

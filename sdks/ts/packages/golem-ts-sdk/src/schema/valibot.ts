@@ -194,6 +194,11 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     let mode = initialMode as 'optional' | 'nullable' | 'nullish';
     let valueSchema = inner;
     let nested = normalize(valueSchema);
+    const nestedOption = context?.config && OPTIONAL.has(nested.kind) ? recurse(inner) : undefined;
+    if (nestedOption?.configDefault !== undefined)
+      throw new TypeError(
+        'Nested config defaults cannot be exported here; use s.default on the whole static field',
+      );
     while (OPTIONAL.has(nested.kind)) {
       const nestedMode = nested.kind === 'undefinedable' ? 'optional' : nested.kind;
       if (nestedMode !== initialMode) mode = 'nullish';
@@ -212,7 +217,16 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
               innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
-      validateConfigContainer: validateContainer,
+      validateConfigContainer: context?.config
+        ? (value) => {
+            if (
+              (initialMode === 'nullable' ? value !== null : value !== undefined) &&
+              (initialMode !== 'nullish' || value !== null)
+            )
+              nestedOption?.validateConfigContainer?.(value);
+            validateContainer?.(value);
+          }
+        : undefined,
       optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
@@ -384,6 +398,7 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         graph: { defs, root: t.map(keyCodec.graph.root, valCodec.graph.root) },
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Object.entries(value as Record<string, unknown>).map(([k, val]) => ({
@@ -409,6 +424,7 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
         graph: { defs, root: t.map(keyCodec.graph.root, valCodec.graph.root) },
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Array.from((value as Map<unknown, unknown>).entries()).map(([k, val]) => ({

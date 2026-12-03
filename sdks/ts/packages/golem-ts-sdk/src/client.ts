@@ -28,7 +28,7 @@ import {
   withIsolatedCapabilityAdoptionTransaction,
   schemaValueFromWit,
 } from './internal/schema-model';
-import type { SchemaGraph, SchemaType, SchemaValue } from './internal/schema-model';
+import type { SchemaValue } from './internal/schema-model';
 import { compileConfigTree, ConfigGroupNode, type ConfigObjectShapeOf } from './config';
 import { AgentId } from './agentId';
 import { compileSchema } from './schema/adapter';
@@ -392,22 +392,6 @@ function encodeRecord(codecs: NamedCodec[], input: Record<string, unknown>) {
   return withIsolatedCapabilityAdoptionTransaction(() =>
     v.record(codecs.map((c) => encodeChild(c.codec, input[c.name]))),
   );
-}
-
-function assertValueMatchesType(value: SchemaValue, type: SchemaType, graph: SchemaGraph): void {
-  let body = type.body;
-  const seenRefs = new Set<string>();
-  while (body.tag === 'ref') {
-    if (seenRefs.has(body.id)) throw new Error(`Cyclic schema reference ${body.id}`);
-    seenRefs.add(body.id);
-    const def = graph.defs.get(body.id);
-    if (!def) throw new Error(`Missing schema definition ${body.id}`);
-    body = def.body.body;
-  }
-
-  if (value.tag !== body.tag) {
-    throw new Error(`Expected schema value ${body.tag}, got ${value.tag}`);
-  }
 }
 
 /**

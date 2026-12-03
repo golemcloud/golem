@@ -7,7 +7,7 @@ import { type } from 'arktype';
 import { Schema as EffectSchema } from 'effect';
 import { getConfigValue } from 'golem:agent/host@2.0.0';
 import { buildConfigAccessor, compileConfig, compileConfigTree } from '../src/config';
-import { s } from '../src/schema/markers';
+import { s, processExitStatusSchema } from '../src/schema/markers';
 import { SchemaRef, type JsonValue } from '../src/schema/ref';
 import { compileSchema, registerSchemaWalker } from '../src/schema/adapter';
 import { canonicalConfigGraph } from '../src/schema/config';
@@ -452,6 +452,48 @@ describe('static config', () => {
     expect(AgentTypeRegistry.get(new AgentClassName('ConfigAndMethodGraph'))).toBeDefined();
   });
 
+  it('isolates projected nominal and recursive graphs from ordinary and Secret graphs', () => {
+    const Node: z.ZodType = z.lazy(() =>
+      z.object({ display_name: z.string(), children: z.array(Node) }),
+    );
+    const EffectNode: any = EffectSchema.Struct({
+      display_name: EffectSchema.String,
+      children: EffectSchema.Array(EffectSchema.suspend(() => EffectNode)),
+    });
+    const effect = EffectSchema.standardSchemaV1(EffectNode);
+    for (const [index, schema] of [processExitStatusSchema, Node, effect].entries()) {
+      const ordinary = compileSchema(schema).graph;
+      defineAgent({
+        name: `IsolatedConfigGraph${index}`,
+        id: {},
+        config: { value: schema, secret: s.secret(schema) },
+        methods: { echo: method({ input: { value: schema }, returns: schema }) },
+      });
+      expect(
+        AgentTypeRegistry.get(new AgentClassName(`IsolatedConfigGraph${index}`)),
+      ).toBeDefined();
+      expect(compileSchema(schema).graph).toEqual(ordinary);
+      const secret = compileConfig({ secret: s.secret(schema) })[0];
+      expect(secret.codec.graph).toEqual(ordinary);
+    }
+  });
+
+  it('preserves ordinary Secret payload wrappers without running defaults or transforms', () => {
+    const callback = vi.fn(() => 'fallback');
+    for (const payload of [
+      z.string().default(callback),
+      z.string().transform(callback),
+      valibot.fallback(valibot.string(), callback),
+      valibot.pipe(valibot.string(), valibot.transform(callback)),
+    ]) {
+      const [secret] = compileConfig({ token: s.secret(payload) });
+      expect(secret.source).toBe('secret');
+      expect(secret.defaultValue).toBeUndefined();
+      expect(secret.codec.graph).toEqual(compileSchema(payload).graph);
+    }
+    expect(callback).not.toHaveBeenCalled();
+  });
+
   it('projects root and nested examples at the exported config boundary without native execution', () => {
     const nativeSchema = z.object({
       delivery_mode: z.enum(['FastMode', 'Slow_mode']),
@@ -635,7 +677,10 @@ describe('static config', () => {
       expected,
     );
     for (const example of expected) expect(ref.validateJson(example).success).toBe(true);
-    const definition = projected.defs.get('Node')!.body;
+    if (projected.root.body.tag !== 'tuple') throw new Error('expected tuple');
+    const nodeRef = projected.root.body.elements[0].body;
+    if (nodeRef.tag !== 'ref') throw new Error('expected ref');
+    const definition = projected.defs.get(nodeRef.id)!.body;
     expect(definition.metadata.examples.map((example) => JSON.parse(example))).toEqual([
       (expected[0] as JsonValue[])[0],
     ]);
@@ -643,7 +688,6 @@ describe('static config', () => {
       new SchemaRef(projected, definition).validateJson(JSON.parse(definition.metadata.examples[0]))
         .success,
     ).toBe(true);
-    if (projected.root.body.tag !== 'tuple') throw new Error('expected tuple');
     const result = projected.root.body.elements[1].body;
     if (result.tag !== 'result' || result.ok?.body.tag !== 'fixed-list')
       throw new Error('expected result');
@@ -1093,6 +1137,12 @@ describe('static config', () => {
         .max(2),
       valibot.pipe(valibot.array(s.u32() as any), valibot.minLength(1), valibot.maxLength(2)),
       type('number[] >= 1').atMostLength(2),
+      EffectSchema.standardSchemaV1(
+        EffectSchema.Array(EffectSchema.Number).pipe(
+          EffectSchema.minItems(1),
+          EffectSchema.maxItems(2),
+        ),
+      ),
     ];
     for (const schema of bounded) {
       for (const invalid of [[], [2, 7, 9]]) {
@@ -1148,6 +1198,22 @@ describe('static config', () => {
       lower: 2,
       upper: 9,
     });
+    const EffectNode: any = EffectSchema.Struct({
+      count: EffectSchema.Number.pipe(EffectSchema.greaterThan(10)),
+      children: EffectSchema.Array(EffectSchema.suspend(() => EffectNode)),
+    });
+    const effect = EffectSchema.standardSchemaV1(EffectNode);
+    for (const invalid of [
+      { count: 1, children: [] },
+      { count: 12, children: [{ count: 1, children: [] }] },
+    ]) {
+      expect(() => compileConfig({ node: s.default(effect, invalid) })).toThrow(
+        /Invalid static config default/,
+      );
+    }
+    expect(() =>
+      compileConfig({ node: s.default(effect, { count: 12, children: [] }) }),
+    ).not.toThrow();
     expect(() =>
       compileConfig({
         values: s.default(
@@ -1203,6 +1269,144 @@ describe('static config', () => {
         expect(new SchemaRef(label.graph).unpackJson(label.defaultValue!)).toBe('valid');
       }
     }
+  });
+
+  it.each([
+    [
+      'Zod record',
+      () =>
+        z
+          .record(z.string(), z.object({ count: s.u32() }))
+          .refine((value) => Object.keys(value).length === 1),
+    ],
+    [
+      'Zod 3 record',
+      () =>
+        z3
+          .record(z3.string(), z3.object({ count: s.u32() as any }))
+          .refine((value) => Object.keys(value).length === 1),
+    ],
+    [
+      'Zod map',
+      () => z.map(z.string(), z.object({ count: s.u32() })).refine((value) => value.size === 1),
+    ],
+    [
+      'Zod 3 map',
+      () =>
+        z3
+          .map(z3.string(), z3.object({ count: s.u32() as any }))
+          .refine((value) => value.size === 1),
+    ],
+    [
+      'Valibot record',
+      () =>
+        valibot.pipe(
+          valibot.record(valibot.string(), valibot.object({ count: s.u32() })),
+          valibot.minEntries(1),
+          valibot.maxEntries(1),
+        ),
+    ],
+    [
+      'Valibot map',
+      () =>
+        valibot.pipe(
+          valibot.map(valibot.string(), valibot.object({ count: s.u32() })),
+          valibot.minSize(1),
+          valibot.maxSize(1),
+        ),
+    ],
+  ] as const)('validates %s collection constraints on static defaults', (_, schema) => {
+    for (const invalid of [
+      [],
+      [
+        ['first', { count: 2 }],
+        ['second', { count: 7 }],
+      ],
+    ]) {
+      expect(() => compileConfig({ value: s.default(schema(), invalid) })).toThrow(
+        /Invalid static config default/,
+      );
+    }
+    const value = [['first', { count: 2 }]];
+    const [declaration] = compileConfig({ value: s.default(schema(), value) });
+    expect(new SchemaRef(declaration.graph).unpackJson(declaration.defaultValue!)).toEqual(value);
+  });
+
+  it('validates scalar Effect defaults once', () => {
+    let calls = 0;
+    const schema = EffectSchema.standardSchemaV1(
+      EffectSchema.String.pipe(EffectSchema.filter(() => ++calls === 1)),
+    );
+    const [declaration] = compileConfig({ value: s.default(schema, 'ready') });
+    expect(declaration.codec.fromValue(declaration.defaultValue!)).toBe('ready');
+    expect(calls).toBe(1);
+    expect(() => compileConfig({ value: s.default(schema, 'ready') })).toThrow(
+      /Invalid static config default/,
+    );
+    expect(calls).toBe(2);
+  });
+
+  it('validates refined discriminators of payloadless inferred sums', () => {
+    const schema = z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('a').refine(() => false) }),
+      z.object({ kind: z.literal('b') }),
+    ]);
+    expect(() => compileConfig({ value: s.default(schema, 'a') })).toThrow(
+      /Invalid static config default/,
+    );
+    const [declaration] = compileConfig({ value: s.default(schema, 'b') });
+    expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual({ kind: 'b' });
+  });
+
+  it('validates refined Result arms and map keys and values in static defaults', () => {
+    const result = s.result(z.string().min(3), z.number().positive());
+    for (const invalid of [{ ok: 'x' }, { err: -1 }]) {
+      expect(() => compileConfig({ value: s.default(result, invalid) })).toThrow(
+        /Invalid static config default/,
+      );
+    }
+    for (const valid of [{ ok: 'ready' }, { err: 2 }]) {
+      expect(() => compileConfig({ value: s.default(result, valid) })).not.toThrow();
+    }
+    const record = z.record(
+      z.string().min(3),
+      z.object({ count: s.u32(), label: z.string().min(3) }),
+    );
+    for (const invalid of [
+      [['x', { count: 2, label: 'ready' }]],
+      [['valid', { count: 2, label: 'x' }]],
+    ]) {
+      expect(() => compileConfig({ value: s.default(record, invalid) })).toThrow(
+        /Invalid static config default/,
+      );
+    }
+    expect(() =>
+      compileConfig({ value: s.default(record, [['valid', { count: 2, label: 'ready' }]]) }),
+    ).not.toThrow();
+  });
+
+  it('retains checks and rejects opaque defaults on collapsed Valibot option wrappers', () => {
+    const callback = vi.fn(() => 'default');
+    const refined = valibot.optional(
+      valibot.pipe(
+        valibot.nullable(valibot.string()),
+        valibot.check((value) => value === null || value.length > 3),
+      ),
+    );
+    expect(() => compileConfig({ value: s.default(refined, 'x') })).toThrow(
+      /Invalid static config default/,
+    );
+    expect(() => compileConfig({ value: s.default(refined, 'ready') })).not.toThrow();
+    for (const inner of [
+      valibot.nullable(valibot.string(), callback),
+      valibot.fallback(valibot.nullable(valibot.string()), callback),
+      valibot.pipe(valibot.nullable(valibot.string()), valibot.transform(callback)),
+    ]) {
+      expect(() => compileConfig({ value: valibot.optional(inner) })).toThrow(
+        /opaque native config default|Nested config defaults|fallback|transformation/,
+      );
+    }
+    expect(callback).not.toHaveBeenCalled();
   });
 
   it('reads the host value at the canonical path with no SDK-local default fallback', () => {

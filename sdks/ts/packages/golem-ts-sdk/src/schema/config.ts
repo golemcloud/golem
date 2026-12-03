@@ -80,6 +80,9 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
     const body = type.body;
     let projected: SchemaTypeBody = body;
     switch (body.tag) {
+      case 'ref':
+        projected = { ...body, id: `config:${body.id}` };
+        break;
       case 'record': {
         const names = new Set<string>();
         projected = {
@@ -178,7 +181,7 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
     root: visit(source.root),
     defs: new Map(
       [...source.defs].map(([id, definition]) => [
-        id,
+        `config:${id}`,
         { ...definition, body: visit(definition.body) },
       ]),
     ),

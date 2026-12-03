@@ -40,6 +40,8 @@ pub trait TestContext: std::fmt::Debug + Send + Sync {
     #[allow(dead_code)]
     fn reveal_held_secret_across_replay_gates_method_name(&self) -> &'static str;
     fn case_config_path_segment(&self, segment: &str) -> String;
+    // Only the `integration` binary supplies creation overrides through this method.
+    #[allow(dead_code)]
     fn local_config(&self, value: serde_json::Value) -> Vec<AgentConfigEntryDto>;
 }
 

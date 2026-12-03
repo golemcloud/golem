@@ -23,9 +23,9 @@
 // library is baked into the SDK / WASM — it lives only in the component bundle.
 
 import { SchemaCodec, freezeSchemaCodec, withDirectCodec } from './codec';
-import { schemaWalkers, registeredVendors } from './registry';
+import { getSchemaWalker, registeredVendors } from './registry';
 import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
-import { isMarkerSchema, WIT_MARKER } from './markers';
+import { isMarkerSchema, isSecretMarker, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
 import { collectConfigDefault } from './configDefault';
 import {
@@ -86,6 +86,12 @@ function compileSchemaWith(
   // can express WIT kinds Standard Schema can't. Intercept them BEFORE the
   // vendor dispatch; non-markers fall through to the per-vendor walker path.
   if (isMarkerSchema(schema)) {
+    if (options?.config && isSecretMarker(schema)) {
+      return withSourceSchema(
+        schema[WIT_MARKER]((inner) => compileSchema(inner)),
+        schema,
+      );
+    }
     return withSourceSchema(finish(schema[WIT_MARKER](recurse, options)), schema);
   }
   if (!isStandardSchema(schema)) {
@@ -94,7 +100,7 @@ function compileSchemaWith(
     );
   }
   const vendor = schema['~standard'].vendor;
-  const walker = schemaWalkers.get(vendor);
+  const walker = getSchemaWalker(vendor);
   if (!walker) {
     const known = registeredVendors();
     throw new Error(

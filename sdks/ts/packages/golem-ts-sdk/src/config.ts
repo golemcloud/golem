@@ -226,18 +226,31 @@ function validateConfigDefault(codec: SchemaCodec, value: SchemaValue): void {
     codec.fields.forEach((field, index) => validateConfigDefault(field.codec, value.fields[index]));
   } else if (value.tag === 'tuple' && codec.tupleItems) {
     codec.tupleItems.forEach((item, index) => validateConfigDefault(item, value.elements[index]));
-  } else if (value.tag === 'list' && codec.listItem) {
+  } else if ((value.tag === 'list' || value.tag === 'fixed-list') && codec.listItem) {
     value.elements.forEach((item) => validateConfigDefault(codec.listItem!, item));
+  } else if (value.tag === 'map' && codec.mapKey && codec.mapValue) {
+    value.entries.forEach((entry) => {
+      validateConfigDefault(codec.mapKey!, entry.key);
+      validateConfigDefault(codec.mapValue!, entry.value);
+    });
+  } else if (value.tag === 'result' && codec.resultOk && codec.resultErr) {
+    if (value.result.value) {
+      validateConfigDefault(
+        value.result.tag === 'ok' ? codec.resultOk : codec.resultErr,
+        value.result.value,
+      );
+    }
   } else if (value.tag === 'variant' && codec.variantCases) {
     const payload = codec.variantCases[value.caseIndex];
     if (payload && value.payload) validateConfigDefault(payload, value.payload);
   } else if (value.tag === 'union' && codec.unionBranches) {
     const branch = codec.unionBranches.find((branch) => branch.tag === value.unionTag)!;
     validateConfigDefault(branch.codec, value.body);
-  } else {
-    const result = codec.sourceSchema?.['~standard'].validate(codec.fromValue(value));
+  } else if (codec.sourceSchema) {
+    const result = codec.sourceSchema['~standard'].validate(codec.fromValue(value));
     if (result instanceof Promise || result?.issues)
       throw new TypeError('Invalid static config default');
+    return;
   }
   codec.validateConfigContainer?.(codec.fromValue(value));
 }

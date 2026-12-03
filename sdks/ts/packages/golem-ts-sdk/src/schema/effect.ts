@@ -38,6 +38,7 @@ import {
 import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { registerSchemaWalker } from './registry';
 import { RecursionRegistry } from './recursion';
+import type { StandardSchemaV1 } from './standardSchema';
 
 type Ast = any;
 
@@ -435,7 +436,7 @@ function walkTaggedVariant(members: Ast[], reg: RecursionRegistry): SchemaCodec 
   };
 }
 
-const effectWalker: SchemaWalker = (schema): SchemaCodec => {
+const effectWalker: SchemaWalker = (schema, _recurse, context): SchemaCodec => {
   const ast = (schema as { ast?: Ast }).ast;
   if (!ast || typeof ast._tag !== 'string') {
     throw new Error(
@@ -454,7 +455,17 @@ const effectWalker: SchemaWalker = (schema): SchemaCodec => {
   }
   // One registry per top-level compile: Effect recurses over its AST internally,
   // so it drives its own cycle detection rather than the adapter's `recurse`.
-  return walkAst(ast, new RecursionRegistry());
+  const codec = walkAst(ast, new RecursionRegistry(context?.config));
+  return context?.config
+    ? {
+        ...codec,
+        validateConfigContainer: (value) => {
+          const result = (schema as StandardSchemaV1)['~standard'].validate(value);
+          if (result instanceof Promise || result.issues)
+            throw new TypeError('Invalid static config default');
+        },
+      }
+    : codec;
 };
 
 registerSchemaWalker('effect', effectWalker);
