@@ -111,7 +111,7 @@ impl TokenService {
             Some(token_id),
         )
         .await
-        .map_err(|_| TokenError::TokenNotFound(token_id))?;
+        .map_err(|error| error.hide_denial(|| TokenError::TokenNotFound(token_id)))?;
 
         Ok(token)
     }
@@ -167,7 +167,7 @@ impl TokenService {
             Some(token.id),
         )
         .await
-        .map_err(|_| TokenError::TokenBySecretNotFound)?;
+        .map_err(|error| error.hide_denial(|| TokenError::TokenBySecretNotFound))?;
 
         Ok(token)
     }
@@ -202,6 +202,20 @@ impl TokenService {
                     other => other.into(),
                 })?;
 
+        // The listing's one decision. Today's code checks nothing for the listing as a whole: its
+        // gate is the account check in `get` above, and each row has its own check below. The
+        // listing hands out no token secret, so this record is its audit.
+        self.decisions
+            .decide_not_checked_today(
+                auth,
+                Operation::single(
+                    CatalogOperation::ListApiTokens,
+                    Resource::All,
+                    account_target(account.id),
+                ),
+            )
+            .await?;
+
         let tokens: Vec<TokenWithSecret> = self
             .token_repo
             .get_by_account(account_id.0)
@@ -210,24 +224,19 @@ impl TokenService {
             .map(|r| r.into())
             .collect();
 
-        let mut visible = Vec::with_capacity(tokens.len());
-        for token in tokens {
-            if self
-                .authorize_token(
-                    auth,
-                    account.id,
+        // A token that the caller may not view is left out by today's check of its row. That
+        // check makes no decision, so a hidden row writes no record and counts in no metric.
+        Ok(tokens
+            .into_iter()
+            .filter(|token| {
+                auth.authorize_permission(&account_token_permission_target(
                     &account.email,
-                    CatalogOperation::ViewApiToken,
                     AccountTokenVerb::View,
-                    Some(token.id),
-                )
-                .await
+                    AccountTokenResourcePattern::Token(token.id),
+                ))
                 .is_ok()
-            {
-                visible.push(token);
-            }
-        }
-        Ok(visible)
+            })
+            .collect())
     }
 
     pub async fn create(
@@ -388,13 +397,15 @@ pub(crate) async fn decide_revoke(
 }
 
 /// The error of a refused revoke: a `403` when the delete check `revoke` refused, so the caller
-/// may see the token; otherwise "token not found", as for an unknown token.
+/// may see the token; otherwise "token not found", as for an unknown token. A revoke whose audit
+/// record cannot be written is not a refusal: it keeps its retryable error.
 fn revoke_refusal(
     error: AuthorizationError,
     revoke: &PermissionTarget,
     token_id: TokenId,
 ) -> TokenError {
     match &error {
+        AuthorizationError::AuditUnavailable(_) => TokenError::Unauthorized(error),
         AuthorizationError::PermissionNotAllowed(check)
         | AuthorizationError::PermissionEvaluationFailed { target: check, .. }
             if **check == *revoke =>

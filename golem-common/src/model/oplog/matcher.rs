@@ -616,6 +616,16 @@ impl PublicOplogEntry {
                 Self::string_match("spanclosed", &[], query_path, query)
                     || Self::string_match("span-closed", &[], query_path, query)
             }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                Self::string_match("secret-stand-in-created", &[], query_path, query)
+                    || Self::string_match("secretstandincreated", &[], query_path, query)
+                    || Self::string_match(
+                        &params.secret,
+                        &["secret".to_string()],
+                        query_path,
+                        query,
+                    )
+            }
             PublicOplogEntry::OplogProcessorCheckpoint(_params) => {
                 Self::string_match("oplogprocessorcheckpoint", &[], query_path, query)
                     || Self::string_match("oplog-processor-checkpoint", &[], query_path, query)

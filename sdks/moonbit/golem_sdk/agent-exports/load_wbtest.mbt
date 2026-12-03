@@ -66,6 +66,7 @@ fn register_load_test_agent(restored : Array[LoadTestAgent]) -> Unit raise {
     mode: DURABLE,
     http_mount: None,
     snapshotting: Disabled,
+    a2a: None,
     config: [],
   }
   @agents.register_agent({

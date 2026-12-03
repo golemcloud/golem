@@ -1,9 +1,11 @@
 ///|
+#derive(Debug)
 pub suberror ToolMiddlewareParseError {
   ToolMiddlewareParseError(String)
-} derive(Debug)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolMiddlewareCommandInfo {
   command_path : Array[String]
   handler_name : String
@@ -13,35 +15,40 @@ pub(all) struct ToolMiddlewareCommandInfo {
   error_type : ParamType
   has_stdout : Bool
   has_stderr : Bool
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolMiddlewareParamSource {
   CanonicalInput(String)
   Stdin
   InvocationContext
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct MonomorphicToolMiddlewareInfo {
   presented : ToolInfo
   expected : ToolInfo
   handlers : Array[ToolMiddlewareCommandInfo]
   underlying_methods : Array[ToolMiddlewareCommandInfo]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct UniversalToolMiddlewareInfo {
   handler_name : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolMiddlewareScopeInfo {
   Monomorphic(MonomorphicToolMiddlewareInfo)
   Universal(UniversalToolMiddlewareInfo)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolMiddlewareInfo {
   source_name : String
   name : String
@@ -50,7 +57,7 @@ pub(all) struct ToolMiddlewareInfo {
   description : String
   parameter_type : ParamType?
   scope : ToolMiddlewareScopeInfo
-} derive(Debug, Eq)
+}
 
 ///|
 priv struct MonomorphicMiddlewareDecl {

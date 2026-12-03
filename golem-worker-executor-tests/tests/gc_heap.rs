@@ -24,6 +24,8 @@ use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentI
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{poll_until, within};
+use golem_test_framework::oplog::{Count, Key, OplogRules};
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::golem_config::GolemConfig;
@@ -36,7 +38,7 @@ use golem_worker_executor_test_utils::{
     TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
     start_with_resource_limits_and_configure,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -197,86 +199,46 @@ pub(crate) fn assert_settled_history(
         expected.len(),
         "duplicate expected key"
     );
-    let mut starts = HashMap::new();
-    let mut finishes = HashMap::new();
-    let mut active = None;
-    let mut pending_calls = HashSet::new();
-    let last_finished = entries
-        .iter()
-        .rposition(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .expect("settled history must contain a finished invocation");
-    for (position, entry) in entries.iter().enumerate() {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params) => {
-                let key = match &params.invocation {
-                    PublicAgentInvocation::AgentInitialization(invocation) => {
-                        &invocation.invocation_id
-                    }
-                    PublicAgentInvocation::AgentMethodInvocation(invocation) => {
-                        &invocation.invocation_id
-                    }
-                    other => panic!("unexpected invocation: {other:?}"),
-                };
-                assert!(active.replace(*key).is_none(), "overlapping invocations");
-                *starts.entry(*key).or_insert(0) += 1;
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) => {
-                // Finished has no key; it terminates the preceding active invocation.
-                let key = active.take().expect("finished invocation has no start");
-                *finishes.entry(key).or_insert(0) += 1;
-                assert!(
-                    pending_calls.is_empty(),
-                    "unfinished calls at invocation finish"
-                );
-            }
-            PublicOplogEntry::Start(_) => {
-                // Core initialization may call the host before the constructor starts.
-                assert!(
-                    active.is_some() || starts.is_empty(),
-                    "Start between invocations"
-                );
-                assert!(position < last_finished, "Start after final Finished");
-                assert!(
-                    pending_calls.insert(entry.oplog_index),
-                    "duplicate call start"
-                );
-            }
-            PublicOplogEntry::End(params) => {
-                assert!(
-                    active.is_some() || starts.is_empty(),
-                    "End between invocations"
-                );
-                assert!(position < last_finished, "End after final Finished");
-                assert!(
-                    pending_calls.remove(&params.start_index),
-                    "End without unique Start"
-                );
-            }
-            PublicOplogEntry::Cancelled(params) => {
-                assert!(
-                    active.is_some() || starts.is_empty(),
-                    "Cancelled between invocations"
-                );
-                assert!(
-                    pending_calls.remove(&params.start_index),
-                    "Cancelled without unique Start"
-                );
-            }
-            _ => {}
-        }
-    }
-    assert!(active.is_none(), "unfinished invocation");
-    assert!(pending_calls.is_empty(), "unfinished durable calls");
-    let expected: HashMap<_, _> = expected_keys.into_iter().map(|key| (key, 1)).collect();
-    assert_eq!(
-        starts, expected,
-        "invocation starts must match expected identities"
-    );
-    assert_eq!(
-        finishes, expected,
-        "invocation finishes must match expected identities"
-    );
-    assert!(errors(entries).is_empty(), "{:?}", errors(entries));
+    settled_history(entries, expected).check();
+}
+
+/// The invocations of `entries` are initializations and method invocations that run one after
+/// another, each of `expected` starts and finishes once and no other invocation starts, every
+/// host call starts and ends inside an invocation (core initialization may call the host before
+/// the constructor starts) with exactly one terminal, and the oplog has no `Error` entry.
+fn settled_history<'a>(
+    entries: &'a [PublicOplogEntryWithIndex],
+    expected: &[InvocationId],
+) -> OplogRules<'a> {
+    let rules = OplogRules::of(entries)
+        .finished(Count::at_least(1))
+        .count(
+            "AgentInvocationStarted of a kind other than initialization or method",
+            Count::exactly(0),
+            |entry| {
+                matches!(entry, PublicOplogEntry::AgentInvocationStarted(params)
+                if !matches!(
+                    params.invocation,
+                    PublicAgentInvocation::AgentInitialization(_)
+                        | PublicAgentInvocation::AgentMethodInvocation(_)
+                ))
+            },
+        )
+        .serial_invocations()
+        .calls_inside_invocations()
+        .calls_closed_before_finished()
+        .calls_pair_up()
+        .invocation_starts(Count::exactly(expected.len()))
+        .count("Error", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Error(_))
+        });
+    expected.iter().fold(rules, |rules, key| {
+        rules
+            .invocation(Key::Any(*key))
+            .started(Count::exactly(1))
+            .finished_in_segment(Count::exactly(1))
+            .and()
+    })
 }
 
 /// Waits until the asynchronously persisted `GrowMemory` hints of the agent reach `at_least`
@@ -286,19 +248,23 @@ async fn wait_for_memory_growth(
     agent_id: &OwnedAgentId,
     at_least: u64,
 ) -> anyhow::Result<u64> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        format!("memory growth hints of at least {at_least} bytes"),
+        || async {
             // A lifecycle growth hint can arrive after the invocation's final commit.
             executor.commit_oplog(&agent_id.agent_id).await?;
             let (total, _) =
                 memory_history(&executor.get_oplog(agent_id, OplogIndex::INITIAL).await?);
-            if total >= at_least {
-                return Ok(total);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?
+            Ok(if total >= at_least {
+                Ok(total)
+            } else {
+                Err(format!("{total} bytes"))
+            })
+        },
+    )
+    .await
 }
 
 async fn settled_memory_history(
@@ -308,27 +274,31 @@ async fn settled_memory_history(
     expected_bytes: u64,
     expected_growth: Option<u64>,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            // Lifecycle growth requests can reach the status actor after invocation success.
-            // Join the real commit/fold and wait until both persisted observations catch up.
-            worker
-                .commit_oplog_and_update_state(CommitLevel::Always)
-                .await?;
-            let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-            let errors = errors(&entries);
-            assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-            let (growth, baseline) = memory_history(&entries);
-            let metadata = executor.get_worker_metadata(worker_id).await?;
-            if baseline == expected_bytes
-                && metadata.total_linear_memory_size == expected_bytes
-                && expected_growth.is_none_or(|expected| growth == expected)
-            {
-                return Ok(entries);
+    within(
+        Duration::from_secs(10),
+        "the committed oplog and agent state",
+        async {
+            loop {
+                // Lifecycle growth requests can reach the status actor after invocation success.
+                // Join the real commit/fold and wait until both persisted observations catch up.
+                worker
+                    .commit_oplog_and_update_state(CommitLevel::Always)
+                    .await?;
+                let entries = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+                let errors = errors(&entries);
+                assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+                let (growth, baseline) = memory_history(&entries);
+                let metadata = executor.get_worker_metadata(worker_id).await?;
+                if baseline == expected_bytes
+                    && metadata.total_linear_memory_size == expected_bytes
+                    && expected_growth.is_none_or(|expected| growth == expected)
+                {
+                    return Ok(entries);
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
+        },
+    )
     .await?
 }
 
@@ -891,15 +861,9 @@ async fn reconstruction_reconciles_real_gc_capacity_in_both_directions(
                 .total_linear_memory_size,
             baseline
         );
-        let starts = entries
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count();
-        assert_eq!(
-            starts,
-            initial_starts + generation + 1,
-            "replay must not append invocation starts"
-        );
+        OplogRules::of(&entries)
+            .invocation_starts(Count::exactly(initial_starts + generation + 1))
+            .check();
         allocations.push(observed);
         drop(worker);
         drop(tracker);
@@ -944,7 +908,7 @@ async fn initializer_replay_cutover_counts_each_allocation_once(
     let start =
         tokio::spawn(async move { starter.start_agent(&component_id, starting_agent).await });
     let (prefix, read_one_start) = loop {
-        tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+        within(Duration::from_secs(15), "the gate", gate.entered()).await?;
         let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         let index = gate.start_index();
         if entries.iter().any(|entry| entry.oplog_index == index

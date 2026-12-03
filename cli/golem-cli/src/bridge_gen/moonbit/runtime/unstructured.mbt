@@ -16,10 +16,11 @@
 /// Ergonomic wrapper for the role-marked unstructured-text schema type
 /// (`variant { inline: text<restrictions>, url: url }`). A value is either
 /// inline text (with an optional language code) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredText {
   TextInline(String, String?)
   TextUrl(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UnstructuredText with Debug::{to_repr}
@@ -31,10 +32,11 @@ pub extend UnstructuredText with Eq::{equal, not_equal}
 /// Ergonomic wrapper for the role-marked unstructured-binary schema type
 /// (`variant { inline: binary<restrictions>, url: url }`). A value is either
 /// inline bytes (with an optional MIME type) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredBinary {
   BinaryInline(Bytes, String?)
   BinaryUrl(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UnstructuredBinary with Debug::{to_repr}

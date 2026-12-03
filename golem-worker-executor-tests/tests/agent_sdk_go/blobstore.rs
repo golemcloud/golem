@@ -15,11 +15,12 @@
 //! The Go SDK's blobstore wrapper against the real host store: objects round-trip
 //! with their metadata, listing reflects writes and deletes.
 
+use super::go_agent;
 use crate::Tracing;
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -44,17 +45,13 @@ async fn go_blobstore_round_trip(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("BlobAgent", "go-blob-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let blob = go_agent(&test, "BlobAgent", "go-blob-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // The container is namespaced by component so parallel tests cannot collide.
     let container = format!("{}-go-blob-1", component.id);
@@ -62,7 +59,7 @@ async fn go_blobstore_round_trip(
     executor
         .invoke_and_await_agent(
             &component,
-            &agent_id,
+            &blob.key,
             "write",
             data_value!(container.clone(), "greeting.txt", "hello"),
         )
@@ -70,69 +67,64 @@ async fn go_blobstore_round_trip(
     executor
         .invoke_and_await_agent(
             &component,
-            &agent_id,
+            &blob.key,
             "write",
             data_value!(container.clone(), "other.txt", "x"),
         )
         .await?;
 
     let content = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &blob.key,
             "read",
             data_value!(container.clone(), "greeting.txt"),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     let size = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<i64>(
             &component,
-            &agent_id,
+            &blob.key,
             "size",
             data_value!(container.clone(), "greeting.txt"),
         )
-        .await?
-        .into_typed::<i64>()?;
+        .await?;
     let listed = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
-            &agent_id,
+            &blob.key,
             "list",
             data_value!(container.clone()),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
 
     executor
         .invoke_and_await_agent(
             &component,
-            &agent_id,
+            &blob.key,
             "delete",
             data_value!(container.clone(), "other.txt"),
         )
         .await?;
 
     let after_delete = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
-            &agent_id,
+            &blob.key,
             "list",
             data_value!(container.clone()),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
     let missing = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &blob.key,
             "read",
             data_value!(container, "gone"),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&blob.id).await?;
     drop(executor);
 
     assert_eq!(content, "hello");

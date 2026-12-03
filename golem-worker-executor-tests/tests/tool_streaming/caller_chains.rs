@@ -16,10 +16,19 @@
 //! stays, and the calling agent or tool is the immediate caller. The built-in shell never
 //! appears as a caller.
 
+use super::support::{
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
+    set_filesystem_access,
+};
 use super::*;
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess,
+};
+use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
@@ -27,13 +36,26 @@ use golem_common::model::oplog::host_functions::{
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork,
 };
-use golem_common::model::{AgentFingerprint, AgentId};
+use golem_common::model::{AgentId, AgentInvocation, OwnedInvocationId};
+use golem_common::schema::NamedFieldType;
 use golem_service_base::model::auth::AuthCtx;
+use golem_test_framework::dsl::{AgentResult, poll_until};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
-use golem_worker_executor_test_utils::callers;
+use golem_worker_executor_test_utils::Teardown;
 use std::sync::Mutex;
 use test_r::{test, timeout};
+
+/// How long after scheduling the cancelled call the test checks that it did not run. The call
+/// was due two seconds after it was scheduled.
+const CANCELLED_CALL_CHECK_DELAY: Duration = Duration::from_secs(4);
+
+/// How long the test waits between two reads of the counter while the scheduled call runs.
+const SCHEDULED_CALL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long the test waits for the call that the restarted executor recovers.
+const RECOVERED_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The `ToolStreamingCaller` agents of the caller component get the `streaming` provider tools
 /// and the built-in `bash` tool, with filesystem access.
@@ -42,8 +64,8 @@ async fn deploy_streaming_and_bash(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     environment: &TestEnvironmentStateService,
-    caller_component: &golem_common::model::component::ComponentDto,
-    provider_component: &golem_common::model::component::ComponentDto,
+    caller_component: &ComponentDto,
+    provider_component: &ComponentDto,
     streaming: &PrecompiledComponent,
     bash: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
@@ -67,42 +89,23 @@ async fn deploy_streaming_and_bash(
                     .await?
             }
         };
-        let metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", component.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        let next = deployment_state(
-            context.account_id,
-            provider.id,
-            provider.revision,
-            package,
-            "ToolStreamingCaller",
-            metadata.tools,
-        );
+        let metadata = extracted_metadata(deps, &component.wasm_name).await?;
+        let mut next = ToolDeployment::new(context.account_id, &provider)
+            .tools(metadata.tools)
+            .filesystem_access("capable-streaming", ToolFilesystemAccess::Allowed)
+            .bound_to(CALLER_AGENT_TYPE);
+        // The registry marks the built-in `bash` release as the shell.
+        if package == "golem:bash" {
+            next = next.shell("bash");
+        }
+        let next = next.build();
         match deployment.as_mut() {
-            Some(current) => {
-                current.registered_tools.extend(next.registered_tools);
-                for (owner, bindings) in next.tool_bindings {
-                    current
-                        .tool_bindings
-                        .entry(owner)
-                        .or_default()
-                        .extend(bindings);
-                }
-            }
+            Some(current) => merge_deployment(current, next),
             None => deployment = Some(next),
         }
     }
     let mut deployment = deployment.unwrap();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
     environment.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
@@ -115,9 +118,8 @@ async fn deploy_streaming_and_bash(
 struct ChainHarness {
     executor: TestWorkerExecutor,
     context: TestContext,
-    caller_component: golem_common::model::component::ComponentDto,
-    provider_component: golem_common::model::component::ComponentDto,
-    environment: Arc<TestEnvironmentStateService>,
+    caller_component: ComponentDto,
+    provider_component: ComponentDto,
 }
 
 impl ChainHarness {
@@ -153,20 +155,15 @@ impl ChainHarness {
         let executor = start_with_overrides(
             deps,
             &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment.clone()),
-                ..overrides
-            },
+            overrides.with_environment_state(&environment),
         )
         .await?;
         let caller_component = executor
             .component_dep(&context.default_environment_id, caller)
-            .update_agent_provision_config("ToolStreamingCaller", |config| {
+            .update_agent_provision_config(CALLER_AGENT_TYPE, |config| {
                 config.initial_permissions.lower_bound.negative.push(
-                    golem_common::model::card::parse_polymorphic_permission(
-                        "agent(?agent) @ * : fork :",
-                    )
-                    .expect("valid self-fork denial"),
+                    parse_polymorphic_permission("agent(?agent) @ * : fork :")
+                        .expect("valid self-fork denial"),
                 );
             })
             .store()
@@ -191,28 +188,7 @@ impl ChainHarness {
             context,
             caller_component,
             provider_component,
-            environment,
         })
-    }
-
-    /// Drops the executor and starts another one on the same stores, as after a crash: every
-    /// agent is rebuilt from its oplog.
-    async fn restart(
-        mut self,
-        deps: &WorkerExecutorTestDependencies,
-        overrides: TestExecutorOverrides,
-    ) -> anyhow::Result<Self> {
-        drop(self.executor);
-        self.executor = start_with_overrides(
-            deps,
-            &self.context,
-            TestExecutorOverrides {
-                environment_state_service: Some(self.environment.clone()),
-                ..overrides
-            },
-        )
-        .await?;
-        Ok(self)
     }
 
     /// The agent `ToolStreamingCaller(name)` of the caller component.
@@ -220,7 +196,7 @@ impl ChainHarness {
         self.executor
             .keyed_agent_id(
                 self.context.default_environment_id,
-                &agent_key!("ToolStreamingCaller", name),
+                &agent_key!(CALLER_AGENT_TYPE, name),
             )
             .expect("a valid agent key")
     }
@@ -241,7 +217,7 @@ impl ChainHarness {
             self.executor.get_worker_metadata(agent).await?.fingerprint;
         Ok(callers::agent_in(
             agent.agent_id,
-            golem_common::model::agent::AgentTypeName("ToolStreamingCaller".to_string()),
+            AgentTypeName(CALLER_AGENT_TYPE.to_string()),
             fingerprint,
             self.context.default_environment_id,
         )
@@ -259,7 +235,7 @@ impl ChainHarness {
             .executor
             .invoke_and_await_agent_as_caller(
                 &self.caller_component,
-                &agent_key!("ToolStreamingCaller", name),
+                &agent_key!(CALLER_AGENT_TYPE, name),
                 caller.clone(),
                 "collect",
                 data_value!(mode, Vec::<u8>::new(), 1u32),
@@ -269,6 +245,28 @@ impl ChainHarness {
         assert_eq!(evidence.completion, "ok", "{mode}: {evidence:?}");
         Ok(String::from_utf8(evidence.output)?)
     }
+
+    /// The `count` of the agent `CallerReport(name)` of the provider component.
+    async fn report_count(&self, name: &str) -> anyhow::Result<u32> {
+        self.executor
+            .invoke_and_await_agent(
+                &self.provider_component,
+                &agent_key!("CallerReport", name),
+                "count",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<u32>()
+    }
+}
+
+/// The callers that the tool invocations of `streaming` recorded in their `Start`, in order.
+fn tool_start_callers(recorded: Vec<(String, Caller)>) -> Vec<Caller> {
+    recorded
+        .into_iter()
+        .filter(|(name, _)| name == "entity streaming")
+        .map(|(_, caller)| caller)
+        .collect()
 }
 
 /// One `report_and_bump` dispatch: its idempotency key and the caller that it gives the target.
@@ -285,16 +283,15 @@ struct HoldReportAnswerRpc {
 
 #[async_trait]
 impl Rpc for HoldReportAnswerRpc {
-    async fn cancel_scheduled_invocation(
+    async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &Principal,
+        invocation_id: &OwnedInvocationId,
+        caller: &Caller,
+        operation: InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
+            .invocation_handle(invocation_id, caller, operation, auth)
             .await
     }
 
@@ -302,12 +299,12 @@ impl Rpc for HoldReportAnswerRpc {
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
+        request_key: InvocationRequestKey,
+        invocation: AgentInvocation,
         scheduled_at: jiff::Timestamp,
         self_agent_id: &AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .schedule_invocation(
                 owned_agent_id,
@@ -330,11 +327,10 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
-    {
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
         self.inner
             .create_and_initialize(
                 target,
@@ -355,16 +351,16 @@ impl Rpc for HoldReportAnswerRpc {
         &self,
         target: ResolvedTarget,
         method_name: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
+        invocation: Option<InvocationStart>,
         self_created_by: AccountId,
         self_agent_id: &AgentId,
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        freshness_disposition: InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, RpcError> {
         self.inner
             .create_demand(
@@ -388,7 +384,7 @@ impl Rpc for HoldReportAnswerRpc {
         &self,
         target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        freshness_disposition: InvocationFreshnessDisposition,
         expected_callee_fingerprint: Option<AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
@@ -397,7 +393,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
     ) -> Result<SchemaValue, RpcError> {
@@ -436,7 +432,7 @@ impl Rpc for HoldReportAnswerRpc {
         &self,
         target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        freshness_disposition: InvocationFreshnessDisposition,
         expected_callee_fingerprint: Option<AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
@@ -445,7 +441,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
         self.inner
@@ -504,14 +500,7 @@ async fn a_chain_keeps_the_original_caller(
 
     // The calling agent recorded the tool's caller in the tool invocation's `Start`, and the
     // agent that the tool called recorded its own caller.
-    let tool_starts = harness
-        .executor
-        .recorded_callers(&a.agent_id)
-        .await
-        .into_iter()
-        .filter(|(name, _)| name == "entity streaming")
-        .map(|(_, caller)| caller)
-        .collect::<Vec<_>>();
+    let tool_starts = tool_start_callers(harness.executor.recorded_callers(&a.agent_id).await);
     assert_eq!(tool_starts, [tool_caller.clone(), tool_caller]);
     let b = harness.report_agent("chain-b");
     let recorded = harness.executor.recorded_callers(&b.agent_id).await;
@@ -545,7 +534,7 @@ async fn a_command_of_an_agents_shell_is_a_call_of_the_agent(
         .executor
         .invoke_and_await_agent_as_caller(
             &harness.caller_component,
-            &agent_key!("ToolStreamingCaller", "shell-a"),
+            &agent_key!(CALLER_AGENT_TYPE, "shell-a"),
             user.clone(),
             "run_bash",
             data_value!("streaming run caller"),
@@ -603,7 +592,7 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
         .executor
         .start_agent(
             &harness.caller_component.id,
-            agent_key!("ToolStreamingCaller", "ssh-a"),
+            agent_key!(CALLER_AGENT_TYPE, "ssh-a"),
         )
         .await?;
     let fingerprint = harness.executor.get_worker_metadata(&a).await?.fingerprint;
@@ -616,7 +605,7 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
                 ("timeout", SchemaType::u32()),
             ]
             .into_iter()
-            .map(|(name, body)| golem_common::schema::NamedFieldType {
+            .map(|(name, body)| NamedFieldType {
                 name: name.to_string(),
                 body,
                 metadata: Default::default(),
@@ -687,14 +676,6 @@ async fn a_tool_cancels_the_call_that_it_scheduled(
 ) -> anyhow::Result<()> {
     let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
     let user = callers::account(AccountId::new());
-    let b = agent_key!("CallerReport", "scheduled-b");
-    let count = || async {
-        harness
-            .executor
-            .invoke_and_await_agent(&harness.provider_component, &b, "count", data_value!())
-            .await?
-            .into_typed::<u32>()
-    };
 
     assert_eq!(
         harness
@@ -702,9 +683,12 @@ async fn a_tool_cancels_the_call_that_it_scheduled(
             .await?,
         "cancelled"
     );
-    // The cancelled call was due two seconds after it was scheduled.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(count().await?, 0, "the cancelled call ran");
+    tokio::time::sleep(CANCELLED_CALL_CHECK_DELAY).await;
+    assert_eq!(
+        harness.report_count("scheduled-b").await?,
+        0,
+        "the cancelled call ran"
+    );
 
     assert_eq!(
         harness
@@ -712,15 +696,19 @@ async fn a_tool_cancels_the_call_that_it_scheduled(
             .await?,
         "scheduled"
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while count().await? == 0 {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the scheduled call did not run"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert_eq!(count().await?, 1);
+    poll_until(
+        SETTLE_TIMEOUT,
+        SCHEDULED_CALL_POLL_INTERVAL,
+        "the scheduled call to run",
+        || async {
+            match harness.report_count("scheduled-b").await? {
+                0 => Ok(Err("count: 0".to_string())),
+                _ => Ok(Ok(())),
+            }
+        },
+    )
+    .await?;
+    assert_eq!(harness.report_count("scheduled-b").await?, 1);
     Ok(())
 }
 
@@ -783,57 +771,89 @@ async fn recover_tool_rpc(
         })),
         ..Default::default()
     };
-    let harness = ChainHarness::start_with(
-        last_unique_id,
-        deps,
-        streaming,
-        caller,
-        bash,
-        overrides.clone(),
-    )
-    .await?;
+    let mut harness =
+        ChainHarness::start_with(last_unique_id, deps, streaming, caller, bash, overrides).await?;
     let user = callers::account(AccountId::new());
     let a = harness.agent("chain-a");
-    let b = harness.report_agent("chain-b");
     let key = IdempotencyKey::fresh();
-    let invoke = |executor: TestWorkerExecutor, component: ComponentDto| {
-        let user = user.clone();
-        let key = key.clone();
-        async move {
-            executor
-                .invoke_and_await_agent_impl(
-                    &component,
-                    &agent_key!("ToolStreamingCaller", "chain-a"),
-                    Some(&key),
-                    Some(user),
-                    "collect",
-                    data_value!(mode, Vec::<u8>::new(), 1u32),
-                )
-                .await
-        }
-    };
-    let mut call = tokio::spawn(invoke(
+    let mut call = tokio::spawn(invoke_chain(
         harness.executor.clone(),
         harness.caller_component.clone(),
+        key.clone(),
+        user.clone(),
+        mode,
     ));
     tokio::select! {
-        held = tokio::time::timeout(Duration::from_secs(60), answer_held.notified()) => held?,
+        held = within(RESTART_CALL_TIMEOUT, "the held report_and_bump answer", answer_held.notified()) => held?,
         result = &mut call => anyhow::bail!("caller returned before a successful reply was held: {result:?}"),
     }
 
-    // B has run its effect and recorded its caller, and A has recorded the tool's caller in the
-    // tool invocation's `Start`, before the answer is lost.
+    let lost = records_before_the_answer_is_lost(&harness, &user, &dispatches, denied_fork).await?;
+
+    call.abort();
+    let _ = call.await;
+    harness
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
+    assert_rpc_incomplete(
+        &harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?,
+        lost.rpc_start,
+    );
+    harness.executor = harness.executor.restart(Teardown::Drop).await?;
+
+    the_recovered_call_keeps_every_caller(&harness, &key, &user, mode, &dispatches, lost).await
+}
+
+/// Calls `collect` of `ToolStreamingCaller(chain-a)` with `mode`, under `key`, as `user`.
+async fn invoke_chain(
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    key: IdempotencyKey,
+    user: Caller,
+    mode: &'static str,
+) -> anyhow::Result<AgentResult> {
+    executor
+        .invoke_and_await_agent_impl(
+            &component,
+            &agent_key!(CALLER_AGENT_TYPE, "chain-a"),
+            Some(&key),
+            Some(user),
+            "collect",
+            data_value!(mode, Vec::<u8>::new(), 1u32),
+        )
+        .await
+}
+
+/// What the agents recorded while the answer of B is held, before the restart.
+struct LostAnswer {
+    tool_caller: Caller,
+    agent_caller: Caller,
+    tool_starts_before: Vec<Caller>,
+    b_before: Vec<(String, Caller)>,
+    live_key: IdempotencyKey,
+    request_key: InvocationRequestKey,
+    target_invocation_id: InvocationId,
+    fork_starts: Vec<(OplogIndex, Option<OplogIndex>)>,
+    rpc_starts: Vec<(OplogIndex, Option<OplogIndex>)>,
+    rpc_start: OplogIndex,
+}
+
+/// B has run its effect and recorded its caller, and A has recorded the tool's caller in the
+/// tool invocation's `Start`, before the answer is lost. The RPC of the tool has no terminal.
+async fn records_before_the_answer_is_lost(
+    harness: &ChainHarness,
+    user: &Caller,
+    dispatches: &Mutex<Vec<Dispatch>>,
+    denied_fork: bool,
+) -> anyhow::Result<LostAnswer> {
+    let a = harness.agent("chain-a");
+    let b = harness.report_agent("chain-b");
     let a_principal = harness.agent_principal(&a).await?;
-    let tool_caller = with_immediate(&user, a_principal);
-    let agent_caller = with_immediate(&user, harness.streaming_tool());
-    let tool_starts = |recorded: Vec<(String, Caller)>| {
-        recorded
-            .into_iter()
-            .filter(|(name, _)| name == "entity streaming")
-            .map(|(_, caller)| caller)
-            .collect::<Vec<_>>()
-    };
-    let tool_starts_before = tool_starts(harness.executor.recorded_callers(&a.agent_id).await);
+    let tool_caller = with_immediate(user, a_principal);
+    let agent_caller = with_immediate(user, harness.streaming_tool());
+    let tool_starts_before =
+        tool_start_callers(harness.executor.recorded_callers(&a.agent_id).await);
     let b_before = harness.executor.recorded_callers(&b.agent_id).await;
     assert!(!tool_starts_before.is_empty());
     assert!(
@@ -857,33 +877,12 @@ async fn recover_tool_rpc(
         .finalized_invocation_key(&b.agent_id, &request_key, "report_and_bump")
         .await?;
     let target_before = harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?;
-    assert_eq!(target_before.iter().filter(|entry| matches!(&entry.entry,
+    assert_eq!(target_before.count_of(|entry| matches!(entry,
         PublicOplogEntry::AgentInvocationFinished(finished) if finished.invocation_id == target_invocation_id
-    )).count(), 1, "the callee must finish before shutdown");
+    )), 1, "the callee must finish before shutdown");
 
-    let starts = |entries: &[PublicOplogEntryWithIndex]| {
-        let mut fork = Vec::new();
-        let mut rpc = Vec::new();
-        for entry in entries {
-            if let PublicOplogEntry::Start(start) = &entry.entry {
-                if start.function_name == GolemApiFork::FQFN {
-                    fork.push((entry.oplog_index, start.parent_start_index));
-                }
-                if start.function_name == GolemRpcWasmRpcInvokeAndAwaitResult::FQFN
-                    && let Some(request) = &start.request
-                    && let Ok(request) = HostRequestGolemRpcInvoke::from_value(request.value())
-                    && request.method_name == "report_and_bump"
-                {
-                    assert_eq!(request.remote_agent_id, b.agent_id, "recorded RPC target");
-                    assert_eq!(request.request_key, request_key, "recorded RPC key");
-                    rpc.push((entry.oplog_index, start.parent_start_index));
-                }
-            }
-        }
-        (fork, rpc)
-    };
     let caller_before = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
-    let (fork_starts, rpc_starts) = starts(&caller_before);
+    let (fork_starts, rpc_starts) = fork_and_report_rpc_starts(&caller_before, &b, &request_key);
     let &[(rpc_start, tool_start)] = rpc_starts.as_slice() else {
         panic!("expected one report_and_bump Start, got {rpc_starts:?}");
     };
@@ -909,49 +908,101 @@ async fn recover_tool_rpc(
     } else {
         assert!(fork_starts.is_empty(), "the control must not fork");
     }
-    let assert_rpc_incomplete = |entries: &[PublicOplogEntryWithIndex]| {
-        assert!(
-            !entries.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == rpc_start,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == rpc_start,
-                _ => false,
-            }),
-            "the held RPC must not have a terminal"
-        );
-    };
-    assert_rpc_incomplete(&caller_before);
+    assert_rpc_incomplete(&caller_before, rpc_start);
+    Ok(LostAnswer {
+        tool_caller,
+        agent_caller,
+        tool_starts_before,
+        b_before,
+        live_key,
+        request_key,
+        target_invocation_id,
+        fork_starts,
+        rpc_starts,
+        rpc_start,
+    })
+}
 
-    call.abort();
-    let _ = call.await;
-    harness
-        .executor
-        .shutdown_and_wait_for_invocation_loops()
-        .await?;
-    assert_rpc_incomplete(&harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?);
-    let harness = harness.restart(deps, overrides).await?;
+/// The `Start` entries of `fork`, and of the `report_and_bump` RPC to `b` under `request_key`,
+/// each with its parent `Start`.
+#[allow(clippy::type_complexity)]
+fn fork_and_report_rpc_starts(
+    entries: &[PublicOplogEntryWithIndex],
+    b: &OwnedAgentId,
+    request_key: &InvocationRequestKey,
+) -> (
+    Vec<(OplogIndex, Option<OplogIndex>)>,
+    Vec<(OplogIndex, Option<OplogIndex>)>,
+) {
+    let mut fork = Vec::new();
+    let mut rpc = Vec::new();
+    for entry in entries {
+        if let PublicOplogEntry::Start(start) = &entry.entry {
+            if start.function_name == GolemApiFork::FQFN {
+                fork.push((entry.oplog_index, start.parent_start_index));
+            }
+            if start.function_name == GolemRpcWasmRpcInvokeAndAwaitResult::FQFN
+                && let Some(request) = &start.request
+                && let Ok(request) = HostRequestGolemRpcInvoke::from_value(request.value())
+                && request.method_name == "report_and_bump"
+            {
+                assert_eq!(request.remote_agent_id, b.agent_id, "recorded RPC target");
+                assert_eq!(&request.request_key, request_key, "recorded RPC key");
+                rpc.push((entry.oplog_index, start.parent_start_index));
+            }
+        }
+    }
+    (fork, rpc)
+}
 
-    let result: StreamEvidence = tokio::time::timeout(
-        Duration::from_secs(120),
-        invoke(harness.executor.clone(), harness.caller_component.clone()),
+/// Asserts that the RPC at `rpc_start` has neither an `End` nor a `Cancelled`.
+fn assert_rpc_incomplete(entries: &[PublicOplogEntryWithIndex], rpc_start: OplogIndex) {
+    assert_eq!(
+        entries.call(rpc_start).terminal_count(),
+        0,
+        "the held RPC must not have a terminal"
+    );
+}
+
+/// After the restart, the call completes with the callers that it had before, the lost RPC was
+/// sent again with its key and caller, the records did not change, and B applied its bump once.
+async fn the_recovered_call_keeps_every_caller(
+    harness: &ChainHarness,
+    key: &IdempotencyKey,
+    user: &Caller,
+    mode: &'static str,
+    dispatches: &Mutex<Vec<Dispatch>>,
+    lost: LostAnswer,
+) -> anyhow::Result<()> {
+    let a = harness.agent("chain-a");
+    let b = harness.report_agent("chain-b");
+    let result: StreamEvidence = within(
+        RECOVERED_CALL_TIMEOUT,
+        "the recovered call",
+        invoke_chain(
+            harness.executor.clone(),
+            harness.caller_component.clone(),
+            key.clone(),
+            user.clone(),
+            mode,
+        ),
     )
     .await??
     .into_typed()?;
     assert_eq!(result.completion, "ok", "{result:?}");
     let output = String::from_utf8(result.output)?;
     let (tool_view, agent_view) = output.split_once('\n').expect("two lines");
-    assert_eq!(tool_view, callers::caller_text(&tool_caller));
-    assert_eq!(agent_view, callers::caller_text(&agent_caller));
+    assert_eq!(tool_view, callers::caller_text(&lost.tool_caller));
+    assert_eq!(agent_view, callers::caller_text(&lost.agent_caller));
 
     let caller_oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
-    assert_settled_oplog(&caller_oplog, &[], &[]);
-    assert_eq!(starts(&caller_oplog), (fork_starts, rpc_starts));
+    OplogShape::of(&caller_oplog).assert_settled();
     assert_eq!(
-        caller_oplog
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::End(end) if end.start_index == rpc_start
-            ))
-            .count(),
+        fork_and_report_rpc_starts(&caller_oplog, &b, &lost.request_key),
+        (lost.fork_starts, lost.rpc_starts)
+    );
+    assert_eq!(
+        caller_oplog.call(lost.rpc_start).ends.len(),
         1,
         "recovery must finish the original RPC Start"
     );
@@ -959,28 +1010,30 @@ async fn recover_tool_rpc(
     // The lost call was sent again with its key and the caller it had.
     let dispatches = dispatches.lock().unwrap().clone();
     assert_eq!(dispatches.len(), 2, "{dispatches:?}");
-    assert_eq!(dispatches[1].0.as_ref(), Some(&live_key));
+    assert_eq!(dispatches[1].0.as_ref(), Some(&lost.live_key));
     for (_, callee_caller) in &dispatches {
         assert_eq!(
             callers::caller_text(callee_caller),
-            callers::caller_text(&agent_caller)
+            callers::caller_text(&lost.agent_caller)
         );
     }
 
     // The records did not change.
-    let tool_starts_after = tool_starts(harness.executor.recorded_callers(&a.agent_id).await);
-    assert_eq!(tool_starts_after, tool_starts_before);
+    let tool_starts_after =
+        tool_start_callers(harness.executor.recorded_callers(&a.agent_id).await);
+    assert_eq!(tool_starts_after, lost.tool_starts_before);
     let b_after = harness.executor.recorded_callers(&b.agent_id).await;
-    assert_eq!(b_after, b_before);
+    assert_eq!(b_after, lost.b_before);
     for (name, recorded) in &b_after {
-        assert_eq!(*recorded, agent_caller, "{name}");
+        assert_eq!(*recorded, lost.agent_caller, "{name}");
     }
 
     // B started one invocation under the original key and applied the bump once.
+    let target_invocation_id = lost.target_invocation_id;
     let target_oplog = harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?;
-    assert_eq!(target_oplog.iter().filter(|entry| matches!(&entry.entry,
+    assert_eq!(target_oplog.count_of(|entry| matches!(entry,
         PublicOplogEntry::AgentInvocationFinished(finished) if finished.invocation_id == target_invocation_id
-    )).count(), 1, "recovery must retain one callee result under the original key");
+    )), 1, "recovery must retain one callee result under the original key");
     let bump_starts: Vec<_> = target_oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -997,21 +1050,15 @@ async fn recover_tool_rpc(
         .collect();
     assert_eq!(bump_starts, vec![target_invocation_id]);
     let target = agent_key!("CallerReport", "chain-b");
-    let count: u32 = harness
-        .executor
-        .invoke_and_await_agent(&harness.provider_component, &target, "count", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(count, 1);
+    assert_eq!(harness.report_count("chain-b").await?, 1);
     harness
         .executor
         .invoke_and_await_agent(&harness.provider_component, &target, "bump", data_value!())
         .await?;
-    let count: u32 = harness
-        .executor
-        .invoke_and_await_agent(&harness.provider_component, &target, "count", data_value!())
-        .await?
-        .into_typed()?;
-    assert_eq!(count, 2, "a fresh invocation must continue from one effect");
+    assert_eq!(
+        harness.report_count("chain-b").await?,
+        2,
+        "a fresh invocation must continue from one effect"
+    );
     Ok(())
 }

@@ -270,6 +270,34 @@ impl NapFetchOwner for NapFetchOwnerImpl {
     }
 }
 
+/// The same methods as [`NapFetchOwner`] on an agent that is not serial, so that its
+/// invocations, and the tool invocations it hosts, overlap.
+#[agent_definition(serial = false)]
+pub trait ConcurrentNapFetchOwner {
+    fn new(name: String) -> Self;
+
+    async fn nap_then_fetch(&self, nap_ms: u32, authority: String, watchdog_ms: u32) -> String;
+
+    async fn follow_up(&self) -> String;
+}
+
+struct ConcurrentNapFetchOwnerImpl;
+
+#[agent_implementation]
+impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn nap_then_fetch(&self, nap_ms: u32, authority: String, watchdog_ms: u32) -> String {
+        nap_then_fetch(nap_ms, &authority, watchdog_ms).await
+    }
+
+    async fn follow_up(&self) -> String {
+        "settled".to_string()
+    }
+}
+
 /// Both roles of a caller: `<original>|<immediate>`, each as `<kind> <pair text>` or `anonymous`.
 fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
     format!("{}|{}", caller.original(), caller.immediate())
@@ -351,6 +379,13 @@ pub trait ClockRace {
         watchdog_ms: u32,
     ) -> Result<String, ClockRaceError>;
     async fn follow_up(&self) -> Result<String, ClockRaceError>;
+    async fn fail(&self, message: String) -> Result<String, ClockRaceError>;
+    async fn write_fetch_read(
+        &self,
+        path: String,
+        contents: String,
+        authority: String,
+    ) -> Result<String, ClockRaceError>;
     async fn read_clocks(&self) -> Result<u64, ClockRaceError>;
     async fn write_blob(
         &self,
@@ -452,6 +487,24 @@ impl ClockRace for ClockRaceImpl {
 
     async fn follow_up(&self) -> Result<String, ClockRaceError> {
         Ok("settled".to_string())
+    }
+
+    async fn fail(&self, message: String) -> Result<String, ClockRaceError> {
+        Err(ClockRaceError::Failed { message })
+    }
+
+    // Writes `contents` to the agent's file at `path`, waits for `GET /checkpoint`, then reads
+    // the file back, so a body that runs meanwhile can write it too.
+    async fn write_fetch_read(
+        &self,
+        path: String,
+        contents: String,
+        authority: String,
+    ) -> Result<String, ClockRaceError> {
+        let failed = |message: String| ClockRaceError::Failed { message };
+        write_owner_file(&path, contents.as_bytes()).map_err(failed)?;
+        fetch_checkpoint(&authority).await;
+        read_owner_file(&path).map_err(failed)
     }
 
     async fn read_clocks(&self) -> Result<u64, ClockRaceError> {
@@ -2155,6 +2208,29 @@ async fn wait_at_promise_checkpoint(name: &str) {
     golem_rust::await_promise(&promise).await;
 }
 
+fn read_owner_file(path: &str) -> Result<String, String> {
+    let (root, _) = wasi::filesystem::preopens::get_directories()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "capable tool has no preopened owner filesystem".to_string())?;
+    let file = root
+        .open_at(
+            PathFlags::empty(),
+            path.trim_start_matches('/'),
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .map_err(|error| format!("failed to open owner file: {error:?}"))?;
+    let size = file
+        .stat()
+        .map_err(|error| format!("failed to stat owner file: {error:?}"))?
+        .size;
+    let (bytes, _) = file
+        .read(size, 0)
+        .map_err(|error| format!("failed to read owner file: {error:?}"))?;
+    String::from_utf8(bytes).map_err(|error| format!("owner file is not UTF-8: {error}"))
+}
+
 fn append_owner_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     let (root, _) = wasi::filesystem::preopens::get_directories()
         .into_iter()
@@ -2340,14 +2416,19 @@ impl Streaming for StreamingImpl {
         if let Some(name) = mode.strip_prefix("schedule-bump:") {
             CallerReportClient::upsert(name.to_string())
                 .schedule_bump(two_seconds_from_now())
+                .await
                 .expect("schedule bump");
             return write_text(stdout, "scheduled".to_string()).await;
         }
         if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
-            let token = CallerReportClient::upsert(name.to_string())
-                .schedule_cancelable_bump(two_seconds_from_now())
-                .expect("schedule cancelable bump");
-            token.cancel();
+            let invocation = CallerReportClient::upsert(name.to_string())
+                .schedule_bump(two_seconds_from_now())
+                .await
+                .expect("schedule bump");
+            assert!(
+                invocation.cancel().await.expect("cancel scheduled bump"),
+                "a scheduled bump that has not started must be cancellable"
+            );
             return write_text(stdout, "cancelled".to_string()).await;
         }
         if let Some(script) = mode.strip_prefix("bash:") {
