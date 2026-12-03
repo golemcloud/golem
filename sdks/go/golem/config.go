@@ -59,8 +59,11 @@ import (
 // A [Secret] field is a lazy handle whose [Secret.Get] re-reads the host on every
 // call, so a rotated secret is observed when the application reads it.
 //
-// Each exported field becomes a config key in lowerCamelCase, including
-// initialisms (APIKey becomes apiKey). A struct field is one record value;
+// Config paths, record fields and Enum/Variant cases use heck-style
+// lowerCamelCase: APIKey becomes apiKey, XML2HTTP becomes xml2http, and
+// UserIDs becomes userIDs. Colliding projected names are rejected. Ordinary
+// method schemas, map keys and string data keep their own names and values.
+// A struct field is one record value;
 // golemConfig:"nested" instead groups declarations under a multi-segment path.
 // A [Secret]-typed field declares a secret, not static data.
 //
@@ -164,12 +167,18 @@ func configLeaves(d *definitions, cfgType reflect.Type) ([]configLeaf, error) {
 	var leaves []configLeaf
 	var walk func(prefix []string, idx []int, t reflect.Type) error
 	walk = func(prefix []string, idx []int, t reflect.Type) error {
+		names := map[string]string{}
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if !f.IsExported() {
 				continue
 			}
-			path := append(clonePath(prefix), engine.SchemaName(f.Name))
+			name := engine.ConfigName(f.Name)
+			path := append(clonePath(prefix), name)
+			if first, ok := names[name]; ok {
+				return fmt.Errorf("config %v: fields %s and %s have the same config name %q", path, first, f.Name, name)
+			}
+			names[name] = f.Name
 			index := append(append([]int(nil), idx...), i)
 			lf := configLeaf{source: common.AgentConfigSourceLocal, path: path, typ: f.Type, index: index, tag: f.Tag.Get("golem")}
 			if value, ok := f.Tag.Lookup("golemDefault"); ok {
@@ -410,7 +419,7 @@ func readConfigLeaf(d *definitions, lf configLeaf) (reflect.Value, error) {
 	if lf.source == common.AgentConfigSourceSecret {
 		return readSecretLeaf(lf)
 	}
-	res := host.GetConfigValue(lf.path, d.GraphForType(lf.typ))
+	res := host.GetConfigValue(lf.path, d.ConfigGraphForType(lf.typ))
 	if res.IsErr() {
 		return reflect.Value{}, configValueErrorToGo(lf.path, res.Err())
 	}
@@ -447,7 +456,7 @@ func (d *definitions) buildConfigDecls(g *engine.GraphBuilder, cds []configDecl)
 		out = append(out, common.AgentConfigDeclaration{
 			Source:    cd.source,
 			Path:      cd.path,
-			ValueType: g.RestrictedNode(d.Compile(cd.typ), cd.restrict),
+			ValueType: g.ConfigNode(d.Compile(cd.typ), cd.restrict),
 		})
 	}
 	return out
@@ -679,7 +688,7 @@ func encodeReflectValue(d *definitions, v reflect.Value) (tv types.TypedSchemaVa
 	}()
 	typ := v.Type()
 	return types.TypedSchemaValue{
-		Graph: d.GraphForType(typ),
+		Graph: d.ConfigGraphForType(typ),
 		Value: engine.EncodeWith(d.Compile(typ), v),
 	}, nil
 }

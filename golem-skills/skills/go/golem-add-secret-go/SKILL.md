@@ -49,7 +49,7 @@ var Agent = golem.DefineConfiguredAgent[ID, Config](golem.Spec{
 var Connect = Agent.Method[golem.Unit, string]("connect", golem.Description("Describe the connection using secret values"))
 ```
 
-This declares `endpoint`, `apiKey`, `db.host`, and `db.password`. Without the `golemConfig:"nested"` tag, `DB` is one record-valued field at `db`, not a group of separate declarations. Secret fields cannot use `golemDefault`; code defaults supply static data only.
+This declares `endpoint`, `apiKey`, `db.host`, and `db.password`. Without the `golemConfig:"nested"` tag, `DB` would be one static record at `db`; the SDK rejects it because static data cannot contain a Secret. Secret fields cannot use `golemDefault`; code defaults supply static data only. Secret declaration paths and their value schemas use the same config-only lowerCamelCase projection as regular config (see `golem-add-config-go`).
 
 ## Reading a Secret at Runtime
 

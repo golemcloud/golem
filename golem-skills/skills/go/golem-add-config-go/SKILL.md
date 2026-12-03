@@ -57,7 +57,7 @@ var (
 )
 ```
 
-Field-name conventions match plain agent types: use sized integers (`int64`, not bare `int`), and a `*T` field is `option<T>`. Field names are lowerCamelCase for the wire, with each initialism as one word (`RatePct` → `ratePct`, `APIKey` → `apiKey`, `AccountID` → `accountId`).
+Use sized integers (`int64`, not bare `int`), and a `*T` field for `option<T>`. Config declaration paths, record fields, and Enum/Variant case names use heck-style lowerCamelCase (`APIKey` → `apiKey`, `XML2HTTP` → `xml2http`, `UserIDs` → `userIDs`). Digits retain the preceding letter's case mode; punctuation separates words. Names that collide after normalization are rejected. This config-only projection does not change ordinary method schemas, arbitrary map keys, or string data.
 
 The `Tax TaxConfig` field above declares one record-valued config key, `tax`. To declare its fields as separate config keys, mark the group explicitly:
 
@@ -129,7 +129,7 @@ type Config struct {
 
 ## Providing Values in `golem.yaml`
 
-Set defaults under `agents.<Name>.config`. Keys are **camelCase** — they match the Go field names in lowerCamelCase, with each initialism as one word (`AccountID` → `accountId`); nested structs are nested maps, and a `map[string]V` is a list of `[key, value]` pairs:
+Set defaults under `agents.<Name>.config`. Keys use the config schema's **lowerCamelCase** names (`AccountID` → `accountId`). Nested structs are nested maps, and a `map[string]V` is a list of `[key, value]` pairs. Canonical `int64` and `uint64` values are decimal strings:
 
 ```yaml
 agents:
@@ -137,9 +137,9 @@ agents:
     config:
       greeting: "Welcome to ACME"
       tax:
-        ratePct: 20
+        ratePct: "20"
       features: ["fast-checkout", "gift-wrap"]
-      limits: [["maxItems", 100]]
+      limits: [["maxItems", "100"]]
       # timezone is omitted → the optional *string field reads back as nil
 ```
 
