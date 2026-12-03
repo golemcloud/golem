@@ -1636,10 +1636,33 @@ async fn automatic_snapshot_counts_across_residency_and_executor_restart(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
         .await?;
-    executor.interrupt(&worker_id).await?;
+    executor
+        .interrupt_loaded_worker(
+            &worker_id,
+            golem_service_base::error::worker_executor::InterruptKind::Suspend(
+                golem_common::model::Timestamp::now_utc(),
+            ),
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .await?;
     let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while executor.worker_is_loaded(&owned_agent_id).await {
