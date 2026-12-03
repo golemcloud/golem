@@ -2504,6 +2504,7 @@ mod tests {
                 value_type: SchemaType::bool(),
                 default_value: Some(SchemaValue::Bool(false)),
             }],
+            a2a: None,
         };
         let mut supplied = schema.config[0].clone();
         supplied.path = vec!["feature".into(), "other".into()];
