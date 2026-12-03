@@ -137,7 +137,11 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
     json["results"][0]["ceiling"]["lower_bound"] = 180.0.into();
     assert_ceiling_error(json.clone(), "ceiling.value and ceiling.lower_bound");
 
-    json["results"][0]["ceiling"]["value"] = serde_json::Value::Null;
+    json["results"][0]["ceiling"]
+        .as_object_mut()
+        .unwrap()
+        .remove("value")
+        .unwrap();
     json["results"][0]["ceiling"]["top_load"] = 200.0.into();
     assert_ceiling_error(json.clone(), "ceiling.limiting_component");
     json["results"][0]["ceiling"]["limiting_component"] = " none ".into();
@@ -165,7 +169,11 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
         10_000_000_000_000_000u64
     );
 
-    json["results"][0]["ceiling"]["lower_bound"] = serde_json::Value::Null;
+    json["results"][0]["ceiling"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lower_bound")
+        .unwrap();
     assert_ceiling_error(json.clone(), "ceiling.value and ceiling.lower_bound");
     json["results"][0]["ceiling"]["value"] = 140.0.into();
     assert_ceiling_error(json.clone(), "ceiling.limiting_component");
@@ -179,6 +187,7 @@ fn selected_ceiling_rejects_invalid_evidence() {
     [
         ("per_agent_disk_bytes", serde_json::Value::Null),
         ("per_agent_disk_bytes", 0.into()),
+        ("running_bound", 0.into()),
         ("shape", " ".into()),
         ("value", (-1.0).into()),
         ("top_load", (-1.0).into()),
@@ -244,6 +253,8 @@ fn selected_ceiling_route_does_not_change_series_identity() {
     assert_eq!(through.results[0].series_key, through.results[1].series_key);
     json["results"][0]["ceiling"]["rpc_route"] = "direct".into();
     assert!(serde_json::from_value::<BenchmarkSuiteResult>(json.clone()).is_err());
+    json["results"][0]["ceiling"]["rpc_route"] = " direct_between_executors ".into();
+    assert!(serde_json::from_value::<BenchmarkSuiteResult>(json.clone()).is_err());
 
     json["results"][0]["ceiling"]["rpc_route"] = serde_json::Value::Null;
     assert_ceiling_error(json.clone(), "ceiling.rpc_route");
@@ -299,6 +310,10 @@ fn ordinary_result_only_fails_when_selected_as_a_ceiling() {
     let mut selected = suite.results[0].clone();
     selected.ceiling = Some(serde_json::from_value(ceiling).unwrap());
     suite.add(selected);
+    assert_eq!(
+        suite.validate_ceiling(0).unwrap_err().to_string(),
+        "missing ceiling"
+    );
     assert!(suite.validate_ceiling(1).is_ok());
 }
 

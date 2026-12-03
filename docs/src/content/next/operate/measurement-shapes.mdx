@@ -11,14 +11,18 @@ A shape specifies the compute layout for a scalability ceiling run. The table gi
 
 The `c8gd` and `m7g` nodes use ARM64. Do not use an ARM64 result to infer an x86 ceiling.
 
-## What each result records
+When a run scales out, its shape is the starting layout, including the node size and per-node layout. The executors-per-cluster run starts from `large` and reports the executor count it reaches. For example, a run that reaches 12 executors reports `large` as its shape and 12 as the count reached.
 
-Each result records the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
+## Evidence for a published ceiling
 
-The shape does not specify the distribution, shard manager mode, or stores. Each result records the state stores, the blob store, whether the run used the cache, and the applicable capacities. For Aurora, it records the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It also records the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+For a published 7.2 ceiling, the run must record the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
+
+The shape does not specify the distribution, shard manager mode, or stores. For a published 7.2 ceiling, the run must record the state stores, the blob store, whether the run used the cache, and the applicable capacities. For Aurora, it must record the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It must also record the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+
+Ordinary benchmark records can omit ceiling evidence. The validator checks a result only when it is selected as a ceiling. It checks the store and capacity entries and requires a positive ACU value for each declared Aurora role. A pass does not confirm that the record contains every store, the cache state, or the executor disk bandwidth and IOPS.
 
 ## Workloads and bounds
 
 Each ceiling states the workload agent and its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
 
-Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The default bounds are 32 running invocations and 1,024 pending invocations per agent. Each result records the bounds that were in effect for the run, even if they differ from the defaults.
+Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The implemented default is 32 running invocations per agent. The planned Golem 2.0 D4 default is 1,024 pending invocations per agent. Each ceiling result records the bounds that were in effect for the run, even if they differ from the defaults.

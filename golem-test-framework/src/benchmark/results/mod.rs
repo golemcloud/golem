@@ -1168,10 +1168,10 @@ impl BenchmarkSuiteResult {
             disk_bytes > 0,
             "ceiling.per_agent_disk_bytes must be positive"
         );
-        ensure!(
-            ceiling.running_bound.is_some(),
-            "missing ceiling.running_bound"
-        );
+        let running_bound = ceiling
+            .running_bound
+            .context("missing ceiling.running_bound")?;
+        ensure!(running_bound > 0, "ceiling.running_bound must be positive");
         ensure!(
             ceiling.pending_bound.is_some(),
             "missing ceiling.pending_bound"
