@@ -7405,6 +7405,19 @@ async fn referred_result_oplog(
     Vec<OplogIndex>,
     &'static str,
 ) {
+    let (service, owner, oplog) = open_test_oplog("referred-result").await;
+    let (terminal, reads, query) = add_referred_result(&oplog, &owner, kind).await;
+    (service, owner, terminal, reads, query)
+}
+
+/// Adds a terminal of `kind` and the entries that it refers to to `oplog` of `owner`, and commits
+/// them. Returns the index of the terminal, the indexes outside the terminal that a guest batch of
+/// the terminal alone reads, in their order, and the search query that matches the terminal.
+async fn add_referred_result(
+    oplog: &Arc<dyn crate::services::oplog::Oplog>,
+    owner: &OwnedAgentId,
+    kind: ReferredResult,
+) -> (OplogIndex, Vec<OplogIndex>, &'static str) {
     use golem_common::model::durable_stream::{
         DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
         StreamSessionRemoteResultRecord,
@@ -7416,7 +7429,6 @@ async fn referred_result_oplog(
         FinishedResult, HostResponseGolemRpcInvokeAndAwait, ReturnedValue,
     };
 
-    let (service, owner, oplog) = open_test_oplog("referred-result").await;
     let value = golem_common::schema::streaming::encode_recursive_stream_value(
         &SchemaValue::String("the referred result".into()),
         |_, _| Ok(0),
@@ -7471,7 +7483,7 @@ async fn referred_result_oplog(
                     observational_owner: None,
                     request: tool.then(|| {
                         OplogPayload::Inline(Box::new(test_entity_request(
-                            &owner,
+                            owner,
                             AgentEntity::Tool(ToolName::try_from("referred").unwrap()),
                             EntityCallMode::Synchronous,
                             None,
@@ -7543,7 +7555,7 @@ async fn referred_result_oplog(
         }
     };
     oplog.commit(CommitLevel::Always).await.unwrap();
-    (service, owner, terminal, reads, query)
+    (terminal, reads, query)
 }
 
 /// The public form of a terminal reads the entry that holds its result: the
@@ -7721,4 +7733,75 @@ async fn a_guest_batch_checks_and_reads_no_referred_result_below_the_retained_st
         "{error}"
     );
     assert_eq!(access.checked, vec![]);
+}
+
+/// The public form of an RPC `End` reads the `Start` of the call. The attribution of the `End`
+/// reads no `Start` below the retained start, so a guest batch does not read it either, also at
+/// index 1, which the oplog lets a reader read alone: the batch fails as expired, and checks no
+/// index.
+#[test]
+async fn a_guest_batch_reads_no_rpc_start_below_the_retained_start() {
+    let retained = RetainedAttribution::new().await;
+    let (end, reads, query) = add_referred_result(
+        &retained.oplog,
+        &retained.owned_agent_id,
+        ReferredResult::RpcSession,
+    )
+    .await;
+    let [start, session] = reads[..] else {
+        panic!("an RPC `End` reads its `Start` and its session record: {reads:?}");
+    };
+    assert_eq!(start, OplogIndex::INITIAL);
+    retained.advance(session).await;
+
+    for search in [false, true] {
+        let mut access = RecordingOwnerStarts::default();
+        let error = if search {
+            search_guest_oplog(
+                Arc::new(PanicComponentService),
+                retained.oplog_service.clone(),
+                &retained.owned_agent_id,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                end,
+                None,
+                1,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                query,
+                ScanBudget::default(),
+                ClaimVisibility::Hidden,
+                &mut access,
+            )
+            .await
+            .map(|search| search.entries)
+        } else {
+            get_guest_oplog_chunk(
+                Arc::new(PanicComponentService),
+                retained.oplog_service.clone(),
+                &retained.owned_agent_id,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                end,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                1,
+                ClaimVisibility::Hidden,
+                &mut access,
+            )
+            .await
+            .map(|chunk| chunk.entries)
+        }
+        .err()
+        .expect("the `Start` of the call is expired");
+        assert!(
+            error.contains(&format!("expired: it starts at index {session}")),
+            "search {search}: {error}"
+        );
+        assert_eq!(access.checked, vec![], "search {search}");
+    }
 }

@@ -199,8 +199,9 @@ async fn public_remote_result(
 
 /// The public value of `response`, the response of the call at `start` that the terminal at
 /// `terminal` records. An RPC response that refers to its remote result reads the `Start` of the
-/// call without `access`: the attribution of the terminal reads the same `Start` first, after
-/// `access` allows it.
+/// call without a grant check by `access`: the attribution of the terminal reads the same `Start`
+/// first, after `access` allows it. The attribution does not read a `Start` below the retained
+/// start, so the read asks `access` first whether the oplog keeps the `Start`.
 async fn public_host_response(
     mut response: HostResponse,
     terminal: OplogIndex,
@@ -213,6 +214,7 @@ async fn public_host_response(
     match &mut response {
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
+                access.retained(start)?;
                 let entry = oplog_service
                     .read_exact(owned_agent_id, agent_mode, start, 1)
                     .await?

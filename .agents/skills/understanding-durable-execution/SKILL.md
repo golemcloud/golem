@@ -4891,8 +4891,8 @@ of an RPC or a tool `End` reads its `RemoteResult` session record. A guest batch
 `enrich-oplog-entries` check the grant for such an entry outside the window (or outside the passed
 entries) before they read it, and refuse the call with `permission-denied` without reading it. The
 RPC `Start` that the public form of an RPC `End` also reads is an owner of the `End`, so the
-attribution checks it first. A referred entry below the retained start is neither checked nor
-read: the call fails as expired. `enrich-oplog-entries` neither checks nor reads the divergence
+attribution checks it first. A referred entry or an RPC `Start` below the retained start is
+neither checked nor read: the call fails as expired. `enrich-oplog-entries` neither checks nor reads the divergence
 index of a `FailedUpdate` below the retained start; the expected request stays unknown. When a
 `FailedUpdate` in a guest batch has
 its divergence index outside the window, the batch also checks the grant for that index, as

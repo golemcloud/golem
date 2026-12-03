@@ -61,6 +61,14 @@ pub trait OwnerStartAccess: Send {
         &mut self,
         index: OplogIndex,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+
+    /// Returns an error, which fails the read, when the reader may not read the entry at `index`
+    /// because the oplog no longer keeps it. The public form of an RPC `End` asks this before it
+    /// reads the `Start` of the call, which the attribution of the `End` checks with
+    /// [`Self::check`] only when the oplog keeps it.
+    fn retained(&self, _index: OplogIndex) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The access of a reader that may read every entry of the oplog.

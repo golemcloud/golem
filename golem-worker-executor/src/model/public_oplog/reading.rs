@@ -110,14 +110,18 @@ impl<'a, A: OwnerStartAccess> GuestChunk<'a, A> {
 
 impl<A: OwnerStartAccess> OwnerStartAccess for GuestChunk<'_, A> {
     async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
-        self.retention
-            .check_agent_from(self.agent_id, index)
-            .map_err(|error| WorkerExecutorError::from(error).to_string())?;
+        self.retained(index)?;
         if self.window.contains(&index) {
             Ok(())
         } else {
             self.access.check(index).await
         }
+    }
+
+    fn retained(&self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())
     }
 }
 
