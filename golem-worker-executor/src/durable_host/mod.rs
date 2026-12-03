@@ -634,7 +634,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 parent,
                 call_mode,
                 activation: scope.activation().clone(),
-                caller: self.invocation_caller(),
+                caller: self
+                    .invocation_caller()
+                    .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))?,
                 descriptor: golem_common::model::entity::EntityInvocationDescriptor::Tool(
                     golem_common::model::entity::ToolInvocationDescriptor {
                         attempt_ordinal: 0,

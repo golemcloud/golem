@@ -295,12 +295,13 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     /// Starts one already-durable entity invocation in a fresh Store.
     ///
     /// Call-surface adapters resolve and pin the activation, append the owner-oplog Start, and then
-    /// enter here with its invocation scope. Middleware chain dispatch uses the same hook
+    /// enter here with its invocation scope and the caller of its call. Middleware chain dispatch uses the same hook
     /// recursively for each layer and the underlying tool; it does not instantiate Stores, register
     /// in the owner lane's call graph, or register slots itself.
     pub fn start_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         parent: OwnerInvocationId,
+        caller: golem_common::model::caller::Caller,
         scope: EntityInvocationScope,
         owner_component_metadata: Arc<golem_service_base::model::component::Component>,
         mode: EntityCallMode,
@@ -345,6 +346,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
             self.execution().suspension(),
             self.executor_tasks.clone(),
             parent,
+            caller,
             scope,
             mode,
             invoke,

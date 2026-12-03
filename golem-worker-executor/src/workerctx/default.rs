@@ -1236,7 +1236,7 @@ impl WorkerCtx for Context {
 impl EntityInvocationManagement for Context {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, golem_common::model::caller::Caller)>,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx.set_entity_invocation_scope(scope)
     }

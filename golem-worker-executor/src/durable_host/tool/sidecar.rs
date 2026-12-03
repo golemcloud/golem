@@ -92,6 +92,10 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
             result
         })
     }
+
+    fn caller(&self) -> golem_common::model::caller::Caller {
+        self.invocation.caller.clone()
+    }
 }
 
 impl Drop for EntityCancellationEpochTask {
@@ -346,7 +350,8 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         stdin,
         stdout,
         stderr,
-        caller,
+        // The entity Store installed the caller with the invocation, before the component started.
+        caller: _,
         output_contract,
         result_streams,
     } = invocation;
@@ -432,10 +437,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         })
         .transpose()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(Some(caller));
     if let golem_common::model::entity::EntityInvocationPlanLayer::Middleware { .. } =
         position.layer()
     {
@@ -716,10 +717,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             Err(error) => result = Err(error),
         }
     }
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(None);
     if !matches!(&result, Ok(Ok(_))) {
         durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;
     }

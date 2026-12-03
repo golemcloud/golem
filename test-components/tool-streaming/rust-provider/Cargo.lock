@@ -443,6 +443,7 @@ dependencies = [
 name = "golem_it_tool_streaming_rust_provider"
 version = "0.0.1"
 dependencies = [
+ "ctor",
  "futures-concurrency",
  "golem-rust",
  "rusqlite",

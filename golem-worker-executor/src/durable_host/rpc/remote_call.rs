@@ -48,20 +48,23 @@ pub struct RemoteCall {
 }
 
 impl RemoteCall {
-    pub fn of<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, span_id: &SpanId) -> Self {
-        Self {
+    pub fn of<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        span_id: &SpanId,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             rpc: ctx.rpc(),
             created_by: ctx.created_by(),
             agent_id: *ctx.agent_id(),
             stack: ctx.clone_as_inherited_stack(span_id),
-            caller: ctx.outgoing_caller(),
-        }
+            caller: ctx.outgoing_caller()?,
+        })
     }
 
     pub fn capture<U: Send + 'static, Ctx: WorkerCtx>(
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         span_id: &SpanId,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         with_import_access(accessor, |mut access| Self::of(access.get(), span_id))
     }
 

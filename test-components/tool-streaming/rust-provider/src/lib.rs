@@ -298,6 +298,22 @@ impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
     }
 }
 
+/// The caller that this component's start-up code read, in a Store that runs under Golem.
+static START_UP_CALLER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
+/// constructor in the reactor `_initialize`, which the component's start function calls. It reads
+/// the caller only under Golem: metadata discovery starts the component without
+/// `GOLEM_AGENT_ID`, and every Golem host function traps there.
+#[ctor::ctor]
+fn read_the_caller_at_start_up() {
+    if std::env::var_os("GOLEM_AGENT_ID").is_some() {
+        let caller: golem_rust::agentic::Caller =
+            golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
+        let _ = START_UP_CALLER.set(caller_text(&caller));
+    }
+}
+
 /// Both roles of a caller: `<original>|<immediate>`, each as `<kind> <pair text>` or `anonymous`.
 fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
     format!("{}|{}", caller.original(), caller.immediate())
@@ -2383,6 +2399,45 @@ impl Streaming for StreamingImpl {
         }
         if mode == "caller" {
             return write_text(stdout, caller_text(context.caller())).await;
+        }
+        if mode == "start-up-caller" {
+            let start_up = START_UP_CALLER.get().map_or("not set", String::as_str);
+            return write_text(
+                stdout,
+                format!("{start_up}\n{}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("late-create-agent:") {
+            // A task of the body creates another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns. The executor drops a
+            // returned tool Store's pending calls, so the task makes only this one call.
+            let signal = Rc::new(std::cell::RefCell::new((false, None::<std::task::Waker>)));
+            let wait = signal.clone();
+            let name = name.to_string();
+            spawn_local(async move {
+                std::future::poll_fn(|cx| {
+                    let mut state = wait.borrow_mut();
+                    if state.0 {
+                        std::task::Poll::Ready(())
+                    } else {
+                        state.1 = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                let _created = CallerReportClient::upsert(name);
+            });
+            let summary = write_text(stdout, "started".to_string()).await;
+            let waker = {
+                let mut state = signal.borrow_mut();
+                state.0 = true;
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            return summary;
         }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;

@@ -858,7 +858,7 @@ where
             ToolCallTarget::Ambient(_) => ctx.outgoing_caller(),
             ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
         }
-    });
+    })?;
     let attempt = read_tool_attempt(accessor, target, input)?;
     dispatch_tool_attempt(
         accessor,
