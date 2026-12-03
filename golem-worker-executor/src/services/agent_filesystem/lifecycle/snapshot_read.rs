@@ -92,8 +92,8 @@ impl From<FileReadError> for SnapshotReadFailure {
 ///
 /// The read takes a slot of the reads first, and gives `Busy` when every slot is taken. The read
 /// writes into a new directory below `scratch`. The slot and the directory go away when the body
-/// ends or drops. A failure of the store gives `Restore`, and a failure of the cache gives
-/// `Storage`.
+/// ends or drops. A failure of the store, and a record that a start cannot use, give `Restore`. A
+/// failure of the cache or of the scratch directory gives `Storage`.
 pub(crate) async fn read_snapshot_file<Restore: RestoreFile>(
     scratch: &HostPath,
     loader: &FileLoader,
@@ -218,10 +218,7 @@ async fn find(
         .iter()
         .any(|left_out| &**left_out == relative)
     {
-        let declared = recorded.as_ref().ok_or_else(|| {
-            tracing::warn!("The record of a filesystem snapshot leaves out an undeclared path");
-            FileReadError::Storage
-        })?;
+        let declared = recorded.as_ref().ok_or(SnapshotReadFailure::Restore)?;
         Saved::LeftOut(
             load_declared(directory, loader, environment_id, declared, "left-out").await?,
         )
@@ -348,7 +345,8 @@ async fn restore_saved(
     })
 }
 
-/// Reads the record of the capture.
+/// Reads the record of the capture. A record that a start cannot use, as `CaptureRecord::read`
+/// and the check of the left-out paths decide, gives `Restore`, as a failure of the store does.
 async fn read_record(
     directory: &ScratchDirectory,
     snapshot: &impl RestoreFile,
@@ -364,15 +362,42 @@ async fn read_record(
     {
         SavedEntry::File => {}
         other => {
-            tracing::warn!(?other, "A filesystem snapshot has no record");
-            return Err(FileReadError::Storage.into());
+            return Err(restore_failure(
+                "find the record of a filesystem snapshot",
+                format!("the record is {other:?}"),
+            ));
         }
     }
     let bytes = tokio::fs::read(into.join(RECORD_FILE))
         .await
         .map_err(|error| storage("read the record of a filesystem snapshot", error))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| storage("decode the record of a filesystem snapshot", error).into())
+    let record: CaptureRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| restore_failure("decode the record of a filesystem snapshot", error))?;
+    // A start refuses a record that leaves out a path without a read-only declaration.
+    let declared_read_only = |path: &Path| {
+        record
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter())
+            .any(|file| {
+                Path::new(&file.path.to_rel_string()) == path
+                    && file.permissions == AgentFilePermissions::ReadOnly
+            })
+    };
+    match record
+        .left_out
+        .iter()
+        .find(|left_out| !declared_read_only(left_out))
+    {
+        Some(path) => Err(restore_failure(
+            "check the record of a filesystem snapshot",
+            format!(
+                "the record leaves out {} without a read-only declaration",
+                path.display()
+            ),
+        )),
+        None => Ok(record),
+    }
 }
 
 /// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold
