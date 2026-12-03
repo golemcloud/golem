@@ -116,6 +116,8 @@ Use `s.uint8Array()`, `s.int8Array()`, `s.uint16Array()`, `s.int16Array()`, `s.u
 
 String-literal sums infer Enum; tagged object sums infer Enum when every case is payloadless and Variant otherwise. Valibot `variant` and ArkType objects with a distinct string-literal discriminator follow the same record-payload convention. Use `s.enum(...)` or `s.variant(...)` to select the kind explicitly. An unnamed payload sum such as `z.union([z.string(), z.number()])` is rejected; the SDK does not generate case names.
 
+ArkType sorts inferred cases in its native normalized order, not source order. Use `s.enum(...)` or `s.variant(...)` when the wire case order must follow an explicit declaration.
+
 Use `s.union(...)` for unwrapped bodies with declared branch names and rules:
 
 ```typescript

@@ -7,7 +7,7 @@ use crate::worker::invocation::{
     Stepped, Waited, record_invocation_outcome, record_result_at_return,
     start_overlapping_invocation,
 };
-use golem_common::model::InvocationId;
+use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
 use std::future::Future;
 use std::pin::Pin;
 use wasmtime::{AsContextMut, StoreContextMut};
@@ -362,25 +362,26 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .cloned()
             .unwrap_or_else(|| InvocationId(Uuid::new_v4()));
 
-        let span = span!(
-            Level::INFO,
-            "invocation",
-            agent_id = %self.owned_agent_id.agent_id,
-            agent_type = self.parent.agent_type_label(),
-            %idempotency_key,
-            function = display_name
-        );
-
-        let start = self
-            .invoke_agent_inner(
-                invocation_context,
-                idempotency_key,
-                invocation,
-                start_in,
-                span.clone(),
-            )
-            .instrument(span)
-            .await;
+        let start = match self.parent.public_invocation_id(idempotency_key) {
+            Ok(invocation_id) => {
+                let span = invocation_span(
+                    &invocation_id,
+                    &self.owned_agent_id.agent_id,
+                    self.parent.agent_type_label(),
+                    &display_name,
+                );
+                self.invoke_agent_inner(
+                    invocation_context,
+                    invocation_id,
+                    invocation,
+                    start_in,
+                    span.clone(),
+                )
+                .instrument(span)
+                .await
+            }
+            Err(error) => AgentStart::Ended(self.invocation_failure_recovery(&error)),
+        };
         // The busy period suspends the execution status when its last invocation ends.
         if start_in == StartIn::Serial {
             self.store.data().set_suspended();
@@ -394,11 +395,12 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     pub(super) async fn invoke_agent_inner(
         &mut self,
         invocation_context: InvocationContextStack,
-        idempotency_key: InvocationId,
+        invocation_id: OwnedInvocationId,
         invocation: HydratedInvocation,
         start_in: StartIn,
         span: tracing::Span,
     ) -> AgentStart<Ctx> {
+        let idempotency_key = invocation_id.id();
         let kind = invocation.invocation.kind();
         let display_name = invocation.invocation.display_name();
         let invocation_idempotency_key = idempotency_key;
@@ -487,7 +489,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let result = self
             .invoke_agent_with_context(
                 invocation_context,
-                idempotency_key,
+                &invocation_id,
                 invocation,
                 &mut recorder,
                 start_in,
@@ -833,11 +835,12 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     async fn invoke_agent_with_context(
         &mut self,
         mut invocation_context: InvocationContextStack,
-        idempotency_key: InvocationId,
+        invocation_id: &OwnedInvocationId,
         invocation: HydratedInvocation,
         recorder: &mut dyn ReturnRecorder<Ctx>,
         start_in: StartIn,
     ) -> Result<Invoked, InvocationFailure> {
+        let idempotency_key = invocation_id.id();
         let (lowered, local_span_ids, inherited_span_ids) = async {
             self.store
                 .data_mut()
@@ -846,7 +849,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 
             Self::extend_invocation_context(
                 &mut invocation_context,
-                &idempotency_key,
+                invocation_id,
                 &invocation.invocation,
                 &self.owned_agent_id.agent_id(),
                 &self.parent.parsed_agent_id,
@@ -1306,7 +1309,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     /// Extends the invocation context with a new span containing information about the invocation
     pub(super) fn extend_invocation_context(
         invocation_context: &mut InvocationContextStack,
-        idempotency_key: &InvocationId,
+        invocation_id: &OwnedInvocationId,
         invocation: &AgentInvocation,
         agent_id: &AgentId,
         parsed_agent_id: &Option<ParsedAgentKey>,
@@ -1318,8 +1321,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         );
         invocation_span.set_attribute(
             "idempotency_key".to_string(),
-            AttributeValue::String(idempotency_key.to_string()),
+            AttributeValue::String(invocation_id.id().to_string()),
         );
+        for (key, value) in invocation_reference(invocation_id) {
+            invocation_span.set_attribute(key.to_string(), AttributeValue::String(value));
+        }
         invocation_span.set_attribute(
             "function_name".to_string(),
             AttributeValue::String(invocation.display_name()),
@@ -1347,6 +1353,41 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         }
         invocation_context.push(invocation_span);
     }
+}
+
+/// The attributes that lead from a span of the invocation to `golem invocation`: the invocation's
+/// public ID and the reference of its target, the agent or the tool of a standalone tool
+/// invocation.
+fn invocation_reference(invocation_id: &OwnedInvocationId) -> [(&'static str, String); 2] {
+    let target = match invocation_id.owner() {
+        InvocationOwner::Agent(agent_id) => ("golem.agent.id", agent_id.to_string()),
+        InvocationOwner::Tool(tool_name) => ("golem.tool.name", tool_name.to_string()),
+    };
+    [("golem.invocation.id", invocation_id.to_string()), target]
+}
+
+/// The executor's tracing span of an invocation.
+pub(super) fn invocation_span(
+    invocation_id: &OwnedInvocationId,
+    agent_id: &AgentId,
+    agent_type: String,
+    function: &str,
+) -> tracing::Span {
+    let span = span!(
+        Level::INFO,
+        "invocation",
+        %agent_id,
+        agent_type,
+        idempotency_key = %invocation_id.id(),
+        function,
+        golem.invocation.id = tracing::field::Empty,
+        golem.agent.id = tracing::field::Empty,
+        golem.tool.name = tracing::field::Empty,
+    );
+    for (key, value) in invocation_reference(invocation_id) {
+        span.record(key, value);
+    }
+    span
 }
 
 pub(super) fn should_terminally_interrupt_ephemeral(

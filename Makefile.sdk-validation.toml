@@ -250,13 +250,38 @@ cwd = "sdks/rust"
 command = "cargo"
 args = ["test", "--all-features", "--test", "ui"]
 
+[tasks.prepare-sdk-go]
+description = "Generate the Go SDK's WIT bindings for downstream builds and tests"
+dependencies = ["generate-sdk-go-bindings"]
+
 [tasks.validate-sdk-go]
 description = "Validate generated Go bindings and all three SDK modules (golangci-lint v2.13.2 required)"
-dependencies = ["generate-sdk-go-bindings"]
+dependencies = ["prepare-sdk-go"]
 cwd = "sdks/go/golem"
 script_runner = "@duckscript"
 script = '''
-failed = exec --get-exit-code git diff --exit-code internal/wit
+# A Go release commits bindings that the release script generates again, so a second
+# generation must reproduce the prepared bindings. It goes to its own directory, so concurrent
+# builds keep using internal/wit.
+check = set ${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/go-sdk-bindings-check
+exec --fail-on-error cargo make --disable-check-for-updates --cwd ../../.. --skip-tasks "^wit$" --env GO_SDK_BINDINGS_OUTPUT=${check} generate-sdk-go-bindings
+failed = exec --get-exit-code git diff --no-index --exit-code internal/wit ${check}
+if not eq ${CI} true
+    assert_eq ${failed} 0 "Go SDK validation failed"
+end
+generator = set ../../../dev-tools/go-bindgen/Cargo.toml
+code = exec --get-exit-code cargo fmt --manifest-path ${generator} -- --check
+failed = calc ${failed} + ${code}
+if not eq ${CI} true
+    assert_eq ${failed} 0 "Go SDK validation failed"
+end
+code = exec --get-exit-code cargo clippy --locked --manifest-path ${generator} --all-targets -- -D warnings
+failed = calc ${failed} + ${code}
+if not eq ${CI} true
+    assert_eq ${failed} 0 "Go SDK validation failed"
+end
+code = exec --get-exit-code cargo test --locked --manifest-path ${generator}
+failed = calc ${failed} + ${code}
 if not eq ${CI} true
     assert_eq ${failed} 0 "Go SDK validation failed"
 end
