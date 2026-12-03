@@ -1,5 +1,4 @@
 use super::*;
-use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Default)]
 pub(super) struct PeerEffects {
@@ -21,9 +20,7 @@ pub(super) async fn accept_pair(
 ) -> anyhow::Result<[TcpStream; 2]> {
     let mut accepted = Vec::new();
     for (index, listener) in listeners.iter().enumerate() {
-        let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .context("TCP peer accept")??;
+        let (peer, _) = within(GATE_TIMEOUT, "TCP peer accept", listener.accept()).await??;
         effects.accepts[index] += 1;
         accepted.push(peer);
     }
@@ -45,9 +42,12 @@ pub(super) async fn closed_pair(
 ) -> anyhow::Result<()> {
     for (index, peer) in peers.iter_mut().enumerate() {
         let mut byte = [0];
-        let read = tokio::time::timeout(Duration::from_secs(10), peer.read(&mut byte))
-            .await
-            .context("physical TCP socket closure")?;
+        let read = within(
+            GATE_TIMEOUT,
+            "physical TCP socket closure",
+            peer.read(&mut byte),
+        )
+        .await?;
         // The guest polls without consuming the byte. A native close with unread input may reset.
         ensure!(
             matches!(read, Ok(0))
@@ -62,7 +62,7 @@ pub(super) async fn closed_pair(
 pub(super) async fn no_connections(listeners: &[TcpListener; 2]) -> anyhow::Result<()> {
     for listener in listeners {
         ensure!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(QUIET_WINDOW, listener.accept())
                 .await
                 .is_err(),
             "unexpected native connection"
@@ -77,21 +77,15 @@ pub(super) async fn wait_for_input_poll(
     key: &golem_common::model::InvocationId,
     count: usize,
 ) -> anyhow::Result<OplogIndex> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            executor.commit_oplog(id).await?;
-            let entries = executor
-                .get_oplog(
-                    &OwnedAgentId::new(executor.context.default_environment_id, id),
-                    OplogIndex::INITIAL,
-                )
-                .await?;
-            if let Ok(start) = input_poll(&entries, key, count, None) {
-                return Ok::<_, anyhow::Error>(start);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    let owned = OwnedAgentId::new(executor.context.default_environment_id, id);
+    let owned = &owned;
+    spin_until(
+        GATE_TIMEOUT,
+        "committed input poll Start",
+        move || async move {
+            let entries = executor.committed_oplog(owned).await?;
+            Ok(input_poll(&entries, key, count, None).map_err(|error| error.to_string()))
+        },
+    )
     .await
-    .context("committed input poll Start")?
 }

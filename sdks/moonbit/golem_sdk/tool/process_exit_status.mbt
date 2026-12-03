@@ -2,9 +2,10 @@
 /// The status of a completed command, as a shell sees it. A command that
 /// returns it publishes the named record `golem.tool.ProcessExitStatus` with
 /// the field `exit_code : u8`, which every SDK shares.
+#derive(Debug, Eq)
 pub(all) struct ProcessExitStatus {
   exit_code : Byte
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend ProcessExitStatus with Debug::{to_repr}

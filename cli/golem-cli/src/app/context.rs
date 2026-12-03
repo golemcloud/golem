@@ -1857,6 +1857,7 @@ mod tests {
                         http_mount: None,
                         snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                         config: vec![],
+                        a2a: None,
                     }],
                     tools: vec![],
                     tool_middlewares: vec![],

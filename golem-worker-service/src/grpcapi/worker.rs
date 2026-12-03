@@ -47,7 +47,6 @@ use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTarget;
 use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::agent::ScheduleId;
 use golem_common::model::card::{CardId, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::oplog::OplogIndex;
@@ -59,6 +58,7 @@ use golem_common::recorded_grpc_api_request;
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::grpc::proto_agent_id_string;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
@@ -624,12 +624,18 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     }
                 };
                 self.worker_service
-                    .invoke_agent_session(start, tail, trusted_internal_caller, auth)
+                    .invoke_agent_session(
+                        start,
+                        tail,
+                        trusted_internal_caller,
+                        auth,
+                        Surface::Internal,
+                    )
                     .await
             }
             invocation_request::Request::ResumeAttach(resume) => {
                 self.worker_service
-                    .resume_agent_session(resume, tail, auth)
+                    .resume_agent_session(resume, tail, auth, Surface::Internal)
                     .await
             }
             _ => unreachable!("the session validator requires start or resume-attach first"),
@@ -643,7 +649,7 @@ impl GrpcWorkerService for WorkerGrpcApi {
             Err(error) => {
                 let reason = match &error {
                     WorkerServiceError::AuthError(_)
-                    | WorkerServiceError::AgentAccessDenied(_)
+                    | WorkerServiceError::AgentAccessDenied { .. }
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     WorkerServiceError::ComponentNotFound(_)
                     | WorkerServiceError::AgentNotFound(_)
@@ -689,6 +695,48 @@ impl GrpcWorkerService for WorkerGrpcApi {
         Ok(Response::new(CancelInvocationResponse {
             result: Some(response),
         }))
+    }
+
+    async fn invocation_handle(
+        &self,
+        request: Request<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest>,
+    ) -> Result<
+        Response<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleResponse>,
+        Status,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleResponse, invocation_handle_response,
+        };
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "invocation_handle",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+        let result = self
+            .worker_service
+            .invocation_handle(request)
+            .instrument(record.span.clone())
+            .await;
+        match result {
+            Ok(success) => record.succeed(Ok(Response::new(InvocationHandleResponse {
+                result: Some(invocation_handle_response::Result::Success(success)),
+            }))),
+            Err(WorkerServiceError::GolemError(mut error)) => record.fail(
+                Ok(Response::new(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Failure(
+                        error.clone().into(),
+                    )),
+                })),
+                &mut error,
+            ),
+            Err(error) => {
+                let error: GrpcAgentError = error.into();
+                record.fail(
+                    Err(Status::unavailable("Invocation handle routing failed")),
+                    &mut WorkerTraceErrorKind(&error),
+                )
+            }
+        }
     }
 
     async fn control_durable_stream_attachment(
@@ -866,6 +914,7 @@ impl WorkerGrpcApi {
                 request.idempotency_key.map(Into::into),
                 freshness_disposition,
                 request.invocation,
+                Surface::Internal,
             )
             .await?;
 
@@ -902,7 +951,13 @@ impl WorkerGrpcApi {
 
         let result = self
             .worker_service
-            .complete_promise(environment_id, promise_id, parameters.data, auth)
+            .complete_promise(
+                environment_id,
+                promise_id,
+                parameters.data,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(result)
@@ -917,7 +972,13 @@ impl WorkerGrpcApi {
         let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
 
         self.worker_service
-            .resume(&agent_id, request.force.unwrap_or(false), None, auth)
+            .resume(
+                &agent_id,
+                request.force.unwrap_or(false),
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(())
@@ -950,6 +1011,7 @@ impl WorkerGrpcApi {
                 None,
                 Some(requester),
                 auth,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)
@@ -978,6 +1040,7 @@ impl WorkerGrpcApi {
                 Some(caller),
                 None,
                 auth,
+                Surface::Internal,
             )
             .await?;
 
@@ -1007,7 +1070,14 @@ impl WorkerGrpcApi {
                 });
 
         self.worker_service
-            .revert_worker_prepared(&agent_id, target, resolved_revert, None, auth)
+            .revert_worker_prepared(
+                &agent_id,
+                target,
+                resolved_revert,
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(())
@@ -1094,6 +1164,7 @@ impl WorkerGrpcApi {
                         ..Default::default()
                     },
                     auth,
+                    Surface::Internal,
                 )
                 .await?
         } else {
@@ -1130,6 +1201,8 @@ impl WorkerGrpcApi {
                     request
                         .expected_callee_fingerprint
                         .map(|fingerprint| AgentFingerprint(fingerprint.into())),
+                    request.requires_own_record,
+                    Surface::Internal,
                 )
                 .await?
         };
@@ -1288,38 +1361,6 @@ impl WorkerGrpcApi {
             .ok_or_else(|| bad_request_error("Missing idempotency_key"))?
             .into();
 
-        if let Some(scheduled) = request.scheduled {
-            let canceller: golem_common::model::caller::Principal = scheduled
-                .canceller
-                .ok_or_else(|| bad_request_error("Missing canceller"))?
-                .try_into()
-                .map_err(|error| bad_request_error(format!("invalid canceller: {error}")))?;
-            let receipt = ScheduleId {
-                id: scheduled
-                    .schedule_id
-                    .ok_or_else(|| bad_request_error("Missing schedule_id"))?
-                    .into(),
-            };
-            let environment = scheduled
-                .target_environment_id
-                .ok_or_else(|| bad_request_error("Missing target_environment_id"))?
-                .try_into()
-                .map_err(|error| {
-                    bad_request_error(format!("invalid target_environment_id: {error}"))
-                })?;
-            return self
-                .worker_service
-                .cancel_scheduled_invocation(
-                    &OwnedAgentId::new(environment, &agent_id),
-                    &idempotency_key,
-                    receipt,
-                    &canceller,
-                    auth,
-                )
-                .await
-                .map_err(Into::into);
-        }
-
         let environment_id = validate_protobuf_environment_id(request.environment_id)?;
         let canceled = self
             .worker_service
@@ -1328,6 +1369,7 @@ impl WorkerGrpcApi {
                 &IdempotencyKey::new(idempotency_key.to_string()),
                 None,
                 auth,
+                Surface::Internal,
             )
             .await?;
 
@@ -1379,6 +1421,7 @@ impl WorkerGrpcApi {
                 expected_consumer_fingerprint,
                 request.payload,
                 auth_ctx,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)
@@ -1430,6 +1473,7 @@ impl WorkerGrpcApi {
                 expected_consumer_fingerprint,
                 request.payload,
                 auth_ctx,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)

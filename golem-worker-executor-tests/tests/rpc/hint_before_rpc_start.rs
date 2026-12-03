@@ -1,8 +1,9 @@
 use super::*;
+use anyhow::Context;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
+use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
@@ -20,7 +21,6 @@ inherit_test_dep!(
 /// reaches the target and then never returns, so the caller's `Start` stays without `End`
 /// after the target has run.
 struct DispatchThenHangRpc {
-    inner: Arc<dyn Rpc>,
     hang_after_dispatch: Arc<AtomicBool>,
     dispatched: Arc<tokio::sync::Notify>,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
@@ -42,108 +42,10 @@ impl DispatchThenHangRpc {
 }
 
 #[async_trait]
-impl Rpc for DispatchThenHangRpc {
-    async fn create_and_initialize(
-        &self,
-        target: ResolvedTarget,
-        exclusive: bool,
-        self_created_by: AccountId,
-        self_agent_id: &AgentId,
-        self_env: &[(String, String)],
-        self_stack: InvocationContextStack,
-        caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth_ctx: &AuthCtx,
-        idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
-    {
-        self.inner
-            .create_and_initialize(
-                target,
-                exclusive,
-                self_created_by,
-                self_agent_id,
-                self_env,
-                self_stack,
-                caller,
-                config,
-                auth_ctx,
-                idempotency_key,
-            )
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        expected_fingerprint: golem_common::model::AgentFingerprint,
-        request_key: golem_common::model::InvocationRequestKey,
-        invocation: golem_common::model::AgentInvocation,
-        scheduled_at: jiff::Timestamp,
-        self_agent_id: &golem_common::model::AgentId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
-        self.inner
-            .schedule_invocation(
-                owned_agent_id,
-                expected_fingerprint,
-                request_key,
-                invocation,
-                scheduled_at,
-                self_agent_id,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn create_demand(
-        &self,
-        agent: ResolvedTarget,
-        method: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, RpcError> {
-        self.inner
-            .create_demand(
-                agent,
-                method,
-                invocation,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                key,
-                freshness,
-            )
-            .await
-    }
-
+impl RpcDecorator for DispatchThenHangRpc {
     async fn invoke_and_await(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -160,8 +62,7 @@ impl Rpc for DispatchThenHangRpc {
         card: Option<ScopeCard>,
     ) -> Result<SchemaValue, RpcError> {
         let hang = self.record(&method, &key);
-        let result = self
-            .inner
+        let result = inner
             .invoke_and_await(
                 agent,
                 key,
@@ -184,9 +85,9 @@ impl Rpc for DispatchThenHangRpc {
         }
         result
     }
-
     async fn invoke(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -202,8 +103,7 @@ impl Rpc for DispatchThenHangRpc {
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
         let hang = self.record(&method, &key);
-        let result = self
-            .inner
+        let result = inner
             .invoke(
                 agent,
                 key,
@@ -229,7 +129,7 @@ impl Rpc for DispatchThenHangRpc {
 
 #[test]
 #[timeout("3m")]
-async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
+async fn awaited_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -247,7 +147,7 @@ async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
 
 #[test]
 #[timeout("3m")]
-async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
+async fn triggered_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -257,8 +157,8 @@ async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
         last_unique_id,
         deps,
         fixture,
-        "invoke",
-        "golem::rpc::wasm-rpc::invoke",
+        "trigger",
+        "golem::rpc::wasm-rpc::trigger",
     )
     .await
 }
@@ -272,31 +172,30 @@ async fn repair_after_stdout_hint_executes_target_once(
     mode: &str,
     function_name: &str,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let hang_after_dispatch = Arc::new(AtomicBool::new(true));
     let dispatched = Arc::new(tokio::sync::Notify::new());
     let attempts = Arc::new(Mutex::new(Vec::new()));
-    let overrides = TestExecutorOverrides {
-        wrap_rpc: Some(Arc::new({
-            let hang_after_dispatch = hang_after_dispatch.clone();
-            let dispatched = dispatched.clone();
-            let attempts = attempts.clone();
-            move |inner| {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        fixture,
+        TestExecutorOverrides {
+            wrap_rpc: Some(
                 Arc::new(DispatchThenHangRpc {
-                    inner,
                     hang_after_dispatch: hang_after_dispatch.clone(),
                     dispatched: dispatched.clone(),
                     attempts: attempts.clone(),
                 })
-            }
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+                .wrap_rpc(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await?;
     let target_name = format!("hint-before-{mode}-target");
     let caller_id = agent_key!("CancelTester", format!("hint-before-{mode}-caller"));
     let target_id = agent_key!("RpcCounter", target_name.clone());
@@ -307,45 +206,46 @@ async fn repair_after_stdout_hint_executes_target_once(
         .start_agent(&component.id, target_id.clone())
         .await?;
     let key = IdempotencyKey::fresh();
+
+    // Live run up to the crash window: the target ran `inc_by`, and the caller has the hint and
+    // the `Start` but no `End`.
     // A durable target is dispatched without committing the caller's `Start` first; the gate
     // commits the hint and the `Start` so that recovery finds the call incomplete.
     let mut gate = executor
         .gate_next_rpc_commit(&caller.agent_id, RpcCheckpoint::Start)
         .await;
-    let invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let caller_id = caller_id.clone();
-        let key = key.clone();
-        let target_name = target_name.clone();
-        let mode = mode.to_string();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &caller_id,
-                    &key,
-                    "inc_after_stdout",
-                    data_value!(target_name, mode),
-                )
-                .await
-        })
-    };
+    let invocation = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &caller_id,
+        &key,
+        "inc_after_stdout",
+        data_value!(target_name.clone(), mode.to_string()),
+    );
     // The first gated `Start` is the activating `get_value`. The caller stays paused in it
     // while the gate is re-armed, so the next gated `Start` is the increment.
-    tokio::time::timeout(Duration::from_secs(30), gate.committed()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the activating get_value Start",
+        gate.committed(),
+    )
+    .await?;
     let mut increment_gate = executor
         .gate_next_rpc_commit(&caller.agent_id, RpcCheckpoint::Start)
         .await;
     drop(gate);
-    tokio::time::timeout(Duration::from_secs(30), increment_gate.committed()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the increment Start",
+        increment_gate.committed(),
+    )
+    .await?;
     drop(increment_gate);
-    tokio::time::timeout(Duration::from_secs(30), dispatched.notified()).await?;
+    within(SETTLE_TIMEOUT, "the inc_by dispatch", dispatched.notified()).await?;
 
     let prefix = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
     let start = prefix
-        .iter()
-        .rfind(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == function_name))
+        .starts_of(function_name)
+        .last()
         .expect("the increment must have a committed Start")
         .oplog_index;
     let hint = start.previous();
@@ -354,53 +254,51 @@ async fn repair_after_stdout_hint_executes_target_once(
             .iter()
             .any(|entry| entry.oplog_index == hint
                 && matches!(&entry.entry, PublicOplogEntry::Log(_))),
-        "the stdout hint must directly precede the increment Start; caller oplog: {prefix:#?}"
+        "the stdout hint must directly precede the increment Start; caller oplog: {}",
+        prefix.describe()
     );
     assert!(
-        !prefix.iter().any(
-            |entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)
-        ),
+        prefix.call(start).ends.is_empty(),
         "the crash window is after the target ran and before the caller's End"
     );
     let live_key = attempts.lock().unwrap()[0].clone();
 
-    invocation.abort();
-    let _ = invocation.await;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let recovered = tokio::time::timeout(
-        Duration::from_secs(30),
+    // Recovery repairs the call with the same key.
+    let executor = executor
+        .abort_and_restart(invocation, Teardown::Drop)
+        .await?;
+    let recovered = within(
+        SETTLE_TIMEOUT,
+        "the recovered invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &caller_id,
             &key,
             "inc_after_stdout",
-            data_value!(target_name, mode),
+            data_value!(target_name, mode.to_string()),
         ),
     )
     .await?;
-    let count = executor
-        .invoke_and_await_agent(&component, &target_id, "get_value", data_value!())
-        .await?
-        .into_typed::<u64>()?;
 
+    // The target ran `inc_by` once, under the key of the original dispatch, and the repaired
+    // `Start` has one `End`.
+    let count = executor
+        .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+        .await?;
     let caller_oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
     let ends: Vec<_> = caller_oplog
+        .call(start)
+        .ends
         .iter()
-        .filter(
-            |entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start),
-        )
         .map(|entry| entry.oplog_index)
         .collect();
     let target_oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
     let increments: Vec<_> = target_oplog
-        .iter()
+        .method_starts("inc_by")
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
-                PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.method_name == "inc_by" =>
-                {
+                PublicAgentInvocation::AgentMethodInvocation(method) => {
                     Some((entry.oplog_index, method.invocation_id))
                 }
                 _ => None,
@@ -424,7 +322,7 @@ async fn repair_after_stdout_hint_executes_target_once(
         ),
         None => None,
     };
-    eprintln!(
+    let evidence = format!(
         "mode {mode}: hint at {hint}, Start at {start}, End at {ends:?}; attempt keys {attempts:?}; \
          keys derived from the hint index {:?} and from the index before it {:?}; \
          target inc_by AgentInvocationStarted (index, key) {increments:?}; counter {count}; \
@@ -435,8 +333,7 @@ async fn repair_after_stdout_hint_executes_target_once(
             hint.previous()
         ),
     );
-
-    recovered?;
+    recovered.with_context(|| evidence.clone())?;
     let increments_for_attempt_key = increments
         .iter()
         .filter(|(_, key)| Some(key) == target_live_key.as_ref())
@@ -445,21 +342,25 @@ async fn repair_after_stdout_hint_executes_target_once(
         (increments_for_attempt_key, increments.len(), count),
         (1, 1, 1),
         "(target inc_by AgentInvocationStarted for the attempt's key, all target inc_by \
-         AgentInvocationStarted, provider-side counter); attempt keys {attempts:?}"
+         AgentInvocationStarted, provider-side counter); {evidence}"
     );
     assert!(
         attempts.iter().all(|attempt| attempt == &live_key),
-        "every attempt must carry the key of the original dispatch: {attempts:?}"
+        "every attempt must carry the key of the original dispatch: {evidence}"
     );
-    assert_eq!(ends.len(), 1, "the repaired Start must have one End");
+    assert_eq!(
+        ends.len(),
+        1,
+        "the repaired Start must have one End: {evidence}"
+    );
 
+    // A fresh invocation continues from the repaired count.
     executor
         .invoke_and_await_agent(&component, &target_id, "inc_by", data_value!(1u64))
         .await?;
     let next = executor
-        .invoke_and_await_agent(&component, &target_id, "get_value", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+        .await?;
     assert_eq!(next, 2, "the next fresh invocation must continue from 1");
     Ok(())
 }

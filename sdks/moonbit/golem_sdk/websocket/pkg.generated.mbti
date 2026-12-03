@@ -9,6 +9,7 @@ import {
 pub fn connect(String, headers? : Array[(String, String)], reconstruction_policy? : ReconstructionPolicy) -> WebsocketConnection raise WebsocketError
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror WebsocketError {
   ConnectionFailure(String)
   SendFailure(String)
@@ -17,18 +18,20 @@ pub(all) suberror WebsocketError {
   Closed((UInt32, String)?)
   Other(String)
   SessionLost
-} derive(Eq, @debug.Debug)
+}
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum Message {
   Text(String)
   Binary(Bytes)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ReconstructionPolicy {
   ReconnectAutomatically
   ReportConnectionLoss
-} derive(Eq, @debug.Debug)
+}
 
 pub struct WebsocketConnection {
   // private fields

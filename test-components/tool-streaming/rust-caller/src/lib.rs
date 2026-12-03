@@ -532,6 +532,62 @@ pub struct EnvironmentProbeEvidence {
     pub reserved: bool,
 }
 
+/// A caller whose invocations run in one busy period, for the tool-call cancellations of
+/// `ToolStreamingCaller` on an agent that is not serial.
+#[agent_definition(serial = false)]
+pub trait ConcurrentStreamingCaller {
+    fn new(name: String) -> Self;
+
+    fn replay_probe(&self) -> String;
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String;
+}
+
+struct ConcurrentStreamingCallerImpl;
+
+#[agent_implementation]
+impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    fn replay_probe(&self) -> String {
+        "replayed".to_string()
+    }
+
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
+        cancel_run_then_receive(mode, websocket_url).await
+    }
+}
+
+// Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the
+// cancelled result, connects a WebSocket to `websocket_url` and makes one receive that times out
+// at once.
+async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let invocation = rpc.async_invoke_and_await(
+        &["run".to_string()],
+        raw_input(&mode),
+        Some(closed_raw_stdin()),
+        Some(stdout_target),
+        None,
+    );
+    let first = raw_chunk(&mut stdout).await;
+    invocation.cancel();
+    let result = raw_result(&invocation).await;
+    let connection =
+        golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
+            .expect("connect the WebSocket after the cancelled result");
+    let received = connection
+        .receive_with_timeout(0)
+        .await
+        .expect("receive with timeout after the cancelled result");
+    format!(
+        "{}:{result:?}:{received:?}",
+        String::from_utf8_lossy(&first)
+    )
+}
+
 #[agent_definition]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
@@ -1489,29 +1545,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("stdin") => {
-                for _ in 0..2 {
-                    let (writer, stdin, closed) = tool_host::create_stdin();
-                    writer.write(vec![19, 255, 0]).await.unwrap();
-                    writer.finish().await.unwrap();
-                    assert!(matches!(
-                        closed.wait().await,
-                        tool_host::ByteStreamCloseCause::Finished
-                    ));
-                    drop((writer, stdin, closed));
-                }
-            }
-            Ok("output") => {
-                for _ in 0..2 {
-                    let (target, mut output) = tool_host::create_output();
-                    drop(target);
-                    assert!(matches!(
-                        output.next().await,
-                        Some(Err(ByteStreamFailure::Abandoned))
-                    ));
-                    assert!(output.next().await.is_none());
-                }
-            }
+            Ok("stdin") => drop(tool_host::create_stdin()),
+            Ok("output") => drop(tool_host::create_output()),
+            Ok("stream") => drop(closed_raw_stdin()),
             _ => {}
         }
         Ok(Vec::new())
@@ -1521,19 +1557,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
-        let result = Self {
+        match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
+            Ok("load-stdin") => drop(tool_host::create_stdin()),
+            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stream") => drop(closed_raw_stdin()),
+            _ => {}
+        }
+        Ok(Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
-        };
-        if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("retained") {
-            let (writer, stdin, closed) = tool_host::create_stdin();
-            writer.finish().await.unwrap();
-            drop((writer, stdin));
-            *result.retained_stdin_closed.borrow_mut() = Some(closed);
-        } else {
-            result.save_snapshot().await?;
-        }
-        Ok(result)
+        })
     }
 
     fn record_native_order(&self, marker: String) -> String {
@@ -3358,33 +3391,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         matches!(result, Err(ToolRpcError::Cancelled))
     }
 
-    // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After
-    // the cancelled result, connects a WebSocket to `websocket_url` and makes one receive that
-    // times out at once.
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
-        let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(&mode),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
-        let first = raw_chunk(&mut stdout).await;
-        invocation.cancel();
-        let result = raw_result(&invocation).await;
-        let connection =
-            golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
-                .expect("connect the WebSocket after the cancelled result");
-        let received = connection
-            .receive_with_timeout(0)
-            .await
-            .expect("receive with timeout after the cancelled result");
-        format!(
-            "{}:{result:?}:{received:?}",
-            String::from_utf8_lossy(&first)
-        )
+        cancel_run_then_receive(mode, websocket_url).await
     }
 
     async fn filesystem_policy_write_read(

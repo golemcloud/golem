@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+use golem_common::model::{ScheduleId, ScheduledAction, ShardId};
+use golem_worker_executor::storage::scheduler::SchedulerStorageError;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -33,14 +33,14 @@ pub(super) struct RetentionInsertGate {
 /// Leaves one retention insertion pending so the executor can be lost after its terminal commit.
 #[derive(Debug)]
 pub(super) struct HoldRetentionInsert {
-    pub inner: Arc<dyn SchedulerStorage + Send + Sync>,
     pub gate: Arc<RetentionInsertGate>,
 }
 
 #[async_trait]
-impl SchedulerStorage for HoldRetentionInsert {
+impl SchedulerStorageDecorator for HoldRetentionInsert {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
         due: jiff::Timestamp,
         shard: ShardId,
@@ -54,75 +54,21 @@ impl SchedulerStorage for HoldRetentionInsert {
             self.gate.arrived.notify_one();
             futures::future::pending::<()>().await;
         }
-        self.inner.insert(id, due, shard, action).await
-    }
-
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
-        self.inner.get_action(id).await
-    }
-
-    async fn replace_action(
-        &self,
-        id: &ScheduleId,
-        expected: &[u8],
-        action: &[u8],
-        due: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.replace_action(id, expected, action, due).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: jiff::Timestamp,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        until: jiff::Timestamp,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
+        inner.insert(id, due, shard, action).await
     }
 
     async fn reschedule(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: Uuid,
         due: jiff::Timestamp,
         now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        let moved = self.inner.reschedule(id, owner, due, now).await?;
+        let moved = inner.reschedule(id, owner, due, now).await?;
         if moved {
             self.gate.rescheduled.notify_one();
         }
         Ok(moved)
-    }
-
-    async fn ack(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        now: jiff::Timestamp,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.ack(id, owner, now).await
     }
 }

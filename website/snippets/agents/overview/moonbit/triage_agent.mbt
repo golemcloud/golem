@@ -17,7 +17,7 @@ pub async fn TriageAgent::triage(
   self : Self,
   emails : Array[Email], //@
 ) -> Map[String, Label] {
-  let labels : Map[String, Label] = {}
+  let labels : Map[String, Label] = Map([])
   for email in emails {
     let label = classify(email.body)
     // it resumes here after a crash, with memory and files:
