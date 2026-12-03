@@ -56,7 +56,8 @@ enum On {
     Target,
     /// Every agent of the target's type.
     TargetType,
-    /// Every invocation of the target agent.
+    /// Every invocation of the addressed owner: the target agent, or the
+    /// tool for a standalone tool invocation addressed by `--tool`.
     TargetInvocations,
     /// The tool that the exec and tool modes address.
     Tool,
@@ -640,8 +641,9 @@ fn resource_fits(kind: ResourceKind, resource: &str) -> bool {
 }
 
 /// What the grant for a part on `target` is on: the tool by name, the
-/// invocations of the target for an invocation verb, the target agent, or
-/// the target's type for a new agent and a listing.
+/// invocations of the addressed owner (agent or tool) for an invocation
+/// verb, the target agent, or the target's type for a new agent and a
+/// listing.
 fn grant_owner(target: Target, class: &str) -> On {
     match target {
         Target::Tool => On::Tool,
