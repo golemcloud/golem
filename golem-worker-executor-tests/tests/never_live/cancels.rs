@@ -31,7 +31,7 @@ use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -83,7 +83,7 @@ async fn the_invocation_cancel_of_a_never_live_fork_sends_no_remote_cancel(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let (cancels, mut cancelled) = watch::channel(0usize);
-    let executor = start_with_overrides(
+    let executor = crate::fork::start_with_local_resume_and(
         deps,
         &context,
         TestExecutorOverrides {
