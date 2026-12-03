@@ -24,6 +24,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 struct CaptureRestore {
     capture: tempfile::TempDir,
     slots: Arc<Semaphore>,
+    /// The paths of the capture directory that the restores of one file wrote, in order.
+    restored: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl CaptureRestore {
@@ -33,6 +35,7 @@ impl CaptureRestore {
         Self {
             capture,
             slots: Arc::new(Semaphore::new(slots)),
+            restored: std::sync::Mutex::default(),
         }
     }
 
@@ -49,6 +52,7 @@ impl RestoreFile for CaptureRestore {
     }
 
     async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
+        self.restored.lock().unwrap().push(path.to_path_buf());
         let source = self.capture.path().join(path);
         Ok(match std::fs::symlink_metadata(&source) {
             Ok(metadata) if metadata.is_file() => {
@@ -323,5 +327,38 @@ async fn a_read_gives_the_saved_directory_where_a_declared_file_replaces_it() {
             ("/d", Err(FileReadHead::NotRegular)),
             ("/d/old", Ok(b"old".to_vec())),
         ]
+    );
+}
+
+#[test]
+async fn a_read_looks_only_at_the_declarations_that_change() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let read_write = AgentFilePermissions::ReadWrite;
+    let first = store.declare("/assets/a", read_write, b"a").await;
+    let second = store.declare("/assets/b", read_write, b"b").await;
+    let added = store.declare("/assets/new", read_write, b"new").await;
+    let restore = CaptureRestore::new(
+        &[("assets/a", b"a"), ("assets/b", b"b")],
+        &record(
+            &[&first, &second],
+            serde_json::json!([]),
+            serde_json::json!([]),
+        ),
+        1,
+    );
+    let initial_files = [first, second, added];
+
+    let response = read(&store, &scratch, &restore, &initial_files, "/assets")
+        .await
+        .unwrap();
+
+    assert_eq!(content(response).await, Err(FileReadHead::NotRegular));
+    // The unchanged declarations below the path need no restore.
+    assert_eq!(
+        restore.restored.lock().unwrap().clone(),
+        ["record.json", "tree/assets", "tree/assets/new"]
+            .map(PathBuf::from)
+            .to_vec()
     );
 }

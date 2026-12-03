@@ -224,10 +224,13 @@ async fn find(
     if old == new {
         return tree.saved(relative, recorded, loader, environment_id).await;
     }
+    // As `observe` does, the read looks only at the paths whose declarations change: the rule of
+    // the plan keeps an equal declaration whatever the path holds.
     let paths = old
         .keys()
         .chain(new.keys())
         .copied()
+        .filter(|path| old.get(path) != new.get(path))
         .collect::<BTreeSet<_>>();
     let mut states = HashMap::new();
     for path in paths {
