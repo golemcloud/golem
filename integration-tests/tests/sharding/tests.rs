@@ -158,7 +158,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .contains("advanced.shard_manager.rebalance_threshold")
     {
         panic!(
-            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
+            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; the fixture sets the threshold to 1.0"
         );
     }
     if let Some(variable) = ["REDIS_PORT", "REGISTRY_HTTP_PORT"]
