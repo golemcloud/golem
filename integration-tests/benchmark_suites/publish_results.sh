@@ -43,7 +43,14 @@ for attempt in 1 2 3; do
     fi
 
     cd "$publish_root"
-    node scripts/append-results.mjs "$results"
+    state_file=public/data/regression-state.json
+    append_options=()
+    expected_files=2
+    if [[ -f "$state_file" ]]; then
+        append_options=(--source-repo "$root")
+        expected_files=3
+    fi
+    node scripts/append-results.mjs "${append_options[@]}" "$results"
     if git diff --quiet -- public/data/index.json; then
         echo "Benchmark run is already published at $(git rev-parse HEAD)"
         published=true
@@ -56,13 +63,15 @@ for attempt in 1 2 3; do
     git add public/data
 
     mapfile -t staged_files < <(git diff --cached --name-only)
-    if ((${#staged_files[@]} != 2)) ||
-        [[ ! " ${staged_files[*]} " =~ " public/data/index.json " ]]; then
+    if ((${#staged_files[@]} != expected_files)) ||
+        [[ ! " ${staged_files[*]} " =~ " public/data/index.json " ]] ||
+        [[ "$expected_files" == 3 && ! " ${staged_files[*]} " =~ " $state_file " ]]; then
         echo "Publisher attempted to commit unexpected files" >&2
         exit 1
     fi
     for staged_file in "${staged_files[@]}"; do
         if [[ "$staged_file" != "public/data/index.json" &&
+            "$staged_file" != "$state_file" &&
             ! "$staged_file" =~ ^public/data/runs/[0-9a-f]{24}\.json$ ]]; then
             echo "Publisher attempted to commit unexpected file $staged_file" >&2
             exit 1
