@@ -241,7 +241,7 @@ pub fn validate_config_types(
 fn config_field_name(name : String) -> String {
   let buf = StringBuilder()
   let chars : Array[Char] = []
-  fn emit(start : Int, end : Int) {
+  fn emit(start : Int32, end : Int32) {
     let mut lower_start = start
     if !buf.is_empty() {
       buf.write_string(@unicode.to_uppercase(chars[start]))
@@ -272,7 +272,9 @@ fn config_field_name(name : String) -> String {
           emit(start, i + 1)
           start = i + 1
           mode = 0
-        } else if mode == 2 && @unicode.is_uppercase(ch) && @unicode.is_lowercase(next) {
+        } else if mode == 2 &&
+          @unicode.is_uppercase(ch) &&
+          @unicode.is_lowercase(next) {
           emit(start, i)
           start = i
           mode = 0

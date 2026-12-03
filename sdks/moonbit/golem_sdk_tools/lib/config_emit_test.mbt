@@ -100,8 +100,7 @@ test "config declaration paths follow shared canonical casing" {
   for
     fields in [
       "httpURL : String\n http_url : String", "xmlHTTPParser : String\n xml_http_parser : String",
-      "http2Value : String\n http2_value : String",
-      "éUrl : String\n é_url : String",
+      "http2Value : String\n http2_value : String", "éUrl : String\n é_url : String",
     ] {
     try
       @lib.parse_config_types([

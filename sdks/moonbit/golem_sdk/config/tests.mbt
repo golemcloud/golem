@@ -709,7 +709,7 @@ test "config examples follow source schemas at roots fields cases branches and c
             },
             ..
           },
-        ]
+        ],
       ),
       ..
     } else {
