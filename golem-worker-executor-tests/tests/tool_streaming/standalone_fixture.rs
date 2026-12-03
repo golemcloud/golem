@@ -151,7 +151,7 @@ impl ComponentService for BaselineOwnerComponentService {
     }
 }
 
-pub(crate) struct BaselineToolDeployment {
+pub struct BaselineToolDeployment {
     pub provider: ComponentDto,
     pub component: ComponentDto,
     pub deployment: ToolDeploymentState,
@@ -236,7 +236,7 @@ pub(super) fn rebind_to_baseline(deployment: &mut ToolDeploymentState, component
     }
 }
 
-pub(crate) struct StandaloneFixture {
+pub struct StandaloneFixture {
     pub context: TestContext,
     pub environment: Arc<TestEnvironmentStateService>,
     pub(super) effect_gate: Arc<NativeOrderEffectGate>,
@@ -251,7 +251,7 @@ pub(crate) struct StandaloneFixture {
     _http: LocalHttpServer,
 }
 
-pub(crate) struct StandaloneSetup {
+pub struct StandaloneSetup {
     pub fixture: StandaloneFixture,
     pub executor: TestWorkerExecutor,
 }
