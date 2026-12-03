@@ -482,6 +482,90 @@ describe("portable static config", () => {
     )
   })
 
+  it.effect("normalizes config cases without applying declaration-path grammar", () =>
+    Effect.gen(function* () {
+      const Format = Schema.Literals(["image/png", "image/jpeg", "1.0", "2.0"])
+      const Delivery = Schema.Union([
+        Schema.TaggedStruct("image/png", { HTTPServer: Schema.String }),
+        Schema.TaggedStruct("1.0", {}),
+      ])
+      const compiled = yield* Config.compileConfig(
+        { format: Format, delivery: Config.static(Delivery) },
+        "case names",
+      )
+      const entries = yield* Config.encodeOverrides(compiled, {
+        format: "image/png",
+        delivery: { _tag: "image/png", HTTPServer: "image/png" },
+      })
+      expect(
+        entries.map((entry) => new SchemaRef(entry.value.graph).unpackJson(entry.value.value)),
+      ).toEqual(["imagePng", { imagePng: { httpServer: "image/png" } }])
+      const numeric = yield* Config.encodeOverrides(compiled, {
+        format: "1.0",
+        delivery: { _tag: "1.0" },
+      })
+      expect(
+        numeric.map((entry) => new SchemaRef(entry.value.graph).unpackJson(entry.value.value)),
+      ).toEqual(["10", "10"])
+      expect((yield* compile(Format)).graph.root.body).toEqual({
+        tag: "enum",
+        cases: ["image/png", "image/jpeg", "1.0", "2.0"],
+      })
+      const invalid: Config.ConfigFields[] = [
+        { "image/png": Format },
+        { format: Schema.Literals(["image/png", "image-png"]) },
+        {
+          delivery: Schema.Union([
+            Schema.TaggedStruct("image/png", { value: Schema.String }),
+            Schema.TaggedStruct("image-png", {}),
+          ]),
+        },
+      ]
+      for (const fields of invalid) {
+        expect(
+          (yield* Effect.result(Config.compileConfig(fields, "invalid case names")))._tag,
+        ).toBe("Failure")
+      }
+    }),
+  )
+
+  it.effect("bounds static defaults as JSON without rejecting valid values", () =>
+    Effect.gen(function* () {
+      for (const defaultValue of ["\ud800", "\udc00", "😀"]) {
+        const result = yield* Config.compileConfig(
+          { value: Config.static(Schema.String, { defaultValue }) },
+          "default Unicode boundary",
+        ).pipe(Effect.result)
+        expect(result._tag).toBe(defaultValue === "😀" ? "Success" : "Failure")
+        if (result._tag === "Failure") {
+          expect(result.failure.reason).toMatch(/unpaired.*surrogate/)
+        }
+      }
+      interface Node {
+        readonly children: ReadonlyArray<Node>
+      }
+      const Node: Schema.Codec<Node> = Schema.suspend(() =>
+        Schema.Struct({ children: Schema.Array(Node) }),
+      )
+      const nested = (depth: number): Node => ({
+        children: depth === 0 ? [] : [nested(depth - 1)],
+      })
+      for (const [depth, expected] of [
+        [62, "Success"],
+        [63, "Failure"],
+      ] as const) {
+        const result = yield* Config.compileConfig(
+          { value: Config.static(Node, { defaultValue: nested(depth) }) },
+          "default JSON depth boundary",
+        ).pipe(Effect.result)
+        expect(result._tag).toBe(expected)
+        if (result._tag === "Failure") {
+          expect(result.failure.reason).toMatch(/JSON nesting exceeds maximum depth/)
+        }
+      }
+    }),
+  )
+
   it.effect("projects config names without changing native values or method schemas", () =>
     Effect.gen(function* () {
       const Delivery = DiscriminatedUnion([

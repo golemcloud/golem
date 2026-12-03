@@ -4,7 +4,7 @@ import { parseJsonValue, stringifyJsonValue } from "./schema-model/json.js"
 import { validateSchemaGraph } from "./schema-model/validation.js"
 import { SchemaRef } from "../SchemaRef.js"
 
-export const configName = (name: string): string => {
+const canonicalName = (name: string): string => {
   const words: string[] = []
   for (const word of name.split(/[^A-Za-z0-9]+/)) {
     let start = 0
@@ -35,11 +35,15 @@ export const configName = (name: string): string => {
       }
     }
   }
-  const canonical = words
+  return words
     .map((word, index) =>
       index === 0 ? word.toLowerCase() : word[0]!.toUpperCase() + word.slice(1).toLowerCase(),
     )
     .join("")
+}
+
+export const configName = (name: string): string => {
+  const canonical = canonicalName(name)
   if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(name) || !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(canonical))
     throw new Error(`invalid config field '${name}'`)
   return canonical
@@ -113,7 +117,7 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
         projected = {
           ...body,
           cases: body.cases.map((entry) => {
-            const name = configName(entry)
+            const name = canonicalName(entry)
             if (names.has(name)) throw new Error(`duplicate canonical config case '${name}'`)
             names.add(name)
             return name
@@ -126,7 +130,7 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
         projected = {
           ...body,
           cases: body.cases.map((entry) => {
-            const name = configName(entry.name)
+            const name = canonicalName(entry.name)
             if (names.has(name)) throw new Error(`duplicate canonical config case '${name}'`)
             names.add(name)
             const payload = entry.payload && visit(entry.payload)

@@ -97,7 +97,7 @@ example above retains `name` as state and yields `MyAgentConfig` from the handle
 invent a config argument; yield the config service from an Effect.
 
 Prefer yielding the service inside a handler when methods should observe configuration changes.
-Non-secret leaves, including `Config.static` values, cache their first read within the service. The dispatcher supplies a fresh service on the next invocation. A retained service retains its cached values. Reads still require the matching agent owner context, including after a cache hit. Secret reads are not cached.
+Non-secret leaves, including `Config.static` values, cache their first read within the service. The dispatcher supplies a fresh service on the next invocation. A retained service retains its cached values. Reads of `Config.static` values still require the matching agent owner context, including after a cache hit. Secret reads are not cached.
 
 ## One Whole Static Value and a Code Default
 
@@ -176,6 +176,6 @@ const program = Effect.gen(function* () {
 - Config source precedence is `componentTemplates` → `components` → `agents`, with presets
   resolved within each template, component, and agent layer. Agent-creation or RPC overrides take
   precedence over manifest defaults.
-- Do not use `Config<T>` from `@golemcloud/golem-ts-sdk`, manually provide a config Layer, or
-  implement handlers as plain `async` functions.
+- Let the agent's `config` supply the service. Use the config service's `.layer` only within the current agent owner context.
+- Do not use `Config<T>` from `@golemcloud/golem-ts-sdk` or implement handlers as plain `async` functions.
 - Run `golem build` after changing the schemas or agent definition.

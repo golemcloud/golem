@@ -377,8 +377,9 @@ on it normally; `.layer` can also construct the service within the current agent
 Non-secret leaves, including `Config.static` values, cache their first read within that
 service. The dispatcher supplies a fresh service for each invocation; retaining a service also
 retains its cached values. Values saved by application code remain application state. Retaining a
-service or a memoized Layer and using it for another owner fails instead of returning the previous owner's values. Constructing
-static access outside an agent owner context also fails when read.
+service or a memoized Layer and reading a `Config.static` value for another owner fails instead of
+returning the previous owner's value, including after a cache hit. Reading a `Config.static` value
+outside an agent owner context also fails.
 
 Config is never stored in SDK snapshots. Restoration obtains the host's recorded owner capture,
 not a new SDK-local evaluation of defaults.

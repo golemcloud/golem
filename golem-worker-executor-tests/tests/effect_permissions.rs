@@ -19,7 +19,7 @@ use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_
 use golem_common::model::component::{AgentTypeProvisionConfigUpdate, ConfigBindingDto};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, WorkerServiceOptions,
@@ -100,7 +100,9 @@ async fn effect_static_config_captures_survive_reconstruction(
             assert_eq!(&serde_json::from_str::<Value>(&actual)?, expected);
         }
     }
-    crate::hot_update::wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+        .await?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
     let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;

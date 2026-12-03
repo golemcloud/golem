@@ -10,6 +10,7 @@ import { compile, UnsupportedSchemaError, type CompiledWitCodec } from "./WitCod
 import { compiledConfigRuntime, type WireConfigLeaf } from "./internal/compiledConfig.js"
 import { configGraph, configName } from "./internal/configSchema.js"
 import { SchemaRef } from "./SchemaRef.js"
+import { assertJsonValue } from "./internal/schema-model/json.js"
 
 export class ConfigError {
   readonly _tag = "ConfigError"
@@ -251,7 +252,7 @@ export const compileConfig = (
                         Schema.SchemaError
                       >,
                     )
-                    ref.unpackJson(value)
+                    assertJsonValue(ref.unpackJson(value))
                     return value
                   },
                   catch: (cause) =>
