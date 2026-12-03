@@ -439,15 +439,26 @@ function walkSequence(node: Node, reg: RecursionRegistry): SchemaCodec {
       ...(inner.postfix ?? []).map((item: Node) => walkNode(nodeOf(item), reg)),
     ] as SchemaCodec[];
     const defs = mergeGraphDefs(itemCodecs.map((c) => c.graph));
+    const optionalStart =
+      inner.optionals?.length && !inner.postfix?.length ? (inner.prefix?.length ?? 0) : undefined;
     return {
       graph: { defs, root: t.tuple(itemCodecs.map((c) => c.graph.root)) },
       tupleItems: itemCodecs,
+      tupleOptionalStart: optionalStart,
       toValue: (value) =>
         v.tuple(itemCodecs.map((codec, index) => codec.toValue((value as unknown[])[index]))),
-      fromValue: (sv) =>
-        (sv as Extract<SchemaValue, { tag: 'tuple' }>).elements.map((e, i) =>
-          itemCodecs[i].fromValue(e),
-        ),
+      fromValue: (sv) => {
+        const elements = (sv as Extract<SchemaValue, { tag: 'tuple' }>).elements;
+        const values = elements.map((element, index) => itemCodecs[index].fromValue(element));
+        if (optionalStart !== undefined) {
+          while (values.length > optionalStart) {
+            const last = elements[values.length - 1];
+            if (last.tag !== 'option' || last.value !== undefined) break;
+            values.pop();
+          }
+        }
+        return values;
+      },
     };
   }
 

@@ -157,6 +157,8 @@ export interface SchemaCodec {
   readonly mapValue?: SchemaCodec;
   readonly mapKind?: 'record' | 'map';
   readonly tupleItems?: readonly SchemaCodec[];
+  /** First optional tuple slot whose absent trailing value is omitted natively. */
+  readonly tupleOptionalStart?: number;
   /** Payload codecs in Variant case order; payloadless cases have no codec. */
   readonly variantCases?: readonly (SchemaCodec | undefined)[];
   /** Selected branch codecs for canonical config unions. */
@@ -400,11 +402,17 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
         write: (value, writer) => {
           const values = value as unknown[];
           assertDenseModelArray(values, 'tuple elements');
-          if (!invocation && values.length !== items.length)
+          if (
+            !invocation &&
+            (values.length < (codec.tupleOptionalStart ?? items.length) ||
+              values.length > items.length)
+          )
             throw new TypeError('tuple length does not match schema');
           return writer.add({
             tag: 'tuple-value',
-            val: values.map((v, i) => requiredIndex(items[i]!.write(v, writer), 'tuple item')),
+            val: (invocation ? values : items).map((_, i) =>
+              requiredIndex(items[i]!.write(values[i], writer), 'tuple item'),
+            ),
           });
         },
         read: (reader, index) =>
@@ -413,7 +421,15 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             assertDenseModelArray(indices, 'tuple elements');
             if (!invocation && indices.length !== items.length)
               throw new TypeError('tuple length does not match schema');
-            return indices.map((i, position) => items[position]!.read(reader, i));
+            const values = indices.map((i, position) => items[position]!.read(reader, i));
+            if (codec.tupleOptionalStart !== undefined) {
+              while (values.length > codec.tupleOptionalStart) {
+                const last = reader.valueNodes[indices[values.length - 1]];
+                if (last.tag !== 'option-value' || last.val !== undefined) break;
+                values.pop();
+              }
+            }
+            return values;
           }),
       },
       'tuple-value',

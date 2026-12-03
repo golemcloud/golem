@@ -1565,6 +1565,45 @@ describe('static config', () => {
     expect(callback).not.toHaveBeenCalled();
   });
 
+  it('preserves ArkType tuple wire slots while omitting absent native optional suffixes', () => {
+    const schema = type(['string', 'number?', 'boolean?']);
+    expect(schema.allows(['kept'])).toBe(true);
+    expect(schema.allows(['kept', undefined])).toBe(false);
+    for (const [wire, native] of [
+      [['kept', null, null], ['kept']],
+      [
+        ['kept', 0, null],
+        ['kept', 0],
+      ],
+      [
+        ['kept', 23, false],
+        ['kept', 23, false],
+      ],
+    ]) {
+      const [declaration] = compileConfig({ value: s.default(schema, wire) });
+      const ref = new SchemaRef(declaration.graph);
+      expect(ref.unpackJson(declaration.defaultValue!)).toEqual(wire);
+      expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual(native);
+      expect(ref.unpackJson(declaration.codec.toValue(native))).toEqual(wire);
+      vi.mocked(getConfigValue).mockReturnValue(schemaValueToWit(declaration.defaultValue!));
+      expect(buildConfigAccessor(compileConfigTree({ value: schema })).value).toEqual(native);
+    }
+  });
+
+  it('retains required and non-trailing ArkType tuple positions', () => {
+    for (const [inner, value] of [
+      ['number | undefined', undefined],
+      ['number | null', null],
+    ] as const) {
+      const required = compileSchema(type(['string', inner]));
+      expect(required.fromValue(required.toValue(['kept', value]))).toEqual(['kept', value]);
+    }
+    const [declaration] = compileConfig({ value: type(['string', 'number?', 'boolean?']) });
+    expect(
+      declaration.codec.fromValue(new SchemaRef(declaration.graph).packJson(['kept', null, false])),
+    ).toEqual(['kept', undefined, false]);
+  });
+
   it('reads the host value at the canonical path with no SDK-local default fallback', () => {
     const tree = compileConfigTree({ max_chars: s.default(z.number().optional(), 31) });
     const [declaration] = compileConfig({ max_chars: s.default(z.number().optional(), 31) });
