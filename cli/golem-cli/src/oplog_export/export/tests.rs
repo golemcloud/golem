@@ -417,6 +417,7 @@ fn log_entry(index: u64, message: &str) -> FakeEntry {
         index,
         PublicOplogEntry::Log(LogParams {
             timestamp: Timestamp::from(0),
+            invocation_id: None,
             level: LogLevel::Stdout,
             context: String::new(),
             message: message.to_string(),

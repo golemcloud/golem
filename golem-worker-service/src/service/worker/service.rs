@@ -7304,6 +7304,7 @@ mod tests {
                 entry: golem_common::model::oplog::PublicOplogEntry::Log(
                     golem_common::model::oplog::public_oplog_entry::LogParams {
                         timestamp: golem_common::model::Timestamp::now_utc(),
+                        invocation_id: None,
                         level: golem_common::model::oplog::LogLevel::Info,
                         context: String::new(),
                         message: String::new(),
