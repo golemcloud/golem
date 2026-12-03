@@ -410,11 +410,14 @@ mod tests {
         use rmcp::transport::StreamableHttpService;
         use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
         use serde_json::{Value, json};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
         use test_r::test;
 
         #[derive(Default)]
-        struct Lookup(Option<Arc<McpDeployment>>);
+        struct Lookup {
+            cached: Mutex<Option<Arc<McpDeployment>>>,
+            replacement: Option<Arc<McpDeployment>>,
+        }
 
         #[async_trait::async_trait]
         impl McpCapabilityLookup for Lookup {
@@ -422,13 +425,21 @@ mod tests {
                 &self,
                 domain: &Domain,
             ) -> Result<Arc<McpDeployment>, McpCapabilitiesLookupError> {
-                self.0
+                self.cached
+                    .lock()
+                    .unwrap()
                     .as_ref()
                     .filter(|deployment| &deployment.compiled.domain == domain)
                     .cloned()
                     .ok_or_else(|| McpCapabilitiesLookupError::UnknownSite(domain.clone()))
             }
-            async fn invalidate(&self, _: &Domain) {}
+            async fn invalidate(&self, domain: &Domain) {
+                if let Some(replacement) = &self.replacement
+                    && &replacement.compiled.domain == domain
+                {
+                    *self.cached.lock().unwrap() = Some(replacement.clone());
+                }
+            }
             async fn invalidate_all(&self) {}
         }
 
@@ -504,17 +515,24 @@ mod tests {
         #[test]
         async fn tool_set_changed_gives_the_error_and_no_notification() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+            let serving = stateless(&harness, true);
             let replacement = Arc::new(McpDeployment::new(harness.compiled_mcp(
                 "tools.example.com",
                 DeploymentRevision::INITIAL.next().unwrap(),
                 false,
             )));
+            let lookup = Lookup {
+                cached: Mutex::new(Some(serving.0.clone())),
+                replacement: Some(replacement),
+            };
             let refused = messages(
-                &endpoint(&harness, Lookup(Some(replacement))),
-                post(call(1, "native"), stateless(&harness, true)),
+                &endpoint(&harness, lookup),
+                post(call(1, "native"), serving),
             )
             .await;
             assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0]["id"], 1);
+            assert_eq!(refused[0]["error"]["code"], -32602);
             assert_eq!(
                 refused[0]["error"]["message"],
                 "tool set changed; list tools again"

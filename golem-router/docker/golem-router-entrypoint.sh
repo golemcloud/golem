@@ -89,8 +89,8 @@ fi
 #
 # The DNS cluster makes one host of each address that the host name resolves to, so the load
 # balancing policy chooses among the replicas. Where the host name resolves to several replicas,
-# LEAST_REQUEST sends a call to the replica with the fewest open calls, because calls can stay
-# open for a long time.
+# LEAST_REQUEST favors replicas with fewer active requests, because calls can stay open for a
+# long time.
 cluster() {
   name=$1
   address=$2
