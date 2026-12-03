@@ -320,6 +320,9 @@ paths:
       - RegistryService
       - Account
       summary: Delete an account.
+      description: |-
+        The delete fails with 409 while the account has a deletion hold. The error lists the
+        reasons of the holds.
       parameters:
       - name: account_id
         schema:
@@ -818,6 +821,275 @@ paths:
       - Cookie: []
       - Token: []
       operationId: create_token
+  /v1/accounts/{account_id}/deletion-holds:
+    get:
+      tags:
+      - RegistryService
+      - Account
+      summary: List the deletion holds of an account.
+      description: While an account has a deletion hold, the account cannot be deleted.
+      parameters:
+      - name: account_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Page_AccountDeletionHold'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: list_account_deletion_holds
+  /v1/accounts/{account_id}/deletion-holds/{holder_account_id}:
+    put:
+      tags:
+      - RegistryService
+      - Account
+      summary: Place a deletion hold on an account.
+      description: |-
+        The holder is the account of the caller. An administrator with the
+        `override-deletion-hold` permission can also place a hold for another holder. When the
+        holder has a hold on the account already, the reason replaces the reason of that hold.
+      parameters:
+      - name: account_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: holder_account_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/AccountDeletionHoldCreation'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AccountDeletionHold'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: place_account_deletion_hold
+    delete:
+      tags:
+      - RegistryService
+      - Account
+      summary: Remove a deletion hold from an account.
+      description: |-
+        The holder removes its own hold. An administrator with the `override-deletion-hold`
+        permission can remove the hold of any holder. Removing a hold that does not exist succeeds.
+      parameters:
+      - name: account_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: holder_account_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Empty'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: remove_account_deletion_hold
   /v1/accounts/{account_id}/usage:
     get:
       tags:
@@ -8060,23 +8332,12 @@ paths:
         - `id` is the identifier of the token itself
         - `accountId` is the account's identifier, can be used on the account API
         - `secret` is the secret key to be sent in the Authorization header as a bearer token for all the other endpoints
-      parameters:
-      - name: provider
-        schema:
-          $ref: '#/components/schemas/OAuth2Provider'
-        in: query
-        description: Currently only `github` is supported.
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/OAuth2Login'
         required: true
-        deprecated: false
-        explode: true
-      - name: access-token
-        schema:
-          type: string
-        in: query
-        description: OAuth2 access token
-        required: true
-        deprecated: false
-        explode: true
       responses:
         '200':
           description: ''
@@ -14576,6 +14837,34 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AccountRole'
+    AccountDeletionHold:
+      type: object
+      title: AccountDeletionHold
+      required:
+      - accountId
+      - holderAccountId
+      - reason
+      - createdAt
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        holderAccountId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    AccountDeletionHoldCreation:
+      type: object
+      title: AccountDeletionHoldCreation
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
     AccountResourcePolicy:
       type: object
       title: AccountResourcePolicy
@@ -19790,10 +20079,8 @@ components:
       required:
       - installationId
       - installationName
-      - environmentPluginGrantId
       - priority
       - parameters
-      - pluginRegistrationId
       - pluginName
       - pluginVersion
       - installedBy
@@ -19806,6 +20093,7 @@ components:
         environmentPluginGrantId:
           type: string
           format: uuid
+          description: The grant that made the plugin available. Absent for an installation from a component.
         priority:
           type: integer
           format: int32
@@ -19819,10 +20107,13 @@ components:
         pluginRegistrationId:
           type: string
           format: uuid
+          description: The registered plugin. Absent for an installation from a component.
         pluginName:
           type: string
+          description: The registered plugin's name, or the name of the processor component.
         pluginVersion:
           type: string
+          description: The registered plugin's version, or the hex hash of the processor component revision.
         oplogProcessorComponentId:
           type: string
           format: uuid
@@ -20553,6 +20844,22 @@ components:
         unit:
           type: string
           nullable: true
+    OAuth2Login:
+      type: object
+      title: OAuth2Login
+      description: Signs in with an access token that the OAuth2 provider issued to the user.
+      required:
+      - provider
+      - accessToken
+      properties:
+        provider:
+          description: Currently only `github` is supported.
+          allOf:
+          - $ref: '#/components/schemas/OAuth2Provider'
+          - description: Currently only `github` is supported.
+        accessToken:
+          type: string
+          description: The access token that the provider issued to the user.
     OAuth2Provider:
       type: string
       enum:
@@ -20809,6 +21116,16 @@ components:
             - single
           value:
             $ref: '#/components/schemas/SchemaType'
+    Page_AccountDeletionHold:
+      type: object
+      title: Page_AccountDeletionHold
+      required:
+      - values
+      properties:
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountDeletionHold'
     Page_AccountSummaryReport:
       type: object
       title: Page_AccountSummaryReport
@@ -21384,20 +21701,41 @@ components:
         planId: 00000000-0000-0000-0000-000000000001
         storageLimit: 500000000
         workerConnectionLimit: 100
+    PluginComponentSource:
+      type: object
+      title: PluginComponentSource
+      description: |-
+        An oplog processor that is a component of the environment, for example one that an
+        installed package unpacked into the application. The registry pins the component's
+        revision that the environment has staged when it writes the installation.
+      required:
+      - componentName
+      properties:
+        componentName:
+          type: string
+    PluginGrantSource:
+      type: object
+      title: PluginGrantSource
+      description: An oplog processor that an environment plugin grant makes available.
+      required:
+      - environmentPluginGrantId
+      properties:
+        environmentPluginGrantId:
+          type: string
+          format: uuid
     PluginInstallation:
       type: object
       title: PluginInstallation
       required:
       - installationName
-      - environmentPluginGrantId
+      - source
       - priority
       - parameters
       properties:
         installationName:
           type: string
-        environmentPluginGrantId:
-          type: string
-          format: uuid
+        source:
+          $ref: '#/components/schemas/PluginInstallationSource'
         priority:
           type: integer
           format: int32
@@ -21457,6 +21795,40 @@ components:
             - Uninstall
             example: Uninstall
       - $ref: '#/components/schemas/PluginUninstallation'
+    PluginInstallationSource:
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/PluginInstallationSource_PluginGrantSource'
+      - $ref: '#/components/schemas/PluginInstallationSource_PluginComponentSource'
+      discriminator:
+        propertyName: type
+        mapping:
+          Grant: '#/components/schemas/PluginInstallationSource_PluginGrantSource'
+          Component: '#/components/schemas/PluginInstallationSource_PluginComponentSource'
+    PluginInstallationSource_PluginComponentSource:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Component
+            example: Component
+      - $ref: '#/components/schemas/PluginComponentSource'
+    PluginInstallationSource_PluginGrantSource:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Grant
+            example: Grant
+      - $ref: '#/components/schemas/PluginGrantSource'
     PluginInstallationUpdate:
       type: object
       title: PluginInstallationUpdate
@@ -21475,6 +21847,14 @@ components:
           type: object
           additionalProperties:
             type: string
+        refreshComponent:
+          type: boolean
+          description: |-
+            Re-pins an installation from a component to the revision of its processor component
+            that the environment has staged now. The re-pinned installation is a new
+            installation: it gets a new installation ID and the updating account as its installer,
+            and agents that run the earlier revision of the component keep the earlier one.
+          default: false
     PluginRegistrationCreation:
       type: object
       title: PluginRegistrationCreation
@@ -23594,6 +23974,44 @@ components:
               title: Canonical representation of an agent secret path (segments are each camelCase)
               items:
                 type: string
+    SecretOwner:
+      type: object
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - environment
+      - type: object
+        required:
+        - kind
+        - agentId
+        - fingerprint
+        properties:
+          kind:
+            type: string
+            enum:
+            - agent
+          agentId:
+            type: string
+            format: uuid
+          fingerprint:
+            type: string
+            format: uuid
+      - type: object
+        required:
+        - kind
+        - toolName
+        properties:
+          kind:
+            type: string
+            enum:
+            - tool
+          toolName:
+            type: string
     SecretSpec:
       type: object
       properties:
@@ -23606,20 +24024,22 @@ components:
       type: object
       required:
       - secretId
-      - version
+      - environmentId
+      - owner
       - resolvedAt
       properties:
         secretId:
           type: string
           format: uuid
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        owner:
+          $ref: '#/components/schemas/SecretOwner'
         configKey:
           type: array
           items:
             type: string
           nullable: true
-        version:
-          type: integer
-          format: uint64
         resolvedAt:
           type: string
           format: date-time

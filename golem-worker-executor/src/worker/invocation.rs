@@ -349,16 +349,17 @@ pub enum OverlappingStart {
     Declined,
     /// The export of the invocation runs as a task of the Store, in the busy period of the agent.
     InFlight(InFlightInvocation),
-    /// The invocation ended before its export started, or is neither the constructor nor an
-    /// agent method and ran to its end alone.
+    /// The invocation ended before its export started, or is neither the constructor, an agent
+    /// method nor an external-tool invocation and ran to its end alone.
     Ended(Result<InvokeResult, WorkerExecutorError>),
 }
 
 /// Admits a pending invocation of an agent that is not serial, and starts it in the busy period
 /// of the agent: the constructor and an agent method, with or without streams, leave their
-/// export running as a task of the Store, and the invocation loop drives them to their end with
-/// the other invocations of the busy period ([`run_busy_period`]). Any other invocation runs to
-/// its end alone; the loop starts it only when no other invocation is in flight.
+/// export running as a task of the Store, and an external-tool invocation leaves the task that
+/// runs its tool's body there; the invocation loop drives them to their end with the other
+/// invocations of the busy period ([`run_busy_period`]). Any other invocation runs to its end
+/// alone; the loop starts it only when no other invocation is in flight.
 pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
@@ -905,8 +906,9 @@ struct InFlightState {
     /// agent waits until the agent is idle before its call ends: the serial gate.
     overlap: InvocationOverlap,
     /// Whether the invocation is a method whose declared result holds a stream, in the durable
-    /// streaming session of its own invocation. Such a method records its result after its own
-    /// work ended, not at the export's return, and writes no `AgentInvocationSettled`.
+    /// streaming session of its own invocation, or an external-tool invocation. Such an
+    /// invocation records its result after its own work ended, not at the export's return, and
+    /// writes no `AgentInvocationSettled`.
     uses_streams: bool,
     phase: InFlightPhase,
 }
@@ -974,6 +976,9 @@ enum AfterOwnWork {
     },
     /// A method whose declared result holds a stream settles its schema producers and ends with the result.
     SettleProducers(InvokeResult),
+    /// An external-tool invocation whose tool returned `result` ends its tool parent, so that its
+    /// tool children settle before its terminal, as on the settled path, and ends with the result.
+    EndToolParent(InvokeResult),
 }
 
 /// The result of materializing the result of a method whose declared result holds a stream, or the interrupt that
@@ -1027,7 +1032,10 @@ impl InFlightInvocation {
     ) -> Started {
         // A method whose declared result holds no stream records its result at the return like
         // any other; its streaming session only completes at the end of its drain.
-        let uses_streams = uses_streams && !lowered.records_result_at_return();
+        // An external-tool invocation records its terminal after its own work too, whether or not
+        // its call has byte streams.
+        let uses_streams = (uses_streams && !lowered.records_result_at_return())
+            || matches!(lowered.call, LoweredCall::ExternalTool { .. });
         let LoweredInvocation {
             display_name,
             read_only_method,
@@ -1174,6 +1182,23 @@ impl InFlightInvocation {
         let awaited_idle = matches!(phase, InFlightPhase::AwaitingIdle { .. });
         let next = std::panic::AssertUnwindSafe(async {
             match phase {
+                InFlightPhase::Running(export)
+                    if matches!(export.kind, ExportKind::ExternalTool) =>
+                {
+                    let returned = waited.map(|waited| match waited {
+                        Waited::Returned(returned) => returned,
+                        _ => unreachable!("a running export waits for its return"),
+                    });
+                    match export.finish(store, key, &display_name, returned).await {
+                        Ok(result @ InvokeResult::Succeeded { .. }) => {
+                            Next::Phase(InFlightPhase::Draining {
+                                own: store.data().durable_ctx().tail_work_tracker(),
+                                then: AfterOwnWork::EndToolParent(result),
+                            })
+                        }
+                        other => Next::End(other),
+                    }
+                }
                 InFlightPhase::Running(export) if uses_streams => {
                     let returned = waited.map(|waited| match waited {
                         Waited::Returned(returned) => returned,
@@ -1331,16 +1356,24 @@ impl InFlightInvocation {
                         (AfterOwnWork::SettleProducers(result), Ok(())) => {
                             settle_after_own_work(store, result)
                         }
-                        (AfterOwnWork::SettleProducers(result), Err(failure)) => {
-                            Next::End(match failure {
-                                GuestCallSettlementError::Infrastructure(error) => Err(error),
-                                GuestCallSettlementError::Trap(error)
-                                | GuestCallSettlementError::Interrupted(error) => {
-                                    invoke_result_from_trap(store, result.consumed_fuel(), error)
-                                        .await
-                                }
-                            })
+                        (AfterOwnWork::EndToolParent(result), Ok(())) => {
+                            let mut ended = Ok(result);
+                            if let Some(body) = primary_body.take() {
+                                end_tool_parent(store, body, &mut ended).await;
+                            }
+                            terminal_after_own_work(store, ended)
                         }
+                        (
+                            AfterOwnWork::SettleProducers(result)
+                            | AfterOwnWork::EndToolParent(result),
+                            Err(failure),
+                        ) => Next::End(match failure {
+                            GuestCallSettlementError::Infrastructure(error) => Err(error),
+                            GuestCallSettlementError::Trap(error)
+                            | GuestCallSettlementError::Interrupted(error) => {
+                                invoke_result_from_trap(store, result.consumed_fuel(), error).await
+                            }
+                        }),
                     }
                 }
                 InFlightPhase::Walking {
@@ -1660,8 +1693,9 @@ fn settle_after_own_work<Ctx: WorkerCtx>(
     }
 }
 
-/// Ends a method whose declared result holds a stream with `result` after its own work ended; in replay, a result
-/// to record waits for its recorded terminal first.
+/// Ends a method whose declared result holds a stream, or an external-tool invocation, with
+/// `result` after its own work ended; in replay, a result to record waits for its recorded
+/// terminal first.
 fn terminal_after_own_work<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     result: Result<InvokeResult, WorkerExecutorError>,
@@ -2943,9 +2977,11 @@ async fn run_event_loop_until<Ctx: WorkerCtx, R>(
     )
 }
 
-/// Spawns the export of `call`, the constructor or an agent method that uses no streams, as a
-/// task of the Store, and returns the channel its result arrives on with the resource usage
-/// guard of the call. The export does not run until the Store's event loop runs.
+/// Spawns the export of `call`, the constructor or an agent method, as a task of the Store, and
+/// returns the channel its result arrives on with the resource usage guard of the call. The
+/// export does not run until the Store's event loop runs. For an external-tool invocation the
+/// task runs the tool's body instead, under the scope of `invocation_key`: it is host code, so it
+/// starts no task group, and its result arrives when the body returned.
 ///
 /// The task arms the export call with `invocation_key` and marks the invocation's export return,
 /// so the guest work it starts is attributed to the invocation. It certifies its own runtime
@@ -2966,12 +3002,61 @@ async fn spawn_export<Ctx: WorkerCtx>(
     ),
     WorkerExecutorError,
 > {
-    let guest = load_agent_guest(store, instance)?;
-    let usage = prepare_metered_guest_call(store, display_name, false).await?;
     let attribution = store.data().durable_ctx().attribution.clone();
     let runtime = store.data().durable_ctx().runtime_suspension.clone();
-    let returned = attribution.export_returned(invocation_key);
     let spawn_failed = |error: wasmtime::Error| WorkerExecutorError::runtime(format!("{error:#}"));
+    if let PreparedCall::ExternalTool {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+    } = call
+    {
+        // The tool's body runs in its own entity Store; the task that drives it is host code,
+        // which starts no task group, so it runs under the invocation's scope instead of an armed
+        // export call, and its return is the end of the tool's body.
+        let usage = store.data().durable_ctx().begin_guest_resource_usage();
+        store.data().durable_ctx().activate_live_resource_usage();
+        prepare_guest_call(store, display_name).await;
+        let tool = crate::durable_host::tool::ExternalToolCall {
+            activation,
+            tool_name,
+            command_path,
+            input: *input,
+            stdin,
+            stdout,
+            stderr,
+            caller,
+        };
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        store
+            .as_context_mut()
+            .spawn(async move |accessor: &Accessor<Ctx>| {
+                if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity()) {
+                    runtime.certify_root(activity);
+                }
+                let output = attribution
+                    .scoped(Some(invocation_key), tool.run_in_task(accessor))
+                    .await;
+                let _ = sender.send(output.map(ExportOutput::ExternalTool));
+                Ok(())
+            })
+            .map_err(spawn_failed)?;
+        return Ok((
+            InFlightExport {
+                returned: receiver,
+                kind: ExportKind::ExternalTool,
+            },
+            Some(usage),
+        ));
+    }
+    let guest = load_agent_guest(store, instance)?;
+    let usage = prepare_metered_guest_call(store, display_name, false).await?;
+    let returned = attribution.export_returned(invocation_key);
     let export = match call {
         PreparedCall::Initialize {
             agent_type, input, ..
@@ -3028,7 +3113,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         }
         _ => {
             return Err(WorkerExecutorError::runtime(
-                "only the constructor and agent methods run as tasks of the Store",
+                "only the constructor, agent methods and external-tool invocations run as tasks of the Store",
             ));
         }
     };
@@ -3047,12 +3132,15 @@ enum ExportKind {
     Invoke {
         expected_output: Box<ExpectedInvokeOutput>,
     },
+    /// The body of a tool that an external-tool invocation calls.
+    ExternalTool,
 }
 
 /// What the export task of an invocation in flight sends when the export returns.
 enum ExportOutput {
     Initialize(Result<(), golem_agent::common::AgentError>),
     Invoke(Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>),
+    ExternalTool(crate::durable_host::tool::ToolInvokeResponse),
 }
 
 type ExportReturn = futures::channel::oneshot::Receiver<wasmtime::Result<ExportOutput>>;
@@ -3134,9 +3222,13 @@ impl InFlightExport {
                     })
                 })
             }
-            (ExportOutput::Invoke(Ok(_)), ExportKind::Initialize) => {
-                unreachable!("the constructor's task sends the constructor's result")
+            (ExportOutput::Invoke(Ok(_)), ExportKind::Initialize | ExportKind::ExternalTool) => {
+                unreachable!("only an agent method's task sends a method's result")
             }
+            (ExportOutput::ExternalTool(result), _) => Ok(InvokeResult::Succeeded {
+                consumed_fuel,
+                result: Box::new(AgentInvocationResult::ExternalTool { result }),
+            }),
             (ExportOutput::Invoke(Err(wire_err)), _) => invoke_result_from_agent_error(
                 store,
                 golem_common::model::agent::AgentInvocationKind::AgentMethod,
@@ -3521,7 +3613,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 Ok(Ok(snapshot)) => Ok(InvokeResult::Succeeded {
                     consumed_fuel,
                     result: Box::new(AgentInvocationResult::SaveSnapshot {
-                        snapshot: snapshot.into(),
+                        snapshot: snapshot.map(Into::into),
                     }),
                 }),
                 Ok(Err(err))
@@ -4166,10 +4258,12 @@ pub struct LoweredInvocation {
     /// (e.g., the agent method name "do-something")
     pub display_name: String,
     /// `Some(method_name)` when the invocation targets an `AgentMethod` whose
-    /// `read_only` metadata is set, or `Some("load-snapshot")` for the specially
-    /// restricted snapshot-loading lifecycle call. The worker-executor uses this
-    /// to enable read-only invocation strictness for the duration of the call,
-    /// trapping outgoing HTTP / RPC host calls with `AgentError::ReadOnlyViolation`.
+    /// `read_only` metadata is set, or `Some("save-snapshot")` / `Some("load-snapshot")`
+    /// for the snapshot lifecycle calls, which for now run read-only too. This is an interim
+    /// restriction of the snapshot hooks, not their permanent contract. The
+    /// worker-executor uses this to enable read-only invocation strictness for the
+    /// duration of the call, trapping write host calls (outgoing HTTP, RPC and every
+    /// other `WriteLocal` / `WriteRemote` call) with `AgentError::ReadOnlyViolation`.
     pub read_only_method: Option<String>,
     /// The typed export call to perform.
     call: LoweredCall,
@@ -4178,10 +4272,11 @@ pub struct LoweredInvocation {
 impl LoweredInvocation {
     /// Whether the invocation of an agent that is not serial runs in the busy period of the
     /// agent, as an export that is a task of the Store: an invocation that records its result at
-    /// the export's return, or an agent method in the durable streaming session
-    /// `stream_session`. Any other invocation runs alone.
+    /// the export's return, an agent method in the durable streaming session `stream_session`,
+    /// or an external-tool invocation. Any other invocation runs alone.
     pub fn runs_in_busy_period(&self, stream_session: Option<&InvocationId>) -> bool {
         self.records_result_at_return()
+            || matches!(&self.call, LoweredCall::ExternalTool { .. })
             || (stream_session.is_some() && matches!(&self.call, LoweredCall::Invoke { .. }))
     }
 
@@ -4603,7 +4698,7 @@ pub fn lower_invocation(
         )),
         AgentInvocation::SaveSnapshot { caller, .. } => Ok(LoweredInvocation {
             display_name: "save-snapshot".to_string(),
-            read_only_method: None,
+            read_only_method: Some("save-snapshot".to_string()),
             call: LoweredCall::SaveSnapshot { caller },
         }),
         AgentInvocation::LoadSnapshot {
@@ -5763,7 +5858,7 @@ mod tests {
     }
 
     #[test]
-    fn save_snapshot_does_not_use_read_only_strictness() {
+    fn save_snapshot_uses_read_only_strictness() {
         let lowered = lower_invocation(
             AgentInvocation::SaveSnapshot {
                 idempotency_key: InvocationId(Uuid::from_u128(3)),
@@ -5776,7 +5871,7 @@ mod tests {
         .expect("snapshot save should lower");
 
         assert_eq!(lowered.display_name, "save-snapshot");
-        assert!(lowered.read_only_method.is_none());
+        assert_eq!(lowered.read_only_method.as_deref(), Some("save-snapshot"));
     }
 
     #[test]
@@ -6022,6 +6117,42 @@ mod tests {
             &metadata(),
             Some(&agent_id())
         ));
+    }
+
+    #[test]
+    fn an_external_tool_invocation_runs_in_the_busy_period() {
+        let tool_name: ToolName = "clock-race".try_into().unwrap();
+        let lowered = LoweredInvocation {
+            display_name: "clock-race:fetch".to_string(),
+            read_only_method: None,
+            call: LoweredCall::ExternalTool {
+                activation: Box::new(crate::test_tools::tool_activation(
+                    tool_name.clone(),
+                    golem_common::model::tool::ToolSource::Component {
+                        component_id: Default::default(),
+                        component_revision:
+                            golem_common::model::component::ComponentRevision::INITIAL,
+                        component_name: "test:tool".try_into().unwrap(),
+                    },
+                    golem_common::model::tool::ToolBindingOwner::AgentType {
+                        agent_type_name: AgentTypeName(AGENT_TYPE.to_string()),
+                    },
+                    Default::default(),
+                )),
+                tool_name,
+                command_path: vec!["clock-race".to_string(), "fetch".to_string()],
+                input: Box::new(TypedSchemaValue::new(
+                    SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+                    SchemaValue::Record { fields: Vec::new() },
+                )),
+                stdin: false,
+                stdout: true,
+                stderr: true,
+                caller: Caller::anonymous(),
+            },
+        };
+        assert!(!lowered.records_result_at_return());
+        assert!(lowered.runs_in_busy_period(None));
     }
 
     #[test]

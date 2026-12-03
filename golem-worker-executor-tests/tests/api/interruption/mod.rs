@@ -1,4 +1,5 @@
 use super::*;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, spin_until, within};
 use golem_worker_executor::durable_host::tool::ToolOwnerFailureMetadata;
 use periodic_limits::PeriodicResourceLimits as ResourceLimitsGrpc;
 use support::*;
@@ -22,14 +23,30 @@ pub(super) async fn applied_refresh(
         let limits = limits.clone();
         tokio::spawn(async move { limits.release_registry_reply().await })
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while limits.initialized_policy_revision_for_test(account).await != Some(revision) {
-            tokio::task::yield_now().await;
-        }
-        while !refresh.is_finished() {
-            tokio::task::yield_now().await;
-        }
+    let running = &refresh;
+    within(SETTLE_TIMEOUT, "the applied policy refresh", async {
+        spin_until(
+            SETTLE_TIMEOUT,
+            "the initialized policy revision",
+            move || async move {
+                let initialized = limits.initialized_policy_revision_for_test(account).await;
+                Ok(if initialized == Some(revision) {
+                    Ok(())
+                } else {
+                    Err(format!("initialized revision {initialized:?}"))
+                })
+            },
+        )
+        .await?;
+        spin_until(SETTLE_TIMEOUT, "the finished refresh", move || async move {
+            Ok(if running.is_finished() {
+                Ok(())
+            } else {
+                Err("refresh running".to_string())
+            })
+        })
+        .await
     })
-    .await?;
+    .await??;
     Ok(refresh)
 }

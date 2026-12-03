@@ -50,6 +50,7 @@ mod moonbit_reflection;
 mod moonbit_tool_middleware;
 mod multipart_snapshot;
 mod oplog_export;
+mod processor_package;
 mod quantity_interop;
 mod remote_releases;
 mod rust_http_router;
@@ -154,6 +155,8 @@ tag_suite!(chunk_f_policy_boundary, deploy);
 tag_suite!(deploy_staging, deploy);
 // `mcp_serve` deploys the prebuilt agent-counters fixture, which only the `agents` shard restores.
 tag_suite!(mcp_serve, agents);
+// `processor_package` also deploys the prebuilt oplog-processor fixture, which the same shard restores.
+tag_suite!(processor_package, agents);
 tag_suite!(directory_source_ifs, deploy);
 tag_suite!(effect_source_conformance, agents_guest_bridge);
 tag_suite!(effect_http_router, deploy);

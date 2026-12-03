@@ -70,12 +70,12 @@ pub struct OplogRetention {
 
 /// The entries of one oplog read: `count` entries from `start`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OplogRange {
+pub struct OplogReadBatch {
     pub start: OplogIndex,
     pub count: u64,
 }
 
-impl OplogRange {
+impl OplogReadBatch {
     /// The read of the `Create` entry alone.
     pub const CREATE: Self = Self {
         start: OplogIndex::INITIAL,
@@ -136,16 +136,16 @@ impl OplogRetention {
 
     /// The retained entries from `from` to `last`, both included. A `from` below the start moves
     /// to the start. `None` when the range holds no retained entry.
-    pub fn range(self, from: OplogIndex, last: OplogIndex) -> Option<OplogRange> {
-        OplogRange::within(self.clamp(from), last, u64::MAX)
+    pub fn range(self, from: OplogIndex, last: OplogIndex) -> Option<OplogReadBatch> {
+        OplogReadBatch::within(self.clamp(from), last, u64::MAX)
     }
 
     /// The next read of a walk that reads at most `max` entries at a time: the retained entries
     /// from `from` to `last`, both included, cut to `max` entries. A `from` below the start moves
     /// to the start. A `max` of 0 reads one entry, so that the walk always moves forward. `None`
     /// when the range holds no retained entry, which ends the walk.
-    pub fn chunk(self, from: OplogIndex, last: OplogIndex, max: u64) -> Option<OplogRange> {
-        OplogRange::within(self.clamp(from), last, max)
+    pub fn chunk(self, from: OplogIndex, last: OplogIndex, max: u64) -> Option<OplogReadBatch> {
+        OplogReadBatch::within(self.clamp(from), last, max)
     }
 
     /// The read of one page of the oplog of `agent_id`: at most `max` entries from `start` to
@@ -159,12 +159,12 @@ impl OplogRetention {
         start: OplogIndex,
         last: OplogIndex,
         max: u64,
-    ) -> Result<Option<OplogRange>, UnreadableOplog> {
+    ) -> Result<Option<OplogReadBatch>, UnreadableOplog> {
         if max == 0 {
             return Ok(None);
         }
         self.check_agent_from(agent_id, start)?;
-        Ok(OplogRange::within(start, last, max))
+        Ok(OplogReadBatch::within(start, last, max))
     }
 
     /// Whether the retained oplog holds the entry at `index`, that is, whether the index is at or
@@ -184,15 +184,15 @@ impl OplogRetention {
     /// The read of the `Create` entry alone, which a reader of the retained oplog makes apart from
     /// its range when the entry is below the start. `None` when the start is at index 1, because
     /// the retained oplog then holds the entry.
-    pub fn create_read(self) -> Option<OplogRange> {
-        (self.retained_start > OplogIndex::INITIAL).then_some(OplogRange::CREATE)
+    pub fn create_read(self) -> Option<OplogReadBatch> {
+        (self.retained_start > OplogIndex::INITIAL).then_some(OplogReadBatch::CREATE)
     }
 
     /// Whether the check of a read of `count` entries from `start` needs the retained start. An
     /// empty read and a read of the `Create` entry alone are always allowed, because the `Create`
     /// entry is the identity of the agent.
     pub(super) fn read_needs_start(start: OplogIndex, count: u64) -> bool {
-        count != 0 && OplogRange { start, count } != OplogRange::CREATE
+        count != 0 && OplogReadBatch { start, count } != OplogReadBatch::CREATE
     }
 
     /// Checks a read of `count` entries from `start` in the oplog of `agent_id`. A read that

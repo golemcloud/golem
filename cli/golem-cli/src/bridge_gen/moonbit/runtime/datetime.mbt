@@ -17,10 +17,11 @@
 /// fraction. The year is in `0000..9999` in UTC, so every value has an RFC 3339
 /// form. `Show` and `Datetime::to_string` print it in UTC with a `Z` suffix and
 /// up to nine fraction digits.
+#derive(Eq, Compare, Hash)
 pub struct Datetime {
   priv seconds : Int64
   priv nanoseconds : UInt
-} derive(Eq, Compare, Hash)
+}
 
 ///|
 pub extend Datetime with Eq::{equal, not_equal}

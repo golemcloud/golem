@@ -38,6 +38,7 @@ pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
 pub mod custom_durability_scala;
+mod custom_durability_support;
 pub mod durability;
 pub mod durability_effect;
 pub mod effect_permissions;
@@ -509,6 +510,12 @@ test_component!(
     "agent_update_v1",
     "it_agent_update_v1_release",
     "it:agent-update"
+);
+test_component!(
+    snapshot_decline,
+    "snapshot_decline",
+    "snapshot_decline_release",
+    "snapshot:decline"
 );
 test_component!(
     agent_update_v2,

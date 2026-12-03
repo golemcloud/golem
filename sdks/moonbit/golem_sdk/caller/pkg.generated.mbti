@@ -13,16 +13,18 @@ import {
 pub fn holds_stream(@types.SchemaValueTree) -> Bool
 
 // Errors
+#derive(@debug.Debug)
 pub suberror PrincipalRefParseError {
   PrincipalRefParseError(String)
-} derive(@debug.Debug)
+}
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum AccountAuthentication {
   ApiToken
   BootstrapToken
   SignIn
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct AccountPrincipal {
   principal_ref : PrincipalRef
@@ -70,19 +72,21 @@ pub fn Principal::principal_ref(Self) -> PrincipalRef?
 pub fn Principal::to_string(Self) -> String
 pub impl Show for Principal
 
+#derive(Eq, @debug.Debug)
 pub(all) enum PrincipalKind {
   User
   Account
   Agent
   Tool
   Anonymous
-} derive(Eq, @debug.Debug)
+}
 pub fn PrincipalKind::to_string(Self) -> String
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct PrincipalRef {
   issuer : String
   subject : String
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn PrincipalRef::equals(Self, Self) -> Bool
 pub fn PrincipalRef::new(String, String) -> Self
 pub fn PrincipalRef::parse(String) -> Self raise PrincipalRefParseError

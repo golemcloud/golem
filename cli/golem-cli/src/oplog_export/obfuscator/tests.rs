@@ -1265,8 +1265,9 @@ fn value_fields_only_with_keep_flags() {
 fn host_managed_values_redacted() {
     let secret = SchemaValue::Secret(golem_common::schema::SecretValuePayload {
         secret_id: Uuid::from_u128(99),
+        environment_id: Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["MARKERKEY".into()]),
-        version: 1,
         resolved_at: jiff::Timestamp::now(),
         category: Some("MARKERCAT".into()),
     });
@@ -4342,6 +4343,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
