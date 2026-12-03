@@ -1927,7 +1927,7 @@ dependencies = [
 [[package]]
 name = "componentize-py"
 version = "0.25.0"
-source = "git+https://github.com/golemcloud/componentize-py?rev=259791115ab86a35b106bc951819afd88fdb6163#259791115ab86a35b106bc951819afd88fdb6163"
+source = "git+https://github.com/golemcloud/componentize-py?rev=45416d06255c7f46fcb6627c1e150dc978aa8891#45416d06255c7f46fcb6627c1e150dc978aa8891"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1957,7 +1957,7 @@ dependencies = [
 [[package]]
 name = "componentize-py-test-generator"
 version = "0.25.0"
-source = "git+https://github.com/golemcloud/componentize-py?rev=259791115ab86a35b106bc951819afd88fdb6163#259791115ab86a35b106bc951819afd88fdb6163"
+source = "git+https://github.com/golemcloud/componentize-py?rev=45416d06255c7f46fcb6627c1e150dc978aa8891#45416d06255c7f46fcb6627c1e150dc978aa8891"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
