@@ -7654,7 +7654,7 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
             AgentMode::Durable,
             OplogRetention::FULL,
             None,
-            Some(start),
+            OplogRange::new(Some(start), None).unwrap(),
         )
         .await
         .unwrap();
@@ -7688,13 +7688,13 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
             OwnerKind::ComponentAgent,
             None,
             None,
-            Some(start),
-            after,
+            OplogRange::new(Some(start), Some(after)).unwrap(),
             page_limits(1_000_000, 0),
-            OplogScanAllowance {
+            Some(OplogScanAllowance {
                 entries: 100,
                 millis: 600_000,
-            },
+            }),
+            ScanBudget::default(),
             ClaimVisibility::Hidden,
         )
         .await
@@ -7781,6 +7781,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
         next_oplog_index: page.next_oplog_index.as_u64(),
         current_component_revision: page.current_component_revision.into(),
         query_hash: OplogCursor::query_hash(None),
+        scan_to: None,
     };
     let guest = get_guest_oplog_chunk(
         Arc::new(AnyRevisionComponentService),
@@ -7826,7 +7827,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
         AgentMode::Durable,
         OplogRetention::FULL,
         Some(cursor.clone()),
-        Some(OplogIndex::INITIAL),
+        OplogRange::ALL,
     )
     .await
     .unwrap();
@@ -7861,13 +7862,13 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
         OwnerKind::ComponentAgent,
         None,
         Some(cursor),
-        Some(OplogIndex::INITIAL),
-        after,
+        OplogRange::new(Some(OplogIndex::INITIAL), Some(after)).unwrap(),
         page_limits(1_000_000, 0),
-        OplogScanAllowance {
+        Some(OplogScanAllowance {
             entries: 100,
             millis: 600_000,
-        },
+        }),
+        ScanBudget::default(),
         ClaimVisibility::Hidden,
     )
     .await
