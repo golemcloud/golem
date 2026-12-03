@@ -1,4 +1,5 @@
 use anyhow::{Context, ensure};
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -7,6 +8,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+
+use crate::api::interruption::support::OPEN_CALL_TIMEOUT;
+
+/// How long `Peer::finish` waits for the accept loop and its handlers to stop.
+const PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const FIRST: &[u8] = b"h";
 pub(super) const BODY: &[u8] = b"hello-body";
@@ -84,17 +90,23 @@ impl Peer {
     }
 
     pub async fn request(&mut self) -> anyhow::Result<Request> {
-        tokio::time::timeout(Duration::from_secs(15), self.requests.recv())
-            .await
-            .context("peer did not send HTTP headers and first bounded chunk")?
-            .context("peer stopped")?
+        within(
+            OPEN_CALL_TIMEOUT,
+            "peer did not send HTTP headers and first bounded chunk",
+            self.requests.recv(),
+        )
+        .await?
+        .context("peer stopped")?
     }
 
     pub async fn first_closed(&mut self) -> anyhow::Result<()> {
-        let number = tokio::time::timeout(Duration::from_secs(10), self.closed.recv())
-            .await
-            .context("HTTP socket stayed open with the next body bytes withheld")?
-            .context("peer stopped before socket closure")??;
+        let number = within(
+            GATE_TIMEOUT,
+            "HTTP socket stayed open with the next body bytes withheld",
+            self.closed.recv(),
+        )
+        .await?
+        .context("peer stopped before socket closure")??;
         ensure!(number == 1, "wrong socket closed: {number}");
         Ok(())
     }
@@ -137,12 +149,12 @@ impl Peer {
 
     pub async fn finish(&mut self) -> anyhow::Result<()> {
         self.shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(5), &mut self.task).await {
+        match within(PEER_SHUTDOWN_TIMEOUT, "peer shutdown", &mut self.task).await {
             Ok(result) => result?,
             Err(error) => {
                 self.task.abort();
                 let _ = (&mut self.task).await;
-                Err(error.into())
+                Err(error)
             }
         }
     }

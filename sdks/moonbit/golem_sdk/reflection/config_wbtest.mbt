@@ -163,6 +163,7 @@ test "reflected config preserves absent and native option defaults" {
       http_mount: None,
       snapshotting: @common.Snapshotting::Disabled,
       config,
+      a2a: None,
     },
   })
   let declarations = reflected.config()

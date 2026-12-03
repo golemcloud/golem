@@ -23,9 +23,16 @@ pub mod config;
 /// Higher level DSL for expressing common steps of tests and benchmarks
 pub mod dsl;
 
+/// In-process HTTP stubs that test components call
+pub mod local_http;
+
 pub mod model;
 pub use golem_model_mock as model_mock;
 pub mod oidc;
+pub mod oplog;
+
+/// The callback server of the `oplog-processor` test component
+pub mod oplog_processor;
 
 pub type Result<T> = anyhow::Result<T>;
 

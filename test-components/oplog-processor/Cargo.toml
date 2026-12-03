@@ -15,6 +15,7 @@ path = "src/lib.rs"
 futures = "0.3.31"
 golem-rust = { path = "../../sdks/rust/golem-rust", features = [
     "export_oplog_processor",
+    "export_golem_agentic",
 ] }
 http = "1.3.1"
 serde = { version = "1", features = ["derive"] }

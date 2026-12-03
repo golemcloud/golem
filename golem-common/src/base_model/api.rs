@@ -25,6 +25,8 @@ pub mod error_code {
     // --- Authentication / Authorization ---
     pub const AUTH_FORBIDDEN: &str = "AUTH_FORBIDDEN";
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
+    /// The audit record of an allowed management read or control cannot be written; retry later.
+    pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
@@ -48,6 +50,7 @@ pub mod error_code {
     pub const AGENT_SECRET_NOT_FOUND: &str = "AGENT_SECRET_NOT_FOUND";
     pub const AGENT_TYPE_NOT_FOUND: &str = "AGENT_TYPE_NOT_FOUND";
     pub const APPLICATION_NOT_FOUND: &str = "APPLICATION_NOT_FOUND";
+    pub const ARTIFACT_NOT_FOUND: &str = "ARTIFACT_NOT_FOUND";
     pub const CARD_NOT_FOUND: &str = "CARD_NOT_FOUND";
     pub const COMPONENT_NOT_FOUND: &str = "COMPONENT_NOT_FOUND";
     pub const DEPLOYMENT_NOT_FOUND: &str = "DEPLOYMENT_NOT_FOUND";
@@ -60,6 +63,7 @@ pub mod error_code {
     pub const PLAN_NOT_FOUND: &str = "PLAN_NOT_FOUND";
     pub const PLUGIN_REGISTRATION_NOT_FOUND: &str = "PLUGIN_REGISTRATION_NOT_FOUND";
     pub const PERMISSION_SHARE_NOT_FOUND: &str = "PERMISSION_SHARE_NOT_FOUND";
+    pub const PROMISE_NOT_FOUND: &str = "PROMISE_NOT_FOUND";
     pub const REFERENCED_TOOL_RELEASE_NOT_FOUND: &str = "REFERENCED_TOOL_RELEASE_NOT_FOUND";
     pub const REFERENCED_TOOL_MIDDLEWARE_RELEASE_NOT_FOUND: &str =
         "REFERENCED_TOOL_MIDDLEWARE_RELEASE_NOT_FOUND";
@@ -69,6 +73,8 @@ pub mod error_code {
     pub const INVOCATION_NOT_FOUND: &str = "INVOCATION_NOT_FOUND";
     pub const ROUTE_NOT_FOUND: &str = "ROUTE_NOT_FOUND";
     pub const SECURITY_SCHEME_NOT_FOUND: &str = "SECURITY_SCHEME_NOT_FOUND";
+    pub const STREAM_NOT_FOUND: &str = "STREAM_NOT_FOUND";
+    pub const TASK_NOT_FOUND: &str = "TASK_NOT_FOUND";
     pub const TOKEN_NOT_FOUND: &str = "TOKEN_NOT_FOUND";
     pub const TOOL_NOT_FOUND: &str = "TOOL_NOT_FOUND";
     pub const TOOL_MIDDLEWARE_RELEASE_NOT_FOUND: &str = "TOOL_MIDDLEWARE_RELEASE_NOT_FOUND";
@@ -76,6 +82,7 @@ pub mod error_code {
         "TOOL_MIDDLEWARE_PUBLICATION_MIDDLEWARE_NOT_FOUND";
     pub const TOOL_PUBLICATION_TOOL_NOT_FOUND: &str = "TOOL_PUBLICATION_TOOL_NOT_FOUND";
     pub const TOOL_RELEASE_NOT_FOUND: &str = "TOOL_RELEASE_NOT_FOUND";
+    pub const WEBHOOK_NOT_FOUND: &str = "WEBHOOK_NOT_FOUND";
 
     // --- Already exists / conflicts ---
     pub const IDEMPOTENCY_CONFLICT: &str = "IDEMPOTENCY_CONFLICT";
@@ -282,6 +289,9 @@ pub mod error_code {
     /// An oplog read refuses its cursor: the cursor points past the end of the agent's oplog, or
     /// it came from the pages of another query. The caller starts again without a cursor.
     pub const STALE_CURSOR: &str = "STALE_CURSOR";
+    /// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
+    /// entry before that start. The error names where the oplog starts.
+    pub const OPLOG_EXPIRED: &str = "OPLOG_EXPIRED";
     pub const TYPE_CHECKER_ERROR: &str = "TYPE_CHECKER_ERROR";
     pub const UNKNOWN_OIDC_STATE: &str = "UNKNOWN_OIDC_STATE";
     pub const VALIDATION_ERROR: &str = "VALIDATION_ERROR";

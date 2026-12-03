@@ -526,7 +526,7 @@ pub(super) async fn run_session(
                                     return;
                                 }
                             }
-                            permit.send(HttpSessionEvent::StreamEnd(end));
+                            permit.send(HttpSessionEvent::StreamEnd(Box::new(end)));
                         }
                         invocation_response::Response::Result(result) => {
                             output.discover_result_streams(&result.new_stream_mappings);

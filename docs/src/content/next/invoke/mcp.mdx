@@ -264,6 +264,11 @@ Golem provides special data types that map naturally to MCP content types:
 - **`UnstructuredBinary`** — for binary blobs and images, mapped to MCP binary content
 - **`UnstructuredText`** — for text with MIME types, mapped to MCP text content
 - **`Multipart`** — for multipart data, supporting mixed content in a single response
+- **The [standard multimodal value](/next/type-mapping#standard-multimodal-value)** — each part becomes one MCP content block:
+  - a text part becomes text content;
+  - an inline binary part becomes image content for an `image/*` media type, audio content for an `audio/*` media type, and a blob resource otherwise;
+  - a URL binary part becomes a resource link;
+  - a data part becomes its JSON text.
 
 These types allow agents to exchange rich content with MCP clients beyond simple JSON values.
 
