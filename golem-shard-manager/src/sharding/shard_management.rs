@@ -843,10 +843,10 @@ impl ShardManagement {
         // like any other, so a pass that took work off it is never skipped here.
         //
         // The exception is the very first write against a store that holds nothing. The persisted
-        // state is also the only record of `number_of_shards`, and a replica configured for a
-        // different count is refused by comparing against it, so a cluster whose first executor has
-        // not registered yet would have nothing for that check to disagree with. One write on first
-        // boot; from then on the revision is set and an idle pass writes nothing.
+        // state is also the only record of `number_of_shards`. A replica refuses a stored state
+        // whose count is not its own count, so a cluster whose first executor has not registered
+        // yet would have nothing for that check to disagree with. One write on first boot; from
+        // then on the revision is set and an idle pass writes nothing.
         if next_shard_state == *current_shard_state && *external_revision != NO_REVISION {
             return Ok((outcome, current_shard_state.revision));
         }

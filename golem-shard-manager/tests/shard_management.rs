@@ -2139,9 +2139,9 @@ async fn a_shard_count_mismatch_is_refused_before_the_worker_can_act() {
     .await;
 
     let err = started.err().expect(
-        "A replica configured for a different shard count than the stored state must refuse to \
-         start: the stored value governs routing, so continuing would route at a count this \
-         replica does not believe in.",
+        "A replica must refuse to start on a stored state whose shard count is not its own \
+         count: the stored value governs routing, so continuing would route at a count this \
+         replica does not use.",
     );
     assert!(
         err.to_string().contains("written with 4 shards")
