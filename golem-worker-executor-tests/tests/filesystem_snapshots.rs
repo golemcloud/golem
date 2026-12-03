@@ -3009,6 +3009,98 @@ async fn a_named_manual_update_record_fails_a_start_without_filesystem_snapshots
     .await
 }
 
+#[test]
+#[timeout("4m")]
+async fn a_failed_manual_update_does_not_advance_the_invocation_snapshot_counter(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for restart in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        with_snapshot_store(|store| async move {
+            let overrides = || {
+                let mut overrides = snapshotting(&store, Duration::from_secs(30), None);
+                let configure = overrides.configure.take();
+                overrides.configure = Some(Arc::new(move |config| {
+                    if let Some(configure) = &configure {
+                        configure(config);
+                    }
+                    config.oplog.default_snapshotting =
+                        SnapshotPolicy::EveryNInvocation { count: 3 };
+                }));
+                overrides
+            };
+            let mut executor = start_with_overrides(deps, &context, overrides()).await?;
+            let agent = Agent::start(
+                &executor,
+                &context,
+                initial_file_system,
+                "failed-update-counter",
+                &[],
+            )
+            .await?;
+            // The constructor is completion one. A write is completion two and gives the
+            // manual update a changed file to upload, so the storage failure is exercised.
+            agent
+                .apply_all(
+                    &executor,
+                    &[Operation::Write {
+                        path: "first.txt",
+                        content: "first",
+                    }],
+                )
+                .await?;
+            let updated = executor
+                .update_component_with_files(
+                    &agent.component.id,
+                    AGENT_TYPE,
+                    "it_initial_file_system_release",
+                    vec![],
+                )
+                .await?;
+            store.fail_next_saves(1);
+            executor
+                .manual_update_worker(&agent.worker_id, updated.revision, false)
+                .await?;
+            let failed = agent.failed_updates(&executor).await?;
+            assert_eq!(failed.len(), 1, "{failed:?}");
+
+            if restart {
+                executor.release().await?;
+                executor = start_with_overrides(deps, &context, overrides()).await?;
+            }
+            agent
+                .apply_all(
+                    &executor,
+                    &[Operation::Write {
+                        path: "second.txt",
+                        content: "second",
+                    }],
+                )
+                .await?;
+            agent.confirmed(&executor).await?;
+            let oplog = executor
+                .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+                .await?;
+            let completions_before_snapshot = oplog
+                .iter()
+                .take_while(|entry| !matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+                .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                .count();
+            assert_eq!(
+                completions_before_snapshot, 3,
+                "the failed update must not count as a completion (restart={restart})"
+            );
+            executor.release().await?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 /// A pending manual update whose filesystem snapshot the store lost fails the update with a
 /// stable code, and the agent keeps running on its source revision with its files.
 #[test]

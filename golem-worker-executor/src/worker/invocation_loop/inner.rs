@@ -465,7 +465,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             pickup_span.record("idempotency_key", tracing::field::display(idempotency_key));
         }
 
-        let outcome = async {
+        let (outcome, completed) = async {
             let mut store = self.store.lock().await;
             let mut invocation = Invocation {
                 owned_agent_id: self.owned_agent_id.clone(),
@@ -485,7 +485,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
 
         match outcome {
             CommandOutcome::Continue => {
-                self.on_external_invocation_completed().await;
+                if completed
+                    || !matches!(
+                        self.parent.snapshot_policy(),
+                        SnapshotPolicy::EveryNInvocation { .. }
+                    )
+                {
+                    self.on_external_invocation_completed().await;
+                }
                 // Fairness: after completing one external durable
                 // invocation, yield to the scheduler so other same-account
                 // agents get a chance to run. The worker will self-wake
