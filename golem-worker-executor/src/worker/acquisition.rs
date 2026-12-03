@@ -1320,10 +1320,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             newly_created,
         } = metadata;
         let mut acquisition_deps = self.deps.clone();
-        if let Some(frozen) = crate::services::oplog::downcast_oplog::<
+        let frozen_oplog = crate::services::oplog::downcast_oplog::<
             crate::services::oplog::sealed_reader::SealedOplog,
-        >(&oplog)
-        {
+        >(&oplog);
+        if let Some(frozen) = &frozen_oplog {
             let service = acquisition_deps
                 .worker_service()
                 .with_stream_session_index(frozen.stream_session_index())?;
@@ -1361,14 +1361,28 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             persisted_status = Some(initial_status);
         } else {
             let reconstructed_status = current_status.load_full();
-            deps.worker_service()
-                .set_assignment_tracking(
-                    &owned_agent_id,
-                    initial_worker_metadata.fingerprint,
-                    reconstructed_status.as_ref(),
-                )
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
+            if persisted_status.is_none() && frozen_oplog.is_none() {
+                deps.shard_service()
+                    .check_worker(&owned_agent_id.agent_id)?;
+                deps.worker_service()
+                    .update_cached_status(
+                        &owned_agent_id,
+                        initial_worker_metadata.fingerprint,
+                        None,
+                        reconstructed_status.as_ref().clone(),
+                    )
+                    .await?;
+                persisted_status = Some(reconstructed_status.as_ref().clone());
+            } else {
+                deps.worker_service()
+                    .set_assignment_tracking(
+                        &owned_agent_id,
+                        initial_worker_metadata.fingerprint,
+                        reconstructed_status.as_ref(),
+                    )
+                    .await
+                    .map_err(WorkerExecutorError::runtime)?;
+            }
         }
 
         let current_status_snapshot = current_status.load_full();

@@ -264,6 +264,134 @@ async fn an_unknown_primary_version_fails_only_its_agent_and_a_cache_version_is_
     Ok(())
 }
 
+#[test]
+#[timeout("4m")]
+async fn a_rebuilt_status_publication_failure_refuses_acquisition_and_can_be_retried(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::HasActiveAgents;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|runtime| {
+            runtime.oplog.indexed_storage_layers = 1;
+            runtime.oplog.blob_storage_layers = 0;
+            runtime.suspend.suspend_after = Duration::from_secs(300);
+        })),
+        wrap_key_value_storage: Some(Arc::new({
+            let faults = faults.clone();
+            move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let key = agent_key!("Counter", "failed-cache-publication");
+    let id = executor.start_agent(&component.id, key.clone()).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &key, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    executor
+        .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    let fingerprint = executor
+        .active_agent(&id)
+        .await
+        .expect("the created agent is resident")
+        .primary()
+        .get_initial_worker_metadata()
+        .fingerprint;
+    executor.release().await?;
+
+    let kv = SqliteKeyValueStorage::configured(&sqlite_storage_config(deps, &context)).await?;
+    let namespace = KeyValueStorageNamespace::AgentStatus {
+        owned_agent_id: id.clone(),
+        fingerprint,
+    };
+    kv.with_entity("test", "corrupt_version", "status")
+        .set_raw(namespace.clone(), "core", &[255])
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    // Let the publication read its compare-and-set baseline, then fail the mutation.
+    faults.fail_after(
+        "update_status",
+        1,
+        1,
+        KeyValueStorageError::other("rebuilt status publication refused"),
+    );
+    let result = executor
+        .services()
+        .active_agents()
+        .get_existing_with_fingerprint(executor.services(), &id, Some(fingerprint))
+        .await;
+    let error = result
+        .err()
+        .expect("a failed publication must refuse acquisition");
+    assert!(
+        error
+            .to_string()
+            .contains("rebuilt status publication refused")
+    );
+    assert_eq!(executor.instance_load_count(&id.agent_id), 0);
+    assert!(
+        executor
+            .services()
+            .active_agents()
+            .try_get(&id)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        kv.with_entity("test", "read_cache", "status")
+            .get_raw(namespace.clone(), "core")
+            .await
+            .map_err(anyhow::Error::msg)?,
+        Some(Bytes::from_static(&[255]))
+    );
+
+    faults.clear();
+    executor
+        .services()
+        .active_agents()
+        .get_existing_with_fingerprint(executor.services(), &id, Some(fingerprint))
+        .await?;
+    let rebuilt = kv
+        .with_entity("test", "read_cache", "status")
+        .get_raw(namespace, "core")
+        .await
+        .map_err(anyhow::Error::msg)?
+        .expect("the acquisition must repair the cache before returning");
+    assert!(
+        golem_common::serialization::decode::<golem_common::model::AgentStatusRecord>(&rebuilt)
+            .is_ok()
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &key, "count", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    Ok(())
+}
+
 /// Archives the oplogs of idle agents within a second, into the compressed level only.
 fn archiving_config() -> OplogConfig {
     OplogConfig {
