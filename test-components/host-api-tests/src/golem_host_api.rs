@@ -290,6 +290,13 @@ pub trait GolemHostApi {
         entry_index: u64,
         divergence_index: u64,
     ) -> Result<(), String>;
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the agent's own oplog,
+    /// whose result refers to the `AgentInvocationReturned` at `returned_index`.
+    fn enrich_forged_finished_result(
+        &self,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -1219,6 +1226,36 @@ impl GolemHostApi for GolemHostApiImpl {
         oplog::enrich_oplog_entries(
             metadata.environment_id,
             wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_finished_result(
+        &self,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::AgentInvocationFinished(
+            oplog::RawAgentInvocationFinishedParameters {
+                timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                invocation_id: oplog::Uuid {
+                    high_bits: 0x2244,
+                    low_bits: 0x2244,
+                },
+                result: oplog::FinishedResult::Returned(returned_index),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: metadata.component_revision,
+            },
+        );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            metadata.agent_id,
             vec![(entry_index, entry)],
             metadata.component_revision,
         )

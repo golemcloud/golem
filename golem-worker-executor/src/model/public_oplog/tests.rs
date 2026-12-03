@@ -815,6 +815,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -846,6 +847,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -1023,6 +1025,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
@@ -1058,6 +1061,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await;
         assert_eq!(
@@ -1101,6 +1105,7 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -2841,6 +2846,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap_or_else(|err| panic!("rendering oplog entry {index} failed: {err}"));
@@ -3100,6 +3106,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
         ClaimVisibility::Hidden,
         None,
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -3349,6 +3356,7 @@ async fn referring_host_responses_resolve_the_journal_and_keep_the_public_shape(
                 ClaimVisibility::Hidden,
                 None,
                 None,
+                &mut UnrestrictedOwnerStarts,
             )
             .await;
             if invalid {
@@ -3565,6 +3573,7 @@ async fn remote_public_projection_matches_inline_for_nested_rpc_and_custom_error
                 ClaimVisibility::Hidden,
                 None,
                 None,
+                &mut UnrestrictedOwnerStarts,
             )
             .await
             .unwrap();
@@ -3639,6 +3648,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
@@ -4631,6 +4641,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         ClaimVisibility::Hidden,
         Some(&[plugin]),
         None,
+        &mut UnrestrictedOwnerStarts,
     )
     .await
     .unwrap();
@@ -5242,6 +5253,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             ClaimVisibility::Hidden,
             None,
             None,
+            &mut UnrestrictedOwnerStarts,
         )
         .await
         .unwrap();
@@ -7368,4 +7380,345 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
             ("guest batch", vec![(after.next(), initial)]),
         ]
     );
+}
+
+/// The kinds of entry whose public form reads the entry that holds its result.
+#[derive(Clone, Copy, Debug)]
+enum ReferredResult {
+    /// An `AgentInvocationFinished` that refers to its `AgentInvocationReturned`.
+    Returned,
+    /// An RPC `End` that refers to the `RemoteResult` session record of the call.
+    RpcSession,
+    /// A tool `End` that refers to the `RemoteResult` session record of the tool.
+    ToolSession,
+}
+
+/// An oplog whose last entry is a terminal of `kind` that refers to an entry before it, with the
+/// search query that matches the terminal, the index of the terminal, and the indexes outside the
+/// terminal that a guest batch of the terminal alone reads, in their order.
+async fn referred_result_oplog(
+    kind: ReferredResult,
+) -> (
+    Arc<PrimaryOplogService>,
+    OwnedAgentId,
+    OplogIndex,
+    Vec<OplogIndex>,
+    &'static str,
+) {
+    use golem_common::model::durable_stream::{
+        DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
+        StreamSessionRemoteResultRecord,
+    };
+    use golem_common::model::oplog::payload::types::{
+        RecordedRpcResult, RecordedToolResult, RemoteResultReference,
+    };
+    use golem_common::model::oplog::{
+        FinishedResult, HostResponseGolemRpcInvokeAndAwait, ReturnedValue,
+    };
+
+    let (service, owner, oplog) = open_test_oplog("referred-result").await;
+    let value = golem_common::schema::streaming::encode_recursive_stream_value(
+        &SchemaValue::String("the referred result".into()),
+        |_, _| Ok(0),
+    )
+    .unwrap()
+    .encode_to_vec();
+    let (terminal, reads, query) = match kind {
+        ReferredResult::Returned => {
+            let invocation_id = Uuid::from_u128(0x2244).into();
+            let returned = oplog
+                .add(OplogEntry::AgentInvocationReturned {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id,
+                    result: oplog
+                        .upload_payload(&ReturnedValue {
+                            value,
+                            stream_bindings: vec![],
+                        })
+                        .await
+                        .unwrap(),
+                    method_name: None,
+                    component_revision: ComponentRevision::INITIAL,
+                })
+                .await
+                .unwrap();
+            let finished = oplog
+                .add(OplogEntry::AgentInvocationFinished {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id,
+                    result: FinishedResult::Returned(returned),
+                    method_name: None,
+                    consumed_fuel: 0,
+                    component_revision: ComponentRevision::INITIAL,
+                    awaits_settlement: false,
+                })
+                .await
+                .unwrap();
+            (finished, vec![returned], "agent-invocation-finished")
+        }
+        ReferredResult::RpcSession | ReferredResult::ToolSession => {
+            let tool = matches!(kind, ReferredResult::ToolSession);
+            let start = oplog
+                .add(OplogEntry::Start {
+                    timestamp: Timestamp::now_utc(),
+                    parent_start_index: None,
+                    function_name: if tool {
+                        HostFunctionName::GolemEntityInvoke
+                    } else {
+                        HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+                    },
+                    invocation_id: None,
+                    observational_owner: None,
+                    request: tool.then(|| {
+                        OplogPayload::Inline(Box::new(test_entity_request(
+                            &owner,
+                            AgentEntity::Tool(ToolName::try_from("referred").unwrap()),
+                            EntityCallMode::Synchronous,
+                            None,
+                            "input".to_string().into_typed_schema_value().unwrap(),
+                        )))
+                    }),
+                    durable_function_type: DurableFunctionType::WriteRemote,
+                    span_started: None,
+                    denial: None,
+                })
+                .await
+                .unwrap();
+            let session_key = StreamRegistrationInvocation::Local(Uuid::from_u128(0x2245).into());
+            let session = oplog
+                .add(OplogEntry::StreamSession {
+                    timestamp: Timestamp::now_utc(),
+                    entity_parent_start_index: tool.then_some(start),
+                    record: oplog
+                        .upload_payload(&StreamSessionRecord::RemoteResult(
+                            StreamSessionRemoteResultRecord {
+                                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                                session_key: session_key.clone(),
+                                result: value,
+                                stream_mappings: vec![],
+                            },
+                        ))
+                        .await
+                        .unwrap(),
+                    summary: None,
+                })
+                .await
+                .unwrap();
+            let reference = RemoteResultReference {
+                index: session,
+                session_key,
+            };
+            let response: HostResponse = if tool {
+                HostResponseEntityInvocation {
+                    result: Ok(SerializableToolOperationTerminal {
+                        body_execution: SerializableEntityBodyExecution::Executed,
+                        result: RecordedToolResult::Remote {
+                            reference,
+                            graph: SchemaGraph::anonymous(SchemaType::string()),
+                            custom_error: None,
+                        },
+                        admission_refusal: None,
+                    }
+                    .into_typed_schema_value()
+                    .unwrap()),
+                }
+                .into()
+            } else {
+                HostResponseGolemRpcInvokeAndAwait {
+                    result: RecordedRpcResult::Remote(reference),
+                }
+                .into()
+            };
+            let end = oplog
+                .add(OplogEntry::end(
+                    start,
+                    Some(oplog.upload_payload(&response).await.unwrap()),
+                    false,
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+            (end, vec![start, session], "end")
+        }
+    };
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    (service, owner, terminal, reads, query)
+}
+
+/// The public form of a terminal reads the entry that holds its result: the
+/// `AgentInvocationReturned` of an `AgentInvocationFinished`, or the `RemoteResult` session record
+/// of an RPC or a tool `End`. A guest batch whose grant check does not cover that entry reads it
+/// only after its access allows it, and fails without reading it when the access refuses it. The
+/// `Start` of an RPC or a tool, which the public form of its `End` also reads, is checked by the
+/// attribution of the `End` before the public form reads it. With an access that allows every
+/// entry, the batch gives the same entry as a remote read.
+#[test]
+async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_allows_it() {
+    for kind in [
+        ReferredResult::Returned,
+        ReferredResult::RpcSession,
+        ReferredResult::ToolSession,
+    ] {
+        let (service, owner, terminal, reads, query) = referred_result_oplog(kind).await;
+        let guest_chunk = async |access: &mut RecordingOwnerStarts| {
+            get_guest_oplog_chunk(
+                Arc::new(PanicComponentService),
+                service.clone(),
+                &owner,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                terminal,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                1,
+                ClaimVisibility::Hidden,
+                access,
+            )
+            .await
+            .map(|chunk| chunk.entries)
+        };
+        let guest_search = async |access: &mut RecordingOwnerStarts| {
+            search_guest_oplog(
+                Arc::new(PanicComponentService),
+                service.clone(),
+                &owner,
+                AgentMode::Durable,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                terminal,
+                None,
+                1,
+                Some(ComponentRevision::INITIAL),
+                |_| async { Ok(ComponentRevision::INITIAL) },
+                query,
+                ScanBudget::default(),
+                ClaimVisibility::Hidden,
+                access,
+            )
+            .await
+            .map(|search| search.entries)
+        };
+        let remote = get_public_oplog_chunk(
+            Arc::new(PanicComponentService),
+            service.clone(),
+            &owner,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            terminal,
+            1,
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap()
+        .entries;
+        assert_eq!(remote.len(), 1, "{kind:?}");
+
+        for search in [false, true] {
+            let read = async |access: &mut RecordingOwnerStarts| {
+                if search {
+                    guest_search(access).await
+                } else {
+                    guest_chunk(access).await
+                }
+            };
+            let mut access = RecordingOwnerStarts::default();
+            assert_eq!(
+                read(&mut access).await.as_ref(),
+                Ok(&remote),
+                "{kind:?}, search {search}"
+            );
+            assert_eq!(access.checked, reads, "{kind:?}, search {search}");
+            for (denied, index) in reads.iter().enumerate() {
+                let mut access = RecordingOwnerStarts::denying(*index);
+                assert_eq!(
+                    read(&mut access).await,
+                    Err(RecordingOwnerStarts::DENIED.to_string()),
+                    "{kind:?}, search {search}, denied {index}"
+                );
+                assert_eq!(
+                    access.checked,
+                    reads[..=denied],
+                    "{kind:?}, search {search}: the batch reads nothing after the refused entry"
+                );
+            }
+        }
+    }
+}
+
+/// A guest batch neither checks nor reads a referred result below the retained start: the oplog
+/// no longer keeps it, so the batch fails as expired. This holds also at index 1, which the oplog
+/// lets a reader read alone below the retained start.
+#[test]
+async fn a_guest_batch_checks_and_reads_no_referred_result_below_the_retained_start() {
+    use golem_common::model::oplog::{FinishedResult, ReturnedValue};
+
+    let retained = RetainedAttribution::new().await;
+    let invocation_id = Uuid::from_u128(0x2246).into();
+    let returned = retained
+        .oplog
+        .add(OplogEntry::AgentInvocationReturned {
+            timestamp: Timestamp::now_utc(),
+            invocation_id,
+            result: retained
+                .oplog
+                .upload_payload(&ReturnedValue {
+                    value: vec![],
+                    stream_bindings: vec![],
+                })
+                .await
+                .unwrap(),
+            method_name: None,
+            component_revision: ComponentRevision::INITIAL,
+        })
+        .await
+        .unwrap();
+    let finished = retained
+        .oplog
+        .add(OplogEntry::AgentInvocationFinished {
+            timestamp: Timestamp::now_utc(),
+            invocation_id,
+            result: FinishedResult::Returned(returned),
+            method_name: None,
+            consumed_fuel: 0,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(returned, OplogIndex::INITIAL);
+    retained.oplog.commit(CommitLevel::Always).await.unwrap();
+    retained.advance(finished).await;
+
+    let mut access = RecordingOwnerStarts::default();
+    let error = get_guest_oplog_chunk(
+        Arc::new(PanicComponentService),
+        retained.oplog_service.clone(),
+        &retained.owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        finished,
+        Some(ComponentRevision::INITIAL),
+        |_| async { Ok(ComponentRevision::INITIAL) },
+        1,
+        ClaimVisibility::Hidden,
+        &mut access,
+    )
+    .await
+    .err()
+    .expect("the referred result is expired");
+    assert!(
+        error.contains(&format!("expired: it starts at index {finished}")),
+        "{error}"
+    );
+    assert_eq!(access.checked, vec![]);
 }

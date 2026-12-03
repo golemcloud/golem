@@ -155,6 +155,31 @@ impl<Ctx: WorkerCtx> OwnerStartAccess for GuestOwnerStarts<'_, Ctx> {
     }
 }
 
+/// The access of the public form of the entries that a guest passes to `enrich-oplog-entries`.
+/// The grant check of the call covers the indexes of these entries. The public form fails as
+/// expired at an entry below the retained start, without a grant check and without a read, also
+/// at index 1, which the oplog lets a reader read alone. Any other entry that the public form
+/// reads needs `access`.
+struct EnrichedEntries<'a, A> {
+    passed: BTreeSet<OplogIndex>,
+    agent_id: &'a AgentId,
+    retention: OplogRetention,
+    access: &'a mut A,
+}
+
+impl<A: OwnerStartAccess> OwnerStartAccess for EnrichedEntries<'_, A> {
+    async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())?;
+        if self.passed.contains(&index) {
+            Ok(())
+        } else {
+            self.access.check(index).await
+        }
+    }
+}
+
 /// Reads the expected requests of the replay divergences in a guest batch of `count` indexes
 /// from `start` that lie outside the batch, which the grant check of the batch does not cover.
 /// Like `enrich-oplog-entries`, it checks the grant for each of these indexes first, and returns
@@ -1134,11 +1159,12 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 }
                 Err(error) => Err(error.clone()),
             };
+            let component_service = self.state.component_service.clone();
+            let oplog_service = self.state.oplog_service();
+            let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
             let result = async {
                 let identity = identity?;
                 let attributions = attributions?;
-                let component_service = self.state.component_service.clone();
-                let oplog_service = self.state.oplog_service();
                 let mut current_revision = ComponentRevision::try_from(component_revision)?;
                 let agent_mode = identity.agent_mode;
                 let retention = oplog_service
@@ -1147,6 +1173,15 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     .map_err(|error| error.to_string())?;
                 // The grant check of the call covers the divergences that the oplog keeps.
                 let expected_request_window = retention.start()..=OplogIndex::from_u64(u64::MAX);
+                let mut access = EnrichedEntries {
+                    passed: entries
+                        .iter()
+                        .map(|(index, _)| OplogIndex::from_u64(*index))
+                        .collect(),
+                    agent_id: &owned_agent_id.agent_id,
+                    retention,
+                    access: &mut access,
+                };
                 let agent_type = &identity.create_parameters().agent_type_name;
                 let pinned_plugins =
                     identity
@@ -1185,6 +1220,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         GUEST_CLAIM_VISIBILITY,
                         pinned_plugins.as_deref(),
                         Some(&expected_request_window),
+                        &mut access,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1197,6 +1233,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
             }
             .await;
+            let result = access.finish(result)?;
 
             handle
                 .complete(self, HostResponseGolemApiOplogEntries { result })
