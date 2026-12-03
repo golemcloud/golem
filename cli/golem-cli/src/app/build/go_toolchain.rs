@@ -222,15 +222,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Makes the pinned preview1 adapter available, downloading it if needed, and
 /// returns its path.
 pub async fn ensure_go_adapter(config: &ApplicationConfig) -> anyhow::Result<PathBuf> {
-    if let Some(path) = std::env::var_os(GO_ADAPTER_ENV_VAR) {
-        let path = PathBuf::from(path);
-        if !path.is_file() {
-            bail!(
-                "{} is set to {}, which is not a file",
-                GO_ADAPTER_ENV_VAR,
-                path.display()
-            );
-        }
+    if let Some(path) = go_adapter_override(
+        std::env::var_os(GO_ADAPTER_ENV_VAR),
+        &fs::current_dir_lexical()?,
+    )? {
         return Ok(path);
     }
 
@@ -277,6 +272,27 @@ pub async fn ensure_go_adapter(config: &ApplicationConfig) -> anyhow::Result<Pat
     fs::rename(&incoming, &path)?;
 
     Ok(path)
+}
+
+/// The adapter `GOLEM_GO_ADAPTER` names, as an absolute path: a relative one is
+/// read from `base_dir`, the CLI's working directory, because each build runs
+/// in its component's directory.
+fn go_adapter_override(
+    value: Option<OsString>,
+    base_dir: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(path) = value else {
+        return Ok(None);
+    };
+    let path = fs::absolute_lexical_path_from_base_dir(Path::new(&path), base_dir);
+    if !path.is_file() {
+        bail!(
+            "{} is set to {}, which is not a file",
+            GO_ADAPTER_ENV_VAR,
+            path.display()
+        );
+    }
+    Ok(Some(path))
 }
 
 fn adapter_installed(path: &Path) -> bool {
@@ -570,6 +586,24 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn a_relative_adapter_override_is_read_from_the_base_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("adapter.wasm"), b"").unwrap();
+        assert!(go_adapter_override(None, dir.path()).unwrap().is_none());
+
+        let path = go_adapter_override(Some("./adapter.wasm".into()), dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert_eq!(path, dir.path().join("adapter.wasm"));
+
+        let error = go_adapter_override(Some("missing.wasm".into()), dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(GO_ADAPTER_ENV_VAR), "{error}");
     }
 
     #[test]
