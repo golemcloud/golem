@@ -7,15 +7,35 @@ const args = process.argv.slice(2)
 const wasmPath = args.find(arg => arg.endsWith(".wasm"))
 if (!wasmPath) {
   console.error(
-    "usage: node scripts/run-wasm-test.mjs [--test-args <json>] <test.wasm>",
+    "usage: node scripts/run-wasm-test.mjs [--test-args=<file:start-end/...>] <test.wasm>",
   )
   process.exit(2)
 }
 
-const testArgsIndex = args.indexOf("--test-args")
-const testOptions =
-  testArgsIndex >= 0 ? JSON.parse(args[testArgsIndex + 1]) : null
-const requestedTests = testOptions?.file_and_index ?? null
+// moon passes `--test-args=file:start-end,start-end/file2:start-end`; the
+// final `:` of each entry separates the file name from its index ranges.
+const testArgsPrefix = "--test-args="
+const testArgs = args.find(arg => arg.startsWith(testArgsPrefix))
+const requestedTests =
+  testArgs === undefined
+    ? null
+    : testArgs
+        .slice(testArgsPrefix.length)
+        .split("/")
+        .filter(entry => entry !== "")
+        .map(entry => {
+          const separator = entry.lastIndexOf(":")
+          return [
+            entry.slice(0, separator),
+            entry
+              .slice(separator + 1)
+              .split(",")
+              .map(range => {
+                const [start, end] = range.split("-").map(Number)
+                return { start, end }
+              }),
+          ]
+        })
 
 const bytes = fs.readFileSync(wasmPath)
 const module = new WebAssembly.Module(bytes)
@@ -1099,6 +1119,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
 }
 
 instance = await WebAssembly.instantiate(module, importObject)
+// Top-level initializers, including the generated test tables, run here.
+;(instance.exports._initialize ?? instance.exports._start)?.()
 
 function executeRanges(fileAndIndex) {
   for (const [filename, ranges] of fileAndIndex) {

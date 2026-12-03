@@ -27,7 +27,9 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
    the target persists one invocation and one
    result. Attempts are not executions. This persistence rule applies to RPCs that execute: a
    settled read-only cache hit or coalesced follower returns the shared cached result without a
-   separate target invocation, result, or alias.
+   separate target invocation, result, or alias. A trigger admits with `requires_own_record`
+   and skips the cache hit: its handle observes the target invocation by its ID, so the target
+   must record it.
 
 ## Durable versus resident state
 
@@ -88,8 +90,8 @@ state. Stream inputs do
 not delay this terminal. Input reads after the return are background work. An input still open
 at the end of the drain ends consumer-cancelled before `AgentInvocationSettled`; session
 completion waits for every input terminal, including forwarded inputs. Snapshot save and load
-(including a manual update's), oplog-processor batches and external-tool invocations keep the
-settled path: their terminal comes after their work, and they
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their terminal comes after their work, and they
 write no `AgentInvocationSettled`. Methods whose declared result type contains a stream also
 record their terminal after their work and write no `AgentInvocationSettled`. On a serial
 agent they keep the settled path, which runs the Store until every guest task exited. On an agent
@@ -99,7 +101,13 @@ own store tasks) or the agent's idle (`InFlightPhase::Draining`), materializes i
 streaming session (`InFlightPhase::Materializing`), settles its own schema producers
 (`InvocationStreams`, in its `InvocationExecutionState`) and then records its terminal. Its replay
 reads the terminal at the same point (`TerminalRead::AfterOwnWork`), while the
-other invocations keep replaying.
+other invocations keep replaying. External-tool invocations of an agent that is not serial join
+the busy period the same way and count against the running bound: the task that runs the tool's
+body is a Store task under the invocation's own attribution, and after the body returned the
+invocation waits for its own work (`InFlightPhase::Draining`), ends its tool parent and then
+records its terminal; it writes no `AgentInvocationSettled`. Snapshot save and load and
+oplog-processor batches still run alone: admission waits for the end of the busy period before
+them (`AgentStart::WaitsForIdle`).
 
 A method whose declared result type contains a stream records `AgentInvocationReturned` with
 the value and its bindings in the same batch as its `StreamRegistered` entries. This includes

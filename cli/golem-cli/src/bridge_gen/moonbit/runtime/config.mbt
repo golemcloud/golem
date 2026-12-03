@@ -15,6 +15,7 @@
 ///|
 /// Target Golem server for the generated bridge client. Each variant resolves
 /// to a base worker-service URL and an authentication token.
+#derive(Debug, Eq)
 pub(all) enum GolemServer {
   /// Local single-executable Golem server on `http://localhost:9881`.
   Local
@@ -22,7 +23,7 @@ pub(all) enum GolemServer {
   Cloud(String)
   /// A custom worker-service deployment: `Custom(url, token)`.
   Custom(String, String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend GolemServer with Debug::{to_repr}
@@ -57,13 +58,14 @@ pub fn GolemServer::token(self : GolemServer) -> String {
 /// How long a streaming call keeps reconnecting without progress: a
 /// connection that stays up for 5 seconds after the server accepted its start
 /// or a resume.
+#derive(Debug, Eq)
 pub(all) enum ReconnectPolicy {
   /// Reconnects until the caller cancels the call.
   Unlimited
   /// Fails with [BridgeError::Unreachable] once the given number of
   /// milliseconds pass without progress.
   Within(Int)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend ReconnectPolicy with Debug::{to_repr}
@@ -79,12 +81,13 @@ pub let default_reconnect_policy : ReconnectPolicy = Within(5 * 60 * 1000)
 /// Connection configuration shared by all generated bridge clients in this
 /// project. Holds the target [GolemServer], the application/environment names
 /// the agents live in, and the reconnect policy of streaming calls.
+#derive(Debug, Eq)
 pub(all) struct Configuration {
   server : GolemServer
   app_name : String
   env_name : String
   reconnect : ReconnectPolicy
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend Configuration with Debug::{to_repr}

@@ -28,3 +28,4 @@ tokio = { workspace = true }
 walkdir = { workspace = true }
 wasm-rquickjs = { workspace = true }
 wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::schema::schema_value::SecretValuePayload;
 use desert_rust::BinaryCodec;
 use golem_schema_derive::{FromSchema, IntoSchema};
@@ -38,6 +39,15 @@ pub struct DurableStreamCheckpoint {
     pub cursor: Option<String>,
 }
 
+/// Authentication selected for this resource or attempt, never secret material.
+/// A failed selection remains authenticated-but-refused, not an anonymous request.
+#[derive(Debug, Clone, PartialEq, Eq, BinaryCodec, IntoSchema, FromSchema)]
+#[desert(evolution())]
+pub struct DurableStreamAuth {
+    pub secret: SecretValuePayload,
+    pub revision: Result<AgentSecretRevision, DurableStreamError>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec, IntoSchema, FromSchema)]
 #[desert(evolution())]
 pub struct DurableStreamReaderOptions {
@@ -47,7 +57,7 @@ pub struct DurableStreamReaderOptions {
 }
 
 impl DurableStreamReaderOptions {
-    pub fn resource_id(&self, auth: Option<&SecretValuePayload>) -> Result<String, String> {
+    pub fn resource_id(&self, auth: Option<&DurableStreamAuth>) -> Result<String, String> {
         resource_id("golem:agent/durable-stream-reader", self, auth)
     }
 }
@@ -63,18 +73,18 @@ pub struct DurableStreamWriterOptions {
 }
 
 impl DurableStreamWriterOptions {
-    pub fn resource_id(&self, auth: Option<&SecretValuePayload>) -> Result<String, String> {
+    pub fn resource_id(&self, auth: Option<&DurableStreamAuth>) -> Result<String, String> {
         resource_id("golem:agent/durable-stream-writer", self, auth)
     }
 }
 
-// Snapshot initialization recreates resources without their original constructor indices.
-// Identity therefore depends on the immutable descriptor, including the pinned credential,
-// but not the diagnostic time at which that credential was resolved.
+// Recorded constructor replay retains this descriptor. A snapshot-load constructor
+// creates a new resource; each read/append separately records its attempt's auth.
+// Diagnostic resolution time does not contribute to resource identity.
 fn resource_id<T: BinaryCodec>(
     domain: &str,
     options: &T,
-    auth: Option<&SecretValuePayload>,
+    auth: Option<&DurableStreamAuth>,
 ) -> Result<String, String> {
     let mut hasher = blake3::Hasher::new_derive_key(domain);
     let options = desert_rust::serialize_to_byte_vec(options)
@@ -82,10 +92,12 @@ fn resource_id<T: BinaryCodec>(
     hasher.update(&options);
     let auth = auth.map(|auth| {
         (
-            auth.secret_id,
-            auth.version,
-            auth.config_key.clone(),
-            auth.category.clone(),
+            auth.secret.secret_id,
+            auth.secret.environment_id.clone(),
+            auth.secret.owner.clone(),
+            auth.revision.clone(),
+            auth.secret.config_key.clone(),
+            auth.secret.category.clone(),
         )
     });
     let auth = desert_rust::serialize_to_byte_vec(&auth)

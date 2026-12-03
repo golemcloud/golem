@@ -1,11 +1,12 @@
 ///|
 /// Parsed information about a config struct annotated with `#derive.config`.
+#derive(Debug, Eq)
 pub(all) struct ConfigTypeInfo {
   name : String
   package_path : String
   fields : Array[(String, ParamType)]
   field_metadata : Map[String, (String, String?)]
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parses `#derive.config` annotated struct types from source files.

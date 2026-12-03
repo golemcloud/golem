@@ -381,6 +381,7 @@ mod tests {
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
+            a2a: None,
         }
     }
 
@@ -404,6 +405,37 @@ mod tests {
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
                 if *diff == counter_agent_type(crate::schema::SchemaType::u64())
         ));
+    }
+
+    #[test]
+    fn a2a_handler_metadata_changes_component_hash_and_diff() {
+        let with_a2a = |handler: Option<&str>| {
+            let mut agent_type = counter_agent_type(crate::schema::SchemaType::string());
+            agent_type.a2a = handler.map(|handler| crate::model::agent::A2aDetails {
+                handler: handler.to_string(),
+                accepts: vec![],
+                produces: vec![],
+                skills: vec![],
+            });
+            Component {
+                agent_types: BTreeMap::from([("Counter".to_string(), agent_type.into())]),
+                ..component(tool_config(None))
+            }
+        };
+        let without = with_a2a(None);
+        let first = with_a2a(Some("on-message"));
+        let second = with_a2a(Some("on-other-message"));
+
+        assert_ne!(without.hash().unwrap(), first.hash().unwrap());
+        assert_ne!(first.hash().unwrap(), second.hash().unwrap());
+        for (new, current) in [(&first, &without), (&second, &first)] {
+            let diff = new.diff_with_current(current).unwrap().unwrap();
+            assert!(!diff.wasm_changed);
+            assert!(matches!(
+                diff.agent_type_changes.get("Counter"),
+                Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { .. }))
+            ));
+        }
     }
 
     #[test]

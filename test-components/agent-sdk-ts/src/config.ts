@@ -179,7 +179,6 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
           schemaValueFromWit(reveal(handle, schemaGraphToWit(codec.graph))),
         );
         await awaitPromise(beforeDelete as PromiseId);
-        let version: number[];
         try {
           reveal(handle, schemaGraphToWit(codec.graph));
           throw new Error('held handle must fail after deletion');
@@ -187,11 +186,10 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
           const failure = (
             error instanceof Error && 'payload' in error ? error.payload : error
           ) as SecretError;
-          if (failure.tag !== 'version-not-found') throw error;
-          version = Array.from(failure.val.bytes);
+          if (failure.tag !== 'unavailable') throw error;
         }
         await awaitPromise(afterDelete as PromiseId);
-        return JSON.stringify({ before, error: 'version-not-found', version });
+        return JSON.stringify({ before, error: 'unavailable' });
       } finally {
         (handle as typeof handle & { [Symbol.dispose](): void })[Symbol.dispose]();
       }

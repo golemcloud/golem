@@ -50,6 +50,7 @@ fn restore_test_agent_type() -> @common.AgentType raise {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   def.to_agent_type()
 }
