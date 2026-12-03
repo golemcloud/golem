@@ -72,6 +72,7 @@ async fn an_empty_unsupported_windows_root_fails_restore_permanently() {
         ),
         key: key(),
         name: name("missing"),
+        file: None,
         into: into.path().into(),
         options: super::restore_options(NonZeroUsize::new(1).unwrap()),
         hook: hook.clone(),
