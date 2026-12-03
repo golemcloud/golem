@@ -1398,7 +1398,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// snapshot, or this executor keeps no filesystem snapshots. A record that a start would
     /// confirm first is not selected.
     pub(crate) async fn filesystem_snapshot_of_start(
-        &self,
+        self: &Arc<Self>,
         status: &AgentStatusRecord,
         unavailable: &[OplogIndex],
     ) -> Result<Option<SnapshotOfStart>, WorkerExecutorError> {
@@ -1443,14 +1443,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &self.owned_agent_id,
             self.initial_worker_metadata.fingerprint,
         );
-        Ok(snapshots
-            .restore(&agent_snapshots, name)
-            .ok()
-            .map(|restore| SnapshotOfStart {
-                index,
-                restore,
-                periodic,
-            }))
+        let Ok(restore) = snapshots.restore(&agent_snapshots, name) else {
+            return Ok(None);
+        };
+        let metadata = self
+            .component_service()
+            .get_metadata(self.component_id(), Some(selection.replay_revision))
+            .await?;
+        Ok(Some(SnapshotOfStart {
+            index,
+            restore,
+            periodic,
+            initial_files: RunningWorker::start_initial_files(self, &metadata),
+        }))
     }
     /// The filesystem snapshot name of the snapshot-based manual update whose `PendingUpdate`
     /// entry is at `index`.
@@ -1483,6 +1488,9 @@ pub(crate) struct SnapshotOfStart {
     pub(crate) restore: StoreRestore,
     /// Whether the record is a periodic record, which a start skips when it cannot restore it.
     pub(crate) periodic: bool,
+    /// The initial files that the start installs, of the component revision at the start of the
+    /// replay.
+    pub(crate) initial_files: Vec<golem_common::model::component::InitialAgentFile>,
 }
 
 impl StartFilesystem {

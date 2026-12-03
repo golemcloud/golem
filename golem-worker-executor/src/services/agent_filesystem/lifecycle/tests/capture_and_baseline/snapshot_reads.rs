@@ -14,9 +14,7 @@
 
 use super::*;
 use crate::filesystem_snapshot::SavedEntry;
-use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadHead, FileReadSource,
-};
+use golem_common::model::filesystem::{FileByteSelection, FileReadError, FileReadHead};
 use golem_common::model::oplog::OplogIndex;
 use golem_service_base::model::FileReadResponse;
 use test_r::test;
@@ -36,6 +34,12 @@ impl CaptureRestore {
             capture,
             slots: Arc::new(Semaphore::new(slots)),
         }
+    }
+
+    /// Takes away the write permission of the saved file at `path` of the tree.
+    fn make_read_only(&self, path: &str) {
+        let path = self.capture.path().join("tree").join(path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
 }
 
@@ -59,20 +63,23 @@ impl RestoreFile for CaptureRestore {
     }
 }
 
-/// Reads `path` from the snapshot that `restore` gives.
+/// Reads `path` from the snapshot that `restore` gives, where the start installs
+/// `initial_files`.
 async fn read(
     store: &InitialFileStore,
     scratch: &HostDirectory,
     restore: &CaptureRestore,
+    initial_files: &[InitialAgentFile],
     path: &str,
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     read_snapshot_file(
         scratch.path(),
         &store.loader,
         store.environment_id,
-        restore,
-        FileReadSource::Snapshot {
+        StartSnapshot {
+            restore,
             index: OplogIndex::from_u64(7),
+            initial_files,
         },
         path,
         FileByteSelection::Full,
@@ -102,12 +109,110 @@ async fn a_read_without_a_free_slot_is_busy_until_the_held_body_drops() {
         1,
     );
 
-    let held = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
+    let held = read(&store, &scratch, &restore, &[], "/a.txt")
+        .await
+        .unwrap();
     assert_eq!(
-        read(&store, &scratch, &restore, "/a.txt").await.map(drop),
+        read(&store, &scratch, &restore, &[], "/a.txt")
+            .await
+            .map(drop),
         Err(SnapshotReadFailure::Read(FileReadError::Busy))
     );
     drop(held);
-    let read_again = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
+    let read_again = read(&store, &scratch, &restore, &[], "/a.txt")
+        .await
+        .unwrap();
     assert_eq!(content(read_again).await, Ok(b"saved".to_vec()));
+}
+
+#[test]
+async fn a_read_applies_the_initial_file_rule_of_a_start_to_its_path() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let read_only = AgentFilePermissions::ReadOnly;
+    let read_write = AgentFilePermissions::ReadWrite;
+    let old_replaced = store.declare("/replaced.txt", read_only, b"old").await;
+    let new_replaced = store.declare("/replaced.txt", read_only, b"new").await;
+    let old_left_out = store.declare("/left-out.txt", read_only, b"old").await;
+    let new_left_out = store.declare("/left-out.txt", read_only, b"new").await;
+    let old_changed = store.declare("/changed.txt", read_write, b"old").await;
+    let new_changed = store.declare("/changed.txt", read_write, b"new").await;
+    let old_writable = store.declare("/writable.txt", read_only, b"old").await;
+    let new_writable = store.declare("/writable.txt", read_only, b"new").await;
+    let dropped = store.declare("/dropped.txt", read_only, b"old").await;
+    let added = store.declare("/added.txt", read_only, b"new").await;
+    let occupied = store.declare("/occupied.txt", read_only, b"new").await;
+    let kept = store.declare("/kept.txt", read_write, b"old").await;
+    let restore = CaptureRestore::new(
+        &[
+            ("replaced.txt", b"old"),
+            ("changed.txt", b"agent"),
+            ("writable.txt", b"old"),
+            ("dropped.txt", b"old"),
+            ("occupied.txt", b"agent"),
+            ("kept.txt", b"agent"),
+        ],
+        &record(
+            &[
+                &old_replaced,
+                &old_left_out,
+                &old_changed,
+                &old_writable,
+                &dropped,
+                &kept,
+            ],
+            serde_json::json!(["left-out.txt"]),
+            serde_json::json!([]),
+        ),
+        1,
+    );
+    restore.make_read_only("replaced.txt");
+    restore.make_read_only("dropped.txt");
+    let initial_files = [
+        new_replaced,
+        new_left_out,
+        new_changed,
+        new_writable,
+        added,
+        occupied,
+        kept,
+    ];
+
+    let mut found = Vec::new();
+    for path in [
+        "/replaced.txt",
+        "/left-out.txt",
+        "/changed.txt",
+        "/writable.txt",
+        "/dropped.txt",
+        "/added.txt",
+        "/occupied.txt",
+        "/kept.txt",
+    ] {
+        let response = read(&store, &scratch, &restore, &initial_files, path)
+            .await
+            .unwrap();
+        found.push((path, content(response).await));
+    }
+    assert_eq!(
+        found,
+        vec![
+            // The start replaces the old initial file.
+            ("/replaced.txt", Ok(b"new".to_vec())),
+            ("/left-out.txt", Ok(b"new".to_vec())),
+            // The agent changed the file, so the install has a conflict.
+            ("/changed.txt", Ok(b"agent".to_vec())),
+            // A read-only declaration does not match a file with write permission.
+            ("/writable.txt", Ok(b"old".to_vec())),
+            // The start removes the old initial file that the new revision does not declare.
+            ("/dropped.txt", Err(FileReadHead::Absent)),
+            // The start seeds a new initial file at an empty path.
+            ("/added.txt", Ok(b"new".to_vec())),
+            // The agent put a file at the path of a new declaration, so the install has a
+            // conflict.
+            ("/occupied.txt", Ok(b"agent".to_vec())),
+            // An unchanged declaration keeps what the agent saved.
+            ("/kept.txt", Ok(b"agent".to_vec())),
+        ]
+    );
 }
