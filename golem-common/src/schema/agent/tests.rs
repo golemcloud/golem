@@ -629,6 +629,48 @@ fn validate_accepts_agent_type_without_p3_stubs() {
 }
 
 #[test]
+fn validate_rejects_malformed_schema_examples() {
+    for (example, accepted) in [(r#""Ada""#, true), ("Ada", false)] {
+        let metadata = MetadataEnvelope {
+            examples: vec![example.into()],
+            ..Default::default()
+        };
+        let mut parameter = NamedField::user_supplied("direct", SchemaType::string());
+        parameter.metadata = metadata.clone();
+        let nested = NamedField::user_supplied(
+            "nested",
+            SchemaType::record(vec![NamedFieldType {
+                name: "name".into(),
+                body: SchemaType::string(),
+                metadata,
+            }]),
+        );
+        for field in [parameter, nested] {
+            let name = field.name.clone();
+            let agent = AgentTypeSchema {
+                methods: vec![method("inspect", vec![field], OutputSchema::Unit)],
+                ..sample_agent_type()
+            };
+            if accepted {
+                agent
+                    .validate()
+                    .expect("valid JSON example must be accepted");
+            } else {
+                let error = agent
+                    .validate()
+                    .expect_err("malformed example must not deploy");
+                assert!(
+                    error.contains(&format!(
+                        "method 'inspect' parameter '{name}': invalid JSON example:"
+                    )),
+                    "unexpected error: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn validate_accepts_streams_in_method_input_and_output() {
     let agent = AgentTypeSchema {
         methods: vec![method(
