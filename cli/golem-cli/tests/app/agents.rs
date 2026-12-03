@@ -1,5 +1,6 @@
 use crate::app::{
-    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, TestContext, cmd, flag, merge_into_manifest,
+    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, Output, TestContext, cmd, flag,
+    merge_into_manifest,
 };
 use crate::{crate_path, workspace_path};
 use std::path::PathBuf;
@@ -7286,24 +7287,28 @@ async fn running_ephemeral_counter(ctx: &TestContext, earlier: &[String]) -> Str
 }
 
 /// Runs `simulate-crash` on a new running ephemeral agent, with `--yes` or without it, and
-/// returns the agent's ID and whether its invocation succeeded. An ephemeral agent is
-/// fail-stop, so a crash fails its invocation. The result is the final one, so a crash after
-/// the refusal also shows. `earlier` names the agents of earlier runs.
+/// returns the agent's ID and the output of its invocation. The invocation runs until the test
+/// releases it after the crash command returns, so a crash request that the command sent at any
+/// point reached a running agent. An ephemeral agent is fail-stop, so such a crash fails the
+/// invocation; without a crash, the released invocation succeeds. `earlier` names the agents of
+/// earlier runs.
 async fn crash_a_running_ephemeral_agent(
     ctx: &TestContext,
     yes: bool,
     earlier: &[String],
-) -> (String, bool) {
+) -> (String, Output) {
     let agent = format!(r#"EphemeralCounter("crash-asks-{yes}")"#);
+    let gate_name = format!(r#""crash-gate-{yes}""#);
+    let gate = format!("Counter({gate_name})");
     let invocation = ctx.cli([
         "-E",
         "local",
         cmd::AGENT,
         cmd::INVOKE,
         &agent,
-        // `spin_for` writes few oplog entries, so the scans that find the running agent stay fast.
-        "spin_for",
-        "60000",
+        "spin_until_released",
+        &gate_name,
+        "300000",
         "--no-stream",
     ]);
     let crash = async {
@@ -7320,7 +7325,12 @@ async fn crash_a_running_ephemeral_agent(
         if yes {
             args.insert(0, flag::YES);
         }
-        (agent_id.clone(), ctx.cli(args).await)
+        let crash = ctx.cli(args).await;
+        let release = ctx
+            .cli(["-E", "local", cmd::AGENT, cmd::INVOKE, &gate, "increment"])
+            .await;
+        assert!(release.success_or_dump(), "the release failed");
+        (agent_id.clone(), crash)
     };
     let (invocation, (agent_id, crash)) = tokio::join!(invocation, crash);
     let reported = crash
@@ -7342,7 +7352,7 @@ async fn crash_a_running_ephemeral_agent(
         );
         assert_eq!(reported, 0, "an unanswered crash reported a crash");
     }
-    (agent_id, invocation.success())
+    (agent_id, invocation)
 }
 
 /// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses,
@@ -7353,11 +7363,14 @@ async fn crash_a_running_ephemeral_agent(
 async fn agent_simulate_crash_asks_before_it_crashes() {
     let ctx = super::mcp_serve::counters_context(&["local"]).await;
 
-    let (refused, succeeded) = crash_a_running_ephemeral_agent(&ctx, false, &[]).await;
-    assert!(succeeded, "an unanswered crash failed the invocation");
-    let (_, succeeded) = crash_a_running_ephemeral_agent(&ctx, true, &[refused]).await;
+    let (refused, invocation) = crash_a_running_ephemeral_agent(&ctx, false, &[]).await;
     assert!(
-        !succeeded,
+        invocation.success_or_dump(),
+        "an unanswered crash failed the invocation"
+    );
+    let (_, invocation) = crash_a_running_ephemeral_agent(&ctx, true, &[refused]).await;
+    assert!(
+        !invocation.success(),
         "an answered crash of a running ephemeral agent did not fail its invocation"
     );
 }
