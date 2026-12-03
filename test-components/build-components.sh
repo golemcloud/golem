@@ -249,6 +249,13 @@ if [ "$clean_only" = true ] && [ "$single_group" = false ]; then
   exit 0
 fi
 
+if [ "$clean_only" = false ] && [ "$check_only" = false ] &&
+  { [ "$single_group" = false ] || [[ "$group" == go || "$group" == go-* || "$group" == benchmarks ]]; }; then
+  # Git does not track the SDK's generated WIT bindings, and builds below skip the CLI check
+  # that refuses stale bindings. The generation uses the SDK's synchronized wit/ copy.
+  (cd "$REPO_ROOT" && cargo make --disable-check-for-updates --skip-tasks '^wit$' generate-sdk-go-bindings)
+fi
+
 build_rust_apps() {
   local apps=("$@")
   if [ "$clean_only" = true ]; then

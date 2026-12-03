@@ -19,6 +19,31 @@ const Storage = Schema.TaggedUnion({
 const Tags = Schema.Array(Schema.String)
 
 describe("toWitCodec", () => {
+  it.effect("exports native tagged examples with declared getters", () =>
+    Effect.gen(function* () {
+      class Mail {
+        get _tag() {
+          return "mail" as const
+        }
+        get address() {
+          return "alice"
+        }
+        get unrelated() {
+          throw new Error("undeclared getter")
+        }
+      }
+      const schema = Schema.Union([
+        Schema.TaggedStruct("mail", { address: Schema.String }),
+        Schema.TaggedStruct("disabled", {}),
+      ]).pipe(Schema.annotate({ examples: [new Mail(), { _tag: "disabled" }] }))
+      const compiled = yield* compile(schema)
+      expect(compiled.graph.root.metadata.examples.map((text) => JSON.parse(text))).toEqual([
+        { mail: { address: "alice" } },
+        "disabled",
+      ])
+    }),
+  )
+
   it.effect("exports native examples in the canonical schema representation", () =>
     Effect.gen(function* () {
       const Choice = Schema.Union([

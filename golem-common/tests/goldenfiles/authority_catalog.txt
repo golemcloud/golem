@@ -147,3 +147,6 @@ inspect-agent-config: agent : view [none] @ agent
 inspect-agent-env-vars: agent : view [none] @ agent
 inspect-tool-config: tool : view [none] @ tool
 inspect-tool-env-vars: tool : view [none] @ tool
+view-tool: tool : view [none] @ tool
+view-hosted-tool: agent : view [none] @ agent ; tool : view [none] @ tool ; linked by same-environment(0, 1)
+read-agent-output: invocation : read [none] @ agent
