@@ -396,6 +396,10 @@ impl PackageStage<'_> {
         files: &[InitialComponentFile],
     ) -> anyhow::Result<()> {
         package::validate_default(&provision.config)?;
+        provision
+            .plugins
+            .iter()
+            .try_for_each(|plugin| plugin.source().map(|_| ()))?;
         if !files.is_empty() {
             let mut loaded = expand_package_files(files, self.root).await?;
             loaded.sort_by(|a, b| a.target.path.as_abs_str().cmp(b.target.path.as_abs_str()));

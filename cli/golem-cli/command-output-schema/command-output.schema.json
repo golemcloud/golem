@@ -115,7 +115,7 @@
       "$ref": "#/definitions/agent.oplog-page"
     },
     {
-      "$ref": "#/definitions/agent.plugin-toggle"
+      "$ref": "#/definitions/agent.processor-toggle"
     },
     {
       "$ref": "#/definitions/agent.redeploy"
@@ -3349,25 +3349,25 @@
       },
       "additionalProperties": false
     },
-    "agent.plugin-toggle": {
+    "agent.processor-toggle": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem agent activate-plugin` and `golem agent deactivate-plugin`.",
+      "description": "Single structured output document emitted by `golem agent activate-processor` and `golem agent deactivate-processor`.",
       "x-golem-output-mode": "single",
-      "x-golem-command": "agent activate-plugin",
+      "x-golem-command": "agent activate-processor",
       "x-golem-commands": [
-        "agent activate-plugin",
-        "agent deactivate-plugin"
+        "agent activate-processor",
+        "agent deactivate-processor"
       ],
       "required": [
         "$type",
         "activated",
         "agentId",
-        "plugin",
+        "processor",
         "priority"
       ],
       "properties": {
         "$type": {
-          "const": "agent.plugin-toggle"
+          "const": "agent.processor-toggle"
         },
         "activated": {
           "type": "boolean"
@@ -3376,7 +3376,7 @@
           "type": "string",
           "format": "uuid"
         },
-        "plugin": {
+        "processor": {
           "type": "string"
         },
         "priority": {
@@ -6547,12 +6547,13 @@
     },
     "ManifestPluginInstallation": {
       "type": "object",
-      "required": ["installationName", "name", "version"],
+      "required": ["installationName"],
       "properties": {
         "installationName": { "type": "string" },
         "account": { "type": "string" },
         "name": { "type": "string" },
         "version": { "type": "string" },
+        "component": { "type": "string" },
         "parameters": { "$ref": "#/definitions/StringMap" }
       },
       "additionalProperties": false
@@ -7369,10 +7370,10 @@
       "properties": {
         "installationId": { "type": "string", "format": "uuid" },
         "installationName": { "type": "string" },
-        "environmentPluginGrantId": { "type": "string" },
+        "environmentPluginGrantId": { "type": ["string", "null"] },
         "priority": { "type": "integer", "minimum": 0 },
         "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
-        "pluginRegistrationId": { "type": "string" },
+        "pluginRegistrationId": { "type": ["string", "null"] },
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
         "oplogProcessorComponentId": { "type": ["string", "null"] },
@@ -9011,9 +9012,10 @@
     },
     "PluginInstallationDiffPayload": {
       "type": "object",
-      "required": ["grantChanged", "priorityChanged", "parametersChanged"],
+      "required": ["sourceChanged", "versionChanged", "priorityChanged", "parametersChanged"],
       "properties": {
-        "grantChanged": { "type": "boolean" },
+        "sourceChanged": { "type": "boolean" },
+        "versionChanged": { "type": "boolean" },
         "priorityChanged": { "type": "boolean" },
         "parametersChanged": { "type": "boolean" }
       },
@@ -12281,8 +12283,8 @@
       "rustType": "AgentOplogPageView"
     },
     {
-      "type": "agent.plugin-toggle",
-      "rustType": "AgentPluginToggleResult"
+      "type": "agent.processor-toggle",
+      "rustType": "AgentProcessorToggleResult"
     },
     {
       "type": "agent.redeploy",

@@ -649,13 +649,13 @@ fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
     InstalledPlugin {
         installation_id: Uuid::from_u128(grant).into(),
         installation_name: format!("processor-{grant}"),
-        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        environment_plugin_grant_id: Some(Uuid::from_u128(grant).into()),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([(
             "target".to_string(),
             String::from_utf8(marker.to_vec()).unwrap(),
         )]),
-        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_registration_id: Some(Uuid::from_u128(0x100).into()),
         plugin_name: "processor".to_string(),
         plugin_version: "1.0.0".to_string(),
         oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
