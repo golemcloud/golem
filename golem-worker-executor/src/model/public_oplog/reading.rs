@@ -707,8 +707,8 @@ pub async fn search_public_oplog_page(
 
 /// The query text that the cursors of the recorded-output pages of [`get_public_log_page`] carry,
 /// so that an oplog read or a search refuses such a cursor, and a recorded-output read refuses
-/// theirs. No search sends it, because it is not the text of a search query.
-pub const LOG_PAGE_CURSOR_QUERY: &str = "\0recorded-output";
+/// theirs. No search has this query, because the query parser refuses the unclosed group.
+pub const LOG_PAGE_CURSOR_QUERY: &str = "(recorded-output";
 
 /// Reads a page of the recorded output of an agent for a remote reader: the `Log` entries of its
 /// oplog (stdout, stderr and `wasi:logging`), in oplog order, with the limits of
