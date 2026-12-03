@@ -749,6 +749,46 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 let successor = successor.await.map(|_| ()).map_err(error);
                 format!("{successor:?}")
             }
+            "stream-read-after-transaction-drop" | "stream-read-after-transaction-replaced" => {
+                let transaction = connection.begin_transaction().await.map_err(error)?;
+                let lock = format!("SELECT pg_advisory_xact_lock(hashtext('{table}'))");
+                transaction
+                    .execute(lock.clone(), vec![])
+                    .await
+                    .map_err(error)?;
+                let stream = transaction
+                    .query_stream("SELECT generate_series(1, 10)".to_string(), vec![])
+                    .await
+                    .map_err(error)?;
+                drop(transaction);
+                // This lock is released by the background rollback, after the transaction's
+                // table entry has been deleted. No timing assumption decides the read's order.
+                observer.execute(lock, vec![]).await.map_err(error)?;
+                let next = match stream.get_next().await {
+                    Err(PostgresDbError::ResourceLost(_)) => "resource-lost",
+                    outcome => return Err(format!("unexpected get-next outcome: {outcome:?}")),
+                };
+                // The read waited behind the old drop, including removal of its retained
+                // entry. Its rep is now free for the replacement transaction.
+                let replacement = if scenario == "stream-read-after-transaction-replaced" {
+                    Some(connection.begin_transaction().await.map_err(error)?)
+                } else {
+                    None
+                };
+                let columns = match stream.get_columns().await {
+                    Err(PostgresDbError::ResourceLost(_)) => "resource-lost",
+                    outcome => return Err(format!("unexpected get-columns outcome: {outcome:?}")),
+                };
+                drop(stream);
+                if let Some(replacement) = replacement {
+                    replacement
+                        .execute(insert(1), vec![])
+                        .await
+                        .map_err(error)?;
+                    replacement.commit().await.map_err(error)?;
+                }
+                format!("{next};{columns}")
+            }
             // The stream holds the transaction's turn until the guest drops it.
             "stream-outlives-transaction" => {
                 let transaction = connection.begin_transaction().await.map_err(error)?;

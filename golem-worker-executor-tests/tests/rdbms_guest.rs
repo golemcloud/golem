@@ -28,7 +28,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::rdbms::RdbmsType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
@@ -1241,7 +1241,7 @@ async fn transaction_recovery_run<T: TestDatabase>(
         assert!(
             rdbms_result(result)
                 .expect_err("a lost transaction fails the guest method")
-                .contains("transaction was lost during reconstruction")
+                .contains("ResourceLost")
         );
     } else {
         check_test_result(&agent.worker_id, result, &insert_test);
@@ -1908,6 +1908,66 @@ async fn rdbms_postgres_dropped_calls_survive_restart(
             .await?;
 
         await_settled(&executor, &worker, &pool, &table, scenario, &ids, dropped).await?;
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_stream_read_after_transaction_drop_returns_typed_loss(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (scenario, expected_ids) in [
+        ("stream-read-after-transaction-drop", vec![]),
+        ("stream-read-after-transaction-replaced", vec![1]),
+    ] {
+        let (_context, executor, component, worker, agent, pool, table) =
+            cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+        let outcome = run_cancellation_scenario(
+            &executor,
+            &component,
+            &agent,
+            postgres.public_connection_string(),
+            scenario,
+            &table,
+        )
+        .await?;
+        assert_eq!(outcome, "resource-lost;resource-lost");
+        assert_eq!(inserted_ids(&pool, &table).await?, expected_ids);
+
+        // A fresh call proves that the typed failures left the agent usable and lets the
+        // preceding invocation settle before the oplog checks and the reconstruction.
+        executor
+            .invoke_and_await_agent(&component, &agent, "check", data_value!())
+            .await?;
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&oplog).assert_settled();
+        for suffix in [
+            "db-result-stream::get-next",
+            "db-result-stream::get-columns",
+        ] {
+            let starts = starts_of(&oplog, suffix);
+            assert_eq!(starts.len(), 1, "{scenario}: {suffix} records its Start");
+            assert!(
+                has_end(&oplog, starts[0]),
+                "{scenario}: {suffix} records its End"
+            );
+        }
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent, "check", data_value!())
+            .await?;
+        assert_eq!(inserted_ids(&pool, &table).await?, expected_ids);
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&oplog).assert_settled();
         sqlx::query(&format!("DROP TABLE {table}"))
             .execute(&pool)
             .await?;

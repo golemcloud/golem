@@ -742,6 +742,13 @@ type OpenedStream<T> =
     Arc<OnceCell<Arc<dyn crate::services::rdbms::DbResultStream<T> + Send + Sync>>>;
 
 #[derive(Clone)]
+struct StreamTransaction {
+    rep: u32,
+    begin_index: OplogIndex,
+    lane: lane::OpLane,
+}
+
+#[derive(Clone)]
 pub struct RdbmsResultStreamEntry<T: RdbmsType + 'static> {
     request: RdbmsRequest<T>,
     executable_statement: String,
@@ -749,7 +756,8 @@ pub struct RdbmsResultStreamEntry<T: RdbmsType + 'static> {
     lost: bool,
     /// The cursor, opened by the stream's first read. Clones of the entry share it.
     opened: OpenedStream<T>,
-    transaction_handle: Option<u32>,
+    /// The transaction's identity and lane survive its table entry's removal and rep reuse.
+    transaction: Option<StreamTransaction>,
     begin_index: OplogIndex,
     lane: lane::OpLane,
     /// The turn of the stream's transaction, held from the stream's first execution until it
@@ -762,7 +770,7 @@ impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
     fn new(
         request: RdbmsRequest<T>,
         lost: bool,
-        transaction_handle: Option<u32>,
+        transaction: Option<StreamTransaction>,
         begin_index: OplogIndex,
         engine: RdbmsEngine,
     ) -> Self {
@@ -775,7 +783,7 @@ impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
             request,
             lost,
             opened: Arc::new(OnceCell::new()),
-            transaction_handle,
+            transaction,
             begin_index,
             lane: lane::OpLane::default(),
             transaction_lease: Arc::new(std::sync::Mutex::new(None)),
@@ -788,7 +796,7 @@ fn rdbms_stream_lost() -> RdbmsError {
 }
 
 fn rdbms_transaction_lost() -> RdbmsError {
-    RdbmsError::ResourceLost("Database transaction was lost during reconstruction".to_string())
+    RdbmsError::ResourceLost("Database transaction is no longer available".to_string())
 }
 
 #[derive(Clone)]

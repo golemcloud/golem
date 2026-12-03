@@ -414,7 +414,7 @@ where
 async fn new_stream<U, Ctx, T>(
     accessor: &RdbmsAccessor<U, Ctx>,
     completed: Completed<HostResponseGolemRdbmsRequest>,
-    transaction_handle: Option<u32>,
+    transaction: Option<StreamTransaction>,
 ) -> anyhow::Result<Result<Resource<RdbmsResultStreamEntry<T>>, RdbmsError>>
 where
     U: Send + 'static,
@@ -437,7 +437,7 @@ where
                     let entry = RdbmsResultStreamEntry::new(
                         request,
                         replayed,
-                        transaction_handle,
+                        transaction,
                         start_index,
                         T::ENGINE,
                     );
@@ -478,12 +478,9 @@ where
             let ctx = access.get();
             let stream = ctx.table().get(entry)?.clone();
             let ticket = stream.lane.ticket();
-            let companion = match stream.transaction_handle {
+            let companion = match &stream.transaction {
                 None => None,
-                Some(handle) => {
-                    let transaction = ctx
-                        .table()
-                        .get(&Resource::<RdbmsTransactionEntry<T>>::new_borrow(handle))?;
+                Some(transaction) => {
                     let ticket = transaction.lane.ticket();
                     Some(match T::ENGINE {
                         // The cursor does not keep the transaction's connection between reads.
@@ -502,7 +499,7 @@ where
                 }
             };
             // Transaction children cannot retry independently; lost cursors cannot resume.
-            let retry = (stream.transaction_handle.is_none() && !stream.lost)
+            let retry = (stream.transaction.is_none() && !stream.lost)
                 .then(|| rdbms_retry_properties(ctx, verb, &stream.request.pool_key));
             Ok(Self {
                 ticket,
@@ -616,9 +613,17 @@ where
 {
     let statement = stream.executable_statement.clone();
     let params = stream.request.params.clone();
-    Ok(match stream.transaction_handle {
-        Some(handle) => {
-            let (_, transaction) = get_db_transaction(ctx, &Resource::new_borrow(handle))?;
+    Ok(match &stream.transaction {
+        Some(identity) => {
+            let resource = Resource::<RdbmsTransactionEntry<T>>::new_borrow(identity.rep);
+            let entry = ctx
+                .table()
+                .get(&resource)
+                .map_err(|_| rdbms_transaction_lost())?;
+            if entry.begin_index != identity.begin_index {
+                return Err(rdbms_transaction_lost());
+            }
+            let (_, transaction) = get_db_transaction(ctx, &resource)?;
             Arc::new(move || {
                 let transaction = transaction.clone();
                 let statement = statement.clone();
@@ -988,6 +993,15 @@ where
     T::DbValue: FromRdbmsValue<P>,
 {
     let statement = TransactionStatement::read(accessor, &entry, statement, params)?;
+    let transaction = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        let transaction = ctx.table().get(&entry)?;
+        Ok::<_, anyhow::Error>(StreamTransaction {
+            rep: entry.rep(),
+            begin_index: transaction.begin_index,
+            lane: transaction.lane.clone(),
+        })
+    })?;
     let admission = match &statement.params {
         Ok(params) => Some(
             sql_admission::<T>(
@@ -1057,7 +1071,7 @@ where
         },
     )
     .await?;
-    new_stream(accessor, completed, Some(rep)).await
+    new_stream(accessor, completed, Some(transaction)).await
 }
 
 /// Reports to the task that owns a new transaction whether the guest received its handle: the

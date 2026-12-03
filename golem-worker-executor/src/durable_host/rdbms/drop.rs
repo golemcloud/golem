@@ -248,16 +248,16 @@ where
     // so a dispatched commit, rollback or statement finishes, and its `End` is appended, before
     // the drop reads the transaction's state. The entry stays in the table until then, so its
     // handle is not reused and trapped-Store cleanup still finds its open protocol.
-    let (ticket, begin) = store.with(|mut access| {
+    let (ticket, begin, activity) = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         ctx.observe_function_call(T::durability_transaction_interface(), "drop");
-        ctx.table()
-            .get(&resource)
-            .map(|tx| (tx.lane.ticket(), tx.begin_index))
+        let tx = ctx.table().get(&resource)?;
+        let (ticket, begin) = (tx.lane.ticket(), tx.begin_index);
+        Ok::<_, anyhow::Error>((ticket, begin, ctx.tail_work_tracker().activity()))
     })?;
     store
         .spawn(async move |store| {
-            drop_transaction_at_turn(store, get_ctx, resource, ticket)
+            drop_transaction_at_turn(store, get_ctx, resource, ticket, activity)
                 .await
                 .map_err(|error| {
                     mark_durable_call_trap_context(
@@ -281,6 +281,7 @@ async fn drop_transaction_at_turn<U, D, Ctx, T>(
     get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
     resource: Resource<RdbmsTransactionEntry<T>>,
     ticket: lane::LaneTicket,
+    activity: TailActivity,
 ) -> anyhow::Result<()>
 where
     U: Send + 'static,
@@ -290,10 +291,6 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
 {
     let turn = ticket.ready().await;
-    // The Store keeps running the task, and the invocation does not settle, while the queued
-    // drops are recorded.
-    let activity =
-        store.with(|mut access| get_ctx(access.data_mut()).tail_work_tracker().activity());
     if let Err(error) = super::access::record_queued_drops(store, get_ctx, false).await {
         // The failure traps the Store; the lane stays closed until then.
         std::mem::forget(turn);
