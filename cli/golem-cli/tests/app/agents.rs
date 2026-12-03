@@ -7445,4 +7445,12 @@ async fn agent_simulate_crash_asks_before_it_crashes() {
         !invocation.success(),
         "an answered crash of a running ephemeral agent did not fail its invocation"
     );
+    // A restart, not a plain interrupt, ends a running ephemeral invocation with this error.
+    assert!(
+        invocation.stdout_contains("ephemeral agent cannot be restarted")
+            || invocation.stderr_contains("ephemeral agent cannot be restarted"),
+        "{}\n{}",
+        invocation.stdout_text(),
+        invocation.stderr_text()
+    );
 }
