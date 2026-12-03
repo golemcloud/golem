@@ -1,7 +1,8 @@
 import type { SchemaGraph, SchemaType, SchemaTypeBody } from "./schema-model/model.js"
 import { composeSchemaGraphs } from "./schema-model/builder.js"
+import { parseJsonValue, stringifyJsonValue } from "./schema-model/json.js"
 import { validateSchemaGraph } from "./schema-model/validation.js"
-import { SchemaRef, type JsonValue } from "../SchemaRef.js"
+import { SchemaRef } from "../SchemaRef.js"
 
 export const configName = (name: string): string => {
   const words: string[] = []
@@ -97,7 +98,13 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
                 : rule.tag === "field-absent"
                   ? { ...rule, val: configName(rule.val) }
                   : rule
-            return { ...branch, discriminator, body: visit(branch.body) }
+            const body = visit(branch.body)
+            return {
+              ...branch,
+              discriminator,
+              body,
+              metadata: metadata(branch.metadata, branch.body, body),
+            }
           }),
         }
         break
@@ -170,7 +177,7 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
     const target = SchemaRef.fromImmutableGraph(projected, example.target)
     example.values.push(
       ...example.texts.map((text) =>
-        JSON.stringify(target.unpackJson(original.packJson(JSON.parse(text) as JsonValue))),
+        stringifyJsonValue(target.unpackJson(original.packJson(parseJsonValue(text)))),
       ),
     )
   }

@@ -5,6 +5,7 @@ import * as Config from "../src/Config.js"
 import { ConfigClient } from "../src/host/ConfigClient.js"
 import { SecretsLive } from "../src/host/SecretsClient.js"
 import { ConfigOwner } from "../src/internal/compiledConfig.js"
+import { configGraph } from "../src/internal/configSchema.js"
 import { guest, loadSnapshot, saveSnapshot } from "../src/internal/guest.js"
 import { __resetAgents, defineAgent } from "../src/Agent.js"
 import { method } from "../src/Method.js"
@@ -375,12 +376,28 @@ describe("portable static config", () => {
           Schema.TaggedStruct("SEND_MAIL", { HTTPServer: Schema.String }),
           Schema.TaggedStruct("NO_TOKEN", {}),
         ]).pipe(metadata({ examples: ['{"SEND_MAIL":{"HTTPServer":"SEND_MAIL"}}'] }))
+        const Union = DiscriminatedUnion([
+          {
+            tag: "mail",
+            schema: Child,
+            discriminator: {
+              tag: "field-equals",
+              val: { fieldName: "HTTPServer", literal: "HTTPServer" },
+            },
+          },
+          {
+            tag: "fallback",
+            schema: Schema.String,
+            discriminator: { tag: "prefix", val: "fallback:" },
+          },
+        ])
         const ordinary = yield* compile(CanonicalExample)
         const before = JSON.stringify(ordinary.graph.root.metadata.examples)
         const compiled = yield* Config.compileConfig(
           {
             HTTP2Server: Config.static(CanonicalExample),
             delivery: Config.static(Variant),
+            route: Config.static(Union),
           },
           "examples",
         )
@@ -409,6 +426,17 @@ describe("portable static config", () => {
             JSON.parse(choice.root.metadata.examples[0]!),
           ).success,
         ).toBe(true)
+        const route = compiled.leaves[2]!.declarationGraph
+        if (route.root.body.tag !== "union") throw new Error("expected a union")
+        const branch = route.root.body.branches[0]!
+        expect(branch.metadata.examples.map((text) => JSON.parse(text))).toEqual([
+          { httpServer: "HTTPServer" },
+        ])
+        expect(
+          SchemaRef.fromImmutableGraph(route, branch.body).validateJson(
+            JSON.parse(branch.metadata.examples[0]!),
+          ).success,
+        ).toBe(true)
         expect(
           JSON.stringify((yield* compile(CanonicalExample)).graph.root.metadata.examples),
         ).toBe(before)
@@ -427,6 +455,32 @@ describe("portable static config", () => {
         }
       }),
   )
+
+  it("rejects config examples outside the shared JSON Unicode and nesting limits", () => {
+    const string = t.string()
+    string.metadata.examples = ['"\\ud800"']
+    expect(() => configGraph({ root: string, defs: new Map() }, "unicode")).toThrow(
+      /unpaired surrogates/,
+    )
+    const node = t.record([field("child_nodes", t.list(t.ref("Node")))])
+    const graph = { root: node, defs: new Map([["Node", { body: node }]]) }
+    const nested = (levels: number): JsonValue =>
+      levels === 0 ? { child_nodes: [] } : { child_nodes: [nested(levels - 1)] }
+    graph.root.metadata.examples = [JSON.stringify(nested(64))]
+    expect(() => configGraph(graph, "deep")).toThrow(/JSON nesting exceeds maximum depth/)
+    graph.root.metadata.examples = [JSON.stringify(nested(2))]
+    const projected = configGraph(graph, "shallow")
+    expect(SchemaRef.fromImmutableGraph(projected, projected.root).toJsonSchema()).toHaveProperty(
+      "examples",
+      [{ childNodes: [{ childNodes: [{ childNodes: [] }] }] }],
+    )
+    string.metadata.examples = ['"\\ud83d\\ude00"']
+    const valid = configGraph({ root: string, defs: new Map() }, "unicode")
+    expect(SchemaRef.fromImmutableGraph(valid, valid.root).toJsonSchema()).toHaveProperty(
+      "examples",
+      ["😀"],
+    )
+  })
 
   it.effect("projects config names without changing native values or method schemas", () =>
     Effect.gen(function* () {
