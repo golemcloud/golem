@@ -257,6 +257,28 @@ fn selected_ceiling_route_does_not_change_series_identity() {
 }
 
 #[test]
+fn ceiling_iteration_merge_rejects_mixed_rpc_routes() {
+    let mut first: BenchmarkSuiteResult = serde_json::from_value(selected_ceiling_json()).unwrap();
+    first.run_id = Some("first".into());
+    let recorder = BenchmarkRecorder::new();
+    recorder.duration(&ResultKey::primary("latency"), Duration::from_millis(10));
+    let mut run = BenchmarkRunResult::new(run_config());
+    run.add_iteration(0, recorder);
+    first.results[0].iterations = 1;
+    first.results[0].results = vec![run];
+
+    let mut second = first.clone();
+    second.run_id = Some("second".into());
+    let merged =
+        BenchmarkSuiteResult::merge_iterations(vec![first.clone(), second.clone()]).unwrap();
+    assert_eq!(merged.results[0].iterations, 2);
+
+    second.results[0].ceiling.as_mut().unwrap().rpc_route = Some(RpcRoute::ThroughWorkerService);
+    let error = BenchmarkSuiteResult::merge_iterations(vec![first, second]).unwrap_err();
+    assert_eq!(error.to_string(), "iteration entry mismatch");
+}
+
+#[test]
 fn ordinary_result_only_fails_when_selected_as_a_ceiling() {
     let mut json = selected_ceiling_json();
     let ceiling = json["results"][0]

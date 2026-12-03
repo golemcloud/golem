@@ -15,7 +15,7 @@ The `c8gd` and `m7g` nodes use ARM64. Do not use an ARM64 result to infer an x86
 
 Each result records the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
 
-The shape does not specify the stores. Each result records the state stores, the blob store, whether the cache was enabled, and the applicable capacities. For Aurora, it records the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It also records the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+The shape does not specify the distribution, shard manager mode, or stores. Each result records the state stores, the blob store, whether the run used the cache, and the applicable capacities. For Aurora, it records the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It also records the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
 
 ## Workloads and bounds
 
