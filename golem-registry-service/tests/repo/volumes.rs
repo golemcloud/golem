@@ -193,9 +193,10 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     .await;
     let id = created["id"].as_str().unwrap();
     assert!(created["config"]["endpoint"].is_null());
-    let put = format!("{volume}?id={id}");
+    let put = format!("/v1/volumes/{id}");
     let update = json!({"currentRevision": 0, "config": config});
-    let delete = format!("{put}&revision=0");
+    let delete_at = |uri: &str, revision: u64| format!("{uri}?current_revision={revision}");
+    let delete = delete_at(&put, 0);
 
     let unsupported = format!("application/{}", KEYS[0].1);
     futures::future::join_all(
@@ -219,19 +220,16 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         }),
     )
     .await;
-    let malformed_id = format!("{volume}?id={}", KEYS[0].1);
+    let malformed_id = format!("/v1/volumes/{}", KEYS[0].1);
     let bad_catalog = format!("/v1/envs/{}/volumes", KEYS[1].1);
     let bad_volume = format!("{bad_catalog}/corpus");
-    let bad_put = format!("{bad_volume}?id={id}");
-    let bad_delete = format!("{bad_put}&revision=0");
+    let bad_delete = delete_at(&malformed_id, 0);
     futures::future::join_all(
         [
-            (Method::PUT, &volume, update.clone()),
             (Method::PUT, &malformed_id, update.clone()),
             (Method::POST, &bad_catalog, create.clone()),
             (Method::GET, &bad_catalog, Value::Null),
             (Method::GET, &bad_volume, Value::Null),
-            (Method::PUT, &bad_put, update.clone()),
             (Method::DELETE, &bad_delete, Value::Null),
         ]
         .into_iter()
@@ -386,21 +384,25 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         "INVALID_VOLUME"
     );
     futures::future::join_all(
-        ["", "&revision=-1", "&revision=9223372036854775808"]
-            .into_iter()
-            .map(|query| {
-                let uri = format!("{put}{query}");
-                let endpoint = &endpoint;
-                async move {
-                    let body = value_free_body(
-                        request(endpoint, Method::DELETE, &uri, token, Value::Null).await,
-                        StatusCode::BAD_REQUEST,
-                    )
-                    .await;
-                    let errors: ErrorsBody = serde_json::from_value(body).unwrap();
-                    assert_eq!(errors.code, "INVALID_VOLUME");
-                }
-            }),
+        [
+            "",
+            "?current_revision=-1",
+            "?current_revision=9223372036854775808",
+        ]
+        .into_iter()
+        .map(|query| {
+            let uri = format!("{put}{query}");
+            let endpoint = &endpoint;
+            async move {
+                let body = value_free_body(
+                    request(endpoint, Method::DELETE, &uri, token, Value::Null).await,
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+                let errors: ErrorsBody = serde_json::from_value(body).unwrap();
+                assert_eq!(errors.code, "INVALID_VOLUME");
+            }
+        }),
     )
     .await;
     assert_eq!(
@@ -424,29 +426,52 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         },
     };
     let free = json!({"name": "free", "config": config});
-    futures::future::join_all(
-        [
-            (Method::POST, catalog.as_str(), free.clone()),
-            (Method::PUT, put.as_str(), update.clone()),
-            (Method::DELETE, delete.as_str(), Value::Null),
-        ]
-        .into_iter()
-        .map(|(method, uri, data)| {
-            let endpoint = &endpoint;
-            async move {
-                let body = value_free_body(
-                    request(endpoint, method, uri, outsider, data).await,
-                    StatusCode::FORBIDDEN,
-                )
-                .await;
-                assert_eq!(
-                    body,
-                    json!({"code":"AUTH_FORBIDDEN","error":"Access denied"})
-                );
-            }
-        }),
+    let forbidden = json!({"code":"AUTH_FORBIDDEN","error":"Access denied"});
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::POST, &catalog, outsider, free.clone()).await,
+            StatusCode::FORBIDDEN,
+        )
+        .await,
+        forbidden
+    );
+    let unknown = format!("/v1/volumes/{}", Uuid::new_v4());
+    let not_found = value_free_bytes(
+        request(&endpoint, Method::PUT, &unknown, token, update.clone()).await,
+        StatusCode::NOT_FOUND,
     )
     .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&not_found).unwrap(),
+        json!({"code":"VOLUME_NOT_FOUND","error":"Volume not found"})
+    );
+    let assert_writes_hidden = |uri: &str, actor, data: Value| {
+        let endpoint = &endpoint;
+        let not_found = &not_found;
+        let uri = uri.to_owned();
+        async move {
+            let revision = data["currentRevision"].as_u64().unwrap();
+            let delete = delete_at(&uri, revision);
+            assert_eq!(
+                value_free_bytes(
+                    request(endpoint, Method::PUT, &uri, actor, data).await,
+                    StatusCode::NOT_FOUND,
+                )
+                .await,
+                *not_found
+            );
+            assert_eq!(
+                value_free_bytes(
+                    request(endpoint, Method::DELETE, &delete, actor, Value::Null).await,
+                    StatusCode::NOT_FOUND,
+                )
+                .await,
+                *not_found
+            );
+        }
+    };
+    assert_writes_hidden(&unknown, token, update.clone()).await;
+    assert_writes_hidden(&put, outsider, update.clone()).await;
     let grant = |name, cards| {
         services
             .permission_share_service
@@ -476,42 +501,36 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         .await,
         json!([created, sibling])
     );
-    let sibling_id = format!("{volume}?id={}", sibling["id"].as_str().unwrap());
     let card = |verb, name| format!("environment.volume({owner_path}) @ * : {verb} : {name}");
+    grant(
+        "environment-view",
+        vec![format!("environment({owner_path}) @ * : view :")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::GET, &catalog, outsider, Value::Null).await,
+            StatusCode::OK
+        )
+        .await,
+        json!([])
+    );
     let update_grant = grant("volume-update", vec![card("update", "corpus")])
         .await
         .unwrap();
-    value_free_body(
-        request(&endpoint, Method::DELETE, &delete, outsider, Value::Null).await,
-        StatusCode::FORBIDDEN,
-    )
-    .await;
-    assert_code(
-        request(
-            &endpoint,
-            Method::PUT,
-            &sibling_id,
-            outsider,
-            update.clone(),
+    assert_writes_hidden(&put, outsider, update.clone()).await;
+    grant("volume-view", vec![card("view", "corpus")])
+        .await
+        .unwrap();
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::DELETE, &delete, outsider, Value::Null).await,
+            StatusCode::FORBIDDEN,
         )
         .await,
-        StatusCode::CONFLICT,
-        "CONCURRENT_UPDATE",
-    )
-    .await;
-    assert_code(
-        request(
-            &endpoint,
-            Method::PUT,
-            &sibling_id,
-            outsider,
-            json!({"currentRevision": sibling["revision"], "config": sibling["config"]}),
-        )
-        .await,
-        StatusCode::CONFLICT,
-        "CONCURRENT_UPDATE",
-    )
-    .await;
+        forbidden
+    );
     let read_owner = |uri| request(&endpoint, Method::GET, uri, token, Value::Null);
     assert_eq!(
         value_free_body(read_owner(&sibling_uri).await, StatusCode::OK).await,
@@ -585,27 +604,8 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     let current_revision = updated["revision"].as_u64().unwrap();
     let valid_update = json!({"currentRevision": current_revision, "config": updated["config"]});
     grant(
-        "environment-view",
-        vec![format!("environment({owner_path}) @ * : view :")],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        value_free_body(
-            request(&endpoint, Method::GET, &catalog, outsider, Value::Null).await,
-            StatusCode::OK
-        )
-        .await,
-        json!([])
-    );
-
-    grant(
-        "volume-read-and-create",
-        vec![
-            card("view", "corpus"),
-            card("create", "free"),
-            card("create", "scalar"),
-        ],
+        "volume-create",
+        vec![card("create", "free"), card("create", "scalar")],
     )
     .await
     .unwrap();
@@ -676,64 +676,22 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         StatusCode::OK,
     )
     .await;
-    let wrong_id = format!("{volume}?id={}", other_entry["id"].as_str().unwrap());
-    assert_code(
-        request(
-            &endpoint,
-            Method::PUT,
-            &wrong_id,
-            token,
-            valid_update.clone(),
-        )
-        .await,
-        StatusCode::CONFLICT,
-        "CONCURRENT_UPDATE",
-    )
-    .await;
-    assert_code(
-        request(
-            &endpoint,
-            Method::DELETE,
-            &format!("{wrong_id}&revision={current_revision}"),
-            token,
-            Value::Null,
-        )
-        .await,
-        StatusCode::CONFLICT,
-        "CONCURRENT_UPDATE",
-    )
-    .await;
     let other_uri = format!("{other_catalog}/corpus");
+    grant("sibling-delete", vec![card("delete", "sibling")])
+        .await
+        .unwrap();
     futures::future::join_all(
         [(&sibling_uri, &sibling), (&other_uri, &other_entry)]
             .into_iter()
             .map(|(uri, entry)| {
                 let endpoint = &endpoint;
+                let assert_writes_hidden = &assert_writes_hidden;
                 let mut data = valid_update.clone();
                 async move {
                     let id = entry["id"].as_str().unwrap();
                     let revision = entry["revision"].as_u64().unwrap();
                     data["currentRevision"] = json!(revision);
-                    let target = format!("{uri}?id={id}");
-                    assert_code(
-                        request(endpoint, Method::PUT, &target, outsider, data).await,
-                        StatusCode::FORBIDDEN,
-                        "AUTH_FORBIDDEN",
-                    )
-                    .await;
-                    assert_code(
-                        request(
-                            endpoint,
-                            Method::DELETE,
-                            &format!("{target}&revision={revision}"),
-                            outsider,
-                            Value::Null,
-                        )
-                        .await,
-                        StatusCode::FORBIDDEN,
-                        "AUTH_FORBIDDEN",
-                    )
-                    .await;
+                    assert_writes_hidden(&format!("/v1/volumes/{id}"), outsider, data).await;
                     assert_eq!(
                         &value_free_body(
                             request(endpoint, Method::GET, uri, token, Value::Null).await,
@@ -758,17 +716,21 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     )
     .await;
     assert_eq!(fetched, updated);
-    value_free_body(
-        request(&endpoint, Method::PUT, &put, outsider, valid_update).await,
-        StatusCode::FORBIDDEN,
-    )
-    .await;
-    let sibling_revision = sibling["revision"].as_u64().unwrap();
+    let mut stale_update = valid_update.clone();
+    stale_update["currentRevision"] = json!(current_revision - 1);
+    assert_eq!(
+        value_free_body(
+            request(&endpoint, Method::PUT, &put, outsider, stale_update).await,
+            StatusCode::FORBIDDEN,
+        )
+        .await,
+        forbidden
+    );
     assert_code(
         request(
             &endpoint,
             Method::DELETE,
-            &format!("{sibling_id}&revision={sibling_revision}"),
+            &delete_at(&put, current_revision - 1),
             outsider,
             Value::Null,
         )
@@ -796,7 +758,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
             request(
                 &endpoint,
                 Method::DELETE,
-                &format!("{put}&revision={current_revision}"),
+                &delete_at(&put, current_revision),
                 outsider,
                 Value::Null
             )
@@ -805,6 +767,24 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         )
         .await
         .is_empty()
+    );
+    assert_writes_hidden(&put, token, valid_update.clone()).await;
+    let replacement = value_free_body(
+        request(&endpoint, Method::POST, &catalog, token, create).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(replacement["id"], created["id"]);
+    assert_eq!(replacement["revision"], 0);
+    assert_writes_hidden(
+        &put,
+        token,
+        json!({"currentRevision": 0, "config": updated["config"]}),
+    )
+    .await;
+    assert_eq!(
+        value_free_body(read_owner(&volume).await, StatusCode::OK).await,
+        replacement
     );
     value_free_body(
         request(
@@ -881,14 +861,13 @@ pub(super) async fn volume_catalog_rest_config_boundaries(db: DbConfig) {
     let first = create("corpus").await;
     let second = create("sibling").await;
     let put = async |entry: &Value, field: &str, value: &str| {
-        let name = entry["name"].as_str().unwrap();
         let id = entry["id"].as_str().unwrap();
         let mut config = config.clone();
         config[field] = json!(value);
         request(
             &endpoint,
             Method::PUT,
-            &format!("{catalog}/{name}?id={id}"),
+            &format!("/v1/volumes/{id}"),
             token,
             json!({"currentRevision": entry["revision"], "config": config}),
         )

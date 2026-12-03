@@ -16840,15 +16840,18 @@ paths:
       security:
       - Cookie: []
       - Token: []
+  /v1/volumes/{volume_id}:
     put:
       tags:
       - RegistryService
       - Environment
-      summary: Update a volume. Append a revision only if its configuration changes.
+      summary: |-
+        Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+        Requires View and Update on the volume. An ID that is not visible returns 404.
       operationId: update_volume
       parameters:
       - in: path
-        name: environment_id
+        name: volume_id
         required: true
         deprecated: false
         schema:
@@ -16856,23 +16859,6 @@ paths:
           format: uuid
         explode: true
         style: simple
-      - in: path
-        name: name
-        required: true
-        deprecated: false
-        schema:
-          type: string
-        explode: true
-        style: simple
-      - in: query
-        name: id
-        required: true
-        deprecated: false
-        schema:
-          type: string
-          format: uuid
-        explode: true
-        style: form
       requestBody:
         content:
           application/json; charset=utf-8:
@@ -16962,11 +16948,13 @@ paths:
       tags:
       - RegistryService
       - Environment
-      summary: Delete a volume name. This keeps the stored revisions and does not delete files.
+      summary: |-
+        Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+        Requires View and Delete on the volume. An ID that is not visible returns 404.
       operationId: delete_volume
       parameters:
       - in: path
-        name: environment_id
+        name: volume_id
         required: true
         deprecated: false
         schema:
@@ -16974,25 +16962,8 @@ paths:
           format: uuid
         explode: true
         style: simple
-      - in: path
-        name: name
-        required: true
-        deprecated: false
-        schema:
-          type: string
-        explode: true
-        style: simple
       - in: query
-        name: id
-        required: true
-        deprecated: false
-        schema:
-          type: string
-          format: uuid
-        explode: true
-        style: form
-      - in: query
-        name: revision
+        name: current_revision
         description: The current revision, in the inclusive range 0..=9223372036854775807.
         required: true
         deprecated: false

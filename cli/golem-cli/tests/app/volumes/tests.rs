@@ -380,7 +380,7 @@ async fn exercise_catalog(
             "--region",
             "eu-west-2\n\x1b[31m",
             "--endpoint",
-            "http://custom.s3.example.test:9123",
+            "http://custom.s3.example.test:9123/path\u{202e}\u{85}",
             "--auth",
             "aws.archiveRA",
         ])
@@ -388,7 +388,9 @@ async fn exercise_catalog(
     assert!(text.success_or_dump());
     assert!(text.stdout_contains("aws.archiveRA"));
     assert!(text.stdout_contains(r"eu-west-2\n\u{1b}[31m"));
-    assert!(text.stdout_contains("http://custom.s3.example.test:9123"));
+    assert!(text.stdout_contains(r"http://custom.s3.example.test:9123/path\u{202e}\u{85}"));
+    assert!(!text.stdout_contains("\u{202e}"));
+    assert!(!text.stdout_contains("\u{85}"));
     assert_value_free(&text);
 
     let text = ctx

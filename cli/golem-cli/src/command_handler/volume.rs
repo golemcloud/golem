@@ -65,8 +65,6 @@ impl VolumeCommandHandler {
                 let entry = client.get_volume(&env, &name).await.map_service_error()?;
                 let entry = client
                     .update_volume(
-                        &env,
-                        &name,
                         &entry.id.0,
                         &VolumeUpdate {
                             current_revision: entry.revision,
@@ -81,7 +79,7 @@ impl VolumeCommandHandler {
                 let (env, client) = resolve_existing().await?;
                 let entry = client.get_volume(&env, &name).await.map_service_error()?;
                 client
-                    .delete_volume(&env, &name, &entry.id.0, entry.revision.get())
+                    .delete_volume(&entry.id.0, entry.revision.get())
                     .await
                     .map_service_error()?;
                 ctx.log_handler().log_output(VolumeDeleteView { name })?;

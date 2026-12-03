@@ -64,6 +64,7 @@ pub trait VolumeRepo: Send + Sync {
         actor: AccountId,
     ) -> Result<(), VolumeRepoError>;
     async fn get(&self, env: EnvironmentId, name: &str) -> Result<Option<Volume>, VolumeRepoError>;
+    async fn get_by_id(&self, id: VolumeId) -> Result<Option<Volume>, VolumeRepoError>;
     async fn list(&self, env: EnvironmentId) -> Result<Vec<Volume>, VolumeRepoError>;
 }
 
@@ -122,6 +123,13 @@ impl<Repo: VolumeRepo> VolumeRepo for LoggedVolumeRepo<Repo> {
         self.0
             .get(env, name)
             .instrument(info_span!("volume repository", environment_id = %env))
+            .await
+    }
+
+    async fn get_by_id(&self, id: VolumeId) -> Result<Option<Volume>, VolumeRepoError> {
+        self.0
+            .get_by_id(id)
+            .instrument(info_span!("volume repository", volume_id = %id))
             .await
     }
 
@@ -264,56 +272,67 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
         actor: AccountId,
     ) -> Result<Volume, VolumeRepoError> {
         let config = config.clone();
-        self.0.with_tx_err("volume", "update", |tx| async move {
-            let row: VolumeRow = tx.fetch_optional_as(
-                sqlx::query_as(indoc!("
-                    SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config
-                    FROM volumes v
-                    JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id
-                    WHERE v.environment_id = $1 AND v.volume_id = $2 AND v.deleted_at IS NULL
-                "))
-                .bind(env.0)
-                .bind(id.0),
-            ).await?.ok_or(VolumeRepoError::RevisionConflict)?;
-            let current = Volume::try_from(row)?;
-            let VolumePhase::Active(revision) = transition(
-                VolumePhase::Active(current.revision),
-                VolumeChange::Advance { expected, changed: current.config != config },
-            )? else {
-                unreachable!("advance keeps the volume active");
-            };
-            if revision == current.revision {
-                return Ok(current);
-            }
-            let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
-            let (name,): (String,) = tx.fetch_optional_as(
-                sqlx::query_as(indoc!("
-                    UPDATE volumes
-                    SET current_revision_id = $1, modified_by = $2
-                    WHERE volume_id = $3 AND environment_id = $4
-                      AND current_revision_id = $5 AND deleted_at IS NULL
-                    RETURNING name
-                "))
-                .bind(i64::from(revision))
-                .bind(actor.0)
-                .bind(id.0)
-                .bind(env.0)
-                .bind(i64::from(expected)),
-            )
-                .await?.ok_or(VolumeRepoError::RevisionConflict)?;
-            tx.execute(
-                sqlx::query(indoc!("
-                    INSERT INTO volume_revisions (volume_id, revision_id, config, created_at, created_by)
-                    VALUES ($1, $2, $3, $4, $5)
-                "))
-                .bind(id.0)
-                .bind(i64::from(revision))
-                .bind(config_json)
-                .bind(SqlDateTime::now())
-                .bind(actor.0),
-            ).await?;
-            Ok(Volume { id, environment_id: env, name, revision, config })
-        }.boxed()).await
+        self.0
+            .with_tx_err("volume", "update", |tx| {
+                async move {
+                    let row: VolumeRow = tx
+                        .fetch_optional_as(
+                            sqlx::query_as(indoc! {"
+                                SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config
+                                FROM volumes v
+                                JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id
+                                WHERE v.environment_id = $1 AND v.volume_id = $2 AND v.deleted_at IS NULL
+                            "})
+                            .bind(env.0)
+                            .bind(id.0),
+                        )
+                        .await?
+                        .ok_or(VolumeRepoError::RevisionConflict)?;
+                    let current = Volume::try_from(row)?;
+                    let VolumePhase::Active(revision) = transition(
+                        VolumePhase::Active(current.revision),
+                        VolumeChange::Advance { expected, changed: current.config != config },
+                    )? else {
+                        unreachable!("advance keeps the volume active");
+                    };
+                    if revision == current.revision {
+                        return Ok(current);
+                    }
+                    let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
+                    let (name,): (String,) = tx
+                        .fetch_optional_as(
+                            sqlx::query_as(indoc! {"
+                                UPDATE volumes
+                                SET current_revision_id = $1, modified_by = $2
+                                WHERE volume_id = $3 AND environment_id = $4
+                                  AND current_revision_id = $5 AND deleted_at IS NULL
+                                RETURNING name
+                            "})
+                            .bind(i64::from(revision))
+                            .bind(actor.0)
+                            .bind(id.0)
+                            .bind(env.0)
+                            .bind(i64::from(expected)),
+                        )
+                        .await?
+                        .ok_or(VolumeRepoError::RevisionConflict)?;
+                    tx.execute(
+                        sqlx::query(indoc! {"
+                            INSERT INTO volume_revisions (volume_id, revision_id, config, created_at, created_by)
+                            VALUES ($1, $2, $3, $4, $5)
+                        "})
+                        .bind(id.0)
+                        .bind(i64::from(revision))
+                        .bind(config_json)
+                        .bind(SqlDateTime::now())
+                        .bind(actor.0),
+                    )
+                    .await?;
+                    Ok(Volume { id, environment_id: env, name, revision, config })
+                }
+                .boxed()
+            })
+            .await
     }
 
     async fn delete(
@@ -333,15 +352,13 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
                         unreachable!("retire transitions to retired");
                     };
                     tx.fetch_optional_as::<(Uuid,), _>(
-                        sqlx::query_as(indoc!(
-                            "
-                    UPDATE volumes
-                    SET deleted_at = $1, modified_by = $2
-                    WHERE volume_id = $3 AND environment_id = $4
-                      AND current_revision_id = $5 AND deleted_at IS NULL
-                    RETURNING volume_id
-                "
-                        ))
+                        sqlx::query_as(indoc! {"
+                            UPDATE volumes
+                            SET deleted_at = $1, modified_by = $2
+                            WHERE volume_id = $3 AND environment_id = $4
+                              AND current_revision_id = $5 AND deleted_at IS NULL
+                            RETURNING volume_id
+                        "})
                         .bind(SqlDateTime::now())
                         .bind(actor.0)
                         .bind(id.0)
@@ -361,6 +378,17 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
         let row: Option<VolumeRow> = self.0.with_ro("volume", "get")
             .fetch_optional_as(sqlx::query_as("SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config FROM volumes v JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id WHERE v.environment_id = $1 AND v.name = $2 AND v.deleted_at IS NULL")
                 .bind(env.0).bind(name)).await?;
+        row.map(Volume::try_from).transpose()
+    }
+
+    async fn get_by_id(&self, id: VolumeId) -> Result<Option<Volume>, VolumeRepoError> {
+        let row: Option<VolumeRow> = self.0.with_ro("volume", "get_by_id")
+            .fetch_optional_as(sqlx::query_as(indoc! {"
+                SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config
+                FROM volumes v
+                JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id
+                WHERE v.volume_id = $1 AND v.deleted_at IS NULL
+            "}).bind(id.0)).await?;
         row.map(Volume::try_from).transpose()
     }
 

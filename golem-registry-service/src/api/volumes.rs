@@ -118,13 +118,6 @@ fn with_safe_volume_delete_query(endpoint: impl IntoEndpoint) -> impl Endpoint<O
     )
 }
 
-fn with_safe_volume_update(endpoint: impl IntoEndpoint) -> impl Endpoint<Output = Response> {
-    with_safe_volume_query(
-        with_safe_volume_payload(endpoint),
-        "Invalid volume update parameters",
-    )
-}
-
 fn with_safe_volume_query(
     endpoint: impl Endpoint<Output = Response>,
     message: &'static str,
@@ -212,18 +205,17 @@ impl VolumesApi {
         record_response(record, response)
     }
 
-    /// Update a volume. Append a revision only if its configuration changes.
+    /// Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+    /// Requires View and Update on the volume. An ID that is not visible returns 404.
     #[oai(
-        path = "/envs/:environment_id/volumes/:name",
+        path = "/volumes/:volume_id",
         method = "put",
-        transform = "with_safe_volume_update",
+        transform = "with_safe_volume_payload",
         operation_id = "update_volume"
     )]
     async fn update_volume(
         &self,
-        environment_id: Path<EnvironmentId>,
-        name: Path<String>,
-        id: Query<VolumeId>,
+        volume_id: Path<VolumeId>,
         data: Json<VolumeUpdate>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Volume>> {
@@ -232,44 +224,33 @@ impl VolumesApi {
             let auth = self.auth.authenticate_token(token.secret()).await?;
             let mut data = data.0;
             data.current_revision = checked_revision(data.current_revision)?;
-            Ok(Json(
-                self.volumes
-                    .update(environment_id.0, &name.0, id.0, data, &auth)
-                    .await?,
-            ))
+            Ok(Json(self.volumes.update(volume_id.0, data, &auth).await?))
         }
         .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }
 
-    /// Delete a volume name. This keeps the stored revisions and does not delete files.
+    /// Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+    /// Requires View and Delete on the volume. An ID that is not visible returns 404.
     #[oai(
-        path = "/envs/:environment_id/volumes/:name",
+        path = "/volumes/:volume_id",
         method = "delete",
         transform = "with_safe_volume_delete_query",
         operation_id = "delete_volume"
     )]
     async fn delete_volume(
         &self,
-        environment_id: Path<EnvironmentId>,
-        name: Path<String>,
-        id: Query<VolumeId>,
+        volume_id: Path<VolumeId>,
         /// The current revision, in the inclusive range 0..=9223372036854775807.
-        revision: Query<VolumeRevision>,
+        current_revision: Query<VolumeRevision>,
         token: GolemSecurityScheme,
     ) -> ApiResult<NoContentResponse> {
         let record = recorded_http_api_request!("delete_volume",);
         let response = async {
             let auth = self.auth.authenticate_token(token.secret()).await?;
             self.volumes
-                .delete(
-                    environment_id.0,
-                    &name.0,
-                    id.0,
-                    checked_revision(revision.0)?,
-                    &auth,
-                )
+                .delete(volume_id.0, checked_revision(current_revision.0)?, &auth)
                 .await?;
             Ok(NoContentResponse::NoContent)
         }

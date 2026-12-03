@@ -42,13 +42,14 @@ impl MessageWithFields for VolumeEntryView {
             .fmt_field("Region", &entry.config.region, |region| {
                 region.escape_debug().to_string()
             })
-            .field(
+            .fmt_field(
                 "Endpoint",
                 &entry
                     .config
                     .endpoint
                     .as_deref()
                     .unwrap_or("AWS SDK default"),
+                |endpoint| endpoint.escape_debug().to_string(),
             )
             .field(
                 "Auth reference",

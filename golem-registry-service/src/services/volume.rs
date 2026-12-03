@@ -126,20 +126,22 @@ impl VolumeService {
 
     pub async fn update(
         &self,
-        env: EnvironmentId,
-        name: &str,
         id: VolumeId,
         data: VolumeUpdate,
         auth: &AuthCtx,
     ) -> Result<Volume, VolumeError> {
-        self.authorize_write(env, name, id, EnvironmentVolumeVerb::Update, auth)
+        let volume = self
+            .authorize_write(id, EnvironmentVolumeVerb::Update, auth)
             .await?;
+        if volume.revision != data.current_revision {
+            return Err(VolumeRepoError::RevisionConflict.into());
+        }
         let config = validate_config(data.config)?;
         Ok(self
             .repo
             .update(
-                env,
-                id,
+                volume.environment_id,
+                volume.id,
                 data.current_revision,
                 &config,
                 auth.actor_account_id(),
@@ -149,39 +151,56 @@ impl VolumeService {
 
     pub async fn delete(
         &self,
-        env: EnvironmentId,
-        name: &str,
         id: VolumeId,
         revision: VolumeRevision,
         auth: &AuthCtx,
     ) -> Result<(), VolumeError> {
-        self.authorize_write(env, name, id, EnvironmentVolumeVerb::Delete, auth)
+        let volume = self
+            .authorize_write(id, EnvironmentVolumeVerb::Delete, auth)
             .await?;
+        if volume.revision != revision {
+            return Err(VolumeRepoError::RevisionConflict.into());
+        }
         Ok(self
             .repo
-            .delete(env, id, revision, auth.actor_account_id())
+            .delete(
+                volume.environment_id,
+                volume.id,
+                revision,
+                auth.actor_account_id(),
+            )
             .await?)
     }
 
     async fn authorize_write(
         &self,
-        env: EnvironmentId,
-        name: &str,
         id: VolumeId,
         verb: EnvironmentVolumeVerb,
         auth: &AuthCtx,
-    ) -> Result<(), VolumeError> {
-        let owner = self.environments.get_owner_unchecked(env).await?;
-        authorize(auth, owner, EnvironmentVolumeName(name.to_owned()), verb)?;
+    ) -> Result<Volume, VolumeError> {
         let volume = self
             .repo
-            .get(env, name)
+            .get_by_id(id)
             .await?
             .ok_or(VolumeError::NotFound)?;
-        if volume.id != id {
-            return Err(VolumeRepoError::RevisionConflict.into());
-        }
-        Ok(())
+        let owner = self
+            .environments
+            .get_owner_unchecked(volume.environment_id)
+            .await
+            .map_err(|error| match error {
+                EnvironmentError::EnvironmentNotFound(_) => VolumeError::NotFound,
+                other => other.into(),
+            })?;
+        let name = EnvironmentVolumeName(volume.name.clone());
+        authorize(
+            auth,
+            owner.clone(),
+            name.clone(),
+            EnvironmentVolumeVerb::View,
+        )
+        .map_err(|_| VolumeError::NotFound)?;
+        authorize(auth, owner, name, verb)?;
+        Ok(volume)
     }
 }
 

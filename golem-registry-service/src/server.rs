@@ -92,7 +92,7 @@ async fn dump_openapi_yaml() -> anyhow::Result<()> {
     join_set.shutdown().await;
 
     // Poem generates the response schema, but cannot set a media-type example for one operation.
-    let response = spec["paths"]["/v1/envs/{environment_id}/volumes/{name}"]["put"]["responses"]
+    let response = spec["paths"]["/v1/volumes/{volume_id}"]["put"]["responses"]
         ["200"]["content"]["application/json; charset=utf-8"]
         .as_mapping_mut()
         .context("Missing JSON success response for update_volume")?;

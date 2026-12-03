@@ -12963,32 +12963,20 @@ paths:
       - Cookie: []
       - Token: []
       operationId: get_volume
+  /v1/volumes/{volume_id}:
     put:
       tags:
       - RegistryService
       - Environment
-      summary: Update a volume. Append a revision only if its configuration changes.
+      summary: |-
+        Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+        Requires View and Update on the volume. An ID that is not visible returns 404.
       parameters:
-      - name: environment_id
+      - name: volume_id
         schema:
           type: string
           format: uuid
         in: path
-        required: true
-        deprecated: false
-        explode: true
-      - name: name
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      - name: id
-        schema:
-          type: string
-          format: uuid
-        in: query
         required: true
         deprecated: false
         explode: true
@@ -13081,9 +13069,11 @@ paths:
       tags:
       - RegistryService
       - Environment
-      summary: Delete a volume name. This keeps the stored revisions and does not delete files.
+      summary: |-
+        Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+        Requires View and Delete on the volume. An ID that is not visible returns 404.
       parameters:
-      - name: environment_id
+      - name: volume_id
         schema:
           type: string
           format: uuid
@@ -13091,22 +13081,7 @@ paths:
         required: true
         deprecated: false
         explode: true
-      - name: name
-        schema:
-          type: string
-        in: path
-        required: true
-        deprecated: false
-        explode: true
-      - name: id
-        schema:
-          type: string
-          format: uuid
-        in: query
-        required: true
-        deprecated: false
-        explode: true
-      - name: revision
+      - name: current_revision
         schema:
           type: integer
           format: uint64

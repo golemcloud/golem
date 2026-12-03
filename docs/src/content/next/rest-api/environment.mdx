@@ -7522,17 +7522,12 @@ Path|Method|Protected
 }
 ```
 
-## Update a volume. Append a revision only if its configuration changes.
+## Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+Requires View and Update on the volume. An ID that is not visible returns 404.
 
 Path|Method|Protected
 ---|---|---
-`/v1/envs/{environment_id}/volumes/{name}`|PUT|Yes
-
-**Query Parameters**
-
-Name|Type|Required|Description
----|---|---|---
-id|string|Yes|-
+`/v1/volumes/{volume_id}`|PUT|Yes
 
 **Example Request JSON**
 ```json copy
@@ -7574,18 +7569,18 @@ id|string|Yes|-
 }
 ```
 
-## Delete a volume name. This keeps the stored revisions and does not delete files.
+## Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+Requires View and Delete on the volume. An ID that is not visible returns 404.
 
 Path|Method|Protected
 ---|---|---
-`/v1/envs/{environment_id}/volumes/{name}`|DELETE|Yes
+`/v1/volumes/{volume_id}`|DELETE|Yes
 
 **Query Parameters**
 
 Name|Type|Required|Description
 ---|---|---|---
-id|string|Yes|-
-revision|integer|Yes|The current revision, in the inclusive range 0..=9223372036854775807.
+current_revision|integer|Yes|The current revision, in the inclusive range 0..=9223372036854775807.
 ## Environment API Errors
 Status Code|Description|Body
 ---|---|---
