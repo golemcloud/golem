@@ -341,7 +341,19 @@ object ReflectionConformanceSpec extends ZIOSpecDefault {
   }
 
   override def spec = suite("reflection conformance corpus")(
-    (test("has a valid version, unique declared case IDs, and recognized operations") {
+    (test("metadata examples reject malformed JSON at construction and preserve valid values") {
+      val examples = fields(corpusRoot("metadataExamples"))
+      elements(examples("invalid")).foreach { text =>
+        Predef.assert(scala.util.Try(MetadataEnvelope(examples = List(string(text)))).isFailure)
+      }
+      elements(examples("valid")).foreach { text =>
+        val metadata = MetadataEnvelope(examples = List(string(text)))
+        val root     = t.string.copy(metadata = metadata)
+        val rendered = SchemaRef(SchemaGraph(ListMap.empty, root)).toJsonSchema(false)
+        Predef.assert(fields(rendered)("examples") == Json.Array(Json.parse(string(text)).fold(throw _, identity)))
+      }
+      assertTrue(true)
+    } :: test("has a valid version, unique declared case IDs, and recognized operations") {
       val ids        = corpusCases.map(testCase => string(fields(testCase)("id")))
       val declared   = elements(corpusRoot("caseIds")).map(string)
       val operations = Set("roundtrip", "reject", "json-schema", "semantic")

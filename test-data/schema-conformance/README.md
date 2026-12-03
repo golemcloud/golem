@@ -14,6 +14,14 @@ projections and graph semantics for model-level reflection runners. Each SDK
 builds its own named fixtures. Enumerating schema kinds here does not establish
 that the SDK can author each type through its native public API.
 
+`metadataExamples` supplies valid and malformed JSON text for schema examples.
+Each example must contain one JSON value: a string example is `"Ada"`, not `Ada`.
+Authoring annotations and schema validation reject malformed examples. Renderers
+parse examples strictly; they never turn malformed text into a string value.
+Raw mutable metadata carriers can still be constructed without validation. Go
+has no example annotation or graph validator, so its reflection renderer returns
+an error for malformed examples.
+
 ## Native types and values
 
 Each `types-v1.json` `types` entry is a `SchemaType` root in the shared `defs`

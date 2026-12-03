@@ -439,7 +439,13 @@ private[reflection] object CanonicalJson {
         fields(rendered)
           .updated(
             "examples",
-            Json.Array(metadata.examples.map(text => NativeJson.parse(text).fold(_ => Json.String(text), identity)): _*)
+            Json.Array(
+              metadata.examples.map(text =>
+                NativeJson
+                  .parse(text)
+                  .fold(error => throw new IllegalArgumentException(s"invalid JSON example: $error"), identity)
+              ): _*
+            )
           )
           .toList: _*
       )

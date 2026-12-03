@@ -47,7 +47,11 @@ final case class MetadataEnvelope(
   examples: List[String] = Nil,
   deprecated: Option[String] = None,
   role: Option[Role] = None
-)
+) {
+  examples.foreach(text =>
+    NativeJson.parse(text).fold(error => throw new IllegalArgumentException(s"invalid JSON example: $error"), _ => ())
+  )
+}
 
 object MetadataEnvelope {
 
