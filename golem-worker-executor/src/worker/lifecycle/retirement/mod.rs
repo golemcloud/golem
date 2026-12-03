@@ -215,7 +215,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// end when one succeeds, when this generation is no longer cached, when its shard moves to
     /// another executor, or when the executor stops. A stop that ended in a failed cleanup
     /// (`WorkerInstance::CleanupFailed`) is not tried again, because a retry cannot change that
-    /// state. One warning is logged. The retirement stays recorded, so no start of the generation
+    /// state. It then logs one error. The retirement stays recorded, so no start of the generation
     /// runs, but this function does not remove the generation from the cache.
     pub(crate) async fn retire_for_deleted_environment(self: &Arc<Self>) {
         let (interrupt, reason) = deleted_environment_retirement();
@@ -295,7 +295,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     "Failed to retire an agent of a deleted environment; retrying"
                 );
             } else if cleanup_failed && cached && !lost {
-                warn!(
+                tracing::error!(
                     agent_id = %self.owned_agent_id,
                     error = %error,
                     "Failed to retire an agent of a deleted environment; its cleanup failed, so a retry cannot succeed"

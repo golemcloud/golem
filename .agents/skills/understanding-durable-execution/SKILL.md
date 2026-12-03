@@ -1930,7 +1930,7 @@ environment is usable again without an event.
   two tries grows to 30 seconds. It tries until it succeeds, the generation is no longer cached,
   the shard moves, or the executor stops. It does not try again a stop that ended in a failed
   cleanup (`WorkerInstance::CleanupFailed`), because a retry cannot change that state. Then it
-  logs one warning and ends (`must_retry`). The recorded retirement refuses each start of the
+  logs one error and ends (`must_retry`). The recorded retirement refuses each start of the
   generation (`startup.rs`), and a call that waits for its successor gets the cleanup error
   (`successor_generation`).
 
