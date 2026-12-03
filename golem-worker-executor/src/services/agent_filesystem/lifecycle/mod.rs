@@ -172,7 +172,9 @@ mod inspection_stream;
 
 mod snapshot_read;
 
-pub(crate) use snapshot_read::{RestoreFile, SnapshotReadFailure, read_snapshot_file};
+pub(crate) use snapshot_read::{
+    RestoreFile, SnapshotReadFailure, StartSnapshot, read_snapshot_file,
+};
 
 pub(crate) use inspection_stream::produce_file_read;
 

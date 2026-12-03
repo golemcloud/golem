@@ -19,10 +19,10 @@ use super::{
     GetFileSystemNodeResult, HasActiveAgents, HasAll, UsesAllDeps, WorkerCtx, WorkerExecutorError,
     WorkerExecutorImpl, golem, validate_file_read_path,
 };
-use crate::services::agent_filesystem::SnapshotReadFailure;
+use crate::services::agent_filesystem::{SnapshotReadFailure, StartSnapshot};
 use crate::worker::Worker;
 use golem_common::base_model::RESERVED_TYPE_TAG;
-use golem_common::model::filesystem::{FileReadMode, FileReadSource};
+use golem_common::model::filesystem::FileReadMode;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -199,9 +199,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .agent_filesystems()
                 .read_snapshot_file(
                     owned_agent_id.environment_id,
-                    &snapshot.restore,
-                    FileReadSource::Snapshot {
+                    StartSnapshot {
+                        restore: &snapshot.restore,
                         index: snapshot.index,
+                        initial_files: &snapshot.initial_files,
                     },
                     path.as_abs_str(),
                     selection,
