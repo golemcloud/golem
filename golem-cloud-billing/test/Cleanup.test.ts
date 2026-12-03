@@ -126,7 +126,7 @@ describe("cleanup of deleted accounts", () => {
 
   afterEach(async () => {
     await pool.query(
-      `TRUNCATE "user", polar_subscriptions, polar_orders, polar_checkouts, usage_events, deleted_account_cleanups,
+      `TRUNCATE "user", polar_subscriptions, polar_orders, polar_checkouts, settlement_checkouts, usage_events, deleted_account_cleanups,
          deletion_holds, usage_settlements CASCADE`
     )
   })

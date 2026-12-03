@@ -250,6 +250,8 @@ export class FakeUpstreams {
   onCustomerDelete: ((externalId: string) => Promise<void>) | undefined
   /** Runs at `POST /v1/checkouts/` before Polar creates the checkout. */
   onCheckoutCreate: (() => Promise<void>) | undefined
+  /** Runs at `PUT /v1/accounts/{id}/plan` of the billing token before the registry changes the plan. */
+  onPlanSet: (() => Promise<void>) | undefined
 
   /** The Golem account of the access token of `identity`, created on first use. */
   accountOf(identity: GitHubIdentity = this.github): RegistryAccount {
@@ -475,6 +477,7 @@ export class FakeUpstreams {
           if (!isBilling) {
             return new Response(null, { status: 404 })
           }
+          await this.onPlanSet?.()
           const update = body as { currentRevision: number; plan: string }
           const plan = this.planOf(accountId)
           if (this.planConflicts > 0) {

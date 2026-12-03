@@ -90,7 +90,7 @@ describe("Polar billing", () => {
     const schema = config.db.schema
     await pool.query(
       `TRUNCATE "${schema}"."user", "${schema}".polar_subscriptions, "${schema}".polar_orders,
-         "${schema}".polar_checkouts, "${schema}".polar_webhook_deliveries, "${schema}".usage_events,
+         "${schema}".polar_checkouts, "${schema}".settlement_checkouts, "${schema}".polar_webhook_deliveries, "${schema}".usage_events,
          "${schema}".deletion_holds, "${schema}".deleted_account_cleanups, "${schema}".usage_settlements,
          "${schema}".overage_settlements CASCADE`
     )
@@ -1598,6 +1598,31 @@ describe("Polar billing", () => {
       expect(upstreams.polarCustomers.has(accountId)).toBe(false)
     })
 
+    it("refuses a checkout when a subscription webhook moves the account to Pro while the click waits for the lock", async () => {
+      const { jar, accountId } = await signedIn()
+      const setting = Promise.withResolvers<void>()
+      const set = Promise.withResolvers<void>()
+      upstreams.onPlanSet = async () => {
+        setting.resolve()
+        await set.promise
+      }
+
+      const webhook = deliver("subscription.active", subscription(accountId))
+      await setting.promise
+      // The webhook holds the lock of the account and has not moved the account to Pro yet.
+      const click = postCheckout(jar)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      upstreams.onPlanSet = undefined
+      set.resolve()
+
+      expect((await webhook).status).toBe(200)
+      expect(upstreams.planOf(accountId).planId).toBe(paidPlanId)
+      const response = await click
+      expect(response.status).toBe(303)
+      expect(response.headers.get("location")).toBe("/")
+      expect(upstreams.polarRequests("/v1/checkouts/")).toEqual([])
+    })
+
     it("serves five clicks of one account at once with a pool of five connections", async () => {
       const { jar } = await signedIn()
       const creating = Promise.withResolvers<void>()
@@ -2091,6 +2116,51 @@ describe("Polar billing", () => {
       expect(response.status).toBe(303)
       expect(response.headers.get("location")).toBe("/")
       expect(upstreams.polarRequests("/v1/checkouts/")).toEqual([])
+    })
+
+    it("sends a second click back to the open settlement checkout, so no order is paid twice", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+
+      const first = await postSettle(jar)
+      const second = await postSettle(jar)
+
+      expect(first.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_1"))
+      expect(second.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_1"))
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+    })
+
+    it("holds the account while the settlement checkout is open, also after Polar collects the order, until Polar expires it", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      const expiresAt = upstreams.checkouts.get("polar_c_1")!.expiresAt
+      const openSettlementHold = `A checkout for paid overage from the billing page is open. Delete the account after ${longDateTime.format(new Date(expiresAt.getTime() + 30 * MINUTE))} UTC.`
+      expect(upstreams.deletionHolds.get(accountId)).toBe(`${unpaidHold} ${openSettlementHold}`)
+
+      // The account owes nothing more, but Polar still takes the payment of the settlement checkout.
+      await deliver("order.paid", order(accountId, { ...lastOrder, ...paidLater }))
+      expect(upstreams.planOf(accountId).planId).toBe(freePlanId)
+      expect(upstreams.deletionHolds.get(accountId)).toBe(`Golem Cloud billing: ${openSettlementHold}`)
+
+      upstreams.checkouts.get("polar_c_1")!.status = "expired"
+      await sweep(new Date(expiresAt.getTime() + 10 * MINUTE))
+      expect(upstreams.deletionHolds.has(accountId)).toBe(false)
+    })
+
+    it("sends a click to the payment notice while Polar has the payment of the settlement checkout", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      upstreams.checkouts.get("polar_c_1")!.status = "confirmed"
+
+      const response = await postSettle(jar)
+
+      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+      const paidSettlementHold =
+        "Polar has a payment for paid overage, and Golem Cloud billing has not recorded it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at sales@golem.cloud."
+      expect(upstreams.deletionHolds.get(accountId)).toBe(`${unpaidHold} ${paidSettlementHold}`)
     })
 
     it("refuses a settlement on the free plan, from another site, and without a sign-in", async () => {

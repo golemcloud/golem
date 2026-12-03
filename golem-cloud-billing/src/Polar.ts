@@ -180,8 +180,8 @@ export interface PolarShape {
   readonly createCheckout: (request: CheckoutRequest) => Effect.Effect<CheckoutSession, PolarError>
   /** Reads a checkout session (`checkouts:read` or `checkouts:write`). */
   readonly getCheckout: (checkoutId: string) => Effect.Effect<CheckoutSession, PolarError>
-  /** Creates a checkout session of a settlement and returns the URL of its checkout page. */
-  readonly createSettlementCheckout: (request: SettlementCheckoutRequest) => Effect.Effect<string, PolarError>
+  /** Creates a checkout session of a settlement. */
+  readonly createSettlementCheckout: (request: SettlementCheckoutRequest) => Effect.Effect<CheckoutSession, PolarError>
   /**
    * Creates a customer session for the Polar customer with the external ID, and returns the
    * URL of its customer portal: payment method, invoices, cancellation.
@@ -251,7 +251,7 @@ export const layer: Layer.Layer<Polar, never, PolarConfig | HttpClient.HttpClien
           allow_discount_codes: false,
           metadata: { [SETTLED_ORDERS_METADATA_KEY]: request.orderIds.join(",") }
         })
-      ).pipe(Effect.map((checkout) => checkout.url))
+      ).pipe(Effect.map(toCheckoutSession))
 
     const createCustomerPortalUrl = (request: { readonly externalCustomerId: string; readonly returnUrl: string }) =>
       sdkCall("create_customer_session", () =>

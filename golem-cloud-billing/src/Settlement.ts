@@ -294,12 +294,20 @@ export type HoldReason =
    * recorded the subscription that it started.
    */
   | "paidCheckout"
+  /** A settlement checkout is `open`: Polar can still take its payment. */
+  | "openSettlement"
+  /**
+   * Polar took the payment of a settlement checkout (`confirmed`), and the webhook of its
+   * settlement order has not come.
+   */
+  | "paidSettlement"
 
 /**
  * The reasons for a deletion hold on the account; none when the account has no billable
  * subscription, owes no paid overage and has no unfinished checkout. `unbilledUsage` is
  * `Subscriptions.unbilledUsage`, which does not count the overage that Polar drops when it ends a
- * subscription before its period end. `checkouts` are `Subscriptions.unfinishedCheckouts`.
+ * subscription before its period end. `checkouts` are `Subscriptions.unfinishedCheckouts`: the
+ * checkouts of the paid product and the settlement checkouts.
  *
  * A billable subscription holds the account to the end of the period, also after a cancellation.
  * Paid overage needs the paid plan, and the paid plan needs a billable subscription, so the
@@ -328,11 +336,19 @@ export const holdFor = (
   if (owedOrders(subscriptions, unpaidOrders).length > 0) {
     reasons.push("unpaidOverage")
   }
-  if (checkouts.some((checkout) => checkout.status === "open")) {
+  const productCheckouts = checkouts.filter((checkout) => checkout.orderIds === undefined)
+  const settlementCheckouts = checkouts.filter((checkout) => checkout.orderIds !== undefined)
+  if (productCheckouts.some((checkout) => checkout.status === "open")) {
     reasons.push("openCheckout")
   }
-  if (checkouts.some((checkout) => checkout.status === "confirmed" || checkout.status === "succeeded")) {
+  if (productCheckouts.some((checkout) => checkout.status === "confirmed" || checkout.status === "succeeded")) {
     reasons.push("paidCheckout")
+  }
+  if (settlementCheckouts.some((checkout) => checkout.status === "open")) {
+    reasons.push("openSettlement")
+  }
+  if (settlementCheckouts.some((checkout) => checkout.status === "confirmed")) {
+    reasons.push("paidSettlement")
   }
   return reasons
 }
@@ -348,9 +364,10 @@ export const CONTACT_EMAIL = "sales@golem.cloud"
  * which shows how to pay an unpaid order: the customer portal while Polar collects it, else a
  * settlement.
  * Only a billable subscription has an invoice to come, so the text of `unsettledUsage` promises
- * none. The text of `openCheckout` names when the hold of the open checkout that expires last
- * ends; `checkouts` are the checkouts that gave the reasons. The hold ends only when Polar reports
- * the checkout `expired`, so after that time at `now` the text names a contact instead.
+ * none. The texts of `openCheckout` and `openSettlement` name when the hold of the open checkout
+ * of that kind that expires last ends; `checkouts` are the checkouts that gave the reasons. The
+ * hold ends only when Polar reports the checkout `expired`, so after that time at `now` the text
+ * names a contact instead.
  */
 export const holdReasonText = (
   reasons: ReadonlyArray<HoldReason>,
@@ -358,9 +375,11 @@ export const holdReasonText = (
   checkouts: ReadonlyArray<Checkout>,
   now: Date
 ): string => {
-  const openUntil =
+  const openUntil = (settlement: boolean) =>
     Math.max(
-      ...checkouts.filter((checkout) => checkout.status === "open").map((checkout) => checkout.expiresAt.getTime())
+      ...checkouts
+        .filter((checkout) => checkout.status === "open" && (checkout.orderIds !== undefined) === settlement)
+        .map((checkout) => checkout.expiresAt.getTime())
     ) + CHECKOUT_HOLD_MARGIN_MS
   const sentences: Record<HoldReason, () => string> = {
     subscription: () =>
@@ -373,11 +392,17 @@ export const holdReasonText = (
       `The billing of the paid overage of the account is not final yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`,
     unpaidOverage: () => `An invoice for paid overage is not paid. Pay it on the billing page at ${billingUrl}.`,
     openCheckout: () =>
-      openUntil > now.getTime()
-        ? `A checkout for Pro from the billing page is open. Delete the account after ${utcDateTime.format(openUntil)} UTC.`
+      openUntil(false) > now.getTime()
+        ? `A checkout for Pro from the billing page is open. Delete the account after ${utcDateTime.format(openUntil(false))} UTC.`
         : `A checkout for Pro from the billing page is past its expiry, and Polar has not closed it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`,
     paidCheckout: () =>
-      `Polar has a payment for Pro, and Golem Cloud billing has not recorded its subscription yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`
+      `Polar has a payment for Pro, and Golem Cloud billing has not recorded its subscription yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`,
+    openSettlement: () =>
+      openUntil(true) > now.getTime()
+        ? `A checkout for paid overage from the billing page is open. Delete the account after ${utcDateTime.format(openUntil(true))} UTC.`
+        : `A checkout for paid overage from the billing page is past its expiry, and Polar has not closed it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`,
+    paidSettlement: () =>
+      `Polar has a payment for paid overage, and Golem Cloud billing has not recorded it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at ${CONTACT_EMAIL}.`
   }
   return ["Golem Cloud billing:", ...reasons.map((reason) => sentences[reason]())].join(" ")
 }

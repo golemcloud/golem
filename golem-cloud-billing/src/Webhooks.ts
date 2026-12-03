@@ -220,6 +220,9 @@ export const makeHandler = Effect.gen(function* () {
     return subscriptions.withAccountLock(
       accountId,
       Effect.gen(function* () {
+        // Polar has the payment, so the settlement checkout of these orders takes no payment more,
+        // also when the app settles nothing with it below.
+        yield* subscriptions.finishSettlementCheckouts(accountId, listed)
         const accountSubscriptions = yield* subscriptions.ofAccount(accountId, config.polar.productId)
         const unpaid = yield* subscriptions.unpaidOrders(accountId, config.polar.productId)
         const owed = Settlement.owedOrders(accountSubscriptions, unpaid).filter((order) =>
