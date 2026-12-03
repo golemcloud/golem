@@ -56,6 +56,12 @@ The snapshot of the last successful manual or snapshot-assisted automatic update
 
 Restoring downloads the whole tree before agent code runs, so large trees increase cold-start time. Starts wait for a slot when `max_concurrent_restores` restores already run; each uses `restore_reader_threads` reader threads. On `ManagedXfs`, restored files count against the agent's disk quota.
 
+## File reads
+
+A management read of one file, with `golem agent file-contents` or the REST `file-contents` endpoint, reads the live files of a loaded agent. For an unloaded or failed agent, the executor reads the file from the filesystem snapshot that a start would restore now. It does not start the agent and does not replay its oplog. It downloads only that file and the snapshot's record, and each read waits for a restore slot like a start does. The response reports the oplog index of the snapshot record, so the file can be older than the agent's last invocations.
+
+An unloaded agent without such a snapshot is loaded and read live. A failed agent without one gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. Reads of failed agents therefore need filesystem snapshots, which are disabled by default. With `--latest` (`latest=true` in REST), an agent that can run is loaded and read live; a failed agent still reads its snapshot. File routes of HTTP APIs always read live files.
+
 ## Failures
 
 | Failure | Automatic snapshot | Manual update |
