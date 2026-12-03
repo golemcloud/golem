@@ -58,16 +58,21 @@ The host applies code defaults only to absent static values, below deployment an
 creation values. The accessor reads the host result; it does not apply defaults.
 An explicit null differs from an omitted default. Optional tuple positions use
 null in canonical JSON and retain their positions.
-Nullable fields and nested outer options below optional managed groups are
-rejected: canonical JSON cannot distinguish group absence from an explicit
-null in the nested option.
+Native optional/nullable wrappers that normalize to one option are supported,
+including `z.string().nullable().optional()`. A nullable-only leaf below an
+optional managed group would need a second option to represent group absence,
+so it is rejected. Declared graphs with nested options are also rejected:
+canonical JSON cannot distinguish their absence and explicit-null states.
 
 Config field names use lowerCamelCase in metadata, including record fields and
-discriminator field names. Variant case names use the same projection. The
+discriminator field names. Enum and Variant case names use the same projection. The
 projection follows the host's heck 0.5 rules, rejects empty names and collisions,
 and preserves TypeScript property and case names. Catalog selectors and
 discriminator literal values are exact data: the SDK never recases them or
 resolves catalog selectors locally.
+Schema examples follow the config projection at root and nested nodes. Arbitrary
+map keys and string data stay unchanged. Ordinary method schemas keep their
+original names and examples.
 
 Valibot literal optional defaults and ArkType literal property defaults are
 exported when portable. Opaque native defaults, including Zod's accessor-backed
@@ -79,12 +84,20 @@ and catch/fallback schemas are not static defaults.
 Static config rejects Zod string transforms such as `trim`, `toLowerCase` and
 `toUpperCase`, and Zod overwrites, before executing their checks.
 
-In static config, `z.discriminatedUnion`, Valibot `variant`, and ArkType record
-unions with a detected string-literal discriminator retain their discriminator
-and tags as canonical Union. Plain Zod `union` and Valibot `union` use positional
-Variant cases instead; these two canonical kinds have different JSON forms.
-Use `s.union([{ tag, schema, discriminator }, ...])` to select canonical Union
-explicitly across vendors, including rules such as string prefixes.
+Zod discriminated object sums, Valibot `variant`, and ArkType object unions with
+a detected string-literal discriminator infer Enum when every case is payloadless.
+Otherwise they infer named Variant cases. Each payload is a record of the
+non-discriminator fields, even when only one field remains. Zod and Valibot plain
+`union` schemas also require a detectable string-literal discriminator for object sums;
+they do not produce positional Variant cases.
+Native TypeScript values and canonical config JSON/YAML intentionally differ.
+For example, native `{ delivery_kind: 'SendMail', mail_address: 'team@example.com' }`
+becomes `{ sendMail: { mailAddress: 'team@example.com' } }` in config JSON.
+A payloadless native `{ delivery_kind: 'NoDelivery' }` becomes `"noDelivery"`.
+These canonical forms are also the input to `s.default`.
+Use `s.union([{ tag, schema, discriminator }, ...])` to author canonical Union
+explicitly across vendors, including rules such as string prefixes. Union retains
+the selected branch's canonical value without a Variant case wrapper.
 Numeric widths use the existing `s.u32()`,
 `s.s32()` and other numeric markers. Use `s.tuple([schema, ...])` to combine
 numeric markers or other Standard Schemas in fixed positional tuples.

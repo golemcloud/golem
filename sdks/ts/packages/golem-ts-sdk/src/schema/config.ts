@@ -1,4 +1,11 @@
-import { type SchemaGraph, type SchemaType, type SchemaTypeBody } from '../internal/schema-model';
+import {
+  type MetadataEnvelope,
+  type SchemaGraph,
+  type SchemaType,
+  type SchemaTypeBody,
+} from '../internal/schema-model';
+import { parseJsonValue, stringifyJsonValue } from '../internal/schema-model/json';
+import { SchemaRef } from './ref';
 
 /** Config names are canonical; catalog selectors are values and never pass through this function. */
 export function canonicalConfigName(name: string): string {
@@ -55,6 +62,20 @@ export function canonicalConfigName(name: string): string {
 
 /** Keep source codecs positional while projecting record, case and discriminator names. */
 export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
+  const examples: {
+    metadata: MetadataEnvelope;
+    sourceType: SchemaType;
+    projectedType: SchemaType;
+  }[] = [];
+  const metadata = (
+    original: MetadataEnvelope,
+    sourceType: SchemaType,
+    projectedType: SchemaType,
+  ): MetadataEnvelope => {
+    const copy = { ...original };
+    if (copy.examples.length) examples.push({ metadata: copy, sourceType, projectedType });
+    return copy;
+  };
   const visit = (type: SchemaType): SchemaType => {
     const body = type.body;
     let projected: SchemaTypeBody = body;
@@ -67,7 +88,8 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
             const name = canonicalConfigName(field.name);
             if (names.has(name)) throw new TypeError(`Duplicate canonical config field '${name}'`);
             names.add(name);
-            return { ...field, name, body: visit(field.body) };
+            const body = visit(field.body);
+            return { ...field, name, body, metadata: metadata(field.metadata, field.body, body) };
           }),
         };
         break;
@@ -86,7 +108,13 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
                 : rule.tag === 'field-absent'
                   ? { ...rule, val: canonicalConfigName(rule.val) }
                   : rule;
-            return { ...branch, discriminator, body: visit(branch.body) };
+            const body = visit(branch.body);
+            return {
+              ...branch,
+              discriminator,
+              body,
+              metadata: metadata(branch.metadata, branch.body, body),
+            };
           }),
         };
         break;
@@ -137,9 +165,16 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
       case 'future':
         throw new TypeError(`Static config cannot contain '${body.tag}' capabilities`);
     }
-    return { ...type, body: projected };
+    const result = { ...type, body: projected, metadata: { ...type.metadata } };
+    result.metadata = metadata(type.metadata, type, result);
+    if (body.tag === 'variant' && projected.tag === 'variant') {
+      projected.cases.forEach((entry, index) => {
+        entry.metadata = metadata(body.cases[index].metadata, type, result);
+      });
+    }
+    return result;
   };
-  return {
+  const graph = {
     root: visit(source.root),
     defs: new Map(
       [...source.defs].map(([id, definition]) => [
@@ -148,4 +183,21 @@ export function canonicalConfigGraph(source: SchemaGraph): SchemaGraph {
       ]),
     ),
   };
+  // Definitions must be complete before packing examples that traverse recursive refs.
+  // Canonical values are positional, so changing schema names needs no native codec calls.
+  for (const { metadata, sourceType, projectedType } of examples) {
+    const original = new SchemaRef(source, sourceType);
+    const canonical = new SchemaRef(graph, projectedType);
+    metadata.examples = metadata.examples.map((example) => {
+      try {
+        const value = original.packJson(parseJsonValue(example));
+        const json = canonical.unpackJson(value);
+        canonical.packJson(json);
+        return stringifyJsonValue(json);
+      } catch (error) {
+        throw new TypeError('Invalid static config schema example', { cause: error });
+      }
+    });
+  }
+  return graph;
 }

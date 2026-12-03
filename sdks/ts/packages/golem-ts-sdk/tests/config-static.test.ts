@@ -8,8 +8,9 @@ import { Schema as EffectSchema } from 'effect';
 import { getConfigValue } from 'golem:agent/host@2.0.0';
 import { buildConfigAccessor, compileConfig, compileConfigTree } from '../src/config';
 import { s } from '../src/schema/markers';
-import { SchemaRef } from '../src/schema/ref';
-import { compileSchema } from '../src/schema/adapter';
+import { SchemaRef, type JsonValue } from '../src/schema/ref';
+import { compileSchema, registerSchemaWalker } from '../src/schema/adapter';
+import { canonicalConfigGraph } from '../src/schema/config';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
@@ -18,6 +19,10 @@ import {
   schemaValueToWit,
   schemaValueFromWit,
   schemaGraphFromWit,
+  resolveShapeType,
+  field,
+  t,
+  type SchemaType,
 } from '../src/internal/schema-model';
 import '../src/schema/valibot';
 import '../src/schema/arktype';
@@ -338,6 +343,63 @@ describe('static config', () => {
   });
 
   it.each([
+    [
+      'Zod',
+      () =>
+        z.discriminatedUnion('delivery_kind', [
+          z.object({ delivery_kind: z.literal('SendMail') }),
+          z.object({ delivery_kind: z.literal('NoDelivery') }),
+        ]),
+    ],
+    [
+      'Zod plain union',
+      () =>
+        z.union([
+          z.object({ delivery_kind: z.literal('SendMail') }),
+          z.object({ delivery_kind: z.literal('NoDelivery') }),
+        ]),
+    ],
+    [
+      'Valibot',
+      () =>
+        valibot.variant('delivery_kind', [
+          valibot.object({ delivery_kind: valibot.literal('SendMail') }),
+          valibot.object({ delivery_kind: valibot.literal('NoDelivery') }),
+        ]),
+    ],
+    [
+      'Valibot plain union',
+      () =>
+        valibot.union([
+          valibot.object({ delivery_kind: valibot.literal('SendMail') }),
+          valibot.object({ delivery_kind: valibot.literal('NoDelivery') }),
+        ]),
+    ],
+    ['ArkType', () => type({ delivery_kind: "'SendMail'" }).or({ delivery_kind: "'NoDelivery'" })],
+  ] as const)(
+    '%s infers Enum for payloadless object sums while retaining native tags',
+    (_, schema) => {
+      const source = schema();
+      const [declaration] = compileConfig({ delivery: s.default(source, 'noDelivery') });
+      const body = declaration.graph.root.body;
+      if (body.tag !== 'enum') throw new Error('expected enum');
+      expect(new Set(body.cases)).toEqual(new Set(['sendMail', 'noDelivery']));
+      const ref = new SchemaRef(declaration.graph);
+      expect(ref.unpackJson(declaration.defaultValue!)).toBe('noDelivery');
+      expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual({
+        delivery_kind: 'NoDelivery',
+      });
+      expect(ref.unpackJson(declaration.codec.toValue({ delivery_kind: 'SendMail' }))).toBe(
+        'sendMail',
+      );
+      const ordinary = compileSchema(source);
+      expect(
+        new SchemaRef(ordinary.graph).unpackJson(ordinary.toValue({ delivery_kind: 'SendMail' })),
+      ).toBe('SendMail');
+    },
+  );
+
+  it.each([
     [{ _tag: 'SendMail', max_chars: 13 }, { sendMail: { maxChars: 13 } }],
     [{ _tag: 'NoDelivery' }, 'noDelivery'],
   ])('projects named Variant cases without changing native values: %j', (native, json) => {
@@ -388,6 +450,247 @@ describe('static config', () => {
       methods: { echo: method({ input: { value: Node }, returns: Node }) },
     });
     expect(AgentTypeRegistry.get(new AgentClassName('ConfigAndMethodGraph'))).toBeDefined();
+  });
+
+  it('projects root and nested examples at the exported config boundary without native execution', () => {
+    const nativeSchema = z.object({
+      delivery_mode: z.enum(['FastMode', 'Slow_mode']),
+      delivery: z.discriminatedUnion('delivery_kind', [
+        z.object({ delivery_kind: z.literal('SendMail'), mail_address: z.string() }),
+        z.object({ delivery_kind: z.literal('NoDelivery') }),
+      ]),
+      lookup_values: z.record(z.string(), z.object({ display_name: z.string() })),
+      optional_items: z.array(z.object({ HTTP_status: z.string() }).nullable()),
+    });
+    const native = {
+      delivery_mode: 'FastMode',
+      delivery: { delivery_kind: 'SendMail', mail_address: 'Keep_Me.Exact' },
+      lookup_values: { 'API_KEY.with\\punctuation': { display_name: 'NoDelivery' } },
+      optional_items: [null, { HTTP_status: 'HTTP_status' }],
+    };
+    const expected = {
+      deliveryMode: 'fastMode',
+      delivery: { sendMail: { mailAddress: 'Keep_Me.Exact' } },
+      lookupValues: [['API_KEY.with\\punctuation', { displayName: 'NoDelivery' }]],
+      optionalItems: [null, { httpStatus: 'HTTP_status' }],
+    };
+    const codec = compileSchema(nativeSchema);
+    const graph = structuredClone(codec.graph);
+    const sourceJson = new SchemaRef(graph).unpackJson(codec.toValue(native));
+    graph.root.metadata.examples = [JSON.stringify(sourceJson)];
+    const root = resolveShapeType(graph, graph.root);
+    if (root?.tag !== 'record') throw new Error('expected record');
+    const [mode, delivery, lookup, items] = root.fields;
+    mode.body.metadata.examples = ['"FastMode"', '"Slow_mode"'];
+    delivery.body.metadata.examples = [
+      '{"SendMail":{"mail_address":"Keep_Me.Exact"}}',
+      '"NoDelivery"',
+    ];
+    delivery.metadata.examples = ['"NoDelivery"'];
+    const variant = resolveShapeType(graph, delivery.body);
+    if (variant?.tag !== 'variant') throw new Error('expected variant');
+    variant.cases[0].payload!.metadata.examples = ['{"mail_address":"Payload_Only"}'];
+    variant.cases[1].metadata.examples = ['"NoDelivery"'];
+    lookup.metadata.examples = ['[["Keep_Key",{"display_name":"Keep_Value"}]]'];
+    const map = resolveShapeType(graph, lookup.body);
+    if (map?.tag !== 'map') throw new Error('expected map');
+    map.value.metadata.examples = ['{"display_name":"Nested_Node"}'];
+    items.body.metadata.examples = ['[null,{"HTTP_status":"Keep_Data"}]'];
+    const snapshot = structuredClone(graph);
+    const encode = vi.fn(codec.toValue);
+    const decode = vi.fn(codec.fromValue);
+    const validate = vi.fn((value: unknown) => ({ value }));
+    registerSchemaWalker('config-example-test', () => ({
+      ...codec,
+      graph,
+      toValue: encode,
+      fromValue: decode,
+    }));
+    const schema = {
+      '~standard': { version: 1 as const, vendor: 'config-example-test', validate },
+    };
+    defineAgent({
+      name: 'ConfigExamples',
+      id: {},
+      config: { Settings: schema },
+      methods: { echo: method({ input: { value: schema }, returns: schema }) },
+    });
+    const agent = AgentTypeRegistry.get(new AgentClassName('ConfigExamples'))!;
+    const exported = schemaGraphFromWit({ ...agent.schema, root: agent.config[0].valueType });
+    const ref = new SchemaRef(exported);
+    expect(agent.config[0].path).toEqual(['settings']);
+    expect(ref.root.metadata.examples.map((example) => JSON.parse(example))).toEqual([expected]);
+    const projected = resolveShapeType(exported, exported.root);
+    if (projected?.tag !== 'record') throw new Error('expected record');
+    const [projectedMode, projectedDelivery, projectedLookup, projectedItems] = projected.fields;
+    for (const node of [exported.root, ...projected.fields.map((entry) => entry.body)]) {
+      for (const example of node.metadata.examples) {
+        expect(new SchemaRef(exported, node).validateJson(JSON.parse(example)).success).toBe(true);
+      }
+    }
+    expect(projectedMode.body.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      'fastMode',
+      'slowMode',
+    ]);
+    expect(projectedDelivery.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      'noDelivery',
+    ]);
+    const projectedVariant = resolveShapeType(exported, projectedDelivery.body);
+    if (projectedVariant?.tag !== 'variant') throw new Error('expected variant');
+    const payload = projectedVariant.cases[0].payload!;
+    expect(payload.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      { mailAddress: 'Payload_Only' },
+    ]);
+    expect(
+      projectedVariant.cases[1].metadata.examples.map((example) => JSON.parse(example)),
+    ).toEqual(['noDelivery']);
+    expect(
+      new SchemaRef(exported, payload).validateJson(JSON.parse(payload.metadata.examples[0]))
+        .success,
+    ).toBe(true);
+    expect(projectedLookup.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      [['Keep_Key', { displayName: 'Keep_Value' }]],
+    ]);
+    const projectedMap = resolveShapeType(exported, projectedLookup.body);
+    if (projectedMap?.tag !== 'map') throw new Error('expected map');
+    expect(projectedMap.value.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      { displayName: 'Nested_Node' },
+    ]);
+    expect(projectedItems.body.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      [null, { httpStatus: 'Keep_Data' }],
+    ]);
+    expect(ref.toJsonSchema()).toMatchObject({
+      examples: [expected],
+      properties: {
+        deliveryMode: { examples: ['fastMode', 'slowMode'] },
+        delivery: { examples: [{ sendMail: { mailAddress: 'Keep_Me.Exact' } }, 'noDelivery'] },
+        lookupValues: { examples: [[['Keep_Key', { displayName: 'Keep_Value' }]]] },
+      },
+    });
+    expect(encode).not.toHaveBeenCalled();
+    expect(decode).not.toHaveBeenCalled();
+    expect(validate).not.toHaveBeenCalled();
+    expect(graph).toEqual(snapshot);
+    const output = agent.methods[0].outputSchema;
+    if (output.tag !== 'single') throw new Error('expected single output');
+    const methodGraph = schemaGraphFromWit({ ...agent.schema, root: output.val });
+    expect(new SchemaRef(methodGraph).toJsonSchema()).toMatchObject({ examples: [sourceJson] });
+    const ordinary = compileSchema(schema);
+    expect(ordinary.graph).toEqual(graph);
+    expect(new SchemaRef(ordinary.graph).toJsonSchema()).toMatchObject({ examples: [sourceJson] });
+    const [declaration] = compileConfig({ settings: schema });
+    expect(ref.unpackJson(declaration.codec.toValue(native))).toEqual(expected);
+    expect(declaration.codec.fromValue(ref.packJson(expected))).toEqual(native);
+  });
+
+  it('projects examples through recursive definitions, tuples, results and explicit Union rules', () => {
+    const node = t.record([
+      field('display_name', t.string()),
+      field('child_nodes', t.list(t.ref('Node'))),
+    ]);
+    node.metadata.examples = [
+      '{"display_name":"Root_Exact","child_nodes":[{"display_name":"Child_Exact","child_nodes":[]}]}',
+    ];
+    const branch = t.record([field('delivery_kind', t.string()), field('HTTP_status', t.string())]);
+    branch.metadata.examples = ['{"delivery_kind":"Mail_Exact","HTTP_status":"Keep_Exact"}'];
+    const union: SchemaType = {
+      body: {
+        tag: 'union',
+        branches: [
+          {
+            tag: 'Mail_Tag',
+            body: branch,
+            discriminator: {
+              tag: 'field-equals',
+              val: { fieldName: 'delivery_kind', literal: 'Mail_Exact' },
+            },
+            metadata: { aliases: [], examples: [...branch.metadata.examples] },
+          },
+        ],
+      },
+      metadata: { aliases: [], examples: [...branch.metadata.examples] },
+    };
+    const root = t.tuple([
+      t.ref('Node'),
+      t.result(t.fixedList(union, 1), t.option(t.enum(['NoDelivery']))),
+    ]);
+    root.metadata.examples = [
+      JSON.stringify([
+        JSON.parse(node.metadata.examples[0]),
+        { ok: [JSON.parse(branch.metadata.examples[0])] },
+      ]),
+      JSON.stringify([{ display_name: 'Other', child_nodes: [] }, { err: 'NoDelivery' }]),
+    ];
+    const graph = { root, defs: new Map([['Node', { body: node }]]) };
+    const projected = canonicalConfigGraph(graph);
+    const ref = new SchemaRef(projected);
+    const expected: JsonValue[] = [
+      [
+        { displayName: 'Root_Exact', childNodes: [{ displayName: 'Child_Exact', childNodes: [] }] },
+        { ok: [{ deliveryKind: 'Mail_Exact', httpStatus: 'Keep_Exact' }] },
+      ],
+      [{ displayName: 'Other', childNodes: [] }, { err: 'noDelivery' }],
+    ];
+    expect(projected.root.metadata.examples.map((example) => JSON.parse(example))).toEqual(
+      expected,
+    );
+    for (const example of expected) expect(ref.validateJson(example).success).toBe(true);
+    const definition = projected.defs.get('Node')!.body;
+    expect(definition.metadata.examples.map((example) => JSON.parse(example))).toEqual([
+      (expected[0] as JsonValue[])[0],
+    ]);
+    expect(
+      new SchemaRef(projected, definition).validateJson(JSON.parse(definition.metadata.examples[0]))
+        .success,
+    ).toBe(true);
+    if (projected.root.body.tag !== 'tuple') throw new Error('expected tuple');
+    const result = projected.root.body.elements[1].body;
+    if (result.tag !== 'result' || result.ok?.body.tag !== 'fixed-list')
+      throw new Error('expected result');
+    const projectedUnion = result.ok.body.element;
+    if (projectedUnion.body.tag !== 'union') throw new Error('expected union');
+    expect(projectedUnion.body.branches[0].tag).toBe('Mail_Tag');
+    expect(
+      projectedUnion.body.branches[0].metadata.examples.map((example) => JSON.parse(example)),
+    ).toEqual([{ deliveryKind: 'Mail_Exact', httpStatus: 'Keep_Exact' }]);
+    expect(() =>
+      canonicalConfigGraph({
+        root: {
+          ...node,
+          metadata: { aliases: [], examples: ['{"display_name":7,"child_nodes":[]}'] },
+        },
+        defs: graph.defs,
+      }),
+    ).toThrow(/Invalid static config schema example/);
+    expect(() =>
+      canonicalConfigGraph({
+        root: { ...node, metadata: { aliases: [], examples: ['not JSON'] } },
+        defs: graph.defs,
+      }),
+    ).toThrow(/Invalid static config schema example/);
+  });
+
+  it('rejects config examples outside the shared JSON Unicode and nesting limits', () => {
+    const string = t.string();
+    string.metadata.examples = ['"\\ud800"'];
+    expect(() => canonicalConfigGraph({ root: string, defs: new Map() })).toThrow(
+      /Invalid static config schema example/,
+    );
+    const node = t.record([field('child_nodes', t.list(t.ref('Node')))]);
+    const graph = { root: node, defs: new Map([['Node', { body: node }]]) };
+    const nested = (levels: number): JsonValue =>
+      levels === 0 ? { child_nodes: [] } : { child_nodes: [nested(levels - 1)] };
+    graph.root.metadata.examples = [JSON.stringify(nested(64))];
+    expect(() => canonicalConfigGraph(graph)).toThrow(/Invalid static config schema example/);
+    graph.root.metadata.examples = [JSON.stringify(nested(2))];
+    const projected = canonicalConfigGraph(graph);
+    expect(new SchemaRef(projected).toJsonSchema()).toHaveProperty('examples', [
+      { childNodes: [{ childNodes: [{ childNodes: [] }] }] },
+    ]);
+    string.metadata.examples = ['"\\ud83d\\ude00"'];
+    expect(
+      new SchemaRef(canonicalConfigGraph({ root: string, defs: new Map() })).toJsonSchema(),
+    ).toHaveProperty('examples', ['😀']);
   });
 
   it('extracts data-only Valibot and ArkType defaults, including false, empty and null', () => {
@@ -459,6 +762,30 @@ describe('static config', () => {
     expect(() => compileConfig({ API_KEY: z.string(), apiKey: z.string() })).toThrow(
       /Duplicate canonical/,
     );
+  });
+
+  it('normalizes path punctuation and rejects nested field and Enum collisions only in config', () => {
+    for (const name of ['DB.Host', 'DB"Host', 'DB\\Host', 'DB/Host']) {
+      const [entry] = compileConfig({ [name]: z.object({ 'API.Key': z.string() }) });
+      expect(entry.path).toEqual(['dbHost']);
+      const ref = new SchemaRef(entry.graph);
+      expect(ref.unpackJson(entry.codec.toValue({ 'API.Key': 'Keep_Exact.$Value' }))).toEqual({
+        apiKey: 'Keep_Exact.$Value',
+      });
+      expect(() => compileConfig({ [name]: z.string(), dbHost: z.string() })).toThrow(
+        /Duplicate canonical/,
+      );
+    }
+    for (const schema of [
+      z.object({ nested: z.object({ 'API.Key': z.string(), api_key: z.string() }) }),
+      z.object({ nested: z.enum(['API.Key', 'api_key']) }),
+      s.variant({ 'API.Key': z.object({ display_name: z.string() }), api_key: undefined }),
+    ]) {
+      expect(() => compileSchema(schema)).not.toThrow();
+      expect(() => compileConfig({ settings: schema })).toThrow(
+        /Duplicate canonical config (field|case)/,
+      );
+    }
   });
 
   it.each([
