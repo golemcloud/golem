@@ -34,7 +34,7 @@ fn json_schema_examples_are_json_values() {
     child.metadata_mut().examples = vec![r#""keep_me""#.to_string()];
     let mut ty = SchemaType::record(vec![field("name", child)]);
     ty.metadata_mut().examples = vec![r#"{"name":"keep_me"}"#.to_string()];
-    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
     assert_eq!(schema["examples"], json!([{"name": "keep_me"}]));
     assert_eq!(schema["properties"]["name"]["examples"], json!(["keep_me"]));
 }
@@ -53,7 +53,7 @@ fn union_discriminator_is_combined_with_branch_body() {
             metadata: MetadataEnvelope::default(),
         }],
     });
-    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
     let branch = schema["$defs"]["Matched"]["allOf"]
         .as_array()
         .unwrap_or_else(|| panic!("branch body and discriminator: {schema}"));
@@ -107,7 +107,8 @@ fn wide_integer_and_rich_value_schemas_match_canonical_json() {
     let signed = to_json_schema(
         &SchemaGraph::anonymous(SchemaType::s64()),
         &SchemaType::s64(),
-    );
+    )
+    .unwrap();
     assert_eq!(signed["type"], "string");
     assert_eq!(signed["format"], "int64");
     assert_eq!(signed["x-golem-minimum"], i64::MIN.to_string());
@@ -116,13 +117,15 @@ fn wide_integer_and_rich_value_schemas_match_canonical_json() {
     let unsigned = to_json_schema(
         &SchemaGraph::anonymous(SchemaType::u64()),
         &SchemaType::u64(),
-    );
+    )
+    .unwrap();
     assert_eq!(unsigned["type"], "string");
     assert_eq!(unsigned["format"], "uint64");
     assert_eq!(unsigned["x-golem-maximum"], u64::MAX.to_string());
 
     let duration = SchemaType::duration();
-    let duration_schema = to_json_schema(&SchemaGraph::anonymous(duration.clone()), &duration);
+    let duration_schema =
+        to_json_schema(&SchemaGraph::anonymous(duration.clone()), &duration).unwrap();
     assert_eq!(
         duration_schema["properties"]["nanoseconds"]["type"],
         "string"
@@ -134,7 +137,8 @@ fn wide_integer_and_rich_value_schemas_match_canonical_json() {
         min: None,
         max: None,
     });
-    let quantity_schema = to_json_schema(&SchemaGraph::anonymous(quantity.clone()), &quantity);
+    let quantity_schema =
+        to_json_schema(&SchemaGraph::anonymous(quantity.clone()), &quantity).unwrap();
     assert_eq!(quantity_schema["properties"]["mantissa"]["type"], "string");
     assert_eq!(quantity_schema["properties"]["scale"]["type"], "integer");
 }
@@ -293,7 +297,7 @@ fn refs_variants_and_options_share_one_graph() {
         value
     );
 
-    let schema = to_json_schema(&graph, &root);
+    let schema = to_json_schema(&graph, &root).unwrap();
     assert_eq!(
         schema["$schema"],
         json!("https://json-schema.org/draft/2020-12/schema")
@@ -351,7 +355,7 @@ fn reflection_json_schema_rejects_unrepresentable_leaves() {
     ] {
         let graph = SchemaGraph::anonymous(ty.clone());
         assert_eq!(
-            to_reflection_json_schema(&graph, &ty, false)["not"],
+            to_reflection_json_schema(&graph, &ty, false).unwrap()["not"],
             json!({})
         );
     }
@@ -408,7 +412,7 @@ fn numeric_json_schemas_apply_every_narrow_and_float_bound() {
         (120_000, 1_200_000),
     ];
     for (ty, (min, max)) in cases.into_iter().zip(expected) {
-        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
         assert_eq!(schema["minimum"], min);
         assert_eq!(schema["maximum"], max);
     }
@@ -439,7 +443,7 @@ fn numeric_json_schemas_apply_every_narrow_and_float_bound() {
             4.5,
         ),
     ] {
-        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
         assert_eq!(schema["minimum"], min);
         assert_eq!(schema["maximum"], max);
     }
@@ -496,7 +500,7 @@ fn numeric_json_schemas_clamp_out_of_domain_bounds_to_primitive_ranges() {
         (u32::MIN as i64, u32::MAX as i64),
     ];
     for (ty, (min, max)) in cases.into_iter().zip(expected) {
-        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+        let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
         assert_eq!(schema["minimum"], min);
         assert_eq!(schema["maximum"], max);
     }
@@ -509,7 +513,7 @@ fn numeric_json_schemas_clamp_out_of_domain_bounds_to_primitive_ranges() {
         }),
         metadata: MetadataEnvelope::default(),
     };
-    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty);
+    let schema = to_json_schema(&SchemaGraph::anonymous(ty.clone()), &ty).unwrap();
     assert_eq!(schema["minimum"], -(f32::MAX as f64));
     assert_eq!(schema["maximum"], f32::MAX as f64);
 }
@@ -520,7 +524,7 @@ fn rich_json_schemas_enforce_allowlists_and_canonical_base64url() {
         languages: Some(vec!["en".to_string(), "de".to_string()]),
         ..Default::default()
     });
-    let text_schema = to_json_schema(&SchemaGraph::anonymous(text.clone()), &text);
+    let text_schema = to_json_schema(&SchemaGraph::anonymous(text.clone()), &text).unwrap();
     assert_eq!(
         text_schema["properties"]["language"]["enum"],
         json!(["en", "de"])
@@ -531,7 +535,7 @@ fn rich_json_schemas_enforce_allowlists_and_canonical_base64url() {
         mime_types: Some(vec!["image/png".to_string()]),
         ..Default::default()
     });
-    let binary_schema = to_json_schema(&SchemaGraph::anonymous(binary.clone()), &binary);
+    let binary_schema = to_json_schema(&SchemaGraph::anonymous(binary.clone()), &binary).unwrap();
     assert_eq!(
         binary_schema["properties"]["mimeType"]["enum"],
         json!(["image/png"])
@@ -716,7 +720,7 @@ fn assert_semantic_conformance(fixture: &str, expected: &Value, id: &str) {
             for ty in types {
                 let graph = SchemaGraph::anonymous(ty.clone());
                 assert_json_subset(
-                    &to_reflection_json_schema(&graph, &ty, false),
+                    &to_reflection_json_schema(&graph, &ty, false).unwrap(),
                     &expected["schema"],
                     id,
                 );
@@ -824,6 +828,76 @@ fn conformance_corpus() -> Value {
     .expect("valid reflection conformance corpus")
 }
 
+#[test]
+fn schema_examples_follow_shared_json_acceptance() {
+    let corpus = conformance_corpus();
+    for (kind, accepted) in [("valid", true), ("invalid", false)] {
+        for example in corpus["metadataExamples"][kind].as_array().unwrap() {
+            let metadata = MetadataEnvelope {
+                examples: vec![example.as_str().unwrap().to_string()],
+                ..Default::default()
+            };
+            let ty = SchemaType::string().with_metadata(metadata.clone());
+            let record = SchemaType::record(vec![NamedFieldType {
+                name: "name".into(),
+                body: SchemaType::string(),
+                metadata,
+            }]);
+            for root in [ty, record] {
+                let graph = SchemaGraph::anonymous(root);
+                assert_eq!(validate_graph(&graph).is_ok(), accepted, "{example}");
+                let rendered = to_json_schema(&graph, &graph.root);
+                assert_eq!(rendered.is_ok(), accepted, "{example}");
+                assert_eq!(
+                    super::to_openapi_components(&graph, &graph.root).is_ok(),
+                    accepted,
+                    "{example}"
+                );
+                if accepted {
+                    let rendered = rendered.unwrap();
+                    let target = if rendered.get("properties").is_some() {
+                        &rendered["properties"]["name"]
+                    } else {
+                        &rendered
+                    };
+                    assert_eq!(
+                        target["examples"],
+                        json!([serde_json::from_str::<Value>(example.as_str().unwrap()).unwrap()])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn child_examples_do_not_hide_invalid_field_examples() {
+    for (example, accepted) in [("true", true), ("Ada", false)] {
+        let child = SchemaType::string().with_metadata(MetadataEnvelope {
+            examples: vec![r#""Ada""#.into()],
+            ..Default::default()
+        });
+        let graph = SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+            name: "name".into(),
+            body: child,
+            metadata: MetadataEnvelope {
+                examples: vec![example.into()],
+                ..Default::default()
+            },
+        }]));
+        match to_json_schema(&graph, &graph.root) {
+            Ok(schema) => {
+                assert!(accepted);
+                assert_eq!(schema["properties"]["name"]["examples"], json!(["Ada"]));
+            }
+            Err(error) => {
+                assert!(!accepted);
+                assert!(matches!(error, RenderError::Json(_)));
+            }
+        }
+    }
+}
+
 fn run_conformance_cases(operation: &str) {
     let corpus = conformance_corpus();
     let cases = corpus["cases"].as_array().expect("cases array");
@@ -873,7 +947,7 @@ fn run_conformance_cases(operation: &str) {
             }
             "json-schema" => {
                 let graph = conformance_fixture(fixture, id);
-                let rendered = to_reflection_json_schema(&graph, &graph.root, false);
+                let rendered = to_reflection_json_schema(&graph, &graph.root, false).unwrap();
                 let path = case["path"]
                     .as_str()
                     .unwrap_or_else(|| panic!("{id}: missing path"));
@@ -982,7 +1056,7 @@ fn schema_type_corpus_preserves_json_and_structural_values() {
                 root: serde_json::from_value(types[type_name].clone()).unwrap(),
             };
             validate_graph(&graph).unwrap_or_else(|error| panic!("{id}: {error:?}"));
-            let json_schema = to_json_schema(&graph, &graph.root);
+            let json_schema = to_json_schema(&graph, &graph.root).unwrap();
             let validator = jsonschema::validator_for(&json_schema)
                 .unwrap_or_else(|error| panic!("{id}: JSON Schema: {error}"));
             assert_eq!(

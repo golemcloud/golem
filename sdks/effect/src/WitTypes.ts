@@ -23,7 +23,7 @@ import {
 import { GuestSecretHandle, isGuestSecretHandle } from "./internal/schema-model/secretHandle.js"
 import type { StreamError } from "./internal/schema-model/errors.js"
 import type { JsonValue } from "./SchemaRef.js"
-import { assertJsonValue } from "./internal/schema-model/json.js"
+import { assertJsonValue, parseJsonValue } from "./internal/schema-model/json.js"
 import { hasDeclaredField, readDeclaredField } from "./internal/schema-model/fields.js"
 import { isStandardMultimodal, isTaskUpdate } from "./internal/schema-model/multimodalShape.js"
 
@@ -457,10 +457,11 @@ const native = <A, const Node extends WitSchemaNode>(
  * @since 1.6.0
  * @category annotations
  */
-export const metadata =
-  (value: Partial<MetadataEnvelope>) =>
-  <S extends Schema.Top>(self: S): S =>
+export const metadata = (value: Partial<MetadataEnvelope>) => {
+  value.examples?.forEach(parseJsonValue)
+  return <S extends Schema.Top>(self: S): S =>
     self.pipe(Schema.annotate({ [witMetadataAnnotationKey]: value })) as S
+}
 
 /** Rich text schema. @since 1.6.0 @category schemas */
 export const Text = (restrictions: TextRestrictions = {}): Schema.String & WitSchemaKind<"text"> =>

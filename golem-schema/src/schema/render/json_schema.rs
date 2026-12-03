@@ -17,6 +17,7 @@
 
 use crate::schema::graph::SchemaGraph;
 use crate::schema::metadata::{MetadataEnvelope, TypeId};
+use crate::schema::render::RenderError;
 use crate::schema::schema_type::{
     BinaryRestrictions, DiscriminatorRule, NumericBound, NumericRestrictions, PathSpec,
     PermissionCardSpec, QuantitySpec, QuantityValue, QuotaTokenSpec, ResultSpec, SchemaType,
@@ -96,7 +97,7 @@ impl JsonSchemaConfig {
 /// Render `(graph, ty)` to a canonical JSON Schema document (includes the
 /// `$schema` draft marker). See [`to_json_schema_with_config`] for the
 /// configurable form.
-pub fn to_json_schema(graph: &SchemaGraph, ty: &SchemaType) -> Value {
+pub fn to_json_schema(graph: &SchemaGraph, ty: &SchemaType) -> Result<Value, RenderError> {
     to_json_schema_with_config(graph, ty, JsonSchemaConfig::CANONICAL)
 }
 
@@ -112,11 +113,11 @@ pub fn to_json_schema_with_config(
     graph: &SchemaGraph,
     ty: &SchemaType,
     config: JsonSchemaConfig,
-) -> Value {
+) -> Result<Value, RenderError> {
     let table = build_branch_name_table(graph, ty);
-    let mut root = render_type(graph, ty, true, &table, config);
-    let mut defs = render_defs(graph, &table, config);
-    add_union_branch_defs(graph, ty, &mut defs, &table, config);
+    let mut root = render_type(graph, ty, true, &table, config)?;
+    let mut defs = render_defs(graph, &table, config)?;
+    add_union_branch_defs(graph, ty, &mut defs, &table, config)?;
     if !defs.is_empty() {
         if let Some(obj) = root.as_object_mut() {
             obj.insert("$defs".to_string(), Value::Object(defs));
@@ -140,9 +141,9 @@ pub fn to_json_schema_with_config(
         for (k, v) in obj.iter() {
             with_schema.insert(k.clone(), v.clone());
         }
-        return Value::Object(with_schema);
+        return Ok(Value::Object(with_schema));
     }
-    root
+    Ok(root)
 }
 
 /// Render a JSON Schema for untrusted external input. Host-managed capability
@@ -151,7 +152,7 @@ pub fn to_external_input_json_schema(
     graph: &SchemaGraph,
     ty: &SchemaType,
     include_draft_marker: bool,
-) -> Value {
+) -> Result<Value, RenderError> {
     to_json_schema_with_config(
         graph,
         ty,
@@ -168,7 +169,7 @@ pub fn to_external_output_json_schema(
     graph: &SchemaGraph,
     ty: &SchemaType,
     include_draft_marker: bool,
-) -> Value {
+) -> Result<Value, RenderError> {
     to_json_schema_with_config(
         graph,
         ty,
@@ -186,7 +187,7 @@ pub fn to_reflection_json_schema(
     graph: &SchemaGraph,
     ty: &SchemaType,
     include_draft_marker: bool,
-) -> Value {
+) -> Result<Value, RenderError> {
     to_json_schema_with_config(
         graph,
         ty,
@@ -229,13 +230,13 @@ pub(super) fn render_defs(
     graph: &SchemaGraph,
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, RenderError> {
     let mut defs = Map::new();
     for def in &graph.defs {
         // The def's metadata now lives on `def.body` directly; `render_type`
         // already attaches inline-node metadata, so no extra `attach_metadata`
         // call is required here.
-        let mut body = render_type(graph, &def.body, false, table, config);
+        let mut body = render_type(graph, &def.body, false, table, config)?;
         if let Some(name) = &def.name
             && let Some(obj) = body.as_object_mut()
         {
@@ -243,7 +244,7 @@ pub(super) fn render_defs(
         }
         defs.insert(def.id.0.clone(), body);
     }
-    defs
+    Ok(defs)
 }
 
 /// Walk every union under the graph and synthesize per-branch `$defs`
@@ -254,12 +255,13 @@ pub(super) fn add_union_branch_defs(
     defs: &mut Map<String, Value>,
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) {
+) -> Result<(), RenderError> {
     let mut emitted = HashSet::new();
-    collect_union_branch_defs(graph, root_ty, defs, &mut emitted, table, config);
+    collect_union_branch_defs(graph, root_ty, defs, &mut emitted, table, config)?;
     for def in &graph.defs {
-        collect_union_branch_defs(graph, &def.body, defs, &mut emitted, table, config);
+        collect_union_branch_defs(graph, &def.body, defs, &mut emitted, table, config)?;
     }
+    Ok(())
 }
 
 fn collect_union_branch_defs(
@@ -269,14 +271,14 @@ fn collect_union_branch_defs(
     emitted: &mut HashSet<String>,
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) {
+) -> Result<(), RenderError> {
     match ty {
         SchemaType::Union { spec, .. } => {
             for branch in spec.branches.iter() {
                 let key = table.name_for(branch).to_string();
                 if emitted.insert(key.clone()) {
-                    let mut body = render_type(graph, &branch.body, false, table, config);
-                    attach_metadata(&mut body, &branch.metadata);
+                    let mut body = render_type(graph, &branch.body, false, table, config)?;
+                    attach_metadata(&mut body, &branch.metadata)?;
                     defs.insert(
                         key,
                         obj_inline([(
@@ -288,50 +290,51 @@ fn collect_union_branch_defs(
                         )]),
                     );
                 }
-                collect_union_branch_defs(graph, &branch.body, defs, emitted, table, config);
+                collect_union_branch_defs(graph, &branch.body, defs, emitted, table, config)?;
             }
         }
         SchemaType::Record { fields, .. } => {
             for f in fields {
-                collect_union_branch_defs(graph, &f.body, defs, emitted, table, config);
+                collect_union_branch_defs(graph, &f.body, defs, emitted, table, config)?;
             }
         }
         SchemaType::Variant { cases, .. } => {
             for case in cases {
                 if let Some(p) = &case.payload {
-                    collect_union_branch_defs(graph, p, defs, emitted, table, config);
+                    collect_union_branch_defs(graph, p, defs, emitted, table, config)?;
                 }
             }
         }
         SchemaType::Tuple { elements, .. } => {
             for e in elements {
-                collect_union_branch_defs(graph, e, defs, emitted, table, config);
+                collect_union_branch_defs(graph, e, defs, emitted, table, config)?;
             }
         }
         SchemaType::List { element, .. }
         | SchemaType::FixedList { element, .. }
         | SchemaType::Option { inner: element, .. } => {
-            collect_union_branch_defs(graph, element, defs, emitted, table, config);
+            collect_union_branch_defs(graph, element, defs, emitted, table, config)?;
         }
         SchemaType::Map { key, value, .. } => {
-            collect_union_branch_defs(graph, key, defs, emitted, table, config);
-            collect_union_branch_defs(graph, value, defs, emitted, table, config);
+            collect_union_branch_defs(graph, key, defs, emitted, table, config)?;
+            collect_union_branch_defs(graph, value, defs, emitted, table, config)?;
         }
         SchemaType::Result { spec, .. } => {
             if let Some(t) = &spec.ok {
-                collect_union_branch_defs(graph, t, defs, emitted, table, config);
+                collect_union_branch_defs(graph, t, defs, emitted, table, config)?;
             }
             if let Some(t) = &spec.err {
-                collect_union_branch_defs(graph, t, defs, emitted, table, config);
+                collect_union_branch_defs(graph, t, defs, emitted, table, config)?;
             }
         }
         SchemaType::Future { inner, .. } | SchemaType::Stream { inner, .. } => {
             if let Some(t) = inner {
-                collect_union_branch_defs(graph, t, defs, emitted, table, config);
+                collect_union_branch_defs(graph, t, defs, emitted, table, config)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Stable, tag-preserving `$defs` / `components.schemas` keys for every
@@ -663,7 +666,7 @@ pub(super) fn render_type(
     root: bool,
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) -> Value {
+) -> Result<Value, RenderError> {
     let mut rendered = match ty {
         SchemaType::Ref { id, .. } => obj([("$ref", Value::String(ref_pointer(id, root)))]),
 
@@ -705,8 +708,8 @@ pub(super) fn render_type(
             let mut props = Map::new();
             let mut required = Vec::with_capacity(fields.len());
             for field in fields {
-                let mut field_schema = render_type(graph, &field.body, false, table, config);
-                attach_metadata(&mut field_schema, &field.metadata);
+                let mut field_schema = render_type(graph, &field.body, false, table, config)?;
+                attach_metadata(&mut field_schema, &field.metadata)?;
                 props.insert(field.name.clone(), field_schema);
                 // `option<…>` fields are not required: the field may be omitted
                 // entirely, and an explicit `null` is still accepted by the
@@ -724,7 +727,7 @@ pub(super) fn render_type(
         }
 
         SchemaType::Variant { cases, .. } => {
-            Value::Object(variant_schema(graph, cases, table, config))
+            Value::Object(variant_schema(graph, cases, table, config)?)
         }
 
         SchemaType::Enum { cases, .. } => obj([
@@ -769,7 +772,7 @@ pub(super) fn render_type(
                             elements
                                 .iter()
                                 .map(|e| render_type(graph, e, false, table, config))
-                                .collect(),
+                                .collect::<Result<_, _>>()?,
                         ),
                     ),
                     ("items", Value::Bool(false)),
@@ -780,14 +783,14 @@ pub(super) fn render_type(
 
         SchemaType::List { element, .. } => obj([
             ("type", Value::String("array".to_string())),
-            ("items", render_type(graph, element, false, table, config)),
+            ("items", render_type(graph, element, false, table, config)?),
         ]),
 
         SchemaType::FixedList {
             element, length, ..
         } => obj([
             ("type", Value::String("array".to_string())),
-            ("items", render_type(graph, element, false, table, config)),
+            ("items", render_type(graph, element, false, table, config)?),
             ("minItems", Value::Number((*length).into())),
             ("maxItems", Value::Number((*length).into())),
         ]),
@@ -798,8 +801,8 @@ pub(super) fn render_type(
                 (
                     "prefixItems",
                     Value::Array(vec![
-                        render_type(graph, key, false, table, config),
-                        render_type(graph, value, false, table, config),
+                        render_type(graph, key, false, table, config)?,
+                        render_type(graph, value, false, table, config)?,
                     ]),
                 ),
                 ("items", Value::Bool(false)),
@@ -820,11 +823,13 @@ pub(super) fn render_type(
             },
             Value::Array(vec![
                 obj([("type", Value::String("null".to_string()))]),
-                render_type(graph, inner, false, table, config),
+                render_type(graph, inner, false, table, config)?,
             ]),
         )]),
 
-        SchemaType::Result { spec, .. } => Value::Object(result_schema(graph, spec, table, config)),
+        SchemaType::Result { spec, .. } => {
+            Value::Object(result_schema(graph, spec, table, config)?)
+        }
 
         SchemaType::Text { restrictions, .. } => Value::Object(text_schema(restrictions)),
         SchemaType::Binary { restrictions, .. } => Value::Object(binary_schema(restrictions)),
@@ -888,8 +893,8 @@ pub(super) fn render_type(
     // SchemaType node so inline-typed positions (record fields, list
     // elements, etc.) propagate their metadata into the generated JSON
     // Schema, not only named definitions.
-    attach_metadata(&mut rendered, ty.metadata());
-    rendered
+    attach_metadata(&mut rendered, ty.metadata())?;
+    Ok(rendered)
 }
 
 fn host_managed_schema(
@@ -1057,32 +1062,34 @@ fn variant_schema(
     cases: &[VariantCaseType],
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, RenderError> {
     let one_of: Vec<Value> = cases
         .iter()
-        .map(|case| match &case.payload {
-            None => obj([("const", Value::String(case.name.clone()))]),
-            Some(payload_ty) => {
-                let mut props = Map::new();
-                props.insert(
-                    case.name.clone(),
-                    render_type(graph, payload_ty, false, table, config),
-                );
-                obj([
-                    ("type", Value::String("object".to_string())),
-                    ("properties", Value::Object(props)),
-                    (
-                        "required",
-                        Value::Array(vec![Value::String(case.name.clone())]),
-                    ),
-                    ("additionalProperties", Value::Bool(false)),
-                ])
-            }
+        .map(|case| {
+            Ok(match &case.payload {
+                None => obj([("const", Value::String(case.name.clone()))]),
+                Some(payload_ty) => {
+                    let mut props = Map::new();
+                    props.insert(
+                        case.name.clone(),
+                        render_type(graph, payload_ty, false, table, config)?,
+                    );
+                    obj([
+                        ("type", Value::String("object".to_string())),
+                        ("properties", Value::Object(props)),
+                        (
+                            "required",
+                            Value::Array(vec![Value::String(case.name.clone())]),
+                        ),
+                        ("additionalProperties", Value::Bool(false)),
+                    ])
+                }
+            })
         })
-        .collect();
+        .collect::<Result<_, RenderError>>()?;
     let mut out = Map::new();
     out.insert("oneOf".to_string(), Value::Array(one_of));
-    out
+    Ok(out)
 }
 
 fn result_schema(
@@ -1090,16 +1097,18 @@ fn result_schema(
     spec: &ResultSpec,
     table: &BranchNameTable,
     config: JsonSchemaConfig,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, RenderError> {
     let ok_inner = spec
         .ok
         .as_deref()
         .map(|t| render_type(graph, t, false, table, config))
+        .transpose()?
         .unwrap_or_else(|| obj([("type", Value::String("null".to_string()))]));
     let err_inner = spec
         .err
         .as_deref()
         .map(|t| render_type(graph, t, false, table, config))
+        .transpose()?
         .unwrap_or_else(|| obj([("type", Value::String("null".to_string()))]));
     let one_of = vec![
         obj([
@@ -1131,7 +1140,7 @@ fn result_schema(
     ];
     let mut out = Map::new();
     out.insert("oneOf".to_string(), Value::Array(one_of));
-    out
+    Ok(out)
 }
 
 fn text_schema(restrictions: &TextRestrictions) -> Map<String, Value> {
@@ -1553,33 +1562,34 @@ fn openapi_discriminator(spec: &UnionSpec) -> Option<String> {
     field
 }
 
-fn attach_metadata(target: &mut Value, metadata: &MetadataEnvelope) {
+fn attach_metadata(target: &mut Value, metadata: &MetadataEnvelope) -> Result<(), RenderError> {
     if metadata.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(obj) = target.as_object_mut() else {
-        return;
+        return Ok(());
     };
     if let Some(doc) = &metadata.doc {
         obj.entry("description")
             .or_insert(Value::String(doc.clone()));
     }
     if !metadata.examples.is_empty() {
-        obj.entry("examples").or_insert_with(|| {
-            Value::Array(
-                metadata
-                    .examples
-                    .iter()
-                    .map(|e| serde_json::from_str(e).unwrap_or_else(|_| Value::String(e.clone())))
-                    .collect(),
-            )
-        });
+        let examples = metadata
+            .examples
+            .iter()
+            .map(|example| {
+                serde_json::from_str(example)
+                    .map_err(|error| RenderError::Json(format!("invalid schema example: {error}")))
+            })
+            .collect::<Result<Vec<Value>, _>>()?;
+        obj.entry("examples").or_insert(Value::Array(examples));
     }
     if let Some(dep) = &metadata.deprecated {
         obj.entry("deprecated").or_insert(Value::Bool(true));
         obj.entry("x-golem-deprecation-note")
             .or_insert(Value::String(dep.clone()));
     }
+    Ok(())
 }
 
 /// Number of base64url-no-pad characters required to encode `n` raw bytes.
