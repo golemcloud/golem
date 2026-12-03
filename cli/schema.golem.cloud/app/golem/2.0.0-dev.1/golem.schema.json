@@ -1918,9 +1918,17 @@
     "pluginInstallation": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Represents an installed plugin",
+      "description": "Represents an installed oplog processor: either a plugin that the environment grants (name and version), or a processor component of the application (component)",
+      "oneOf": [
+        { "required": ["component"], "not": { "anyOf": [{ "required": ["account"] }, { "required": ["name"] }, { "required": ["version"] }] } },
+        { "required": ["name", "version"], "not": { "required": ["component"] } }
+      ],
       "properties": {
         "installationName": { "type": "string", "minLength": 1 },
+        "component": {
+          "type": "string",
+          "description": "Name of a component of the application that implements the oplog processor interface, for example one that an installed package unpacked. The installation follows the component's current revision."
+        },
         "account": {
           "type": "string",
           "description": "Account of the plugin"
@@ -1942,9 +1950,7 @@
         }
       },
       "required": [
-        "installationName",
-        "name",
-        "version"
+        "installationName"
       ]
     },
     "toolMiddlewareDeclaration": {

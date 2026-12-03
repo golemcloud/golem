@@ -19,9 +19,9 @@ use crate::registry::OplogProcessorPlugin;
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::OwnedInvocationId;
 use golem_common::model::component::{
-    ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginInstallation,
-    PluginInstallationAction, PluginPriority, PluginUninstallation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigUpdate,
+    ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginGrantSource,
+    PluginInstallation, PluginInstallationAction, PluginInstallationSource, PluginPriority,
+    PluginUninstallation, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::json::NormalizedJsonValue;
@@ -115,7 +115,9 @@ impl StandaloneToolProcessors {
             .await?;
             installations.push(PluginInstallation {
                 installation_name: name.to_string(),
-                environment_plugin_grant_id: plugin.grant.id,
+                source: PluginInstallationSource::Grant(PluginGrantSource {
+                    environment_plugin_grant_id: plugin.grant.id,
+                }),
                 priority: PluginPriority(0),
                 parameters: callbacks.plugin_parameters(),
             });

@@ -27,8 +27,8 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
-    ComponentUpdate, PluginInstallation, PluginInstallationAction, PluginInstallationUpdate,
-    PluginPriority, PluginUninstallation,
+    ComponentUpdate, PluginGrantSource, PluginInstallation, PluginInstallationAction,
+    PluginInstallationSource, PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
 use golem_common::model::environment::Environment;
@@ -1025,6 +1025,7 @@ async fn create_component_with_plugins_and_update_installations(
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
                                 installation_name: installed_plugin.installation_name.clone(),
+                                refresh_component: false,
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: None,
                             },
@@ -1135,7 +1136,9 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
                         plugin_updates: vec![PluginInstallationAction::Install(
                             PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: oplog_plugin_grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: oplog_plugin_grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: plugin_parameters.clone(),
                             },
@@ -1446,13 +1449,17 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
                 vec![
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant_1.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_1.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
                     PluginInstallation {
                         installation_name: "other-processor".to_string(),
-                        environment_plugin_grant_id: grant_2.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_2.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
@@ -1524,13 +1531,17 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
                 vec![
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
                         priority: PluginPriority(0),
                         parameters: BTreeMap::new(),
                     },
                     PluginInstallation {
                         installation_name: "processor".to_string(),
-                        environment_plugin_grant_id: grant.id,
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
                         priority: PluginPriority(1),
                         parameters: BTreeMap::new(),
                     },
@@ -1635,13 +1646,17 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant_1.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_1.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "other-processor".to_string(),
-                                environment_plugin_grant_id: grant_2.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_2.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
@@ -1717,13 +1732,17 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
                             }),
