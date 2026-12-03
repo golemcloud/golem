@@ -195,4 +195,3 @@ If you see `This action requires confirmation, but the current shell is non-inte
 - Type mapping: https://learn.golem.cloud/type-mapping
 - Full docs: https://learn.golem.cloud
 <!-- golem-managed:guide:scala:end -->
-
