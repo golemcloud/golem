@@ -1048,3 +1048,51 @@ fn a_registry_error_keeps_its_kind_for_each_call() {
         shared(refused(ComponentServiceRefusal::MissingBinary, &reasons[2]))
     );
 }
+
+/// Only `ComponentNotFound` means that the revision is not found. A registry that does not answer
+/// or refuses the call leaves the agent as it is.
+#[test]
+fn only_component_not_found_means_that_the_revision_is_not_found() {
+    use golem_service_base::error::worker_executor::ComponentServiceRefusal;
+    let component_id = ComponentId::new();
+    let revision = Some(ComponentRevision::new(3).unwrap());
+    let cases = [
+        (
+            "found",
+            Ok(make_component(component_id, EnvironmentId::new())),
+            false,
+        ),
+        (
+            "not found",
+            Err(WorkerExecutorError::ComponentNotFound { component_id }),
+            true,
+        ),
+        (
+            "unavailable",
+            Err(WorkerExecutorError::ComponentServiceUnavailable {
+                component_id,
+                component_revision: revision,
+                reason: "transport".to_string(),
+            }),
+            false,
+        ),
+        (
+            "refused",
+            Err(WorkerExecutorError::ComponentServiceRefused {
+                component_id,
+                component_revision: revision,
+                kind: ComponentServiceRefusal::Unauthorized,
+                reason: "token".to_string(),
+            }),
+            false,
+        ),
+    ];
+
+    cases.into_iter().for_each(|(case, lookup, expected)| {
+        assert_eq!(
+            revision_is_not_found(&lookup),
+            expected,
+            "a lookup that is {case}"
+        )
+    });
+}
