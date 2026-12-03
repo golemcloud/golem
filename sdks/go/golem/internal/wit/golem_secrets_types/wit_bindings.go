@@ -85,6 +85,22 @@ type SecretMetadata struct {
 }
 
 const (
+	EgressAuthKindDestination     uint8 = 0
+	EgressAuthKindHold            uint8 = 1
+	EgressAuthKindNetwork         uint8 = 2
+	EgressAuthKindDeletedRevision uint8 = 3
+	EgressAuthKindConsentPending  uint8 = 4
+	EgressAuthKindBodyTooLarge    uint8 = 5
+	EgressAuthKindTokenEndpoint   uint8 = 6
+)
+
+// The canonical kinds of authenticated egress refusal. WASI HTTP carries
+// these in `internal-error(some("golem-egress-auth: <kind>: <message>"))`.
+// The kind uses the exact spelling below. The message is nonempty and
+// contains only fixed text and bounded, value-free context.
+type EgressAuthKind = uint8
+
+const (
 	EgressAuthErrorUnsupportedInvocation uint8 = 0
 	EgressAuthErrorUnsupportedOwner      uint8 = 1
 	EgressAuthErrorInvalidHandle         uint8 = 2
@@ -93,10 +109,53 @@ const (
 	EgressAuthErrorUnavailable           uint8 = 5
 	EgressAuthErrorDestinationRejected   uint8 = 6
 	EgressAuthErrorStandInUnavailable    uint8 = 7
+	EgressAuthErrorCanonical             uint8 = 8
 )
 
 // Bounded, value-free causes of a refused secret egress operation.
-type EgressAuthError = uint8
+type EgressAuthError struct {
+	tag   uint8
+	value any
+}
+
+func (self EgressAuthError) Tag() uint8 {
+	return self.tag
+}
+
+func (self EgressAuthError) Canonical() EgressAuthKind {
+	if self.tag != EgressAuthErrorCanonical {
+		panic("tag mismatch")
+	}
+	return self.value.(EgressAuthKind)
+}
+
+func MakeEgressAuthErrorUnsupportedInvocation() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorUnsupportedInvocation, nil}
+}
+func MakeEgressAuthErrorUnsupportedOwner() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorUnsupportedOwner, nil}
+}
+func MakeEgressAuthErrorInvalidHandle() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorInvalidHandle, nil}
+}
+func MakeEgressAuthErrorHoldDenied() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorHoldDenied, nil}
+}
+func MakeEgressAuthErrorNetworkDenied() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorNetworkDenied, nil}
+}
+func MakeEgressAuthErrorUnavailable() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorUnavailable, nil}
+}
+func MakeEgressAuthErrorDestinationRejected() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorDestinationRejected, nil}
+}
+func MakeEgressAuthErrorStandInUnavailable() EgressAuthError {
+	return EgressAuthError{EgressAuthErrorStandInUnavailable, nil}
+}
+func MakeEgressAuthErrorCanonical(value EgressAuthKind) EgressAuthError {
+	return EgressAuthError{EgressAuthErrorCanonical, value}
+}
 
 const (
 	// Secret egress failed without exposing a value or a stand-in.

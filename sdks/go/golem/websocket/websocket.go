@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"time"
 
+	secrets "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_types"
 	client "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_websocket_client"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
@@ -97,6 +98,21 @@ const (
 	// connection opened with [ReportConnectionLoss]. An earlier send may still
 	// have reached the peer.
 	SessionLost
+	// EgressAuth means authenticated egress was refused.
+	EgressAuth
+)
+
+// EgressAuthKind is the value-free reason authenticated egress was refused.
+type EgressAuthKind uint8
+
+const (
+	EgressAuthDestination     EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindDestination)
+	EgressAuthHold            EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindHold)
+	EgressAuthNetwork         EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindNetwork)
+	EgressAuthDeletedRevision EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindDeletedRevision)
+	EgressAuthConsentPending  EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindConsentPending)
+	EgressAuthBodyTooLarge    EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindBodyTooLarge)
+	EgressAuthTokenEndpoint   EgressAuthKind = EgressAuthKind(secrets.EgressAuthKindTokenEndpoint)
 )
 
 // Error is a WebSocket host error.
@@ -105,6 +121,8 @@ type Error struct {
 	Message     string
 	CloseCode   uint16
 	CloseReason string
+	// EgressAuthKind is meaningful only when Kind is EgressAuth.
+	EgressAuthKind EgressAuthKind
 }
 
 func (e *Error) Error() string { return "golem/websocket: " + e.Message }
@@ -135,6 +153,8 @@ func wsError(e client.Error) error {
 		return &Error{Kind: Other, Message: e.Other()}
 	case client.ErrorSessionLost:
 		return &Error{Kind: SessionLost, Message: "session lost"}
+	case client.ErrorEgressAuth:
+		return &Error{Kind: EgressAuth, Message: "authenticated egress refused", EgressAuthKind: EgressAuthKind(e.EgressAuth())}
 	default:
 		panic(fmt.Sprintf("golem/websocket: unhandled error case %d", e.Tag()))
 	}

@@ -82,7 +82,7 @@ func Reveal(s *golem_core_types.Secret, expected golem_core_types.SchemaGraph) w
 
 		result5 = witTypes.Ok[golem_core_types.SchemaValueTree, golem_secrets_types.SecretError](result3)
 	case 1:
-		result4 := wasm_lift_1_t994(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result4 := wasm_lift_1_t995(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result5 = witTypes.Err[golem_core_types.SchemaValueTree, golem_secrets_types.SecretError](result4)
 	default:
@@ -140,12 +140,13 @@ func wasm_lift_1_t80(src unsafe.Pointer) golem_core_types.SchemaValueTree {
 }
 
 //go:noinline
-func wasm_lift_1_t994(src unsafe.Pointer) golem_secrets_types.SecretError {
+func wasm_lift_1_t995(src unsafe.Pointer) golem_secrets_types.SecretError {
 	var variant golem_secrets_types.SecretError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
+		result := wasm_lift_1_t994(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = golem_secrets_types.MakeSecretErrorEgressAuth(uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))))
+		variant = golem_secrets_types.MakeSecretErrorEgressAuth(result)
 
 	case 1:
 		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
@@ -852,6 +853,53 @@ func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
 	case 36:
 
 		variant = golem_core_types.MakeSchemaValueNodeStreamValue(golem_core_types.SchemaValueStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t994(src unsafe.Pointer) golem_secrets_types.EgressAuthError {
+	var variant golem_secrets_types.EgressAuthError
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorUnsupportedInvocation()
+
+	case 1:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorUnsupportedOwner()
+
+	case 2:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorInvalidHandle()
+
+	case 3:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorHoldDenied()
+
+	case 4:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorNetworkDenied()
+
+	case 5:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorUnavailable()
+
+	case 6:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorDestinationRejected()
+
+	case 7:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorStandInUnavailable()
+
+	case 8:
+
+		variant = golem_secrets_types.MakeEgressAuthErrorCanonical(uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 1)))))
 
 	default:
 		panic("unreachable")

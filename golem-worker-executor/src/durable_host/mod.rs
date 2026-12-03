@@ -996,18 +996,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn register_open_websocket(
         &mut self,
         rep: u32,
-        url: String,
-        headers: Option<Vec<(String, String)>>,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+        request: golem_common::model::oplog::HostRequestWebsocketConnect,
     ) {
-        self.state.open_websocket_connections.insert(
-            rep,
-            WebSocketConnectionState {
-                url,
-                headers,
-                reconstruction_policy,
-            },
-        );
+        self.state.open_websocket_connections.insert(rep, request);
     }
 
     pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
@@ -1109,13 +1100,6 @@ pub(crate) enum TcpSocketStreamDirection {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionState {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct WebSocketConnectionInfo {
     pub url: String,
     pub headers: Option<Vec<(String, String)>>,
@@ -1180,7 +1164,8 @@ struct PrivateDurableWorkerState {
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
 
     /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
+    open_websocket_connections:
+        HashMap<u32, golem_common::model::oplog::HostRequestWebsocketConnect>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.

@@ -148,8 +148,8 @@ where
     // state — the trace context of the send span (same derived/recorded span
     // id) and the idempotency key derived from the call's own `Start` index
     // or the entity Store's logical key position.
-    let serialized_request =
-        serialize_request::<Ctx, U>(store, borrow_resource(&req)).map_err(|err| {
+    let mut serialized_request = serialize_request::<Ctx, U>(store, borrow_resource(&req))
+        .map_err(|err| {
             HttpError::trap(WorkerExecutorError::runtime(format!(
                 "failed to serialize outgoing p3 HTTP request: {err}"
             )))
@@ -394,6 +394,12 @@ where
                 async move { progress.recording_ready().await },
             );
         }
+        serialized_request.substitutions = handle
+            .recorded_request_access(store, durable_worker_ctx::<Ctx, U>)
+            .await
+            .map_err(|error| HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error))))?
+            .request
+            .substitutions;
         let trap_context = handle.trap_context();
         match handle
             .replay_access_deferred(store, durable_worker_ctx::<Ctx, U>)
