@@ -17,8 +17,8 @@
 //! of trusted facts, and a fact that the directory does not know never widens a grant.
 
 use super::{
-    AccountPattern, Bound, Card, CardId, Condition, EnvironmentPattern, Grant, OwnerPattern,
-    PairPart, PairPattern, ParseError, PrincipalPattern, Recipient, ResourcePattern,
+    AccountPattern, Bound, Card, CardId, Condition, EnvironmentPattern, Grant, InvocationRef,
+    OwnerPattern, PairPart, PairPattern, ParseError, PrincipalPattern, Recipient, ResourcePattern,
 };
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
@@ -235,6 +235,63 @@ impl Card {
         };
         self.contains(&card, directory)?;
         Ok(card)
+    }
+
+    /// The child that attaching this card to a call gives the callee principal with `callee`,
+    /// for the callee's invocation `invocation`. The child keeps this card's grants, exceptions,
+    /// conditions, bounds and token permission, or is the callee's narrowing when an owner or a
+    /// recipient keeps a placeholder. It is bound to and confined to the callee's invocation.
+    /// When this card is confined, the child is also bound to that lending invocation, so it
+    /// ends no later than its lender. A revoked card, an ended card, or a card whose recipient
+    /// does not admit the callee gives no child.
+    pub fn attach(
+        &self,
+        callee: &Pair,
+        invocation: InvocationRef,
+        id: CardId,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> Result<Card, ContainmentError> {
+        self.check_not_ended(now)?;
+        let keeps_placeholder = self.grants.iter().chain(&self.except).any(|grant| {
+            super::grant::contains_placeholder(&grant.owner().to_string())
+                || super::grant::contains_placeholder(&grant.recipient().to_string())
+        });
+        let mut child = if keeps_placeholder {
+            self.narrow_for(callee, id, now, directory)?
+        } else {
+            if !self
+                .grants
+                .iter()
+                .any(|grant| grant.admits(callee, directory))
+            {
+                return Err(ContainmentError::NotAdmitted);
+            }
+            let mut ancestors = self.ancestors.clone();
+            ancestors.push(self.id.clone());
+            Card {
+                id,
+                ancestors,
+                ..self.clone()
+            }
+        };
+        for bound in self
+            .confinement
+            .iter()
+            .chain(std::iter::once(&invocation))
+            .map(|invocation| Bound::Invocation(invocation.clone()))
+        {
+            if !child.bounds.contains(&bound) {
+                child.bounds.push(bound);
+            }
+        }
+        child.confinement = Some(invocation);
+        Card {
+            confinement: child.confinement.clone(),
+            ..self.clone()
+        }
+        .contains(&child, directory)?;
+        Ok(child)
     }
 
     fn check_not_ended(&self, now: Timestamp) -> Result<(), ContainmentError> {

@@ -50,7 +50,9 @@ pub trait Observations {
         &self,
         agent_id: &AgentId,
     ) -> Result<Option<AgentFingerprint>, ObservationError>;
-    fn invocation_live(&self, invocation: &InvocationRef) -> Result<bool, ObservationError>;
+    /// Whether the invocation's final outcome, its result, failure or cancellation, is
+    /// recorded. A suspension, a crash and a cancellation request record no final outcome.
+    fn invocation_ended(&self, invocation: &InvocationRef) -> Result<bool, ObservationError>;
     fn session_valid(&self, session: &SessionRef) -> Result<bool, ObservationError>;
     /// The full ancestor list of the card.
     fn ancestors(&self, card: &CardId) -> Result<Vec<CardId>, ObservationError>;
@@ -378,10 +380,59 @@ impl Directory for Targets<'_> {
     }
 }
 
-/// Whether the candidate can give authority at all: no tombstone on it or its ancestors, every
-/// bound live, every condition met by the trusted source address, and a valid token. A card
-/// confined to an invocation or bound to its holder gives nothing here, because this check
-/// names no invocation and no holder lifetime.
+/// Whether a card may be used by code that runs for the attributed invocation, or by no
+/// invocation when `attributed` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usability {
+    Usable,
+    /// A bound has ended, or the invocation that the card is confined to has its final outcome.
+    Ended,
+    /// The card is live, but it is confined to an invocation other than the attributed one.
+    ConfinedElsewhere,
+}
+
+/// The lifetime and confinement check that every use of a card passes: exercising its grants,
+/// deriving from it, attaching it, making a token from it, and carrying it in a call input or a
+/// result. Inspecting a card and revoking it under one's own authority are not uses.
+///
+/// A card ends at its first ended bound: a time bound at its instant, an agent bound when the
+/// agent has another lifetime or none, and an invocation bound at the invocation's final
+/// outcome. An unresolved `self` bound gives nothing. A confined card ends at the final outcome
+/// of its invocation, and only that invocation may use it. Every end is checked before the
+/// confinement, so [`Usability::ConfinedElsewhere`] names a card that is otherwise live.
+pub fn usable_here(
+    card: &Card,
+    attributed: Option<&InvocationRef>,
+    now: Timestamp,
+    observations: &dyn Observations,
+) -> Result<Usability, ObservationError> {
+    for bound in &card.bounds {
+        let ended = match bound {
+            Bound::Time(end) => now >= *end,
+            Bound::Agent {
+                agent_id,
+                fingerprint,
+            } => observations.agent_fingerprint(agent_id)? != Some(*fingerprint),
+            Bound::Invocation(invocation) => observations.invocation_ended(invocation)?,
+            Bound::SelfBound => true,
+        };
+        if ended {
+            return Ok(Usability::Ended);
+        }
+    }
+    Ok(match &card.confinement {
+        None => Usability::Usable,
+        Some(invocation) if observations.invocation_ended(invocation)? => Usability::Ended,
+        Some(invocation) if attributed == Some(invocation) => Usability::Usable,
+        Some(_) => Usability::ConfinedElsewhere,
+    })
+}
+
+/// Whether the candidate can give authority at all: no tombstone on it or its ancestors, usable
+/// by [`usable_here`], every condition met by the trusted source address, and a valid token. No
+/// candidate here comes with an attributed invocation, so a confined card gives nothing, except
+/// through a token: a token's presenter runs no code of the invocation, and the token gives
+/// authority until the card ends.
 fn is_usable(
     candidate: &Candidate<'_>,
     check: &Check<'_>,
@@ -392,7 +443,7 @@ fn is_usable(
         Mode::Request { source } => source.map(|ip| ip.to_canonical()),
         Mode::Execution => None,
     };
-    if card.revoked_at.is_some() || card.confinement.is_some() {
+    if card.revoked_at.is_some() {
         return Ok(false);
     }
     match (candidate.provenance, check.mode) {
@@ -420,19 +471,10 @@ fn is_usable(
             return Ok(false);
         }
     }
-    for bound in &card.bounds {
-        let live = match bound {
-            Bound::Time(end) => check.now < *end,
-            Bound::Agent {
-                agent_id,
-                fingerprint,
-            } => observations.agent_fingerprint(agent_id)? == Some(*fingerprint),
-            Bound::Invocation(invocation) => observations.invocation_live(invocation)?,
-            Bound::SelfBound => false,
-        };
-        if !live {
-            return Ok(false);
-        }
+    match usable_here(card, None, check.now, observations)? {
+        Usability::Usable => {}
+        Usability::ConfinedElsewhere if matches!(candidate.provenance, Provenance::Token(_)) => {}
+        Usability::Ended | Usability::ConfinedElsewhere => return Ok(false),
     }
     for id in std::iter::once(&card.id).chain(&card.ancestors) {
         if observations.revoked(id)? {
