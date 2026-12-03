@@ -49,7 +49,7 @@ golem agent file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->] [--latest]
 
 Downloads one file from the agent's virtual filesystem and saves it to the host filesystem.
 
-A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest filesystem snapshot, without a start of the agent. An unloaded agent without a snapshot is loaded and gives its live file. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. Filesystem snapshots are off by default; the operator of the executor turns them on.
+A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest filesystem snapshot, without a start of the agent. An unloaded agent without a snapshot is loaded and gives its live file. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. The native macOS local server enables filesystem snapshots by default; elsewhere they are off by default, and the operator of the executor turns them on.
 
 ### Arguments
 
