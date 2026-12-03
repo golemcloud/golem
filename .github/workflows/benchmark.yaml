@@ -89,6 +89,8 @@ jobs:
           wasm-rquickjs-version: ${{ env.WASM_RQUICKJS_VERSION }}
           install-cargo-component: 'true'
       - uses: ./.github/actions/setup-sdk-toolchains
+      - name: Install wasm-tools
+        run: cargo binstall --force --locked wasm-tools@1.248.0
       - name: Build release executables
         run: cargo make --profile ci build-release
       - name: Build benchmark test components
