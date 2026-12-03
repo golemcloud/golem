@@ -279,3 +279,111 @@ async fn latest_loads_an_unloaded_agent_that_has_a_snapshot(
     })
     .await
 }
+
+impl Agent {
+    /// Writes `content` to `path` in an invocation that then exits the agent, and waits until the
+    /// agent is exited.
+    async fn exit_after_write(
+        &self,
+        executor: &TestWorkerExecutor,
+        path: &'static str,
+        content: &'static str,
+    ) -> anyhow::Result<()> {
+        let _ = self
+            .invoke(
+                executor,
+                None,
+                "apply",
+                data_value!("exit".to_string(), path.to_string(), content.to_string()),
+            )
+            .await;
+        executor
+            .wait_for_status(&self.worker_id, AgentStatus::Exited, FAILURE_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("4m")]
+async fn an_exited_agent_gives_the_file_of_its_newest_snapshot_without_a_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
+        let agent = Agent::start(&executor, &context, initial_file_system, "exited", &[]).await?;
+        let (index, name) = agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        agent
+            .exit_after_write(&executor, "a.txt", "after the snapshot")
+            .await?;
+
+        for latest in [false, true] {
+            let (source, bytes) = executor
+                .read_file(&agent.worker_id, "/a.txt", latest)
+                .await?;
+            assert_eq!(
+                (source, bytes.as_ref()),
+                (FileReadSource::Snapshot { index }, b"a.txt".as_slice()),
+                "latest: {latest}"
+            );
+        }
+        assert_eq!(store.file_read_names(), vec![name; 4]);
+        assert_eq!(store.restored_names(), Vec::<String>::new());
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Exited
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn an_exited_agent_without_a_snapshot_has_no_readable_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "exited-without-snapshot",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        agent
+            .exit_after_write(&executor, "a.txt", "after the write")
+            .await?;
+
+        for latest in [false, true] {
+            let error = executor
+                .read_file(&agent.worker_id, "/a.txt", latest)
+                .await
+                .expect_err("an exited agent without a snapshot has no readable files");
+            assert!(
+                error
+                    .to_string()
+                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+                "latest: {latest}: {error:#}"
+            );
+        }
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Exited
+        );
+        Ok(())
+    })
+    .await
+}
