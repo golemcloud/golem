@@ -56,7 +56,7 @@ fn extract_file_response_headers(
       attr.raw.has_prefix("#derive.file_response_header(") {
       match attr.parsed {
         Some(
-          Apply({ qual: Some("derive"), name: "file_response_header", }, props)
+          Apply({ qual: Some("derive"), name: "file_response_header", }, props),
         ) => {
           let values : Array[String] = []
           for prop in props {

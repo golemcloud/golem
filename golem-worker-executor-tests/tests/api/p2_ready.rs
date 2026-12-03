@@ -1,8 +1,15 @@
 use super::*;
-use anyhow::Context as _;
+use golem_test_framework::dsl::within;
+use golem_test_framework::oplog::OplogView;
 use pretty_assertions::assert_eq;
 use test_r::test;
 use tokio::io::AsyncReadExt;
+
+/// How long the test waits for the guest to connect to the silent peer.
+const GUEST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the test waits for each later step of the guest: returning from `ready`, closing
+/// the socket, and the cleanup after a failure.
+const GUEST_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 #[timeout("2m")]
@@ -79,45 +86,39 @@ async fn silent_tcp_ready(
         }
     });
     let result = async {
-        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
-            .await
-            .context("guest connection")??;
+        let (mut peer, _) =
+            within(GUEST_CONNECTION_TIMEOUT, "guest connection", listener.accept()).await??;
         // The peer remains open and writes nothing until the guest has returned.
-        let result = tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-            .await
-            .context("ready must return without peer readiness")???
-            .into_typed::<Result<bool, String>>()?;
+        let result = within(
+            GUEST_STEP_TIMEOUT,
+            "ready must return without peer readiness",
+            &mut invocation,
+        )
+        .await???
+        .into_typed::<Result<bool, String>>()?;
         assert_eq!(result, Ok(false));
         let mut byte = [0];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), peer.read(&mut byte)).await??,
+            within(
+                GUEST_STEP_TIMEOUT,
+                "the guest to close the socket",
+                peer.read(&mut byte)
+            )
+            .await??,
             0,
             "guest closes the socket without sending data"
         );
         executor.commit_oplog(&id).await?;
         let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let ready_starts: Vec<_> = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "io::poll::pollable::ready" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .collect();
+        let ready_starts = entries.starts_of("io::poll::pollable::ready");
         assert_eq!(ready_starts.len(), 1, "{entries:#?}");
-        let ready_start = ready_starts[0];
-        assert_eq!(
-            entries.iter().filter(|entry| matches!(
-                &entry.entry, PublicOplogEntry::End(end) if end.start_index == ready_start
-            )).count(),
-            1
+        let ready_start = ready_starts[0].oplog_index;
+        let ready_call = entries.call(ready_start);
+        assert_eq!(ready_call.ends.len(), 1, "ready commits one End");
+        assert!(
+            ready_call.cancellations.is_empty(),
+            "ready is not cancelled: {ready_call:#?}"
         );
-        assert!(entries.iter().all(|entry| !matches!(
-            &entry.entry, PublicOplogEntry::Cancelled(end) if end.start_index == ready_start
-        )));
         assert_eq!(
             count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL),
             (2, 2),
@@ -130,9 +131,19 @@ async fn silent_tcp_ready(
     // Dropping the peer releases an unexpectedly blocked input wait before stopping the worker.
     drop(listener);
     if result.is_err() {
-        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await;
+        let _ = within(
+            GUEST_STEP_TIMEOUT,
+            "the interrupt of the agent",
+            executor.interrupt(&owned),
+        )
+        .await;
         if !invocation.is_finished() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
+            let _ = within(
+                GUEST_STEP_TIMEOUT,
+                "the interrupted invocation",
+                &mut invocation,
+            )
+            .await;
         }
     }
     result

@@ -535,6 +535,18 @@ catalog! {
             "Internal gRPC call attempts retried after a reconnectable error");
     }
 
+    section "Authorization" {
+        metric AUTHORIZATION_DECISIONS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_decisions_total", NoUnit, &["class", "outcome"],
+            "Authorization decisions, by the class of each decided part and the outcome");
+        metric AUTHORIZATION_DENIALS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_denials_total", NoUnit, &["class", "surface"],
+            "Authorization denials, by the class of the failing part and the surface");
+        metric AUDIT_RECORDS_LOST_TOTAL: IntCounterVec = Metric::new(
+            "golem_audit_records_lost_total", NoUnit, &["surface"],
+            "Denials whose audit record could not be written, by surface");
+    }
+
     section "External calls" {
         metric EXTERNAL_CALL_SUCCESS_SECONDS: HistogramVec = Metric::histogram(
             "golem_external_call_success_seconds", Seconds, &["target", "op"],
@@ -867,6 +879,9 @@ catalog! {
         metric AGENT_STATUS_FLUSH_FAILED_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_flush_failed_total", NoUnit, &["reason"],
             "Cached agent status blob flushes that failed, by reason (background/forced)");
+        metric AGENT_SNAPSHOT_DECLINED_TOTAL: Counter = Metric::new(
+            "golem_agent_snapshot_declined_total", NoUnit, &[],
+            "Agent snapshot saves that deliberately declined with a message");
         metric REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec = Metric::new(
             "golem_replay_metadata_scan_entries_total", NoUnit, &["start"],
             "Oplog entries scanned for recovery metadata when a replay generation starts, by \

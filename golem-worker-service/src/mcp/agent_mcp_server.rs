@@ -358,6 +358,7 @@ mod tests {
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             },
             implemented_by: RegisteredAgentTypeImplementer {
                 component_id: ComponentId::new(),

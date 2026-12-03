@@ -113,6 +113,37 @@ impl ComponentService for RecordConfigComponentService {
     }
 }
 
+/// Creates the keyed agent `id` exclusively under `key`, with `value` as its `retryRecord`
+/// config.
+async fn create_keyed(
+    seed: &Worker<TestWorkerCtx>,
+    id: &OwnedAgentId,
+    owner: &NewOwner,
+    key: &IdempotencyKey,
+    value: serde_json::Value,
+) -> Result<Arc<Worker<TestWorkerCtx>>, WorkerExecutorError> {
+    Worker::get_or_create_suspended_with_freshness(
+        seed.all(),
+        id,
+        None,
+        vec![AgentConfigEntryDto {
+            path: vec!["retryRecord".into()],
+            value: value.into(),
+        }],
+        None,
+        None,
+        &InvocationContextStack::fresh(),
+        callers::anonymous(),
+        InvocationFreshnessDisposition::MayExist,
+        CreateIntent::Create {
+            owner: owner.clone(),
+            exclusive: true,
+            idempotency_key: Some(key.clone()),
+        },
+    )
+    .await
+}
+
 #[test]
 #[timeout("2 minutes")]
 async fn identical_keyed_record_config_retry_is_admitted(
@@ -120,10 +151,14 @@ async fn identical_keyed_record_config_retry_is_admitted(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        component,
         TestExecutorOverrides {
             wrap_component_service: Some(Arc::new(|inner| {
                 Arc::new(RecordConfigComponentService(inner))
@@ -132,10 +167,6 @@ async fn identical_keyed_record_config_retry_is_admitted(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
     let seed = seed_worker(&executor, &component).await?;
     let mut failures = Vec::new();
     for (case, value) in [
@@ -151,40 +182,12 @@ async fn identical_keyed_record_config_retry_is_admitted(
             component.id,
             golem_common::agent_key!("Counter", case.to_string()),
         );
-        let create = |value: serde_json::Value| {
-            let seed = seed.clone();
-            let id = id.clone();
-            let key = key.clone();
-            let owner = owner.clone();
-            async move {
-                Worker::get_or_create_suspended_with_freshness(
-                    seed.all(),
-                    &id,
-                    None,
-                    vec![AgentConfigEntryDto {
-                        path: vec!["retryRecord".into()],
-                        value: value.into(),
-                    }],
-                    None,
-                    None,
-                    &InvocationContextStack::fresh(),
-                    callers::anonymous(),
-                    InvocationFreshnessDisposition::MayExist,
-                    CreateIntent::Create {
-                        owner,
-                        exclusive: true,
-                        idempotency_key: Some(key),
-                    },
-                )
-                .await
-            }
-        };
-        let original = create(value.clone()).await?;
+        let original = create_keyed(&seed, &id, &owner, &key, value.clone()).await?;
         for cold in [false, true] {
             if cold {
                 seed.active_agents().remove(&id).await;
             }
-            match create(value.clone()).await {
+            match create_keyed(&seed, &id, &owner, &key, value.clone()).await {
                 Ok(retry) => assert_eq!(
                     retry.get_initial_worker_metadata().fingerprint,
                     original.get_initial_worker_metadata().fingerprint
@@ -192,7 +195,14 @@ async fn identical_keyed_record_config_retry_is_admitted(
                 Err(error) => failures.push(format!("{case}, cold={cold}: {error:?}")),
             }
             assert!(matches!(
-                create(serde_json::json!({"optionalField": "changed"})).await,
+                create_keyed(
+                    &seed,
+                    &id,
+                    &owner,
+                    &key,
+                    serde_json::json!({"optionalField": "changed"})
+                )
+                .await,
                 Err(WorkerExecutorError::CreateIdempotencyKeyConflict { .. })
             ));
         }

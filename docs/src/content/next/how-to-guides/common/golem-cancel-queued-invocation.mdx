@@ -26,6 +26,8 @@ golem invocation get <INVOCATION_ID>
 
 Shows the invocation's state (`scheduled`, `pending`, `running`, `waiting`, `retrying`, `interrupted`, `completed`, `background-failed`, `failed` or `cancelled`), its operation and timestamps, and the result of a `completed`, `background-failed` or `failed` invocation. A `background-failed` invocation recorded its result, then the agent failed during the background work that the method started; `get` shows both the result and the error. The command exits with code **130** when the invocation, or one of the invocations that the key selects, was cancelled.
 
+The full invocation also shows the recorded caller's original principal, immediate principal, and tokens with their makers. Claims stay hidden by default. Use `golem invocation get <INVOCATION_ID> --show-claims` to request them. This requires oplog read permission for the accepted request entry. The command reports a permission error if that permission is missing. An unknown request entry has no caller field. List responses remain summaries without caller details.
+
 ## `invocation list` — List the Invocations of an Agent
 
 ```shell
