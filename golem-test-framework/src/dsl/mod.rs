@@ -271,7 +271,6 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
     ComponentUpdate {
         current_revision,
         package_metadata: None,
-        config_schema: None,
         component_provision_config: None,
         agent_types: None,
         agent_type_provision_config_updates: None,

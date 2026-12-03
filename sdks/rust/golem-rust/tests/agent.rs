@@ -1640,13 +1640,16 @@ mod tests {
         use golem_rust::golem_agentic::golem::agent::common::HttpMethod;
         use golem_schema::http::wit::wire as http;
         SelectedQueryAgentImpl::__register_agent_type();
-        let mut agent = golem_rust::agentic::get_all_agent_types()
-            .into_iter()
-            .find(|agent| agent.type_name == "SelectedQueryAgent")
-            .unwrap();
+        let get_agent = || {
+            golem_rust::agentic::get_all_agent_types()
+                .into_iter()
+                .find(|agent| agent.type_name == "SelectedQueryAgent")
+                .unwrap()
+        };
+        let mut agent = get_agent();
         assert!(golem_rust::agentic::validate_wire_agent_http(&agent).is_ok());
         let extended =
-            golem_rust::agentic::ExtendedAgentType::from_agent_type(agent.clone()).unwrap();
+            golem_rust::agentic::ExtendedAgentType::from_agent_type(get_agent()).unwrap();
         let stream = extended
             .methods
             .iter()
@@ -1660,7 +1663,7 @@ mod tests {
             )
             .is_ok()
         );
-        let mut explicit = agent.clone();
+        let mut explicit = get_agent();
         explicit
             .methods
             .iter_mut()
