@@ -1038,7 +1038,6 @@ async fn run_external_drivers(ctx: &TestContext) {
         moonbit_main_dir.join("moon.pkg"),
         formatdoc! {r#"
             import {{
-              "moonbitlang/async",
               "{moonbit_module}/client" @client,
               "{moonbit_module}/runtime" @runtime,
             }}
