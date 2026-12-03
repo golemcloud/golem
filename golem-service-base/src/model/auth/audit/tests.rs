@@ -622,6 +622,7 @@ fn delete_checks() -> Vec<golem_common::model::card::PartChecks> {
 /// The only test of this crate that makes self-target decisions through the audited funnel.
 /// `golem_authorization_decisions_total` has no surface label, so a second such test would count
 /// into the same series when the tests run in one process, and break the exact deltas below.
+/// For the same reason, no other test may lose the record of a denial on the internal surface.
 #[test]
 async fn a_self_target_refusal_is_its_own_audited_denial_even_when_its_record_is_lost() {
     let sink = Arc::new(RecordingSink::default());
@@ -649,6 +650,7 @@ async fn a_self_target_refusal_is_its_own_audited_denial_even_when_its_record_is
     assert!(records[0].surface == "internal");
     assert!(records[0].parts[0].target == AuditTarget::from(&Target::Agent(agent_target())));
     assert!(counter("golem_authorization_decisions_total", &decided) == decided_before + 1.0);
+    assert!(counter("golem_audit_records_lost_total", &lost) == lost_before);
 
     let error = crate::model::auth::decide_with_todays_checks(
         &cardless(),
