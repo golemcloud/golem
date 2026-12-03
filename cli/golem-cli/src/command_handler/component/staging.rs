@@ -560,49 +560,23 @@ impl<'a> ComponentStager<'a> {
 
     pub async fn upload_size(
         &self,
-        current: Option<&diff::Component>,
         file_sizes: &BTreeMap<String, u64>,
     ) -> anyhow::Result<Option<ComponentUploadSize>> {
-        let mut files_changed = false;
-        if let ComponentDiff::Diff { diff } = &self.diff {
-            for (name, change) in &diff.agent_type_provision_config_changes {
-                files_changed |= match change {
-                    diff::BTreeMapDiffValue::Create => !self
-                        .manifest_files_for_agent(&AgentTypeName(name.clone()))
-                        .await?
-                        .is_empty(),
-                    diff::BTreeMapDiffValue::Delete => !current
-                        .and_then(|component| component.agent_type_provision_configs.get(name))
-                        .and_then(|config| config.as_value())
-                        .ok_or_else(|| anyhow!("Missing staged provision config for agent {name}"))?
-                        .files_by_path
-                        .is_empty(),
-                    diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => {
-                        !diff.file_changes.is_empty()
-                    }
-                    diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::HashDiff { .. }) => {
-                        return Err(anyhow!(
-                            "Missing staged provision config details for agent {name}"
-                        ));
-                    }
-                };
-            }
-        }
-        if !self.diff.wasm_changed() && !files_changed {
+        let wasm = self.open_wasm_if_changed().await?;
+        let files = self.changed_manifest_files().await?;
+        if wasm.is_none() && files.is_empty() {
             return Ok(None);
         }
 
-        let wasm_bytes = if self.diff.wasm_changed() {
-            self.open_wasm().await?.metadata().await?.len()
-        } else {
-            0
+        let wasm_bytes = match wasm {
+            Some(wasm) => wasm.metadata().await?.len(),
+            None => 0,
         };
-        let files = self.changed_agent_manifest_files().await?;
         let sources = files
             .into_iter()
             .map(|file| file.source.into_url())
             .collect::<BTreeSet<_>>();
-        let mut agent_file_bytes = 0;
+        let mut file_bytes = 0;
         for source in sources {
             let key = if source.scheme() == "file" {
                 let path = source
@@ -617,13 +591,13 @@ impl<'a> ComponentStager<'a> {
             } else {
                 source.clone()
             };
-            agent_file_bytes += file_sizes
+            file_bytes += file_sizes
                 .get(key.as_str())
                 .ok_or_else(|| anyhow!("Missing hashed file size for source {source}"))?;
         }
         Ok(Some(ComponentUploadSize {
             wasm_bytes,
-            agent_file_bytes,
+            file_bytes,
         }))
     }
 
@@ -1765,10 +1739,12 @@ mod tests {
     use test_r::test;
 
     #[test]
-    async fn upload_sizes_count_hash_changes_and_deduplicate_agent_contents() -> anyhow::Result<()>
+    async fn upload_sizes_count_selected_wasm_and_deduplicate_file_contents() -> anyhow::Result<()>
     {
         use crate::model::app::ProvisionFile;
+        use crate::model::component::{ToolManifestDeploymentConfig, ToolManifestProvisionConfig};
         use crate::model::deploy::UploadSizes;
+        use golem_common::model::json::NormalizedJsonValue;
 
         let dir = tempfile::tempdir()?;
         let wasm_path = dir.path().join("component.wasm");
@@ -1777,6 +1753,35 @@ mod tests {
         std::fs::create_dir(&files)?;
         std::fs::write(files.join("a.txt"), [1; 19])?;
         std::fs::write(files.join("zero.txt"), [])?;
+        let component_only = dir.path().join("component.txt");
+        std::fs::write(&component_only, [4; 11])?;
+        let tool_only = dir.path().join("tool.txt");
+        std::fs::write(&tool_only, [5; 7])?;
+        let middleware_only = dir.path().join("middleware.txt");
+        std::fs::write(&middleware_only, [6; 13])?;
+        let scope_provision = |sources: &[&Path]| ToolManifestProvisionConfig {
+            config: NormalizedJsonValue::new(serde_json::json!({})),
+            env: BTreeMap::new(),
+            files: sources
+                .iter()
+                .map(|source| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: source.to_str().unwrap().into(),
+                        target_path: AgentFilePath::from_abs_str(&format!(
+                            "/{}",
+                            source.file_name().unwrap().to_str().unwrap()
+                        ))
+                        .unwrap()
+                        .0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            plugins: vec![],
+        };
+        let tool_name = ToolName::try_from("test-tool").unwrap();
+        let middleware_name = ToolMiddlewareName::try_from("test-middleware").unwrap();
         let provision = AgentTypeManifestProvisionConfig {
             files: vec![ProvisionFile {
                 source: dir.path().join("golem.yaml"),
@@ -1796,8 +1801,8 @@ mod tests {
             component_initial_card: None,
             component_env: BTreeMap::new(),
             component_files: vec![manifest_file(
-                "https://invalid.example/excluded",
-                "/excluded",
+                url::Url::from_file_path(&component_only).unwrap().as_str(),
+                "/component.txt",
             )],
             component_plugins: vec![],
             agent_types: vec![],
@@ -1807,28 +1812,51 @@ mod tests {
                 (AgentTypeName("First".into()), provision.clone()),
                 (AgentTypeName("Second".into()), provision),
             ]),
-            tool_deployment_configs: BTreeMap::new(),
-            tool_middleware_provision_configs: BTreeMap::new(),
+            tool_deployment_configs: BTreeMap::from([(
+                tool_name.clone(),
+                ToolManifestDeploymentConfig {
+                    provision: scope_provision(&[&tool_only, &component_only]),
+                    environment_binding: None,
+                    component_bindings: BTreeMap::new(),
+                    agent_bindings: BTreeMap::new(),
+                },
+            )]),
+            tool_middleware_provision_configs: BTreeMap::from([(
+                middleware_name.clone(),
+                scope_provision(&[&middleware_only]),
+            )]),
         };
         let client = reqwest::Client::new();
         let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
         let manager = IfsFileManager::new(client.clone());
+        manager
+            .collect_file_hashes("component", stager.manifest_component_files().await?)
+            .await?;
         for name in properties.agent_type_configs.keys() {
             manager
                 .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
                 .await?;
         }
+        manager
+            .collect_file_hashes("tool", &stager.manifest_files_for_tool(&tool_name).await?)
+            .await?;
+        manager
+            .collect_file_hashes(
+                "middleware",
+                &stager.manifest_files_by_tool_middleware().await?[&middleware_name],
+            )
+            .await?;
         let file_sizes = manager.into_file_sizes();
         std::fs::write(files.join("a.txt"), [2; 31])?;
         let created = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
-            .upload_size(None, &file_sizes)
+            .upload_size(&file_sizes)
             .await?
             .unwrap();
         assert_eq!(
             created,
             ComponentUploadSize {
                 wasm_bytes: 137,
-                agent_file_bytes: 19
+                file_bytes: 50
             }
         );
 
@@ -1842,23 +1870,22 @@ mod tests {
             tool_middleware_deployment_config_changes: BTreeMap::new(),
         };
         let mut sizes = BTreeMap::from([("new".into(), created)]);
-        for (wasm_changed, expected) in [(false, None), (true, Some(137))] {
+        for wasm_changed in [false, true] {
             change.wasm_changed = wasm_changed;
             let wrapped = diff::DiffForHashOf::ValueDiff {
                 diff: change.clone(),
             };
             let size =
                 ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                    .upload_size(None, &file_sizes)
-                    .await?;
-            assert_eq!(size.as_ref().map(|size| size.wasm_bytes), expected);
-            if let Some(size) = size {
-                assert_eq!(size.agent_file_bytes, 0);
-                sizes.insert("changed".into(), size);
-            }
+                    .upload_size(&file_sizes)
+                    .await?
+                    .unwrap();
+            assert_eq!(size.wasm_bytes, 137);
+            assert_eq!(size.file_bytes, 11);
+            sizes.insert("changed".into(), size);
         }
         let sizes = UploadSizes::from(sizes);
-        assert_eq!(sizes.total_bytes, 293);
+        assert_eq!(sizes.total_bytes, 335);
         assert_eq!(sizes.components.len(), 2);
 
         change.wasm_changed = false;
@@ -1906,15 +1933,14 @@ mod tests {
             };
             let size =
                 ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                    .upload_size(None, &file_sizes)
-                    .await?
-                    .unwrap();
+                    .upload_size(&file_sizes)
+                    .await?;
             assert_eq!(
                 size,
-                ComponentUploadSize {
+                (expected_bytes != 0).then_some(ComponentUploadSize {
                     wasm_bytes: 0,
-                    agent_file_bytes: expected_bytes
-                }
+                    file_bytes: expected_bytes
+                })
             );
         }
         let mut agent_diff = empty_agent_diff();
@@ -1930,7 +1956,7 @@ mod tests {
         };
         assert_eq!(
             ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                .upload_size(None, &file_sizes)
+                .upload_size(&file_sizes)
                 .await?,
             Some(ComponentUploadSize::default())
         );
@@ -1939,7 +1965,7 @@ mod tests {
         let wrapped = diff::DiffForHashOf::ValueDiff { diff: change };
         assert_eq!(
             ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
-                .upload_size(None, &file_sizes)
+                .upload_size(&file_sizes)
                 .await?,
             None
         );
@@ -1947,7 +1973,7 @@ mod tests {
         std::fs::remove_dir_all(files)?;
         assert!(
             ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
-                .upload_size(None, &file_sizes)
+                .upload_size(&file_sizes)
                 .await
                 .is_err()
         );
@@ -1955,6 +1981,8 @@ mod tests {
         let local_file = dir.path().join("ü-a.txt");
         let canonical_source = url::Url::from_file_path(&local_file).unwrap().to_string();
         properties.component_files.clear();
+        properties.tool_deployment_configs.clear();
+        properties.tool_middleware_provision_configs.clear();
         for (source, expected_entries) in [
             (canonical_source.clone(), 1),
             (canonical_source.replace("%C3%BC", "%c3%bc"), 2),
@@ -1999,12 +2027,12 @@ mod tests {
             std::fs::remove_file(&local_file)?;
             assert_eq!(
                 stager
-                    .upload_size(None, &file_sizes)
+                    .upload_size(&file_sizes)
                     .await
                     .with_context(|| format!("Upload sizes for {source}"))?,
                 Some(ComponentUploadSize {
                     wasm_bytes: 137,
-                    agent_file_bytes: 23 * expected_entries,
+                    file_bytes: 23 * expected_entries,
                 })
             );
             std::fs::write(&local_file, [3; 23])?;
@@ -2107,10 +2135,10 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(
-                stager.upload_size(None, &file_sizes).await?,
+                stager.upload_size(&file_sizes).await?,
                 Some(ComponentUploadSize {
                     wasm_bytes: 137,
-                    agent_file_bytes: 12,
+                    file_bytes: 12,
                 })
             );
             assert_eq!(requests.load(Ordering::SeqCst), 2);

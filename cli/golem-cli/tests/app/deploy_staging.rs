@@ -895,7 +895,10 @@ async fn deploy_upload_sizes_follow_staging_without_reconciling_noops() {
     fs::write_str(ctx.cwd_path_join("payload.txt"), "nineteen-byte-file\n").unwrap();
     let manifest = ctx.cwd_path_join("golem.yaml");
     let original = std::fs::read_to_string(&manifest).unwrap();
-    fs::write_str(&manifest, format!("{original}\nagents:\n  CounterAgent:\n    files:\n      - sourcePath: payload.txt\n        targetPath: /payload.txt\n")).unwrap();
+    let with_payload = format!(
+        "{original}\nagents:\n  CounterAgent:\n    files:\n      - sourcePath: payload.txt\n        targetPath: /payload.txt\n"
+    );
+    fs::write_str(&manifest, &with_payload).unwrap();
 
     let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
     assert!(plan.success_or_dump());
@@ -907,7 +910,7 @@ async fn deploy_upload_sizes_follow_staging_without_reconciling_noops() {
     assert_eq!(
         sizes,
         &json!({"components": {"staging-probe:main": {
-        "wasmBytes": 0, "agentFileBytes": 19
+        "wasmBytes": 0, "fileBytes": 19
     }}, "totalBytes": 19})
     );
 
@@ -936,11 +939,11 @@ async fn deploy_upload_sizes_follow_staging_without_reconciling_noops() {
     assert_eq!(
         sizes,
         &json!({"components": {"staging-probe:main": {
-        "wasmBytes": 0, "agentFileBytes": 23
+        "wasmBytes": 0, "fileBytes": 23
     }}, "totalBytes": 23})
     );
 
-    fs::write_str(manifest, original).unwrap();
+    fs::write_str(&manifest, original).unwrap();
     let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
     assert!(plan.success_or_dump());
     assert!(
@@ -948,6 +951,51 @@ async fn deploy_upload_sizes_follow_staging_without_reconciling_noops() {
             .iter()
             .all(|document| document["$type"] != "deploy.plan")
     );
+
+    fs::write_str(
+        &manifest,
+        formatdoc! {"
+            {with_payload}
+            retryPolicyDefaults:
+              local:
+                default-retry:
+                  priority: 10
+                  predicate: true
+                  policy: never
+        "},
+    )
+    .unwrap();
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "nineteen-byte-file\n").unwrap();
+    assert!(
+        ctx.cli([cmd::DEPLOY, "--stage", flag::YES])
+            .await
+            .success_or_dump()
+    );
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "twenty-three-byte-file\n").unwrap();
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    assert!(output_contains(&plan, STAGE_IS_DIFFERENT));
+    let documents = plan.stdout_json::<Value>();
+    let plan = documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap();
+    assert_eq!(
+        plan["environmentSetup"]["skippedAlreadyExists"]["retryPolicies"],
+        json!(["default-retry"])
+    );
+    assert_eq!(
+        plan["uploadSizes"],
+        json!({"components": {}, "totalBytes": 0})
+    );
+    let deploy = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(deploy.success_or_dump());
+    assert!(!output_contains(
+        &deploy,
+        "Applying changes to the staging area"
+    ));
 }
 
 #[test]

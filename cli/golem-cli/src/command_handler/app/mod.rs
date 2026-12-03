@@ -1444,7 +1444,9 @@ impl AppCommandHandler {
         }
 
         let mut component_upload_sizes = BTreeMap::new();
-        if let Some(diff_stage) = &deploy_diff.diff_stage {
+        if deploy_diff.has_apply_work()
+            && let Some(diff_stage) = &deploy_diff.diff_stage
+        {
             for (name, change) in &diff_stage.components {
                 let component_diff = match change {
                     diff::BTreeMapDiffValue::Create => None,
@@ -1458,13 +1460,8 @@ impl AppCommandHandler {
                     HashMap::new(),
                     component_diff,
                 )?;
-                let current = deploy_diff
-                    .diffable_staged_deployment
-                    .components
-                    .get(name)
-                    .and_then(|component| component.as_value());
                 if let Some(size) = stager
-                    .upload_size(current, &deploy_diff.file_sizes[&component_name])
+                    .upload_size(&deploy_diff.file_sizes[&component_name])
                     .await
                     .with_context(|| {
                         format!("Failed to calculate upload sizes for component {name}")

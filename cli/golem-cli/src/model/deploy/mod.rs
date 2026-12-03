@@ -2128,7 +2128,7 @@ impl Serialize for EnvironmentSetupPlanView<'_> {
 #[serde(rename_all = "camelCase")]
 pub struct ComponentUploadSize {
     pub wasm_bytes: u64,
-    pub agent_file_bytes: u64,
+    pub file_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -2142,7 +2142,7 @@ impl From<BTreeMap<String, ComponentUploadSize>> for UploadSizes {
     fn from(components: BTreeMap<String, ComponentUploadSize>) -> Self {
         let total_bytes = components
             .values()
-            .map(|size| size.wasm_bytes + size.agent_file_bytes)
+            .map(|size| size.wasm_bytes + size.file_bytes)
             .sum();
         Self {
             components,
@@ -2202,14 +2202,14 @@ impl TextOutput for DeployPlanView<'_> {
         }
 
         logln(
-            "Upload sizes (raw content):"
+            "Component uploads (raw artifact bytes):"
                 .log_color_help_group()
                 .to_string(),
         );
         for (component, size) in &self.upload_sizes.components {
             logln(format!(
-                "  - {component}: Wasm {} bytes, Agent files {} bytes",
-                size.wasm_bytes, size.agent_file_bytes
+                "  - {component}: Wasm {} bytes, Files {} bytes",
+                size.wasm_bytes, size.file_bytes
             ));
         }
         logln(format!("  Total: {} bytes", self.upload_sizes.total_bytes));

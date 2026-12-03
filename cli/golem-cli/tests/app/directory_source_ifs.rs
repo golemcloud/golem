@@ -170,7 +170,7 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
         .unwrap();
     assert!(wasm_bytes > 0);
     assert_eq!(
-        sizes["components"]["test-app-directory-source-ifs:ts-main"]["agentFileBytes"],
+        sizes["components"]["test-app-directory-source-ifs:ts-main"]["fileBytes"],
         20
     );
     assert_eq!(sizes["totalBytes"], wasm_bytes + 20);
@@ -179,7 +179,7 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     assert!(outputs.success_or_dump());
     assert!(outputs.stdout_contains("/component-workspace/nested.txt:"));
     assert!(outputs.stdout_contains("/workspace/.keep:"));
-    assert!(outputs.stdout_contains(format!("Wasm {wasm_bytes} bytes, Agent files 20 bytes")));
+    assert!(outputs.stdout_contains(format!("Wasm {wasm_bytes} bytes, Files 20 bytes")));
     assert!(outputs.stdout_contains(format!("Total: {} bytes", wasm_bytes + 20)));
 
     fs::write_str(
@@ -320,7 +320,7 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     let sizes = planned_upload_sizes(&ctx).await;
     assert_eq!(
         sizes["components"]["test-app-directory-source-ifs:ts-main"],
-        serde_json::json!({"wasmBytes": 0, "agentFileBytes": 20})
+        serde_json::json!({"wasmBytes": 0, "fileBytes": 20})
     );
     assert_eq!(sizes["totalBytes"], 20);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
@@ -381,10 +381,7 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     .unwrap();
 
     let sizes = planned_upload_sizes(&ctx).await;
-    assert_eq!(
-        sizes["components"]["test-app-directory-source-ifs:ts-main"],
-        serde_json::json!({"wasmBytes": 0, "agentFileBytes": 0})
-    );
+    assert_eq!(sizes["components"], serde_json::json!({}));
     assert_eq!(sizes["totalBytes"], 0);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
@@ -447,10 +444,7 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     .unwrap();
 
     let sizes = planned_upload_sizes(&ctx).await;
-    assert_eq!(
-        sizes["components"]["test-app-directory-source-ifs:ts-main"],
-        serde_json::json!({"wasmBytes": 0, "agentFileBytes": 0})
-    );
+    assert_eq!(sizes["components"], serde_json::json!({}));
     assert_eq!(sizes["totalBytes"], 0);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());

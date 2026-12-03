@@ -1229,17 +1229,17 @@ fn deploy_plan_serializers_use_prepared_upload_sizes() {
             "changed".into(),
             ComponentUploadSize {
                 wasm_bytes: 137,
-                agent_file_bytes: 19,
+                file_bytes: 19,
             },
         ),
         (
             "files-only".into(),
             ComponentUploadSize {
                 wasm_bytes: 0,
-                agent_file_bytes: 23,
+                file_bytes: 23,
             },
         ),
-        ("permissions-only".into(), ComponentUploadSize::default()),
+        ("empty-file".into(), ComponentUploadSize::default()),
     ]));
     let view = || DeployPlanView {
         deployment_diff: &diff,
@@ -1249,9 +1249,9 @@ fn deploy_plan_serializers_use_prepared_upload_sizes() {
     };
     let expected = json!({
         "components": {
-            "changed": { "wasmBytes": 137, "agentFileBytes": 19 },
-            "files-only": { "wasmBytes": 0, "agentFileBytes": 23 },
-            "permissions-only": { "wasmBytes": 0, "agentFileBytes": 0 }
+            "changed": { "wasmBytes": 137, "fileBytes": 19 },
+            "files-only": { "wasmBytes": 0, "fileBytes": 23 },
+            "empty-file": { "wasmBytes": 0, "fileBytes": 0 }
         },
         "totalBytes": 179
     });
@@ -7457,12 +7457,12 @@ fn arb_deploy_plan_result() -> OutputDocumentStrategy {
             let upload_sizes = UploadSizes::from(
                 sizes
                     .into_iter()
-                    .map(|(name, (wasm_bytes, agent_file_bytes))| {
+                    .map(|(name, (wasm_bytes, file_bytes))| {
                         (
                             name,
                             ComponentUploadSize {
                                 wasm_bytes,
-                                agent_file_bytes,
+                                file_bytes,
                             },
                         )
                     })

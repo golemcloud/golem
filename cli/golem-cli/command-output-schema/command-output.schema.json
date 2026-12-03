@@ -4490,17 +4490,17 @@
     },
     "ComponentUploadSize": {
       "type": "object",
-      "description": "Raw content bytes selected for upload to the staging area. Counts Wasm only for new or changed hashes, not package-metadata-only resends. Agent files include inherited component defaults and exclude files present only in component, tool or middleware configs, ZIP and transport overhead.",
-      "required": ["wasmBytes", "agentFileBytes"],
+      "description": "Raw artifact bytes selected for staging a component. Counts any selected Wasm, including resends triggered by package metadata, and uncompressed contents of the selected provision files across all scopes. Files are deduplicated by source URL within the archive. Does not count JSON request metadata, ZIP framing or transport overhead.",
+      "required": ["wasmBytes", "fileBytes"],
       "properties": {
         "wasmBytes": { "type": "integer", "minimum": 0 },
-        "agentFileBytes": { "type": "integer", "minimum": 0 }
+        "fileBytes": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
     "UploadSizes": {
       "type": "object",
-      "description": "Staging-relative Wasm and agent-file content sizes. Qualifying file changes can have zero bytes. The total sums only these two categories, not all transferred bytes.",
+      "description": "Staging-relative raw artifact sizes. Only components with a selected Wasm or files upload appear, including uploads of empty files. The total is zero when staging is skipped or there are no component artifacts to upload.",
       "required": ["components", "totalBytes"],
       "properties": {
         "components": {
