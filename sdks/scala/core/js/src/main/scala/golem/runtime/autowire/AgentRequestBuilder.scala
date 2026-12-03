@@ -97,7 +97,8 @@ private[golem] object AgentRequestBuilder {
             .orUndefined
         )
       }.toJSArray,
-      metadata.httpMount.map(encodeHttpMount).orUndefined
+      metadata.httpMount.map(encodeHttpMount).orUndefined,
+      metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -143,7 +144,8 @@ private[golem] object AgentRequestBuilder {
       methods = methods,
       snapshotting = encodeSnapshotting(metadata.snapshotting),
       config = metadata.config.map(toConfigDecl),
-      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m))
+      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m)),
+      a2a = metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -269,6 +271,16 @@ private[golem] object AgentRequestBuilder {
     }
     JsReadOnlyConfig(policy)
   }
+
+  private def encodeA2a(a2a: A2aDetails): JsA2aDetails =
+    JsA2aDetails(
+      a2a.handler,
+      a2a.accepts.toJSArray,
+      a2a.produces.toJSArray,
+      a2a.skills.map { skill =>
+        JsA2aSkill(skill.id, skill.name, skill.description.orUndefined, skill.tags.toJSArray, skill.examples.toJSArray)
+      }.toJSArray
+    )
 
   private def encodeSnapshotting(snapshotting: Snapshotting): JsSnapshotting = snapshotting match {
     case Snapshotting.Disabled        => JsSnapshotting.disabled

@@ -156,9 +156,9 @@ pub struct GolemServerConfig {
     pub ports_file: Option<PathBuf>,
     /// The installation's Golem issuer: an https URL on its own host, or a
     /// `urn:golem:issuer:<uuid>` value that Golem generated. It goes to the registry service
-    /// only: the registry keeps the issuer in its database, and the worker service and the
-    /// executor ask the registry for it. Without it, the first start generates a value and stores
-    /// it in the registry database, so every later start with that database uses the same one. A
+    /// only: the registry keeps the issuer in its database. The worker service and shard manager
+    /// ask the registry for it; executor registration supplies it. Without it, the first start
+    /// generates a value and stores it in the registry database. Every later start uses that value. A
     /// value that differs from the stored one stops the start. An empty value counts as not set.
     #[serde(
         default,

@@ -39,5 +39,32 @@ final class agentDefinition(
   val fileResponseHeaders: Array[(String, String)] = Array.empty,
   val agentIdPath: String = "",
   val agentIdQuery: String = "",
-  val createRoute: String = ""
+  val createRoute: String = "",
+  val a2a: A2a = null
 ) extends StaticAnnotation
+
+/**
+ * Declares a method of the agent as its A2A handler, in
+ * `@agentDefinition(a2a = A2a(handler = "onMessage", ...))`.
+ *
+ * The handler takes one [[golem.schema.Multimodal]] parameter and returns a
+ * multimodal value, an `AgentStream` of them or an `AgentStream` of
+ * [[golem.schema.TaskUpdate]], optionally inside `Either[E, _]`. The host
+ * checks the output when the component is deployed. `accepts` and `produces`
+ * are the media types the Agent Card advertises by default.
+ */
+final class A2a(
+  val handler: String,
+  val accepts: Array[String] = Array.empty,
+  val produces: Array[String] = Array.empty,
+  val skills: Array[A2aSkill] = Array.empty
+)
+
+/** A skill that the Agent Card of an A2A handler lists. */
+final class A2aSkill(
+  val id: String,
+  val name: String,
+  val description: String = "",
+  val tags: Array[String] = Array.empty,
+  val examples: Array[String] = Array.empty
+)

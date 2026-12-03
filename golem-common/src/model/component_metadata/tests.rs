@@ -487,6 +487,7 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![],
+        a2a: None,
     };
     let allocated_agent = agent("grep");
     let unallocated_agent = agent("unallocated");

@@ -516,6 +516,7 @@ impl MoonBitToolBridgeGenerator {
             let variants = error_variant_names(body);
             let wire_error = body.stdout.is_some();
             writer.line("///|");
+            writer.line("#derive(Eq)");
             writer.line(format!("pub(all) enum {error_name} {{"));
             writer.indent();
             for (case, variant) in body.errors.iter().zip(&variants) {
@@ -529,7 +530,7 @@ impl MoonBitToolBridgeGenerator {
                 }
             }
             writer.dedent();
-            writer.line("} derive(Eq)");
+            writer.line("}");
             writer.blank();
             writer.line(format!(
                 "pub extend {error_name} with Eq::{{equal, not_equal}}"

@@ -54,7 +54,7 @@ const tool = () =>
   }) as const;
 const anonymous = { tag: 'anonymous' } as const;
 
-describe('a context whose call has ended', () => {
+describe('a context after its call', () => {
   beforeEach(() => vi.resetModules());
 
   async function setup() {
@@ -124,16 +124,13 @@ describe('a context whose call has ended', () => {
     expect(seen).toEqual(['account ("https://login.example","account:A")']);
   });
 
-  it('refuses a first read after the call ended', async () => {
-    const { sdk, kept, seen, caller } = await setup();
+  it('gives a context first read after its call ended that call caller', async () => {
+    const { sdk, seen, caller } = await setup();
     caller.mockReturnValue(host('account:A'));
     await sdk.golemAgent200Guest.invoke('keep', input);
     caller.mockReturnValue(host('account:B'));
-    await expect(sdk.golemAgent200Guest.invoke('readKept', input)).rejects.toMatchObject({
-      tag: 'custom-error',
-    });
-    expect(seen).toEqual([]);
-    expect(() => kept.ctx!.caller).toThrow(/belongs to a call that has ended/);
+    await sdk.golemAgent200Guest.invoke('readKept', input);
+    expect(seen).toEqual(['account ("https://login.example","account:A")']);
   });
 
   it('keeps the value a context read during its call', async () => {
@@ -158,5 +155,104 @@ describe('a context whose call has ended', () => {
       done: false,
       value: 'account ("https://login.example","account:A")',
     });
+  });
+});
+
+describe('a context of a serial: false agent', () => {
+  beforeEach(() => vi.resetModules());
+
+  const host = (subject: string) => ({
+    original: {
+      tag: 'account',
+      val: { pair: pair(subject), accountId: { uuid: uuid(1n) }, authentication: 'api-token' },
+    } as const,
+    immediate: anonymous,
+    tokens: [],
+  });
+  const decode = (tree: unknown) =>
+    compileSchema(z.string()).fromValue(schemaValueFromWit(tree as never));
+
+  it('keeps its own caller when an overlapping invocation reads it first', async () => {
+    const sdk = await import('../src');
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const shared: { ctx?: { readonly caller: { original: { toString(): string } } } } = {};
+    sdk
+      .defineAgent({
+        name: 'OverlapContext',
+        id: {},
+        serial: false,
+        methods: {
+          a: sdk.method({ input: {}, returns: z.string() }),
+          b: sdk.method({ input: {}, returns: z.string() }),
+        },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {
+          async a(_input, ctx) {
+            shared.ctx = ctx;
+            await released;
+            return ctx.caller.original.toString();
+          },
+          b() {
+            return shared.ctx!.caller.original.toString();
+          },
+        },
+      });
+    selectSelfAgent('OverlapContext');
+    const invocationContext = await import('golem:agent/invocation-context@2.0.0');
+    const caller = vi.mocked(invocationContext.caller);
+    await sdk.golemAgent200Guest.initialize('OverlapContext', input);
+
+    // The host answers `caller()` for the task that asks: A's task while A runs, B's while B runs.
+    caller.mockReturnValue(host('account:A'));
+    const aResult = sdk.golemAgent200Guest.invoke('a', input);
+    await Promise.resolve();
+    caller.mockReturnValue(host('account:B'));
+    const bResult = await sdk.golemAgent200Guest.invoke('b', input);
+    caller.mockReturnValue(host('account:A'));
+    release();
+
+    expect({ a: decode(await aResult), b: decode(bResult) }).toEqual({
+      a: 'account ("https://login.example","account:A")',
+      b: 'account ("https://login.example","account:A")',
+    });
+  });
+
+  it('gives a timer callback that runs after the return the caller of its invocation', async () => {
+    const sdk = await import('../src');
+    let resolveSeen!: (value: string) => void;
+    const seen = new Promise<string>((resolve) => (resolveSeen = resolve));
+    sdk
+      .defineAgent({
+        name: 'OverlapTimer',
+        id: {},
+        serial: false,
+        methods: { arm: sdk.method({ input: {}, returns: z.void() }) },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {
+          arm(_input, ctx) {
+            setTimeout(() => {
+              try {
+                resolveSeen(ctx.caller.original.toString());
+              } catch (error) {
+                resolveSeen(`threw: ${(error as Error).message}`);
+              }
+            }, 0);
+          },
+        },
+      });
+    selectSelfAgent('OverlapTimer');
+    const invocationContext = await import('golem:agent/invocation-context@2.0.0');
+    const caller = vi.mocked(invocationContext.caller);
+    await sdk.golemAgent200Guest.initialize('OverlapTimer', input);
+
+    caller.mockReturnValue(host('account:A'));
+    await sdk.golemAgent200Guest.invoke('arm', input);
+    caller.mockReturnValue(host('account:B'));
+    expect(await seen).toBe('account ("https://login.example","account:A")');
   });
 });

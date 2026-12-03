@@ -1,6 +1,6 @@
+use super::peer::HeldHandshake;
 use super::*;
-use golem_worker_executor::workerctx::default::Context;
-use golem_worker_executor_test_utils::callers;
+use golem_worker_executor::durable_host::websocket::WebSocketConnectionPool;
 use test_r::test;
 
 macro_rules! handshake_case {
@@ -62,6 +62,33 @@ mod storage {
     );
 }
 
+/// A durable or ephemeral `connect_and_receive_first` whose connect is open while the peer
+/// withholds the Upgrade response, when a monthly quota stop arrives.
+struct PendingHandshake {
+    quota: QuotaHarness,
+    component: ComponentDto,
+    name: ParsedAgentKey,
+    key: IdempotencyKey,
+    stored_key: InvocationId,
+    target: QuotaTarget,
+    pool: WebSocketConnectionPool,
+    peer: Peer,
+    invocation: JoinHandle<anyhow::Result<AgentResult>>,
+    /// The first update of the target's accounting interval.
+    target_updates_start: usize,
+    target_joined: bool,
+    probe_id: Option<AgentId>,
+}
+
+/// The window when the connect Start is committed and the peer withholds the Upgrade response.
+struct OpenConnect {
+    held: HeldHandshake,
+    connect: OplogIndex,
+    initial: MonthlyCapacity,
+    raw: broadcast::Receiver<InterruptKind>,
+    account: Arc<AtomicResourceEntry>,
+}
+
 async fn pending_handshake(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -69,67 +96,25 @@ async fn pending_handshake(
     resource: Resource,
     mode: AgentMode,
 ) -> anyhow::Result<()> {
-    let policy = resource.policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = resource.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-            config.max_websocket_connections = 1;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::managed(resource)
+        .configure(|config| config.max_websocket_connections = 1)
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .seed_agent(
+            &component,
             agent_key!("WebsocketTest", "monthly-ws-handshake-seed"),
         )
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed idle teardown")?;
+    stop_when_idle(&seed, "seed idle teardown").await?;
     // Refund the seed Store before the target borrows the full account budget.
-    limits.run_batch_for_test().await;
+    quota.limits.run_batch_for_test().await;
     if resource == Resource::Memory {
-        registry.set_policy(policy.clone());
-        applied_refresh(&limits, &registry, context.account_id)
-            .await?
-            .await?;
-        limits.run_batch_for_test().await;
+        quota.set_policy(quota.policy.clone()).await?.await?;
+        quota.limits.run_batch_for_test().await;
     }
-    let target_updates_start = registry.applied_updates().len();
+    let target_updates_start = quota.registry.applied_updates().len();
     let durable = mode == AgentMode::Durable;
     let name = if durable {
         agent_key!("WebsocketTest", "monthly-ws-handshake")
@@ -137,363 +122,97 @@ async fn pending_handshake(
         agent_key!("EphemeralWebsocketTest", "monthly-ws-handshake")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "connect_and_receive_first",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "connect_and_receive_first",
-        ),
-    )
-    .await?;
-    let pool = worker.websocket_connection_pool();
-    let free = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
-        .await
-        .context("WebSocket pool initially free")??;
-    drop(free);
-    let mut peer = Peer::start_with_held_handshake(true).await?;
-    let stored_key = executor
-        .external_invocation_key(&id, &key, "connect_and_receive_first")
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
         .await?;
-    let mut invocation = tokio::spawn({
-        let executor = executor.clone();
+    let pool = target.worker.websocket_connection_pool();
+    let free = within(
+        POOL_TIMEOUT,
+        "WebSocket pool initially free",
+        pool.acquire(),
+    )
+    .await??;
+    drop(free);
+    let peer = Peer::start_with_held_handshake(true).await?;
+    let stored_key = quota
+        .executor
+        .external_invocation_key(&target.id, &key, METHOD)
+        .await?;
+    let invocation = tokio::spawn({
+        let executor = quota.executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
         let url = peer.url.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "connect_and_receive_first",
-                    data_value!(url),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(url))
                 .await
         }
     });
-    let mut target_joined = false;
-    let mut probe_id = None;
-    let result = async {
-        let held = peer.held().await?;
-        ensure!(held.number == 1);
-        let connect = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                if !starts_named(&entries, CONNECT).is_empty() {
-                    let start = pool::connect_start(&entries, 0, 0)?;
-                    assert_invocation(&entries, &stored_key, 0)?;
-                    ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
-                    return Ok::<_, anyhow::Error>(start);
-                }
-                tokio::task::yield_now().await;
-            }
-        }).await.context("committed open connect during native handshake")??;
-        let initial = worker.owner_runtime_resources().with_monthly_capacity(mode, |capacity| capacity);
-        let mut raw = worker.raw_interrupt_for_test();
-        let account = limits.initialize_account(context.account_id).await?;
-        ensure!(initial.exhaustion.is_none(), "{initial:?}");
-        peer.assert_effects(1, 0, 0)?;
-        ensure!(worker.is_loaded().await);
-        {
-            let acquire = pool.acquire();
-            tokio::pin!(acquire);
-            ensure!(futures::poll!(acquire).is_pending(), "handshake owns the only WebSocket slot");
-        }
-        ensure!(!invocation.is_finished());
-        info!(?resource, ?mode, %key, ?id, %connect, ?initial, "Peer received Upgrade request and withheld response");
+    let mut scenario = PendingHandshake {
+        quota,
+        component,
+        name,
+        key,
+        stored_key,
+        target,
+        pool,
+        peer,
+        invocation,
+        target_updates_start,
+        target_joined: false,
+        probe_id: None,
+    };
 
-        if resource == Resource::Compute {
-            ensure!(initial.fuel_generation.is_some());
-            ensure!(!account.prepaid_fuel_is_exhausted(mode, initial.fuel_generation));
-            ensure!(
-                account.monthly_capacity_is_exhausted_for_test(mode),
-                "Store must prepay the remaining fuel"
-            );
-            ensure!(!invocation.is_finished());
-        }
-        ensure!(!invocation.is_finished());
-        peer.assert_effects(1, 0, 0)?;
-        if resource == Resource::Storage {
-            allocate_storage_with_billing_refresh(&owned, &limits, &registry, &policy, durable).await?;
-        }
-        let mut exhausted = policy.clone();
-        match resource {
-            Resource::Memory => exhausted.available_memory_gb_seconds = 0,
-            Resource::Compute => exhausted.available_fuel = 0,
-            Resource::Storage if durable => exhausted.available_durable_storage_byte_seconds = 0,
-            Resource::Storage => exhausted.available_ephemeral_storage_byte_seconds = 0,
-        }
-        registry.set_policy(exhausted);
-        let refresh = Some(applied_refresh(&limits, &registry, context.account_id).await?);
-        let signal = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
-        ensure!(matches!(signal, InterruptKind::Suspend(_)));
-        if resource == Resource::Storage {
-            let other = if durable {
-                AgentMode::Ephemeral
-            } else {
-                AgentMode::Durable
-            };
-            ensure!(!account.monthly_capacity_is_exhausted_for_test(other));
-        }
-        // The Upgrade response remains withheld until the original TCP socket closes.
-        peer.closed(1).await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        }).await.context("physical window closure with Upgrade response withheld")?;
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-        if let Some(refresh) = refresh { refresh.await?; }
-        let released_slot = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
-            .await.context("interrupted handshake must release WebSocket slot")??;
-        drop(released_slot);
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        assert_invocation(&stopped, &stored_key, 0)?;
-        ensure!(pool::connect_start(&stopped, 0, 0)? == connect);
-        peer.assert_effects(1, 0, 0)?;
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        let errors: Vec<_> = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Error { error, .. } => Some(error),
-                _ => None,
-            })
-            .collect();
-        for entry in entries.values() {
-            match entry {
-                OplogEntry::Error { kind, entity_parent_start_index, .. } => {
-                    ensure!(*kind == OplogErrorKind::Invocation && entity_parent_start_index.is_none(), "primary invocation error, not recovery: {entry:?}");
-                }
-                OplogEntry::Interrupted { .. } | OplogEntry::Exited { .. } => {
-                    anyhow::bail!("unexpected lifecycle terminal: {entry:?}");
-                }
-                _ => {}
-            }
-        }
-        let suspends = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-            .count();
-        if durable {
-            ensure!(errors.is_empty(), "{errors:?}");
-            ensure!(suspends == 1);
-            ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
-            ensure!(!invocation.is_finished());
-        } else {
-            ensure!(suspends == 0);
-            match resource {
-                Resource::Compute => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralFuelExhausted(_)]),
-                        "{errors:?}"
-                    );
-                }
-                _ => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)]
-                            if reason.reason == resource.reason(false)),
-                        "{errors:?}"
-                    );
-                }
-            }
-            let failed = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await?;
-            target_joined = true;
-            ensure!(failed?.is_err());
-        }
-        executor.wait_for_status(&owned, if durable { AgentStatus::Suspended } else { AgentStatus::Failed }, Duration::from_secs(10)).await?;
-        ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
-        info!(?resource, ?mode, ?errors, suspends, "Handshake stop retained one unfinished method with mode-specific lifecycle outcome");
-        flush_stopped_usage(&limits, &registry, resource).await?;
-        let settled = registry.applied_updates();
-        let target_updates = &settled[target_updates_start..];
-        check_accounting(
-            target_updates,
-            resource,
-            durable,
-            initial.policy_revision + u64::from(resource == Resource::Storage),
-            initial.period,
-        )?;
-        info!(?resource, ?mode, ?target_updates, "WebSocket stopped execution window settlement");
-        let settled_count = settled.len();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        limits.run_batch_for_test().await;
-        if resource == Resource::Storage { assert_storage_deleted(&owned)?; }
-        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
-        for update in &registry.applied_updates()[settled_count..] {
-            ensure!(
-                update.fuel_delta == 0
-                    && update.memory_gb_seconds_delta == 0
-                    && update.memory_byte_nanoseconds_remainder == 0
-                    && update.durable_storage_byte_seconds_delta == 0
-                    && update.durable_storage_byte_nanoseconds_remainder == 0
-                    && update.ephemeral_storage_byte_seconds_delta == 0
-                    && update.ephemeral_storage_byte_nanoseconds_remainder == 0,
-                "closed window must stop accruing: {update:?}"
-            );
-        }
-        info!(
-            ?resource, ?mode, %connect, handshakes = 1, frames = 0,
-            "Monthly stop closed TCP before Upgrade response and settled usage; connect remains open"
-        );
-
-        drop(held.release);
-        let mut grant = policy;
-        grant.available_durable_storage_byte_seconds = u64::MAX;
-        grant.available_ephemeral_storage_byte_seconds = u64::MAX;
-        registry.set_policy(grant);
-        applied_refresh(&limits, &registry, context.account_id).await?.await?;
-        if durable {
-            executor.resume(&owned, false).await?;
-            let second = peer.handshake().await?;
-            ensure!(second.number == 2);
-            let repairing = tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    executor.commit_oplog(&id).await?;
-                    let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                    if !starts_named(&entries, RECEIVE).is_empty() {
-                        return Ok::<_, anyhow::Error>(entries);
-                    }
-                    tokio::task::yield_now().await;
-                }
-            }).await.context("repaired connect and pending receive")??;
-            ensure!(pool::connect_start(&repairing, 1, 0)? == connect);
-            assert_invocation(&repairing, &stored_key, 0)?;
-            peer.assert_effects(2, 1, 0)?;
-            second.send.send("recovered".to_string()).map_err(|_| anyhow::anyhow!("recovery frame gate closed"))?;
-            let resumed = tokio::time::timeout(Duration::from_secs(15), &mut invocation)
-                .await.context("retained WebSocket invocation continuation")??;
-            target_joined = true;
-            ensure!(resumed?.into_typed::<String>()? == "recovered");
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(pool::connect_start(&recovered, 1, 1)? == connect);
-            assert_settled_history(&recovered)?;
-            assert_invocation(&recovered, &stored_key, 1)?;
-            ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
-            let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, "connect_and_receive_first", data_value!(peer.url.clone())).await?;
-            ensure!(cached.into_typed::<String>()? == "recovered");
-            peer.assert_effects(2, 1, 1)?;
-            info!(?resource, %key, %connect, handshakes = 2, frames = 1,
-                "Original connect repaired under same Start; one method Finished; new TCP handshake");
-
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !worker.stop_if_idle().await { tokio::task::yield_now().await; }
-            }).await.context("idle eviction before completed WebSocket history")?;
-            peer.closed(2).await?;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while worker.is_loaded().await { tokio::task::yield_now().await; }
-            }).await?;
-            tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-            tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-
-            // Reconstruct completed history with an invocation that performs no network work.
-            let noop_key = IdempotencyKey::fresh();
-            let stored_noop_key = executor.external_invocation_key(&id, &noop_key, "noop").await?;
-            let noop = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &noop_key, "noop", data_value!())).await??;
-            ensure!(noop.into_typed::<String>()? == "ok");
-            peer.assert_effects(2, 1, 1)?;
-            let replayed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(pool::connect_start(&replayed, 1, 1)? == connect);
-            ensure!(count_agent_invocation_pair_since(&replayed, OplogIndex::INITIAL) == (3, 3));
-            assert_settled_history(&replayed)?;
-            assert_invocation(&replayed, &stored_key, 1)?;
-            assert_invocation(&replayed, &stored_noop_key, 1)?;
-
-            peer.assert_effects(2, 1, 1)?;
-        } else {
-            let retry = tokio::time::timeout(Duration::from_secs(10), executor.invoke_and_await_agent_with_key(&component, &name, &key, "connect_and_receive_first", data_value!(peer.url.clone()))).await?;
-            ensure!(retry.is_err(), "failed ephemeral invocation cannot recover after capacity returns");
-            peer.assert_effects(1, 0, 0)?;
-            // An independent durable Worker proves the failed connection released the only slot.
-            let probe_name = agent_key!("WebsocketTest", "monthly-ws-handshake-probe");
-            probe_id = Some(crate::agent::keyed_agent_id(component.environment_id, &probe_name).agent_id);
-            let probe_key = IdempotencyKey::fresh();
-            let probe = executor.invoke_and_await_agent_with_key(&component, &probe_name, &probe_key, "connect_and_receive_first", data_value!(peer.url.clone()));
-            let response = async {
-                let second = peer.handshake().await?;
-                ensure!(second.number == 2);
-                second.send.send("probe".to_string()).map_err(|_| anyhow::anyhow!("pool probe frame gate closed"))?;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (probe, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::try_join!(probe, response) }).await??;
-            ensure!(probe.into_typed::<String>()? == "probe");
-            let failed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(pool::connect_start(&failed, 0, 0)? == connect);
-            assert_invocation(&failed, &stored_key, 0)?;
-            ensure!(count_agent_invocation_pair_since(&failed, OplogIndex::INITIAL) == (2, 1));
-            ensure!(failed.iter().filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))).count() == 1);
-            ensure!(!worker.is_loaded().await);
-            peer.assert_effects(2, 1, 1)?;
-            executor.wait_for_status(&owned, AgentStatus::Failed, Duration::from_secs(10)).await?;
-            info!(?resource, %key, %connect, handshakes = 2, frames = 1, "Ephemeral failure stayed terminal after capacity restoration; independent Worker reused WebSocket slot");
-        }
-        // Keep accepting to detect unintended reconnects after the asserted work has completed.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        peer.assert_effects(2, 1, 1)?;
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
+    let result = scenario.run().await;
+    let PendingHandshake {
+        quota,
+        target,
+        pool,
+        mut peer,
+        mut invocation,
+        target_joined,
+        probe_id,
+        ..
+    } = scenario;
+    let executor = &quota.executor;
     let mut cleanup_errors = Vec::new();
     if let Some(probe_id) = &probe_id {
-        let owned = OwnedAgentId::new(context.default_environment_id, probe_id);
+        let owned = OwnedAgentId::new(quota.context.default_environment_id, probe_id);
         if let Some(probe) = executor.production_active_agent(&owned).await {
-            retire_handshake_worker(
-                &executor,
+            retire(
+                executor,
                 &probe.primary(),
-                probe_id,
+                &owned,
                 false,
+                probe_id,
                 &mut cleanup_errors,
             )
             .await;
         }
     }
-    retire_handshake_worker(
-        &executor,
-        &worker,
-        &id,
+    retire(
+        executor,
+        &target.worker,
+        &target.owned,
         !target_joined && !invocation.is_finished(),
+        &target.id,
         &mut cleanup_errors,
     )
     .await;
     if !target_joined {
         pool::settle_invocation("handshake", &mut invocation, &mut cleanup_errors).await;
     }
-    match tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await {
+    match tokio::time::timeout(POOL_TIMEOUT, pool.acquire()).await {
         Ok(Ok(permit)) => drop(permit),
         other => cleanup_errors.push(format!("WebSocket pool permit: {other:?}")),
     }
     if let Err(error) = peer.finish().await {
         cleanup_errors.push(format!("peer shutdown: {error:#}"));
     }
+    drop((peer, pool, target, seed));
+    drop(quota);
     if cleanup_errors.is_empty() {
         result
     } else {
@@ -505,48 +224,406 @@ async fn pending_handshake(
     }
 }
 
-pub(super) async fn retire_handshake_worker(
-    executor: &TestWorkerExecutor,
-    worker: &Worker<Context>,
-    id: &AgentId,
-    pending: bool,
-    errors: &mut Vec<String>,
-) {
-    let idle = match tokio::time::timeout(Duration::from_secs(10), worker.stop_if_idle()).await {
-        Ok(idle) => idle,
-        Err(error) => {
-            errors.push(format!("idle stop: {error:#}"));
-            false
+impl PendingHandshake {
+    async fn run(&mut self) -> anyhow::Result<()> {
+        let OpenConnect {
+            held,
+            connect,
+            initial,
+            raw,
+            account,
+        } = self.reach_open_connect().await?;
+        self.stop_on_quota(raw, connect, initial, &account).await?;
+        self.check_settled_accounting(connect, initial).await?;
+
+        drop(held.release);
+        let mut grant = self.quota.policy.clone();
+        grant.available_durable_storage_byte_seconds = u64::MAX;
+        grant.available_ephemeral_storage_byte_seconds = u64::MAX;
+        self.quota.set_policy(grant).await?.await?;
+        if self.target.durable() {
+            self.recover_durable(connect).await?;
+        } else {
+            self.probe_ephemeral(connect).await?;
         }
-    };
-    if !idle && (worker.is_loaded().await || pending) {
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            executor.interrupt(&OwnedAgentId::new(
-                executor.context.default_environment_id,
-                id,
-            )),
+        // Keep accepting to detect unintended reconnects after the asserted work has completed.
+        tokio::time::sleep(QUIET_WINDOW).await;
+        self.peer.assert_effects(2, 1, 1)?;
+        Ok(())
+    }
+
+    /// Runs the guest until the peer read the Upgrade request and the connect Start is
+    /// committed, with the Upgrade response withheld.
+    async fn reach_open_connect(&mut self) -> anyhow::Result<OpenConnect> {
+        let resource = self.quota.resource;
+        let mode = self.target.mode;
+        let held = self.peer.held().await?;
+        ensure!(held.number == 1);
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let stored_key = &self.stored_key;
+        let connect = spin_until(
+            OPEN_CALL_TIMEOUT,
+            "committed open connect during native handshake",
+            move || async move {
+                let entries = executor.committed_oplog(owned).await?;
+                if !starts_named(&entries, CONNECT).is_empty() {
+                    let start = pool::connect_start(&entries, 0, 0)?;
+                    assert_invocation(&entries, stored_key, 0)?;
+                    ensure!(
+                        count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1)
+                    );
+                    return Ok(Ok(start));
+                }
+                Ok(Err("no connect Start".to_string()))
+            },
         )
-        .await
+        .await?;
+        let worker = &self.target.worker;
+        let initial = worker
+            .owner_runtime_resources()
+            .with_monthly_capacity(mode, |capacity| capacity);
+        let raw = worker.raw_interrupt_for_test();
+        let account = self
+            .quota
+            .limits
+            .initialize_account(self.quota.context.account_id)
+            .await?;
+        ensure!(initial.exhaustion.is_none(), "{initial:?}");
+        self.peer.assert_effects(1, 0, 0)?;
+        ensure!(worker.is_loaded().await);
         {
-            Ok(Ok(())) => {}
-            other => errors.push(format!("interrupt: {other:?}")),
+            let acquire = self.pool.acquire();
+            tokio::pin!(acquire);
+            ensure!(
+                futures::poll!(acquire).is_pending(),
+                "handshake owns the only WebSocket slot"
+            );
         }
+        ensure!(!self.invocation.is_finished());
+        info!(?resource, ?mode, key = %self.key, id = ?self.target.id, %connect, ?initial, "Peer received Upgrade request and withheld response");
+        Ok(OpenConnect {
+            held,
+            connect,
+            initial,
+            raw,
+            account,
+        })
     }
-    match tokio::time::timeout(
-        Duration::from_secs(10),
-        worker.join_accepted_stops_for_test(),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        other => errors.push(format!("stop join: {other:?}")),
+
+    /// Exhausts the quota and checks that the stop closed the TCP socket before the Upgrade
+    /// response, released the pool slot and left the connect Start open, with the mode's
+    /// lifecycle outcome.
+    async fn stop_on_quota(
+        &mut self,
+        mut raw: broadcast::Receiver<InterruptKind>,
+        connect: OplogIndex,
+        initial: MonthlyCapacity,
+        account: &AtomicResourceEntry,
+    ) -> anyhow::Result<()> {
+        let resource = self.quota.resource;
+        let mode = self.target.mode;
+        let durable = self.target.durable();
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        if resource == Resource::Compute {
+            ensure!(initial.fuel_generation.is_some());
+            ensure!(!account.prepaid_fuel_is_exhausted(mode, initial.fuel_generation));
+            ensure!(
+                account.monthly_capacity_is_exhausted_for_test(mode),
+                "Store must prepay the remaining fuel"
+            );
+            ensure!(!self.invocation.is_finished());
+        }
+        ensure!(!self.invocation.is_finished());
+        self.peer.assert_effects(1, 0, 0)?;
+        if resource == Resource::Storage {
+            allocate_storage_with_billing_refresh(
+                owned,
+                &self.quota.limits,
+                &self.quota.registry,
+                &self.quota.policy,
+                durable,
+            )
+            .await?;
+        }
+        let mut exhausted = self.quota.policy.clone();
+        match resource {
+            Resource::Memory => exhausted.available_memory_gb_seconds = 0,
+            Resource::Compute => exhausted.available_fuel = 0,
+            Resource::Storage if durable => exhausted.available_durable_storage_byte_seconds = 0,
+            Resource::Storage => exhausted.available_ephemeral_storage_byte_seconds = 0,
+        }
+        let refresh = Some(self.quota.set_policy(exhausted).await?);
+        let signal = within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??;
+        ensure!(matches!(signal, InterruptKind::Suspend(_)));
+        if resource == Resource::Storage {
+            let other = if durable {
+                AgentMode::Ephemeral
+            } else {
+                AgentMode::Durable
+            };
+            ensure!(!account.monthly_capacity_is_exhausted_for_test(other));
+        }
+        // The Upgrade response remains withheld until the original TCP socket closes.
+        self.peer.closed(1).await?;
+        self.target
+            .wait_unloaded("physical window closure with Upgrade response withheld")
+            .await?;
+        self.target.settle_stops().await?;
+        if let Some(refresh) = refresh {
+            refresh.await?;
+        }
+        let released_slot = within(
+            POOL_TIMEOUT,
+            "interrupted handshake must release WebSocket slot",
+            self.pool.acquire(),
+        )
+        .await??;
+        drop(released_slot);
+        let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        assert_invocation(&stopped, &self.stored_key, 0)?;
+        ensure!(pool::connect_start(&stopped, 0, 0)? == connect);
+        self.peer.assert_effects(1, 0, 0)?;
+        let history = self.target.raw_history().await?;
+        let errors = history.errors();
+        for entry in history.entries.values() {
+            match entry {
+                OplogEntry::Error {
+                    kind,
+                    entity_parent_start_index,
+                    ..
+                } => {
+                    ensure!(
+                        *kind == OplogErrorKind::Invocation && entity_parent_start_index.is_none(),
+                        "primary invocation error, not recovery: {entry:?}"
+                    );
+                }
+                OplogEntry::Interrupted { .. } | OplogEntry::Exited { .. } => {
+                    anyhow::bail!("unexpected lifecycle terminal: {entry:?}");
+                }
+                _ => {}
+            }
+        }
+        let suspends = history.suspends();
+        if durable {
+            ensure!(errors.is_empty(), "{errors:?}");
+            ensure!(suspends == 1);
+            ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
+            ensure!(!self.invocation.is_finished());
+        } else {
+            ensure!(suspends == 0);
+            ensure_ephemeral_stop_error(resource, &errors)?;
+            let failed = within(
+                GATE_TIMEOUT,
+                "ephemeral invocation failure",
+                &mut self.invocation,
+            )
+            .await?;
+            self.target_joined = true;
+            ensure!(failed?.is_err());
+        }
+        executor
+            .wait_for_status(
+                owned,
+                if durable {
+                    AgentStatus::Suspended
+                } else {
+                    AgentStatus::Failed
+                },
+                GATE_TIMEOUT,
+            )
+            .await?;
+        ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
+        info!(
+            ?resource,
+            ?mode,
+            ?errors,
+            suspends,
+            "Handshake stop retained one unfinished method with mode-specific lifecycle outcome"
+        );
+        Ok(())
     }
-    match tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await {
-        Ok(Ok(())) => {}
-        other => errors.push(format!("retained cleanup: {other:?}")),
+
+    /// The target's closed window is charged at its revision and stops accruing.
+    async fn check_settled_accounting(
+        &self,
+        connect: OplogIndex,
+        initial: MonthlyCapacity,
+    ) -> anyhow::Result<()> {
+        let quota = &self.quota;
+        let resource = quota.resource;
+        let mode = self.target.mode;
+        flush_stopped_usage(&quota.limits, &quota.registry, resource).await?;
+        let settled = quota.registry.applied_updates();
+        let target_updates = &settled[self.target_updates_start..];
+        check_accounting(
+            target_updates,
+            resource,
+            self.target.durable(),
+            initial.policy_revision + u64::from(resource == Resource::Storage),
+            initial.period,
+        )?;
+        info!(
+            ?resource,
+            ?mode,
+            ?target_updates,
+            "WebSocket stopped execution window settlement"
+        );
+        let settled_count = settled.len();
+        tokio::time::sleep(ACCRUAL_SETTLE).await;
+        quota.limits.run_batch_for_test().await;
+        if resource == Resource::Storage {
+            assert_storage_deleted(&self.target.owned)?;
+        }
+        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
+        ensure_closed_window_stops_accruing(&quota.registry.applied_updates()[settled_count..])?;
+        info!(
+            ?resource, ?mode, %connect, handshakes = 1, frames = 0,
+            "Monthly stop closed TCP before Upgrade response and settled usage; connect remains open"
+        );
+        Ok(())
     }
-    if worker.is_loaded().await {
-        errors.push(format!("{id} still holds a Store"));
+
+    /// Resumes the durable target: the original connect is repaired under the same Start with
+    /// a new TCP handshake, and the completed history replays offline.
+    async fn recover_durable(&mut self, connect: OplogIndex) -> anyhow::Result<()> {
+        let resource = self.quota.resource;
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let key = &self.key;
+        executor.resume(owned, false).await?;
+        let second = self.peer.handshake().await?;
+        ensure!(second.number == 2);
+        let repairing = spin_until(
+            OPEN_CALL_TIMEOUT,
+            "repaired connect and pending receive",
+            move || async move {
+                let entries = executor.committed_oplog(owned).await?;
+                if !starts_named(&entries, RECEIVE).is_empty() {
+                    return Ok(Ok(entries));
+                }
+                Ok(Err("no receive Start".to_string()))
+            },
+        )
+        .await?;
+        ensure!(pool::connect_start(&repairing, 1, 0)? == connect);
+        assert_invocation(&repairing, &self.stored_key, 0)?;
+        self.peer.assert_effects(2, 1, 0)?;
+        second
+            .send
+            .send("recovered".to_string())
+            .map_err(|_| anyhow::anyhow!("recovery frame gate closed"))?;
+        let resumed = within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "retained WebSocket invocation continuation",
+            &mut self.invocation,
+        )
+        .await??;
+        self.target_joined = true;
+        ensure!(resumed?.into_typed::<String>()? == "recovered");
+        let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(pool::connect_start(&recovered, 1, 1)? == connect);
+        assert_settled_history(&recovered)?;
+        assert_invocation(&recovered, &self.stored_key, 1)?;
+        ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
+        let cached = executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                key,
+                METHOD,
+                data_value!(self.peer.url.clone()),
+            )
+            .await?;
+        ensure!(cached.into_typed::<String>()? == "recovered");
+        self.peer.assert_effects(2, 1, 1)?;
+        info!(?resource, %key, %connect, handshakes = 2, frames = 1,
+            "Original connect repaired under same Start; one method Finished; new TCP handshake");
+
+        let stored_noop_key = recover_after_idle_eviction(
+            executor,
+            &self.target,
+            &mut self.peer,
+            Some(2),
+            "idle eviction before completed WebSocket history",
+            &self.component,
+            &self.name,
+        )
+        .await?;
+        self.peer.assert_effects(2, 1, 1)?;
+        let replayed = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(pool::connect_start(&replayed, 1, 1)? == connect);
+        ensure!(count_agent_invocation_pair_since(&replayed, OplogIndex::INITIAL) == (3, 3));
+        assert_settled_history(&replayed)?;
+        assert_invocation(&replayed, &self.stored_key, 1)?;
+        assert_invocation(&replayed, &stored_noop_key, 1)?;
+
+        self.peer.assert_effects(2, 1, 1)?;
+        Ok(())
+    }
+
+    /// The failed ephemeral invocation stays terminal after capacity returns, and an
+    /// independent durable Worker proves that the failed connection released the only slot.
+    async fn probe_ephemeral(&mut self, connect: OplogIndex) -> anyhow::Result<()> {
+        let resource = self.quota.resource;
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let key = &self.key;
+        let retry = within(
+            GATE_TIMEOUT,
+            "ephemeral retry",
+            executor.invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                key,
+                METHOD,
+                data_value!(self.peer.url.clone()),
+            ),
+        )
+        .await?;
+        ensure!(
+            retry.is_err(),
+            "failed ephemeral invocation cannot recover after capacity returns"
+        );
+        self.peer.assert_effects(1, 0, 0)?;
+        let probe_name = agent_key!("WebsocketTest", "monthly-ws-handshake-probe");
+        self.probe_id =
+            Some(crate::agent::keyed_agent_id(self.component.environment_id, &probe_name).agent_id);
+        let probe_key = IdempotencyKey::fresh();
+        let probe = executor.invoke_and_await_agent_with_key(
+            &self.component,
+            &probe_name,
+            &probe_key,
+            METHOD,
+            data_value!(self.peer.url.clone()),
+        );
+        let peer = &mut self.peer;
+        let response = async {
+            let second = peer.handshake().await?;
+            ensure!(second.number == 2);
+            second
+                .send
+                .send("probe".to_string())
+                .map_err(|_| anyhow::anyhow!("pool probe frame gate closed"))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (probe, ()) = within(WEBSOCKET_CALL_TIMEOUT, "pool probe", async {
+            tokio::try_join!(probe, response)
+        })
+        .await??;
+        ensure!(probe.into_typed::<String>()? == "probe");
+        let failed = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(pool::connect_start(&failed, 0, 0)? == connect);
+        assert_invocation(&failed, &self.stored_key, 0)?;
+        ensure!(count_agent_invocation_pair_since(&failed, OplogIndex::INITIAL) == (2, 1));
+        ensure!(failed.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))) == 1);
+        ensure!(!self.target.worker.is_loaded().await);
+        self.peer.assert_effects(2, 1, 1)?;
+        executor
+            .wait_for_status(owned, AgentStatus::Failed, GATE_TIMEOUT)
+            .await?;
+        info!(?resource, %key, %connect, handshakes = 2, frames = 1, "Ephemeral failure stayed terminal after capacity restoration; independent Worker reused WebSocket slot");
+        Ok(())
     }
 }

@@ -15,9 +15,9 @@
 use crate::agentic::schema_graph_root;
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
-    AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema, NamedField,
-    OutputSchema, ReadOnlyConfig, Snapshotting,
+    A2aDetails, AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode,
+    AgentType, AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema,
+    NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
 };
 use crate::schema::wit::GraphEncoder;
 use crate::schema::{MetadataEnvelope, SchemaGraph, SchemaValue, merge_agent_graphs};
@@ -36,6 +36,7 @@ pub struct ExtendedAgentType {
     pub mode: AgentMode,
     pub serial: bool,
     pub http_mount: Option<HttpMountDetails>,
+    pub a2a: Option<A2aDetails>,
     pub snapshotting: Snapshotting,
     pub config: Vec<ExtendedAgentConfigDeclaration>,
     /// Maps from a name-sorted method index to the original index in `methods`.
@@ -120,6 +121,7 @@ impl ExtendedAgentType {
             mode: agent.mode,
             serial: agent.serial,
             http_mount: agent.http_mount,
+            a2a: agent.a2a,
             snapshotting: agent.snapshotting,
             config: agent
                 .config
@@ -166,6 +168,7 @@ impl ExtendedAgentType {
             mode: self.mode,
             serial: self.serial,
             http_mount: self.http_mount.clone(),
+            a2a: self.a2a.clone(),
             snapshotting: self.snapshotting,
             config: self
                 .config
@@ -441,6 +444,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
 
         let converted = extended.to_agent_type();

@@ -499,6 +499,7 @@ async fn agent_config_defaults_are_resolved_only_when_config_is_supplied() {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![declaration("timeout", "10")],
+        a2a: None,
     };
     let initial_config = vec![
         golem_common::model::component_metadata::ConfigBinding::from(TypedAgentConfigEntry {

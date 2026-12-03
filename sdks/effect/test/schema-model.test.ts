@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest"
 import type { Secret as RawSecret } from "golem:core/types@2.0.0"
-import { emptyMetadata, schemaType, t, v } from "../src/internal/schema-model/model.js"
+import {
+  emptyMetadata,
+  schemaType,
+  t,
+  v,
+  type SchemaType,
+} from "../src/internal/schema-model/model.js"
+import {
+  standardMultimodalType,
+  taskUpdateType,
+} from "../src/internal/schema-model/multimodalShape.js"
 import {
   schemaGraphFromWit,
   schemaGraphToWit,
@@ -16,30 +26,50 @@ import {
 import { SECRET_INTERNAL } from "../src/internal/schema-model/secretInternal.js"
 
 describe("schema-native graph and value model", () => {
-  it("preserves named reserved roles through WIT and rejects them at acceptance", () => {
+  it("accepts the standard multimodal value and the task update", () => {
+    const codes = (root: SchemaType) =>
+      validateSchemaGraph({ defs: new Map(), root }).map((error) => error.code)
+    expect(codes(standardMultimodalType())).toEqual([])
+    expect(codes(taskUpdateType())).toEqual([])
+    expect(codes(t.stream(taskUpdateType()))).toEqual([])
+  })
+
+  it("rejects a shape role on another shape, a field, a case or a union branch", () => {
     for (const role of [{ tag: "standard-multimodal" }, { tag: "task-update" }] as const) {
       const metadata = { ...emptyMetadata(), role }
+      const wrongShape = { ...t.json(), metadata }
+      expect(validateSchemaGraph({ defs: new Map(), root: wrongShape })).toEqual([
+        expect.objectContaining({ code: "role-shape-mismatch" }),
+      ])
       for (const root of [
-        { ...t.json(), metadata },
-        t.record([{ name: "payload", body: t.json(), metadata }]),
-        t.variant([{ name: "payload", payload: t.json(), metadata }]),
+        t.record([{ name: "payload", body: standardMultimodalType(), metadata }]),
+        t.variant([{ name: "payload", payload: standardMultimodalType(), metadata }]),
         t.union([
           { tag: "payload", body: t.string(), discriminator: { tag: "prefix", val: "" }, metadata },
         ]),
       ]) {
         const graph = { defs: new Map(), root }
         expect(schemaGraphFromWit(schemaGraphToWit(graph))).toEqual(graph)
-        expect(validateSchemaGraph(graph)).toContainEqual(
-          expect.objectContaining({ code: "unsupported-role" }),
-        )
+        expect(validateSchemaGraph(graph).map((error) => error.code)).toEqual(["misplaced-role"])
       }
     }
+    const renamed = taskUpdateType()
+    const artifact = (renamed.body as Extract<SchemaType["body"], { tag: "variant" }>).cases[1]!
+      .payload!
+    ;(artifact.body as Extract<SchemaType["body"], { tag: "record" }>).fields[3]!.name = "final"
+    expect(validateSchemaGraph({ defs: new Map(), root: renamed })).toEqual([
+      expect.objectContaining({
+        code: "role-shape-mismatch",
+        message: expect.stringContaining(
+          "[id, parts, append, last], found [id, parts, append, final]",
+        ),
+      }),
+    ])
     const root = {
       ...t.json(),
       metadata: { ...emptyMetadata(), role: { tag: "other" as const, val: "TaskUpdate" } },
     }
     expect(validateSchemaGraph({ defs: new Map(), root })).toEqual([])
-    expect(validateSchemaGraph({ defs: new Map(), root: t.option(t.json()) })).toEqual([])
   })
 
   it("round-trips recursive definitions and rich nodes through canonical WIT", () => {

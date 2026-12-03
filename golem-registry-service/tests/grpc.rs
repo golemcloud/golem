@@ -128,6 +128,151 @@ fn registry_client(port: u16) -> GrpcRegistryService {
 
 #[test]
 #[timeout("120s")]
+async fn environment_owner_grpc_tracks_current_names_and_refuses_deleted_parents() {
+    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_registry_service::repo::account::{AccountRepo, DbAccountRepo};
+
+    let (_temp_dir, db_config, mut join_set, port) = start_registry().await;
+    let client = registry_client(port);
+    let pool = SqlitePool::configured(&db_config).await.unwrap();
+    let apps = DbApplicationRepo::new(pool.clone());
+    let accounts = DbAccountRepo::new(pool.clone());
+    let environments = DbEnvironmentRepo::new(pool);
+    let config = RegistryServiceConfig::default();
+    let owner = config.initial_accounts["root"].id.0;
+    let mut app = ApplicationRevisionRecord {
+        application_id: uuid::Uuid::new_v4(),
+        revision_id: 0,
+        name: "old-app".into(),
+        audit: DeletableRevisionAuditFields::new(owner),
+    };
+    apps.create(owner, app.clone()).await.unwrap();
+    let id = EnvironmentId::new();
+    let mut env = EnvironmentRevisionRecord {
+        environment_id: id.0,
+        revision_id: 0,
+        name: "old-env".into(),
+        audit: DeletableRevisionAuditFields::new(owner),
+        compatibility_check: true,
+        tool_compatibility_mode: "structural-subtype".into(),
+        version_check: true,
+        security_overrides: false,
+        hash: SqlBlake3Hash::empty(),
+    };
+    environments
+        .create(
+            app.application_id,
+            env.clone(),
+            crate::repo::test_environment_default_card_record(id.0),
+        )
+        .await
+        .unwrap();
+    let initial = client.get_environment_owner(id).await.unwrap();
+    let EnvironmentOwnerPattern::Environment {
+        account,
+        application,
+        environment,
+    } = initial
+    else {
+        panic!("concrete owner required")
+    };
+    assert_eq!(application.0, "old-app");
+    assert_eq!(environment.0, "old-env");
+
+    env.revision_id += 1;
+    env.name = "new-env".into();
+    environments.update(env.clone()).await.unwrap();
+    let replacement_id = EnvironmentId::new();
+    environments
+        .create(
+            app.application_id,
+            EnvironmentRevisionRecord {
+                environment_id: replacement_id.0,
+                revision_id: 0,
+                name: "old-env".into(),
+                ..env.clone()
+            },
+            crate::repo::test_environment_default_card_record(replacement_id.0),
+        )
+        .await
+        .unwrap();
+    app.revision_id += 1;
+    app.name = "new-app".into();
+    apps.update(app.clone()).await.unwrap();
+    let reused_app = apps
+        .create(
+            owner,
+            ApplicationRevisionRecord {
+                application_id: uuid::Uuid::new_v4(),
+                revision_id: 0,
+                name: "old-app".into(),
+                ..app.clone()
+            },
+        )
+        .await
+        .unwrap();
+    let reused_id = EnvironmentId::new();
+    environments
+        .create(
+            reused_app.revision.application_id,
+            EnvironmentRevisionRecord {
+                environment_id: reused_id.0,
+                revision_id: 0,
+                name: "old-env".into(),
+                ..env.clone()
+            },
+            crate::repo::test_environment_default_card_record(reused_id.0),
+        )
+        .await
+        .unwrap();
+    assert!(client.get_environment_owner(reused_id).await.is_ok());
+    assert_eq!(
+        client.get_environment_owner(id).await.unwrap(),
+        EnvironmentOwnerPattern::Environment {
+            account: account.clone(),
+            application: "new-app".try_into().unwrap(),
+            environment: "new-env".try_into().unwrap()
+        }
+    );
+    assert_eq!(
+        client.get_environment_owner(replacement_id).await.unwrap(),
+        EnvironmentOwnerPattern::Environment {
+            account,
+            application: "new-app".try_into().unwrap(),
+            environment: "old-env".try_into().unwrap()
+        }
+    );
+
+    env.revision_id += 1;
+    // The uncached RPC must observe deletions without notification delivery.
+    let _ = environments.delete(env).await.unwrap();
+    assert!(matches!(
+        client.get_environment_owner(id).await,
+        Err(RegistryServiceError::NotFound(_))
+    ));
+    app.revision_id += 1;
+    let _ = apps.delete(app).await.unwrap();
+    assert!(matches!(
+        client.get_environment_owner(replacement_id).await,
+        Err(RegistryServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.get_environment_owner(EnvironmentId::new()).await,
+        Err(RegistryServiceError::NotFound(_))
+    ));
+    let mut account = accounts.get_by_id(owner).await.unwrap().unwrap().revision;
+    account.revision_id += 1;
+    account.audit = DeletableRevisionAuditFields::deletion(owner);
+    let _ = accounts.delete(account).await.unwrap();
+    assert!(matches!(
+        client.get_environment_owner(reused_id).await,
+        Err(RegistryServiceError::NotFound(_))
+    ));
+    join_set.abort_all();
+}
+
+#[test]
+#[timeout("120s")]
 async fn every_client_gets_the_one_generated_golem_issuer_of_the_registry() {
     let (_temp_dir, _db_config, _join_set, port) = start_registry().await;
     let first = registry_client(port).get_golem_issuer().await.unwrap();
@@ -513,6 +658,50 @@ async fn runtime_card_creation_rejects_an_expired_parent() {
     );
 
     join_set.abort_all();
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_audit_record_sent_over_grpc_waits_once_in_the_staging_table() {
+    use golem_common::model::account::AccountId;
+    use golem_common::model::application::ApplicationId;
+    use golem_common::model::authority::{
+        AuthorizationRequest, CatalogOperation, Decision, Denial, EnvironmentTarget, Operation,
+        Resource, Target,
+    };
+    use golem_common::model::caller::Caller;
+    use golem_registry_service::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
+    use golem_service_base::model::auth::audit::{AuditContext, AuditRecord, AuditSink};
+    use golem_service_base::model::auth::surface::Surface;
+
+    let (_temp_dir, db_config, _join_set, port) = start_registry().await;
+    let sink: std::sync::Arc<dyn AuditSink> = std::sync::Arc::new(registry_client(port));
+    let request = AuthorizationRequest::new(
+        Caller::anonymous(),
+        Operation::single(
+            CatalogOperation::ListAgents,
+            Resource::None,
+            Target::Environment(EnvironmentTarget {
+                account_id: AccountId::new(),
+                application_id: ApplicationId::new(),
+                environment_id: EnvironmentId::new(),
+            }),
+        )
+        .unwrap(),
+    );
+    let record = AuditRecord::new(
+        &request,
+        &Decision::Deny(Denial::SignInRequired { scheme: None }),
+        &AuditContext::new(Surface::Rest),
+    );
+
+    sink.record(record.clone()).await.unwrap();
+    // A sender that lost the answer sends the same record again.
+    sink.record(record.clone()).await.unwrap();
+
+    let staging = DbAuditStagingRepo::new(SqlitePool::configured(&db_config).await.unwrap());
+    let row = staging.get(record.event_id).await.unwrap().unwrap();
+    assert_eq!(row.to_audit_record().unwrap(), record);
 }
 
 async fn start_secret_test_registry() -> (
