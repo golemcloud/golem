@@ -62,6 +62,19 @@ pub(crate) struct SnapshotInfo {
     pub bytes: u64,
 }
 
+/// What a path names in a saved tree, as [`FilesystemSnapshotStore::restore_file`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedEntry {
+    /// A regular file, which the call wrote.
+    File,
+    /// No entry.
+    Absent,
+    /// A symlink, at the last component or above it.
+    Symlink,
+    /// A directory, or another entry that is not a regular file.
+    NotRegular,
+}
+
 /// How a save with a parent finds the files that did not change since the parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangeDetection {
@@ -175,6 +188,29 @@ pub(crate) trait FilesystemSnapshotStore: Send + Sync {
         into: &Path,
         slots: &dyn RunSlots,
     ) -> Result<SnapshotInfo, RestoreFailure>;
+
+    /// Rebuilds one regular file of a saved tree in the empty directory `into`, and tells what
+    /// `path` names in the tree.
+    ///
+    /// `path` is relative to the root of the tree, and has one or more components, each a normal
+    /// name. The call walks the components and follows no symlink. When the last component names
+    /// a regular file, the call writes it as the file of the same name in `into`, with the
+    /// content, the permissions and the modification time of the save, and gives `File`. A
+    /// component that the tree does not have gives `Absent`. A symlink at a component gives
+    /// `Symlink`. A directory at the last component, a component above the last that is not a
+    /// directory or a symlink, or another kind of entry at the last component gives
+    /// `NotRegular`. These three answers write nothing.
+    ///
+    /// The errors, and what a failed call leaves in `into`, are the same as those of `restore`.
+    /// The call costs the size of the file, plus one read of each directory on the path.
+    async fn restore_file(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        into: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedEntry, RestoreFailure>;
 
     /// Tells whether a name resolves to a complete snapshot, without a read of the tree.
     ///

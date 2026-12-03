@@ -21,8 +21,8 @@
 
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore,
-    InMemorySnapshotStore, ReadError, RestoreFailure, RunSlots, SaveError, SnapshotInfo,
-    SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
+    InMemorySnapshotStore, ReadError, RestoreFailure, RunSlots, SaveError, SavedEntry,
+    SnapshotInfo, SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
 };
 use crate::services::agent_filesystem_snapshots::StoreSource;
 use crate::services::golem_config::FilesystemSnapshotUploadConfig;
@@ -55,6 +55,8 @@ struct Faults {
     publication_hold: Mutex<Option<SaveHold>>,
     publication_results: Mutex<std::collections::HashMap<String, Result<(), String>>>,
     restored: Mutex<Vec<Box<str>>>,
+    /// The names of the restores of one file, in the order of their starts.
+    file_reads: Mutex<Vec<Box<str>>>,
     /// The names of the restores that gave a tree, in the order of their ends.
     completed_restores: Mutex<Vec<Box<str>>>,
     copies: AtomicUsize,
@@ -372,6 +374,17 @@ impl TestFilesystemSnapshotStore {
             .collect()
     }
 
+    /// The names that the restores of one file asked for, in the order of the restores.
+    pub fn file_read_names(&self) -> Vec<String> {
+        self.faults
+            .file_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     /// The names of the restores that gave a tree, in the order of their ends.
     pub fn completed_restore_names(&self) -> Vec<String> {
         self.faults
@@ -649,6 +662,24 @@ impl FilesystemSnapshotStore for TestFilesystemSnapshotStore {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Box::from(name.as_str()));
         Ok(restored)
+    }
+
+    async fn restore_file(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        into: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedEntry, RestoreFailure> {
+        self.faults
+            .file_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::from(name.as_str()));
+        self.inner
+            .restore_file(agent, name, path, into, slots)
+            .await
     }
 
     async fn stat(

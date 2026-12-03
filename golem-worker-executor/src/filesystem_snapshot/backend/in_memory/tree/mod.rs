@@ -15,12 +15,12 @@
 //! A directory tree as a value, and the two functions that read it from a disk and write it to
 //! a disk. Both functions block, so they run on the blocking pool.
 
-use crate::filesystem_snapshot::SnapshotInfo;
+use crate::filesystem_snapshot::{SavedEntry, SnapshotInfo};
 use golem_common::model::Timestamp;
 use std::ffi::OsString;
 use std::fs::{OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -158,6 +158,56 @@ pub(super) fn tree_info(tree: &[TreeEntry], created_at: Timestamp) -> SnapshotIn
 /// `NotADirectory` error, and one that is not empty gives a `DirectoryNotEmpty` error. In these
 /// cases the function writes nothing.
 pub(super) fn write_tree(tree: &[TreeEntry], into: &Path) -> io::Result<()> {
+    check_empty_directory(into)?;
+    tree.iter().try_for_each(|entry| make_entry(entry, into))?;
+    tree.iter()
+        .rev()
+        .filter(|entry| matches!(entry.node, TreeNode::Directory))
+        .try_for_each(|entry| set_directory_attributes(entry, into))
+}
+
+/// Gives the regular file at `path` of the tree, or what `path` names when it is not a regular
+/// file. The walk follows no symlink.
+pub(super) fn find_file<'a>(
+    tree: &'a [TreeEntry],
+    path: &Path,
+) -> Result<&'a TreeEntry, SavedEntry> {
+    let components = path.components().collect::<Vec<_>>();
+    let mut walked = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        walked.push(component);
+        let entry = tree
+            .iter()
+            .find(|entry| *entry.path == *walked)
+            .ok_or(SavedEntry::Absent)?;
+        match (&entry.node, index + 1 == components.len()) {
+            (TreeNode::File(_), true) => return Ok(entry),
+            (TreeNode::Symlink(_), _) => return Err(SavedEntry::Symlink),
+            (TreeNode::Directory, true) | (TreeNode::File(_), false) => {
+                return Err(SavedEntry::NotRegular);
+            }
+            (TreeNode::Directory, false) => {}
+        }
+    }
+    Err(SavedEntry::NotRegular)
+}
+
+/// Writes the regular file `entry` of a tree as the file of the same name in the empty directory
+/// `into`, as [`write_tree`] writes a file, and with the same errors for `into`.
+pub(super) fn write_file(entry: &TreeEntry, into: &Path) -> io::Result<()> {
+    check_empty_directory(into)?;
+    match (&entry.node, entry.path.file_name()) {
+        (TreeNode::File(_), Some(name)) => make_entry_at(entry, &into.join(name)),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "the entry of a tree is not a regular file",
+        )),
+    }
+}
+
+/// Gives a `NotFound` error for an `into` that is missing, a `NotADirectory` error for one that
+/// is not a directory, and a `DirectoryNotEmpty` error for one that is not empty.
+fn check_empty_directory(into: &Path) -> io::Result<()> {
     if !std::fs::symlink_metadata(into)?.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotADirectory,
@@ -170,31 +220,31 @@ pub(super) fn write_tree(tree: &[TreeEntry], into: &Path) -> io::Result<()> {
             format!("the restore target {} is not empty", into.display()),
         ));
     }
-    tree.iter().try_for_each(|entry| make_entry(entry, into))?;
-    tree.iter()
-        .rev()
-        .filter(|entry| matches!(entry.node, TreeNode::Directory))
-        .try_for_each(|entry| set_directory_attributes(entry, into))
+    Ok(())
 }
 
 /// Makes one entry of the tree below `into`. A directory is made empty.
 fn make_entry(entry: &TreeEntry, into: &Path) -> io::Result<()> {
-    let target = into.join(&entry.path);
+    make_entry_at(entry, &into.join(&entry.path))
+}
+
+/// Makes the entry at `target`. A directory is made empty.
+fn make_entry_at(entry: &TreeEntry, target: &Path) -> io::Result<()> {
     match &entry.node {
-        TreeNode::Directory => std::fs::create_dir(&target),
+        TreeNode::Directory => std::fs::create_dir(target),
         TreeNode::File(content) => {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&target)?;
+                .open(target)?;
             file.write_all(content)?;
             file.set_permissions(entry.permissions.clone())?;
             file.set_modified(entry.modified)
         }
         TreeNode::Symlink(link_target) => {
-            create_symlink(link_target, &target)?;
+            create_symlink(link_target, target)?;
             fs_set_times::set_symlink_times(
-                &target,
+                target,
                 None,
                 Some(fs_set_times::SystemTimeSpec::Absolute(entry.modified)),
             )

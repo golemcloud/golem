@@ -43,7 +43,7 @@ use super::test_support::fixture::{
 use super::test_support::{OpenStore, new_scope};
 use super::{
     AgentSnapshots, CallError, ChangeDetection, FilesystemSnapshotStore, RestoreFailure, SaveError,
-    SnapshotInfo, SnapshotName, Withdrawal, newest_first, snapshot_time,
+    SavedEntry, SnapshotInfo, SnapshotName, Withdrawal, newest_first, snapshot_time,
 };
 use crate::filesystem_snapshot::{RunSlots, Slot};
 use futures::future::BoxFuture;
@@ -278,6 +278,19 @@ const CASES: &[(&str, Case)] = &[
     ("no_method_blocks_the_runtime", |open| {
         no_method_blocks_the_runtime(open).boxed()
     }),
+    ("a_restored_file_is_the_saved_file", |open| {
+        a_restored_file_is_the_saved_file(open).boxed()
+    }),
+    (
+        "a_path_that_is_not_a_regular_file_tells_what_it_is_and_writes_nothing",
+        |open| a_path_that_is_not_a_regular_file_tells_what_it_is_and_writes_nothing(open).boxed(),
+    ),
+    (
+        "a_file_restore_of_an_unknown_name_or_into_a_busy_directory_writes_nothing",
+        |open| {
+            a_file_restore_of_an_unknown_name_or_into_a_busy_directory_writes_nothing(open).boxed()
+        },
+    ),
 ];
 
 /// The time after which a case of the contract fails.
@@ -797,6 +810,200 @@ async fn an_unknown_name_gives_not_found_every_time(open: OpenStore) {
         .await;
 
     assert_eq!(results, vec![(true, None); 4]);
+}
+
+/// A tree with files at several depths, a directory, and on unix symlinks to a file and to a
+/// directory that holds a file.
+fn tree_of_paths() -> Vec<(&'static str, Spec)> {
+    let file = |content: &[u8], mode| Spec::File {
+        content: Box::from(content),
+        mode,
+    };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut entries = vec![
+        ("top.txt", file(b"top", 0o644)),
+        (
+            "big.bin",
+            Spec::File {
+                content: pattern(3 * 1024 * 1024),
+                mode: 0o600,
+            },
+        ),
+        ("logs", Spec::Directory { mode: 0o755 }),
+        ("logs/deep", Spec::Directory { mode: 0o700 }),
+        ("logs/deep/app.log", file(b"deep log", 0o640)),
+    ];
+    #[cfg(unix)]
+    entries.extend([
+        (
+            "logs/link-to-top",
+            Spec::Symlink {
+                target: "../top.txt",
+            },
+        ),
+        ("logs-link", Spec::Symlink { target: "logs" }),
+    ]);
+    entries
+}
+
+/// Saves `entries` as the snapshot `text` of a new scope, and gives the store, the scope and the
+/// listing of the saved tree. The caller keeps `open`, which can own the storage of the store.
+async fn saved_paths(
+    open: &OpenStore,
+    text: &str,
+    entries: &[(&str, Spec)],
+) -> (
+    Arc<dyn FilesystemSnapshotStore>,
+    AgentSnapshots,
+    Vec<Listed>,
+) {
+    let store = open();
+    let scope = new_scope();
+    let tree = new_tree(entries);
+    store
+        .save(
+            &scope,
+            &name(text),
+            tree.path(),
+            None,
+            crate::filesystem_snapshot::test_support::never_cancelled(),
+            &slots(),
+        )
+        .await
+        .unwrap();
+    (store, scope, listing(tree.path()))
+}
+
+async fn a_restored_file_is_the_saved_file(open: OpenStore) {
+    // Each file comes back alone, as the saved file of its path with its own name, at each depth.
+    let (store, scope, saved) = saved_paths(&open, "p-files", &tree_of_paths()).await;
+
+    let restored = futures::stream::iter(["top.txt", "big.bin", "logs/deep/app.log"])
+        .then(|path| {
+            let store = store.clone();
+            let scope = scope.clone();
+            async move {
+                let into = Scratch::new();
+                let entry = store
+                    .restore_file(
+                        &scope,
+                        &name("p-files"),
+                        std::path::Path::new(path),
+                        into.path(),
+                        &slots(),
+                    )
+                    .await
+                    .unwrap();
+                (entry, listing(into.path()))
+            }
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+    let expected = ["top.txt", "big.bin", "logs/deep/app.log"]
+        .into_iter()
+        .map(|path| {
+            let listed = saved
+                .iter()
+                .find(|listed| &*listed.path == std::path::Path::new(path))
+                .unwrap();
+            let name = listed.path.file_name().unwrap();
+            (
+                SavedEntry::File,
+                vec![Listed {
+                    path: std::path::Path::new(name).into(),
+                    ..listed.clone()
+                }],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(restored, expected);
+}
+
+async fn a_path_that_is_not_a_regular_file_tells_what_it_is_and_writes_nothing(open: OpenStore) {
+    // A store that follows a symlink gives the file below `logs-link`, and one that walks a
+    // file as a directory gives what it finds below it.
+    let (store, scope, _) = saved_paths(&open, "p-paths", &tree_of_paths()).await;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![
+        ("missing.txt", SavedEntry::Absent),
+        ("logs/missing.log", SavedEntry::Absent),
+        ("missing/app.log", SavedEntry::Absent),
+        ("logs", SavedEntry::NotRegular),
+        ("logs/deep", SavedEntry::NotRegular),
+        ("top.txt/below", SavedEntry::NotRegular),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        ("logs/link-to-top", SavedEntry::Symlink),
+        ("logs-link", SavedEntry::Symlink),
+        ("logs-link/deep/app.log", SavedEntry::Symlink),
+    ]);
+
+    let answers = futures::stream::iter(cases.clone())
+        .then(|(path, _)| {
+            let store = store.clone();
+            let scope = scope.clone();
+            async move {
+                let into = Scratch::new();
+                let entry = store
+                    .restore_file(
+                        &scope,
+                        &name("p-paths"),
+                        std::path::Path::new(path),
+                        into.path(),
+                        &slots(),
+                    )
+                    .await;
+                (path, entry.ok(), listing(into.path()))
+            }
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+    let expected = cases
+        .into_iter()
+        .map(|(path, entry)| (path, Some(entry), Vec::new()))
+        .collect::<Vec<_>>();
+    assert_eq!(answers, expected);
+}
+
+async fn a_file_restore_of_an_unknown_name_or_into_a_busy_directory_writes_nothing(
+    open: OpenStore,
+) {
+    let (store, scope, _) = saved_paths(&open, "p-known", &tree_of_paths()).await;
+    let busy = new_tree(&one_file("already there"));
+    let before = listing(busy.path());
+    let empty = Scratch::new();
+
+    let unknown = store
+        .restore_file(
+            &scope,
+            &name("p-unknown"),
+            std::path::Path::new("top.txt"),
+            empty.path(),
+            &slots(),
+        )
+        .await;
+    let into_busy = store
+        .restore_file(
+            &scope,
+            &name("p-known"),
+            std::path::Path::new("top.txt"),
+            busy.path(),
+            &slots(),
+        )
+        .await;
+
+    assert!(is_not_found(&unknown), "{unknown:?}");
+    assert!(
+        matches!(into_busy, Err(RestoreFailure::Destination(_))),
+        "{into_busy:?}"
+    );
+    assert_eq!(
+        (listing(empty.path()), listing(busy.path())),
+        (Vec::new(), before)
+    );
 }
 
 async fn a_restore_into_a_directory_that_is_not_empty_writes_nothing(open: OpenStore) {
