@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateApplicationError,
-    RegistryServiceGetAccountApplicationError, RegistryServiceListAccountApplicationsError,
-    RegistryServiceUpdateApplicationError,
-};
+use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::application::{ApplicationCreation, ApplicationUpdate};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::{inherit_test_dep, test};
@@ -32,7 +30,7 @@ async fn can_get_and_list_applications(deps: &EnvBasedTestDependencies) -> anyho
     let user = deps.user().await?;
     let app_1 = user.app().await?;
     let app_2 = user.app().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     {
         let result = client
@@ -62,12 +60,7 @@ async fn can_get_and_list_applications(deps: &EnvBasedTestDependencies) -> anyho
         let result = client
             .get_account_application(&user.account_id.0, &app_2.name.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountApplicationError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
@@ -94,28 +87,18 @@ async fn other_users_cannot_get_applications(
     let user_1 = deps.user().await?;
     let user_2 = deps.user().await?;
     let app = user_1.app().await?;
-    let client = deps.registry_service().client(&user_2.token).await;
+    let client = user_2.registry_service_client().await;
 
     {
         let result = client
             .get_account_application(&user_1.account_id.0, &app.name.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountApplicationError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     {
         let result = client.list_account_applications(&user_1.account_id.0).await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceListAccountApplicationsError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     Ok(())
@@ -129,8 +112,8 @@ async fn deleting_account_hides_applications(
     let admin = deps.admin().await;
     let user = deps.user().await?;
 
-    let user_client = deps.registry_service().client(&user.token).await;
-    let admin_client = deps.registry_service().client(&admin.token).await;
+    let user_client = user.registry_service_client().await;
+    let admin_client = admin.registry_service_client().await;
 
     let app = user.app().await?;
 
@@ -143,24 +126,14 @@ async fn deleting_account_hides_applications(
         let result = admin_client
             .list_account_applications(&user.account_id.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceListAccountApplicationsError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     {
         let result = admin_client
             .get_account_application(&user.account_id.0, &app.name.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountApplicationError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
     Ok(())
 }
@@ -171,12 +144,12 @@ async fn cannot_create_two_applications_with_same_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let app_1 = user.app().await?;
     let app_2 = user.app().await?;
 
-    // try to create a second environment with the same
+    // try to create a second application with the same name
     {
         let result = client
             .create_application(
@@ -186,15 +159,10 @@ async fn cannot_create_two_applications_with_same_name(
                 },
             )
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceCreateApplicationError::Error409(_)
-            ))
-        ));
+        assert_api_error(&result, 409, error_code::APPLICATION_ALREADY_EXISTS);
     }
 
-    // try to rename environment to conflicting name
+    // try to rename application to conflicting name
     {
         let result = client
             .update_application(
@@ -206,20 +174,15 @@ async fn cannot_create_two_applications_with_same_name(
             )
             .await;
 
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceUpdateApplicationError::Error409(_)
-            ))
-        ));
+        assert_api_error(&result, 409, error_code::APPLICATION_ALREADY_EXISTS);
     }
 
-    // delete the environment, now creating a new one will succeed
+    // delete the application, now creating a new one will succeed
     client
         .delete_application(&app_1.id.0, app_1.revision.into())
         .await?;
 
-    // create environment with reused name
+    // create application with reused name
     {
         let app_3 = client
             .create_application(
@@ -235,7 +198,7 @@ async fn cannot_create_two_applications_with_same_name(
             .await?;
     }
 
-    // update environment to reused name
+    // update application to reused name
     client
         .update_application(
             &app_2.id.0,

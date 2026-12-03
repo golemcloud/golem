@@ -2948,6 +2948,8 @@ read from the oplog, since it has no persisted index. The executor RPCs `GetInvo
 `ListInvocations` and `LookupInvocations` (`grpc/invocations.rs`) expose them; the list cursor is
 bound to the agent and its fingerprint.
 
+Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read names the authorized request index; when the request entry changed in between, it returns no caller and the current index, which the worker service authorizes before it reads again. Summary reads for cancel and lookup skip the request entry. These reads do not start the agent or change its oplog.
+
 The agent lookup mode of an invocation session returns the stored output of a completed
 invocation (the method value or the tool result, with the component revision that produced it),
 not only its status. A lookup that names neither a method nor a tool accepts either result kind.
@@ -3415,6 +3417,15 @@ supported"); an entity body's synchronous call into its owner must pass
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
+For now, both hooks also run read-only: `lower_invocation` gives `save-snapshot` and
+`load-snapshot` a `read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP,
+RPC, promise and wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a
+call. The tool-attachment constructors (`create-stdin`, `create-stdin-from-stream`,
+`create-output`) open no durable call in snapshotting mode, so they check `check_read_only_allows`
+themselves before they create anything. A refused save gives no snapshot: a periodic save emits a
+`save-snapshot` log event with the error and restarts the agent, and a manual update fails. This
+is an interim restriction, not the permanent contract of the hooks: tool calls from snapshot
+functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
@@ -3551,7 +3562,7 @@ replays the target's calls. A snapshot-assisted attempt appends no target entry.
 point but not its whole range.
 
 Tests: `tests/durability.rs::automatic_snapshot_every_2nd_invocation` (the initializer seed hash
-survives periodic recovery), and in `tests/hot_update.rs` the
+survives periodic recovery), and in `tests/hot_update/initializer.rs` the
 `a_snapshot_based_update_*`, `a_snapshot_assisted_update_*` (among them
 `a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_initializer_seed`),
 `a_restart_right_after_a_snapshot_based_update_recovers_the_target_initializer_state`, `a_failed_snapshot_*_update_keeps_the_source_and_its_initializer_state`,
@@ -3671,7 +3682,7 @@ failure for `AssistedUpdate`, a rejection or a pass-through for `PeriodicRecover
 For an idle agent it stays `Idle`, and `worker/lifecycle.rs::interrupt_decision` ignores an API
 interrupt (`Attempted interrupting worker which is idle`): nothing reaches the replay, no
 `Interrupted` entry and no `FailedUpdate` are written, and the update completes without a resume
-(`tests/hot_update.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
+(`tests/hot_update/automatic.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
 Only a status of `Running`, `Suspended` or `Retrying` lets the interrupt through; then the
 invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
@@ -4046,6 +4057,8 @@ agent: a boundary that writes no record is not replayed. A start from the initia
 source revision of a manual update counts as an install, not a restore of saved times
 (`RestoreTree::gives_saved_times`), so the check after it can still find a tree of initial files.
 
+The guest `save` returns `result<snapshot, string>`. An `err(message)` deliberately declines: warn with the agent and message and increment the label-free `golem_agent_snapshot_declined_total`. An automatic decline writes no snapshot, keeps the instance and any older usable snapshot, and retries at the next due point. Traps and host errors still request immediate reconstruction on the automatic path. A manual decline writes one `FailedUpdate` containing the message and keeps the source revision. Automatic updates select an existing snapshot or full replay; they do not call the source save hook. Tests: `declined_snapshots_continue_until_the_next_due_point`, `manual_update_declined_snapshot_fails_once_and_keeps_the_source_running`, and `automatic_update_replays_when_declines_leave_no_snapshot`.
+
 A failed save of a manual update writes `FailedUpdate`, except after a lost shard, and the agent
 stays on its source revision and on its instance: a deterministic trap, a guest error or an exit
 in the save hook would repeat on a new instance. The one failure that restarts the agent is a save
@@ -4054,7 +4067,7 @@ traps at once with `deadlock detected: event loop cannot make further progress`,
 `snapshot_guest_for_update` leaves the inner loop with `RetryDecision::ReacquirePermits`, as after
 an out-of-memory invocation, and the next request of the update saves on a new instance with new
 memory permits. A pending interrupt still decides how the loop stops. Tests:
-`tests/hot_update.rs::a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds` and
+`tests/hot_update/manual.rs::a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds` and
 `a_manual_update_whose_save_hook_threw_keeps_the_instance`.
 
 `SnapshotBoundaryConditions` lists what blocks taking a snapshot: replaying,
@@ -4336,7 +4349,7 @@ delivery must be the tail operation of a host function. Tests: `tests/concurrent
 is not — the properties replay relies on), `replay_state` unit tests
 `switch_to_live_wakes_parked_awaiter_as_incomplete`, `await_natural_tail_end_returns_once_tail_drains`.
 
-P3 TCP `send` and `receive` record their one-shot stream acquisition before creating the guest-facing handles. The acquisition's `CompletionDelivery` stays deferred while the host starts the send call or spawns the receive task. `CompletionDelivery::continue_with` suppresses the token if this setup returns a host error, including while constructing handles for an acquisition error; cancelling the setup still drops the armed token and records a discard. Only a successful final host return arms its terminal observer, including when acquisition failed. Replay restores the recorded taken flag before building the handles, then delivers at that same boundary. The built-in `node:net` regression `builtin_node_tcp_replays_after_restart` checks successful traffic with sockets enabled, denial with sockets disabled, and completed tool replay without reconnecting in both cases.
+P3 TCP `send` and `receive` record their one-shot stream acquisition before creating the guest-facing handles. The acquisition's `CompletionDelivery` stays deferred while the host starts the send call or spawns the receive task. `CompletionDelivery::continue_with` suppresses the token if this setup returns a host error, including while constructing handles for an acquisition error; cancelling the setup still drops the armed token and records a discard. Only a successful final host return arms its terminal observer, including when acquisition failed. Replay restores the recorded taken flag before building the handles, then delivers at that same boundary. The built-in `node:net` regressions `builtin_node_tcp_connects_with_agent_sockets_and_replays` and `builtin_node_tcp_is_denied_without_agent_sockets_and_replays` check successful traffic with sockets enabled, denial with sockets disabled, and completed tool replay without reconnecting in both cases.
 
 P3 TCP `send` is a `DurableDemandStream`, like `receive`. The host owns the reader of the guest stream (`DurableTcpSendConsumer`): each non-empty guest write, up to 64 KiB, is one demand. The durable task records it as one `send-chunk` child whose response is the write's result and the byte count the native sink accepted, never the bytes, and replies only after the child `End`, so the guest observes exactly the recorded count. The `send` parent `Start` is committed before the first byte. The parent waits for the next write at a safe park point (`TailActivity::park`), so an open send with nothing in flight leaves the agent idle and a pooled connection does not hold its invocation. Only a parent that started live in this Store owns a native sink; on replay the recorded children answer the writes, and the first write without a recorded child, or a child left incomplete by a crash, completes with `connection-broken`, closes the guest stream, and is never written. Closing the guest writer shuts the native write side down and records the parent terminal last. Tests: `p3_tcp_completed_conversation_replays_without_contacting_the_peer`, `p3_tcp_send_kept_across_invocations_is_lost_after_replay`, `p3_tcp_send_open_at_a_crash_refuses_live_writes` in `socket_replay.rs`.
 
@@ -4897,7 +4910,30 @@ Guest `search-oplog.get-next` authorizes a 100-index window from the search curs
 the candidate budget to the window size, also at full retention. Revision lookup and the pinned
 oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
 and each new live
-batch checks the grant for its own window. Completed calls replay their recorded results.
+batch checks the grant for its own window. Completed calls replay their recorded results. Guest
+`get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
+attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
+outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
+refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+its divergence index outside the window, the batch also checks the grant for that index, as
+`enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
+it. A failed batch, such as a refused one, leaves the resource as it was, also its component
+revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
+indexes it reads.
+A guest batch that starts after index 1 takes the component revision at its start from the latest
+status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
+revision that the agent runs the entries after it with (`restored_revision`, the revision of the
+retained history in the status fold), and `OplogEntry::specifies_component_revision` returns it, as
+it returns the revision of `Create` and `SuccessfulUpdate`. Every public oplog read, guest or
+remote, walks the entries in order and switches the decoding revision at these entries: an entry in
+a dropped region decodes with the update before it, and the entries after the revert with the
+restored revision, also in a batch or page that continues after a later revert. Every read decodes
+the output of an `AgentInvocationFinished` with the revision that the entry recorded. A guest
+batch takes the revision at its start from the status: `component_revision_switches` holds the index
+and the revision of every entry that switches the revision, also inside dropped regions, and
+`worker::status::decoding_revision_at` gives the revision of the last switch before the start. So a
+guest batch that starts inside a dropped region after an update decodes with the revision of that
+update, as a read from index 1 does.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that
@@ -4934,11 +4970,11 @@ first. A repaired incomplete decision decides at its own `Start`. Tests:
 | "Repair should generate a fresh RPC key." | Repair retains the call's own `Start` and derived key. A new saga attempt appends new calls. | RPC crash-recovery tests |
 | "Equal return values prove deduplication." | Deterministic echoes are equal even with duplicate execution; count side effects. | Counter-based RPC tests |
 | "A snapshot load is just a fast-forwarded replay, so its host calls are recorded/consumed like any other." | Snapshotting mode (`durability_is_suppressed`) neither appends nor consumes; the loaded state replaces skipped history from a revision-scoped baseline. | `tests/hot_update.rs::{auto_update_invalidates_snapshot_from_previous_revision, automatic_snapshot_invalid_entry_fallback_recreates_replay_context}` |
-| "A start from a snapshot can run the core initializer with durability suppressed, because the snapshot restores the state anyway." | The initializer runs before the load, and the application snapshot does not hold the state that the initializer derived from its durable inputs (seeds, clocks, environment); with durability suppressed, those calls would run unrecorded and get fresh values. Recovery replays the bootstrap range that the restore point names on a bootstrap cursor; a snapshot-based update target records and replays its own block, and a snapshot-assisted one replays the selected record's block. | `tests/durability.rs::automatic_snapshot_every_2nd_invocation`, `tests/hot_update.rs::{a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot, a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target}` |
+| "A start from a snapshot can run the core initializer with durability suppressed, because the snapshot restores the state anyway." | The initializer runs before the load, and the application snapshot does not hold the state that the initializer derived from its durable inputs (seeds, clocks, environment); with durability suppressed, those calls would run unrecorded and get fresh values. Recovery replays the bootstrap range that the restore point names on a bootstrap cursor; a snapshot-based update target records and replays its own block, and a snapshot-assisted one replays the selected record's block. | `tests/durability.rs::automatic_snapshot_every_2nd_invocation`, `tests/hot_update/initializer.rs::{a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot, a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target}` |
 | "The Store has one current invocation, so host code can read the invocation from Store fields." | Host code reads the entry of the invocation its task is attributed to (task group, then Golem's scoped value); only unattributed work, agent-level work and work of a replaced invocation fall back to the loop's entry. The guest never names its invocation. | `invocation_context.rs::a_spawned_guest_future_reads_its_method_invocation_live_and_after_restart`, `scope_cards.rs::card_decisions_survive_reconstruction` |
 | "Spawned continuations can live in Store memory after the invocation finished." | Store memory is disposable; only oplog-backed work survives. | Restart tests after `AgentInvocationFinished` |
 | "The result waits for background work, so `Finished` is the invocation's last entry." | The result is recorded and published at the export's return (`task.return`). Background work drains after it, unbounded by the invocation and tail-work limits, and its `Start`/`End` entries follow `Finished` until `AgentInvocationSettled`; the next invocation starts after that. Authority, not attribution, ends at the return. | `background_work.rs::{the_result_arrives_before_the_background_work_ends, a_restart_after_the_result_completes_the_pending_background_work, the_invocation_and_tail_work_limits_do_not_bound_the_drain}` |
-| "Rewinding the cursor recreates the worker." | Only the outer loop recreates metadata/revision context. | `tests/hot_update.rs::snapshot_after_auto_update_recovers_with_updated_component_context` |
+| "Rewinding the cursor recreates the worker." | Only the outer loop recreates metadata/revision context. | `tests/hot_update/snapshot_assisted.rs::snapshot_after_auto_update_recovers_with_updated_component_context` |
 | "The stream bus / socket is where stream items live; losing a reader loses items." | Producer oplog is authoritative; the bus is a live-tail optimization over committed records; consumers resume by offset. | `durable_streaming_output_recovers_after_executor_restart`, `callee_recovery_continues_output_after_committed_item` |
 | "A stream reference stays valid as long as the target agent id exists." | Liveness is bound to the durable `AgentFingerprint`; a recreated agent is a different producer. | Fingerprint-mismatch unit tests in `durable_session.rs` / `durable_stream/mod.rs` |
 | "A completed tool replay either skips the body entirely, or must redo its external effects." | The body's guest export is re-executed; its durable host calls replay from the owner oplog; the recorded terminal is validated and released. No repeated external effect. | `completed_tool_replay_bypasses_current_attachment_memory_pressure`, `deterministic_stream_crash_checkpoint_matrix` |
