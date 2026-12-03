@@ -418,7 +418,14 @@ const native = <A, const Node extends WitSchemaNode>(
 ): Schema.declare<A> & WitSchemaKind<Node["tag"]> =>
   Schema.declare(guard).pipe(Schema.annotate({ [witSchemaNodeAnnotationKey]: node }))
 
-/** Attach schema-model metadata to any Effect Schema. @since 1.6.0 @category annotations */
+/**
+ * Attach schema-model metadata to any Effect Schema. Examples are canonical JSON
+ * text for the encoded schema, not native Effect values. Supply them explicitly
+ * when native examples cover transformations; metadata export never runs encoders.
+ *
+ * @since 1.6.0
+ * @category annotations
+ */
 export const metadata =
   (value: Partial<MetadataEnvelope>) =>
   <S extends Schema.Top>(self: S): S =>
