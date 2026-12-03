@@ -117,6 +117,10 @@ pub(crate) mod revision_update;
 pub mod schema_value_stream;
 mod secrets;
 pub use schema_value_stream::CoreTypesHost;
+pub use secrets::resolver::{
+    ResolvedSecretRevision, SecretEgressOperation, SecretEgressResolution, SecretEgressSource,
+    resolve_secret,
+};
 pub mod rpc;
 pub(crate) mod sockets;
 pub mod stream_bus;
@@ -1189,6 +1193,7 @@ struct PrivateDurableWorkerState {
     /// The hostnames that this Store's completed address lookups linked to addresses, for the
     /// grant check of socket connects and datagrams.
     resolved_names: sockets::resolved_names::SharedResolvedNames,
+    secret_stand_ins: secrets::disguise::StandIns,
     /// The resolver of the Store's `golem:network/dns` lookups, built at the first lookup.
     dns_resolver: Option<hickory_resolver::TokioResolver>,
     open_tcp_input_streams: HashSet<u32>,
@@ -1199,6 +1204,7 @@ struct PrivateDurableWorkerState {
     socket_entries: sockets::SocketEntries,
 
     snapshotting_mode: bool,
+    recovery_snapshot_load: bool,
 
     /// The index of the `AgentInvocationFinished` entry of the last invocation of this Store that
     /// completed and can change the state of the agent, replayed or live. A `read_only` agent
@@ -1689,6 +1695,10 @@ impl PrivateDurableWorkerState {
 
     fn durability_is_suppressed(&self) -> bool {
         self.snapshotting_mode
+    }
+
+    pub(crate) fn is_recovery_snapshot_load(&self) -> bool {
+        self.durability_is_suppressed() && (self.recovery_snapshot_load || !self.is_live())
     }
 
     /// Returns whether we are in replay mode where we are replaying old calls.

@@ -2,10 +2,11 @@
 // Licensed under the Golem Source License v1.1.
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct AgentBinary {
   bytes : Bytes
   mime_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentBinary with Debug::{to_repr}

@@ -307,6 +307,7 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::Resumed(_)
         | PublicOplogEntry::Revert(_)
         | PublicOplogEntry::RolledBackRemoteTransaction(_)
+        | PublicOplogEntry::SecretStandInCreated(_)
         | PublicOplogEntry::SetRetryPolicy(_)
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)

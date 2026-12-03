@@ -30,8 +30,8 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::invocation_error::InvocationError;
 use golem_worker_executor::services::component::ComponentService;
-use golem_worker_executor_test_utils::dsl_impl::InvocationSessionRejection;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -316,8 +316,8 @@ fn worker_error(error: &anyhow::Error) -> Option<&WorkerExecutorError> {
     error.chain().find_map(|cause| {
         cause.downcast_ref::<WorkerExecutorError>().or_else(|| {
             cause
-                .downcast_ref::<InvocationSessionRejection>()
-                .and_then(|rejection| rejection.worker_error.as_ref())
+                .downcast_ref::<InvocationError>()
+                .and_then(InvocationError::worker_error)
         })
     })
 }

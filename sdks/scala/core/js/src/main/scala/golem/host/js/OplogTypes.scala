@@ -708,6 +708,14 @@ sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def filesystemSnapshot: String = js.native
 }
 
+// --- SecretStandInCreatedParameters ---
+
+@js.native
+sealed trait JsSecretStandInCreatedParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def secret: String        = js.native
+}
+
 // --- SpanClosedParameters ---
 
 @js.native

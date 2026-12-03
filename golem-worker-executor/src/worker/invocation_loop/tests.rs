@@ -2436,6 +2436,32 @@ fn periodic_snapshot_invocation_error_triggers_immediate_recovery() {
 }
 
 #[test]
+fn periodic_snapshot_decline_continues_without_snapshot_data() {
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Err("transaction open".into()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Err(CommandOutcome::Continue)
+    );
+}
+
+#[test]
+fn periodic_snapshot_success_preserves_snapshot_data() {
+    let snapshot = golem_common::model::oplog::RawSnapshotData {
+        data: vec![3, 7, 11],
+        mime_type: "application/octet-stream".into(),
+    };
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Ok(snapshot.clone()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Ok(snapshot)
+    );
+}
+
+#[test]
 fn ephemeral_non_initialization_invocation_requests_archive_drain() {
     assert_eq!(
         successful_agent_invocation_outcome(

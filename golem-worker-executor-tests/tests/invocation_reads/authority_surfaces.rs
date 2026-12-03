@@ -13,30 +13,17 @@
 // limitations under the License.
 
 use super::*;
-use golem_api_grpc::proto::golem::worker::v1::worker_execution_error;
-use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationHandleOperation as Operation, InvocationHandleRequest,
-    invocation_handle_response as response, invocation_handle_success as success,
-};
-use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::application::ApplicationName;
-use golem_common::model::caller::Caller;
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
-    AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, ClassPermissionPattern,
-    ClassPermissionTarget, EffectiveSurface, PermissionPattern, PermissionTarget,
+    AgentInvocationIdPattern, ClassPermissionPattern, ClassPermissionTarget, EffectiveSurface,
+    PermissionPattern, PermissionTarget,
 };
-use golem_common::model::component::{ComponentId, ComponentName};
+use golem_common::model::component::ComponentName;
 use golem_common::model::environment::EnvironmentName;
-use golem_worker_executor::services::direct_invocation_auth::{
-    DirectInvocationAuthService, EnvironmentOwnerAccountId,
-};
-use golem_worker_executor::services::rpc::RpcError;
 use pretty_assertions::assert_eq;
-use std::sync::Arc;
-use std::time::Duration;
 use test_r::test;
 
 fn owner(target: &OwnedAgentId, agent_type: Option<AgentTypeName>) -> AgentOwnerPattern {
@@ -117,62 +104,27 @@ async fn operate(
     operation: Operation,
     auth: &AuthCtx,
 ) -> anyhow::Result<response::Result> {
-    let caller = Caller::entry(super::agent_principal(executor, caller).await?);
-    operate_as(executor, target, &caller, key, operation, auth).await
+    let caller = Caller::entry(agent_principal(executor, caller).await?);
+    handle_request(executor, target, &caller, key, operation, auth).await
 }
 
-async fn operate_as(
-    executor: &TestWorkerExecutor,
-    target: &OwnedAgentId,
-    caller: &Caller,
+/// An executor whose management checks evaluate the caller's surface, with the target, the
+/// starter of invocation `key` and the starter `other` of invocation `other_key`. Both
+/// invocations are scheduled for later.
+struct SurfaceFixture {
+    executor: TestWorkerExecutor,
+    target: OwnedAgentId,
+    starter: OwnedAgentId,
+    other: OwnedAgentId,
     key: InvocationId,
-    operation: Operation,
-    auth: &AuthCtx,
-) -> anyhow::Result<response::Result> {
-    Ok(executor
-        .client
-        .clone()
-        .invocation_handle(InvocationHandleRequest {
-            agent_id: Some(target.agent_id.into()),
-            environment_id: Some(target.environment_id.into()),
-            invocation_id: Some(key.0.into()),
-            caller: Some(caller.clone().into()),
-            auth_ctx: Some(auth.clone().into()),
-            operation: operation as i32,
-        })
-        .await?
-        .into_inner()
-        .result
-        .expect("a handle operation result"))
-}
-
-fn assert_denied(result: response::Result) {
-    assert!(
-        matches!(&result, response::Result::Failure(error)
-            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_)))),
-        "expected permission denied, got {result:?}"
-    );
-}
-
-fn assert_success(result: response::Result, expected: success::Result) {
-    assert!(
-        matches!(&result, response::Result::Success(value) if value.result.as_ref() == Some(&expected)),
-        "expected {expected:?}, got {result:?}"
-    );
+    other_key: InvocationId,
 }
 
 async fn setup(
     context: &TestContext,
     deps: &WorkerExecutorTestDependencies,
     fixture: &PrecompiledComponent,
-) -> anyhow::Result<(
-    TestWorkerExecutor,
-    OwnedAgentId,
-    OwnedAgentId,
-    OwnedAgentId,
-    InvocationId,
-    InvocationId,
-)> {
+) -> anyhow::Result<SurfaceFixture> {
     let executor = start_with_overrides(
         deps,
         context,
@@ -182,60 +134,31 @@ async fn setup(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "surface-target");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "surface-starter"),
-        )
-        .await?;
-    let other = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "surface-other"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
-    let key = InvocationId(uuid::Uuid::new_v4());
-    let other_key = InvocationId(uuid::Uuid::new_v4());
-    let worker = executor.active_agent(&target).await.unwrap().primary();
-    for (caller, invocation_id) in [(&starter, key), (&other, other_key)] {
-        let fingerprint = executor
-            .active_agent(caller)
-            .await
-            .unwrap()
-            .primary()
-            .get_initial_worker_metadata()
-            .fingerprint;
-        worker
-            .schedule_invocation(
-                AgentInvocation::AgentMethod {
-                    idempotency_key: invocation_id,
-                    method_name: "inc_global_by".to_string(),
-                    input: data_value!(17u64).into_parts().1.try_into().unwrap(),
-                    allow_streams: false,
-                    invocation_context: InvocationContextStack::fresh(),
-                    caller: callers::agent_in(
-                        caller.agent_id,
-                        AgentTypeName("ScheduledInvocationClient".to_string()),
-                        fingerprint,
-                        caller.environment_id,
-                    ),
-                    scope_card: None,
-                },
-                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
-            )
-            .await?;
-    }
-    drop(worker);
-    Ok((executor, target, starter, other, key, other_key))
+    let ScheduledAgents {
+        target,
+        starter,
+        other,
+        ..
+    } = scheduled_agents(
+        &executor,
+        context,
+        fixture,
+        "surface-target",
+        "surface-starter",
+        Some("surface-other"),
+    )
+    .await?;
+    let other = other.expect("the other client is started");
+    let key = schedule_from(&executor, &target, &starter, 17).await?;
+    let other_key = schedule_from(&executor, &target, &other, 17).await?;
+    Ok(SurfaceFixture {
+        executor,
+        target,
+        starter,
+        other,
+        key,
+        other_key,
+    })
 }
 
 #[test]
@@ -246,7 +169,14 @@ async fn invocation_handle_management_surfaces_separate_view_cancel_and_invocati
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, target, starter, other, key, other_key) = setup(&context, deps, fixture).await?;
+    let SurfaceFixture {
+        executor,
+        target,
+        starter,
+        other,
+        key,
+        other_key,
+    } = setup(&context, deps, fixture).await?;
     let view = surface_auth(context.account_id, &target, &[(AgentVerb::View, key)], &[]);
     let cancel = surface_auth(
         context.account_id,
@@ -307,19 +237,26 @@ async fn invocation_handle_management_surfaces_separate_view_cancel_and_invocati
     }
     let observing = operate(&executor, &target, &other, key, Operation::Await, &view);
     tokio::pin!(observing);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut observing)
-            .await
-            .is_err(),
-        "View must authorize Await without requiring CancelInvocation"
-    );
+    assert_pending_for(
+        &mut observing,
+        HANDLE_PENDING_WINDOW,
+        "View must authorize Await without requiring CancelInvocation",
+    )
+    .await;
     assert_success(
         operate(&executor, &target, &other, key, Operation::Cancel, &cancel).await?,
         success::Result::Cancelled(true),
     );
-    let terminal = tokio::time::timeout(Duration::from_secs(10), observing).await??;
-    assert!(matches!(&terminal, response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::InvocationFailure(_)))));
+    let terminal = within(
+        GATE_TIMEOUT,
+        "the await to end after the cancellation",
+        observing,
+    )
+    .await??;
+    assert!(matches!(
+        handle_success(&terminal),
+        Some(success::Result::InvocationFailure(_))
+    ));
     assert_eq!(
         operate(&executor, &target, &other, key, Operation::Await, &view).await?,
         terminal
@@ -343,8 +280,18 @@ async fn invocation_handle_management_surfaces_separate_view_cancel_and_invocati
         };
         let allowed_missing = surface_auth(context.account_id, &target, &[(verb, missing)], &[]);
         assert!(matches!(
-            operate(&executor, &target, &other, missing, operation, &allowed_missing).await?,
-            response::Result::Success(value) if matches!(value.result, Some(success::Result::NotFound(_)))
+            handle_success(
+                &operate(
+                    &executor,
+                    &target,
+                    &other,
+                    missing,
+                    operation,
+                    &allowed_missing
+                )
+                .await?
+            ),
+            Some(success::Result::NotFound(_))
         ));
     }
     Ok(())
@@ -358,7 +305,14 @@ async fn invocation_handle_starter_authority_is_invocation_only_with_an_empty_ag
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, target, starter, other, key, other_key) = setup(&context, deps, fixture).await?;
+    let SurfaceFixture {
+        executor,
+        target,
+        starter,
+        other,
+        key,
+        other_key,
+    } = setup(&context, deps, fixture).await?;
     let empty = surface_auth(context.account_id, &target, &[], &[]);
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         assert_denied(operate(&executor, &target, &other, key, operation, &empty).await?);
@@ -372,19 +326,26 @@ async fn invocation_handle_starter_authority_is_invocation_only_with_an_empty_ag
     );
     let observing = operate(&executor, &target, &starter, key, Operation::Await, &empty);
     tokio::pin!(observing);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut observing)
-            .await
-            .is_err(),
-        "the persisted starter needs no management surface to await its invocation"
-    );
+    assert_pending_for(
+        &mut observing,
+        HANDLE_PENDING_WINDOW,
+        "the persisted starter needs no management surface to await its invocation",
+    )
+    .await;
     assert_success(
         operate(&executor, &target, &starter, key, Operation::Cancel, &empty).await?,
         success::Result::Cancelled(true),
     );
-    let terminal = tokio::time::timeout(Duration::from_secs(10), observing).await??;
-    assert!(matches!(terminal, response::Result::Success(value)
-        if matches!(value.result, Some(success::Result::InvocationFailure(_)))));
+    let terminal = within(
+        GATE_TIMEOUT,
+        "the await to end after the cancellation",
+        observing,
+    )
+    .await??;
+    assert!(matches!(
+        handle_success(&terminal),
+        Some(success::Result::InvocationFailure(_))
+    ));
     assert_success(
         operate(&executor, &target, &starter, key, Operation::Cancel, &empty).await?,
         success::Result::Cancelled(false),
@@ -400,8 +361,13 @@ async fn handle_missing_owner_does_not_bypass_authorization(
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, target, _starter, other, key, _other_key) =
-        setup(&context, deps, fixture).await?;
+    let SurfaceFixture {
+        executor,
+        target,
+        other,
+        key,
+        ..
+    } = setup(&context, deps, fixture).await?;
     let empty = surface_auth(context.account_id, &target, &[], &[]);
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         assert_denied(operate(&executor, &target, &other, key, operation, &empty).await?);
@@ -410,9 +376,7 @@ async fn handle_missing_owner_does_not_bypass_authorization(
     let mut disclosures = Vec::new();
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         let result = operate(&executor, &target, &other, key, operation, &empty).await?;
-        if !matches!(&result, response::Result::Failure(error)
-            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_))))
-        {
+        if !is_denied(&result) {
             disclosures.push((operation, result));
         }
     }
@@ -427,11 +391,10 @@ async fn handle_missing_owner_does_not_bypass_authorization(
         &[],
     );
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
-        assert!(
-            matches!(operate(&executor, &target, &other, key, operation, &manager).await?,
-            response::Result::Success(value)
-                if matches!(value.result, Some(success::Result::NotFound(_))))
-        );
+        assert!(matches!(
+            handle_success(&operate(&executor, &target, &other, key, operation, &manager).await?),
+            Some(success::Result::NotFound(_))
+        ));
     }
     assert!(!executor.worker_is_cached(&target).await);
     assert!(executor.get_worker_metadata(&target).await.is_err());
@@ -448,13 +411,18 @@ async fn a_handle_request_from_a_user_is_an_invalid_request(
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, target, starter, _other, key, _other_key) =
-        setup(&context, deps, fixture).await?;
+    let SurfaceFixture {
+        executor,
+        target,
+        starter,
+        key,
+        ..
+    } = setup(&context, deps, fixture).await?;
     let user = executor.auth_ctx();
     assert!(matches!(user, AuthCtx::User(_)));
     let missing = OwnedAgentId::new(
         target.environment_id,
-        &golem_common::model::AgentId::random(
+        &AgentId::random(
             target
                 .agent_id
                 .type_id()
@@ -465,8 +433,10 @@ async fn a_handle_request_from_a_user_is_an_invalid_request(
         for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
             let result = operate(&executor, owner, &starter, key, operation, &user).await?;
             assert!(
-                matches!(&result, response::Result::Failure(error)
-                    if matches!(error.error, Some(worker_execution_error::Error::InvalidRequest(_)))),
+                matches!(
+                    handle_error(&result),
+                    Some(WorkerExecutorError::InvalidRequest { .. })
+                ),
                 "{operation:?} on {owner:?}: {result:?}"
             );
         }
@@ -487,8 +457,9 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, target, _starter, _other, _key, _other_key) =
-        setup(&context, deps, fixture).await?;
+    let SurfaceFixture {
+        executor, target, ..
+    } = setup(&context, deps, fixture).await?;
     let tool = callers::tool_principal(target.environment_id, "shared-tool");
     let alice = callers::user("https://idp.example", "alice").propagate(tool.clone());
     let bob = callers::user("https://idp.example", "bob").propagate(tool.clone());
@@ -510,7 +481,7 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
                     caller: starter.clone(),
                     scope_card: None,
                 },
-                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+                Timestamp::now() + SCHEDULED_LATER,
             )
             .await?;
     }
@@ -519,10 +490,12 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
     let empty = surface_auth(context.account_id, &target, &[], &[]);
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         for caller in [&bob, &alice_through_other_tool] {
-            assert_denied(operate_as(&executor, &target, caller, key, operation, &empty).await?);
+            assert_denied(
+                handle_request(&executor, &target, caller, key, operation, &empty).await?,
+            );
         }
         assert_denied(
-            operate_as(
+            handle_request(
                 &executor,
                 &target,
                 &anonymous,
@@ -534,11 +507,11 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
         );
     }
     assert_success(
-        operate_as(&executor, &target, &alice, key, Operation::Status, &empty).await?,
+        handle_request(&executor, &target, &alice, key, Operation::Status, &empty).await?,
         success::Result::Status(InvocationLifecycleState::Scheduled as i32),
     );
     assert_success(
-        operate_as(&executor, &target, &alice, key, Operation::Cancel, &empty).await?,
+        handle_request(&executor, &target, &alice, key, Operation::Cancel, &empty).await?,
         success::Result::Cancelled(true),
     );
     let viewer = surface_auth(
@@ -548,7 +521,7 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
         &[],
     );
     assert_success(
-        operate_as(
+        handle_request(
             &executor,
             &target,
             &anonymous,

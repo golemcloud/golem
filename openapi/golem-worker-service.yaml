@@ -3347,6 +3347,14 @@ paths:
         required: true
         deprecated: false
         explode: true
+      - name: include
+        schema:
+          $ref: '#/components/schemas/OplogInclude'
+        in: query
+        description: Include verified claims after authorization to read the invocation's request entry.
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
@@ -6784,6 +6792,8 @@ components:
       description: |-
         An invocation with its result. `result` is present once the invocation is `completed`,
         `background-failed` or `failed`; a completed constructor run has no result.
+        `caller` is absent when the accepted request is unknown. Claims stay hidden unless requested
+        by a reader with oplog read permission for that request entry.
       required:
       - summary
       properties:
@@ -6791,6 +6801,8 @@ components:
           $ref: '#/components/schemas/InvocationSummary'
         result:
           $ref: '#/components/schemas/InvocationOutcome'
+        caller:
+          $ref: '#/components/schemas/PublicCaller'
     InvocationBackgroundFailure:
       type: object
       title: InvocationBackgroundFailure
@@ -8443,6 +8455,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
       discriminator:
         propertyName: type
         mapping:
@@ -8506,6 +8519,7 @@ components:
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
+          SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -9119,6 +9133,18 @@ components:
             - RolledBackRemoteTransaction
             example: RolledBackRemoteTransaction
       - $ref: '#/components/schemas/r#RolledBackRemoteTransactionParams'
+    PublicOplogEntry_r#SecretStandInCreatedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - SecretStandInCreated
+            example: SecretStandInCreated
+      - $ref: '#/components/schemas/r#SecretStandInCreatedParams'
     PublicOplogEntry_r#SetRetryPolicyParams:
       allOf:
       - type: object
@@ -11839,6 +11865,44 @@ components:
             - permission-card
           value:
             $ref: '#/components/schemas/PermissionCardValuePayload'
+    SecretOwner:
+      type: object
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - environment
+      - type: object
+        required:
+        - kind
+        - agentId
+        - fingerprint
+        properties:
+          kind:
+            type: string
+            enum:
+            - agent
+          agentId:
+            type: string
+            format: uuid
+          fingerprint:
+            type: string
+            format: uuid
+      - type: object
+        required:
+        - kind
+        - toolName
+        properties:
+          kind:
+            type: string
+            enum:
+            - tool
+          toolName:
+            type: string
     SecretSpec:
       type: object
       properties:
@@ -11851,20 +11915,22 @@ components:
       type: object
       required:
       - secretId
-      - version
+      - environmentId
+      - owner
       - resolvedAt
       properties:
         secretId:
           type: string
           format: uuid
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        owner:
+          $ref: '#/components/schemas/SecretOwner'
         configKey:
           type: array
           items:
             type: string
           nullable: true
-        version:
-          type: integer
-          format: uint64
         resolvedAt:
           type: string
           format: date-time
@@ -13459,6 +13525,18 @@ components:
         beginIndex:
           type: integer
           format: uint64
+    r#SecretStandInCreatedParams:
+      type: object
+      title: r#SecretStandInCreatedParams
+      required:
+      - timestamp
+      - secret
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        secret:
+          type: string
     r#SetRetryPolicyParams:
       type: object
       title: r#SetRetryPolicyParams
