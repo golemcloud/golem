@@ -42,7 +42,7 @@ use uuid::Uuid;
 inherit_test_dep!(Tracing);
 inherit_test_dep!(DockerPostgresRdb);
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 7] = [
     "oidc_pending_login",
     "oidc_session",
     "oidc_pkce_pending",
@@ -50,7 +50,6 @@ const TABLES: [&str; 8] = [
     "oidc_pkce_bearer",
     "mcp_pending_auth",
     "mcp_proxy_code",
-    "mcp_session",
 ];
 
 /// Every record that the writer store stores, except the live session, expires after this delay.

@@ -56,7 +56,7 @@ The server settings are shared by all binaries. Choices use lowercase values. Sw
 
 The [single-node example](https://github.com/golemcloud/golem/blob/main/cli/golem/config/self-host-single-node.toml) and [multi-node example](https://github.com/golemcloud/golem/blob/main/cli/golem/config/self-host-multi-node.toml) contain no credentials. Supply credentials separately.
 
-With `cache.enabled = true`, gateway sessions live in Redis even when `state_store = "postgres"`. The MCP session store inherits the gateway session store unless `advanced.worker_service.mcp.session_storage` overrides it. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Cache loss or a switch between session stores can require users to authenticate again. The server does not copy sessions between stores.
+With `cache.enabled = true`, gateway sessions live in Redis even when `state_store = "postgres"`. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Cache loss or a switch between session stores can require users to authenticate again. The server does not copy sessions between stores.
 
 On macOS, explicitly set `filesystem_snapshots.enabled = false` when you select `Directory` or `Temporary` filesystem storage. These modes do not support copy-on-write snapshots.
 
