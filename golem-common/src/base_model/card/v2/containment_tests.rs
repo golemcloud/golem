@@ -884,6 +884,25 @@ fn exceptions_apply_before_containment() {
     let started = std::time::Instant::now();
     assert!(source.contains(&child, &w).is_ok());
     assert!(started.elapsed() < Duration::from_secs(5));
+    for n in [16, 40] {
+        let child = Card {
+            ancestors: vec![source.id.clone()],
+            ..w.card(
+                2,
+                &[&format!(
+                    "filesystem(?agent) @ * : read : /{}y",
+                    "a/".repeat(n)
+                )],
+                &[&format!(
+                    "filesystem(?agent) @ * : read : /{}x",
+                    "**/".repeat(n)
+                )],
+            )
+        };
+        let started = std::time::Instant::now();
+        assert!(source.contains(&child, &w).is_ok());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
     let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));

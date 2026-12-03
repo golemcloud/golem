@@ -604,7 +604,10 @@ fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool 
     }
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
-        (R::Filesystem(a), R::Filesystem(b)) => Subsumes::subsumes(a, b),
+        (
+            R::Filesystem(FilesystemResourcePattern::Path(a)),
+            R::Filesystem(FilesystemResourcePattern::Path(b)),
+        ) => path_contains(&a.segments, &b.segments),
         (R::Network(a), R::Network(b)) => Subsumes::subsumes(a, b),
         (R::Secret(a), R::Secret(b)) => Subsumes::subsumes(a, b),
         (R::Tool(a), R::Tool(b)) => Subsumes::subsumes(a, b),
@@ -1054,31 +1057,60 @@ fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bool {
     }
 }
 
-/// Whether two path patterns match a common path. Each pair of positions is checked once, so
-/// the cost grows with the product of the path lengths, whatever the number of globstars.
+/// Whether two path patterns match a common path. The table holds one answer for each pair
+/// of positions, so the work is the product of the path lengths and needs no recursion.
 fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentPattern]) -> bool {
     use FilesystemPathSegmentPattern as S;
-    fn from(
-        a: &[FilesystemPathSegmentPattern],
-        b: &[FilesystemPathSegmentPattern],
-        (i, j): (usize, usize),
-        checked: &mut HashSet<(usize, usize)>,
-    ) -> bool {
-        // A pair checked before gave no overlap: an overlap ends the whole search at once.
-        if !checked.insert((i, j)) {
-            return false;
+    // `below[j]` answers for the positions (i + 1, j), and `row[j]` for (i, j).
+    let mut below = vec![false; b.len() + 1];
+    for i in (0..=a.len()).rev() {
+        let mut row = vec![false; b.len() + 1];
+        for j in (0..=b.len()).rev() {
+            row[j] = match (a.get(i), b.get(j)) {
+                (None, None) => true,
+                (Some(S::GlobStar), _) => below[j] || (j < b.len() && row[j + 1]),
+                (_, Some(S::GlobStar)) => row[j + 1] || (i < a.len() && below[j]),
+                (None, _) | (_, None) => false,
+                (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
+                _ => below[j + 1],
+            };
         }
-        let mut next = |position| from(a, b, position, checked);
-        match (a.get(i), b.get(j)) {
-            (None, None) => true,
-            (Some(S::GlobStar), _) => next((i + 1, j)) || (j < b.len() && next((i, j + 1))),
-            (_, Some(S::GlobStar)) => next((i, j + 1)) || (i < a.len() && next((i + 1, j))),
-            (None, _) | (_, None) => false,
-            (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
-            _ => next((i + 1, j + 1)),
-        }
+        below = row;
     }
-    from(a, b, (0, 0), &mut HashSet::new())
+    below[0]
+}
+
+/// Whether the path pattern `parent` matches every path that `child` matches, with the same
+/// answers as the 1.6 subsumption of filesystem paths. The table holds one answer for each
+/// pair of positions, so the work is the product of the path lengths and needs no recursion.
+fn path_contains(
+    parent: &[FilesystemPathSegmentPattern],
+    child: &[FilesystemPathSegmentPattern],
+) -> bool {
+    use FilesystemPathSegmentPattern as S;
+    // `below[j]` answers for the positions (i + 1, j), and `row[j]` for (i, j).
+    let mut below = vec![false; child.len() + 1];
+    for i in (0..=parent.len()).rev() {
+        let mut row = vec![false; child.len() + 1];
+        for j in (0..=child.len()).rev() {
+            row[j] = match parent.get(i) {
+                None => j == child.len(),
+                Some(S::GlobStar) => {
+                    i + 1 == parent.len() || below[j] || (j < child.len() && row[j + 1])
+                }
+                Some(segment) => {
+                    let covers = match (segment, child.get(j)) {
+                        (S::Star, Some(S::Literal(_) | S::Star)) => true,
+                        (S::Literal(x), Some(S::Literal(y))) => x == y,
+                        _ => false,
+                    };
+                    covers && below[j + 1]
+                }
+            };
+        }
+        below = row;
+    }
+    below[0]
 }
 
 fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
