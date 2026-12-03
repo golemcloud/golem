@@ -87,7 +87,7 @@ The `/mcp` protocol endpoint keeps no MCP session. Any replica can authenticate 
 
 OAuth sign-in is separate from `/mcp` protocol requests. If the authorization request, its callback, and the client's token request can reach more than one replica, those replicas must use the same gateway session store (`gateway_session_storage`).
 
-A replica keeps a running tool call and its response stream in its own memory, on the connection of the request. The server issues no `Mcp-Session-Id`. `GET` and `DELETE` on `/mcp` get `405`. The server ignores `Last-Event-ID`. Because of this, a client cannot resume a cut response stream. `notifications/cancelled` cancels no call, so the call runs to its end on its replica.
+A replica keeps a running tool call and its response stream in its own memory, on the connection of the request. The server issues no `Mcp-Session-Id`. The stateless transport returns `405 Method Not Allowed` with `Allow: POST` for `GET` and `DELETE` on `/mcp`. On a protected deployment, authentication returns `401 Unauthorized` first if the request has no valid bearer token. The server ignores `Last-Event-ID`. Because of this, a client cannot resume a cut response stream. `notifications/cancelled` cancels no call, so the call runs to its end on its replica.
 
 ### Worker Executor
 

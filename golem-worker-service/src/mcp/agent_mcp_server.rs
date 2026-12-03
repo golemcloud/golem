@@ -442,6 +442,17 @@ mod tests {
             phase: Mutex<LookupPhase>,
         }
 
+        impl Lookup {
+            fn stale(cached: Arc<McpDeployment>, replacement: Arc<McpDeployment>) -> Self {
+                Self {
+                    phase: Mutex::new(LookupPhase::Stale {
+                        cached,
+                        replacement,
+                    }),
+                }
+            }
+        }
+
         #[async_trait::async_trait]
         impl McpCapabilityLookup for Lookup {
             async fn get(
@@ -518,12 +529,16 @@ mod tests {
                    "params": {"name": name, "arguments": {}}})
         }
 
-        fn stateless(harness: &InvocationHarness, native: bool) -> StatelessServing {
-            StatelessServing(Arc::new(McpDeployment::new(harness.compiled_mcp(
+        fn initial_deployment(harness: &InvocationHarness, native: bool) -> Arc<McpDeployment> {
+            Arc::new(McpDeployment::new(harness.compiled_mcp(
                 "tools.example.com",
                 DeploymentRevision::INITIAL,
                 native,
-            ))))
+            )))
+        }
+
+        fn stateless(harness: &InvocationHarness, native: bool) -> StatelessServing {
+            StatelessServing(initial_deployment(harness, native))
         }
 
         #[test]
@@ -541,23 +556,19 @@ mod tests {
         #[test]
         async fn tool_set_changed_gives_the_error_and_no_notification() {
             let harness = InvocationHarness::with_run_method(AgentMode::Durable);
-            let serving = stateless(&harness, true);
+            let cached = initial_deployment(&harness, true);
             let replacement = Arc::new(McpDeployment::new(harness.compiled_mcp(
                 "tools.example.com",
                 DeploymentRevision::INITIAL.next().unwrap(),
                 false,
             )));
-            let lookup = Lookup {
-                phase: Mutex::new(LookupPhase::Stale {
-                    cached: serving.0.clone(),
-                    replacement,
-                }),
-            };
+            let lookup = Lookup::stale(cached.clone(), replacement);
             let refused = messages(
                 &endpoint(&harness, lookup),
-                post(call(1, "native"), serving),
+                post(call(1, "native"), StatelessServing(cached)),
             )
             .await;
+            assert_eq!(harness.native_session_keys().len(), 1);
             assert_eq!(refused.len(), 1, "{refused:?}");
             assert_eq!(refused[0]["id"], 1);
             assert_eq!(refused[0]["error"]["code"], -32602);
