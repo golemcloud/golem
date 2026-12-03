@@ -1,0 +1,24 @@
+# Measurement shapes
+
+A shape specifies the compute layout for a scalability ceiling run. The table gives the Golem Cloud layouts. CPU and memory values are per node.
+
+| Shape | Worker executors | Executor node | Worker service, registry, and compilation | Shard managers and etcd |
+| --- | ---: | --- | --- | --- |
+| `single` | 1 | `c8gd.2xlarge`, 8 vCPU, 16 GiB | All services share the executor node | One shard manager in single mode |
+| `small` | 2 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 3 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+| `medium` | 5 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 5 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+| `large` | 10 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 10 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+
+The `c8gd` and `m7g` nodes use ARM64. Do not use an ARM64 result to infer an x86 ceiling.
+
+## What each result records
+
+Each result records the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
+
+The shape does not specify the stores. Each result records the state stores, the blob store, whether the cache was enabled, and the applicable capacities. For Aurora, it records the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It also records the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+
+## Workloads and bounds
+
+Each ceiling measures one workload agent and records its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
+
+Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The default bounds are 32 running invocations and 1,024 pending invocations per agent. Each result records the bounds that were in effect for the run, even if they differ from the defaults.
