@@ -21,7 +21,7 @@ use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::TextOutput;
 use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
-use golem_common::model::oplog::{LogLevel, PublicOplogEntry, PublicOplogPageEntry};
+use golem_common::model::oplog::{LogLevel, OplogCursor, PublicOplogEntry, PublicOplogPageEntry};
 use golem_common::model::{InvocationId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,23 @@ impl AgentLogEntryView {
                 size: Some(entry.size),
             }),
         }
+    }
+
+    /// The entries of a page of a read of the whole recorded output that lie at or before `end`,
+    /// the last oplog index when the read started, and the cursor of the next page when that page
+    /// starts at or before `end`. The read stops at `end`, so output that the agent writes while
+    /// the read runs does not make the read longer.
+    pub fn page_up_to(
+        entries: Vec<PublicOplogPageEntry>,
+        next: Option<OplogCursor>,
+        end: u64,
+    ) -> (Vec<Self>, Option<OplogCursor>) {
+        let entries = entries
+            .into_iter()
+            .filter_map(Self::from_page_entry)
+            .take_while(|entry| entry.oplog_index <= end)
+            .collect();
+        (entries, next.filter(|next| next.next_oplog_index <= end))
     }
 
     /// The lines of the entry as `golem agent stream` shows them.
@@ -209,5 +226,58 @@ impl TextOutput for AgentLogPageView {
             print_line("");
             print_line(format!("Cursor of the next page: {cursor}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::component::ComponentRevision;
+    use golem_common::model::oplog::{OmittedOplogEntry, OplogIndex, PublicOplogEntryAttribution};
+    use test_r::test;
+
+    fn omitted(oplog_index: u64) -> PublicOplogPageEntry {
+        PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+            oplog_index: OplogIndex::from_u64(oplog_index),
+            attribution: PublicOplogEntryAttribution::agent(),
+            timestamp: Timestamp::now_utc(),
+            entry_type: "Log".to_string(),
+            size: 1,
+            component_revision: ComponentRevision::INITIAL,
+        })
+    }
+
+    fn cursor(next_oplog_index: u64) -> OplogCursor {
+        OplogCursor {
+            next_oplog_index,
+            current_component_revision: 0,
+            query_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_read_of_the_whole_output_stops_at_the_end_of_the_oplog_when_it_started() {
+        let (entries, next) = AgentLogEntryView::page_up_to(
+            vec![omitted(3), omitted(7), omitted(9)],
+            Some(cursor(10)),
+            7,
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>(),
+            vec![3, 7],
+            "entries written after the read started are not shown"
+        );
+        assert!(next.is_none(), "the read does not go on past its end");
+
+        let (entries, next) = AgentLogEntryView::page_up_to(vec![omitted(3)], Some(cursor(8)), 8);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            next.map(|next| next.next_oplog_index),
+            Some(8),
+            "the read goes on while the next page starts at or before its end"
+        );
     }
 }
