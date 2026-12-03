@@ -49,8 +49,6 @@ inherit_test_dep!(
 );
 
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a finished invocation gets to settle wrongly before the test checks that it did not.
-const SETTLE_GRACE: Duration = Duration::from_secs(1);
 /// The cause the host records when a method ends `cancelled` without a recorded request.
 const UNREQUESTED_CANCEL: &str =
     "The agent returned `cancelled`, but no cancel request was recorded for the invocation";
@@ -581,12 +579,11 @@ async fn a_request_passes_through_a_dropped_call_to_its_callee(
     Ok(())
 }
 
-/// While the target has not answered the cancel of a dropped call, the caller's invocation does
-/// not settle; it settles once the target answered, and the target honours the request.
+/// A committed drop intent lets the caller settle while the target's cancel request is held.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn the_caller_settles_only_after_the_target_answered_the_cancel_of_a_dropped_call(
+async fn the_caller_settles_after_the_drop_intent_commits_without_the_target_answer(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
@@ -600,12 +597,21 @@ async fn the_caller_settles_only_after_the_target_answered_the_cancel_of_a_dropp
         .await?;
     let dropped = drop_cooperative_call(&executor, &component, "idiom-held", &held).await?;
 
-    // The method returned, but its invocation waits for the target's answer.
     wait_for_finished(&executor, &dropped.caller, &dropped.caller_invocation).await?;
-    tokio::time::sleep(SETTLE_GRACE).await;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
     assert!(
-        !settled(&executor, &dropped.caller, &dropped.caller_invocation).await,
-        "the caller settled before the target answered the cancel"
+        executor
+            .stored_oplog(&dropped.caller.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                OplogEntry::Cancelled {
+                    awaited_rpc_binding: Some(_),
+                    ..
+                }
+            )),
+        "the caller settled without a committed outbound cancellation intent"
     );
     assert_eq!(
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
@@ -628,6 +634,183 @@ async fn the_caller_settles_only_after_the_target_answered_the_cancel_of_a_dropp
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
         1
     );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_replay_opening_dropped_before_session_construction_commits_its_intent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor_test_utils::ReplayAdmissionStage;
+
+    for teardown in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                configure: Some(Arc::new(|config| {
+                    config.oplog.max_operations_before_commit = u64::MAX
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_rpc_rust)
+            .store()
+            .await?;
+        let callee_key = agent_key!("RpcBlockingCounter", "opening-drop-callee");
+        let callee = executor
+            .start_agent(&component.id, callee_key.clone())
+            .await?;
+        let caller_key = agent_key!("CancelTester", "opening-drop-caller");
+        let caller = executor
+            .start_agent(&component.id, caller_key.clone())
+            .await?;
+        let promise = create_promise(&executor, &component, &callee_key).await?;
+        let drop_after = create_promise(&executor, &component, &caller_key).await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &caller_key,
+                &key,
+                "drop_cooperative_call_when_released",
+                crate::raw_params(vec![
+                    "opening-drop-callee".to_value(),
+                    promise,
+                    4u64.to_value(),
+                    drop_after.clone(),
+                ]),
+            )
+            .await?;
+        let caller_invocation = executor
+            .external_invocation_key(
+                &caller.agent_id,
+                &key,
+                "drop_cooperative_call_when_released",
+            )
+            .await?;
+        let callee_invocation = wait_for_started_call(&executor, &callee).await?;
+        let mut terminal = executor
+            .gate_before_next_oplog_commit(&caller.agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Cancelled {
+                        awaited_rpc_binding: Some(_),
+                        ..
+                    }
+                )
+            })
+            .await;
+        executor
+            .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+            .await?;
+        tokio::time::timeout(OUTCOME_TIMEOUT, terminal.entered()).await?;
+        assert!(
+            !executor
+                .stored_oplog(&caller.agent_id)
+                .await
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+        );
+        terminal.abort();
+        drop(executor);
+
+        let held = HeldCancels::default();
+        let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+        let mut opening = executor.gate_next_replay_access_admission(
+            &caller.agent_id,
+            "invoke_and_await",
+            ReplayAdmissionStage::AfterStart,
+        );
+        // This checkpoint is called only after the guest has destroyed the opening future.
+        let mut checkpoint = executor.gate_next_replay_access_admission(
+            &caller.agent_id,
+            "wait-until",
+            ReplayAdmissionStage::BeforeScope,
+        );
+        let resume = create_promise(&executor, &component, &caller_key);
+        let release = async {
+            tokio::time::timeout(OUTCOME_TIMEOUT, opening.entered()).await?;
+            tokio::time::timeout(OUTCOME_TIMEOUT, checkpoint.entered()).await?;
+            assert_eq!(held.count(), 0);
+            if teardown {
+                // This API waits for retirement, including Store disposal, while the opening
+                // remains held. Signalling an interrupt alone would race the drop cleanup.
+                tokio::time::timeout(OUTCOME_TIMEOUT, executor.interrupt(&caller)).await??;
+            }
+            opening.release();
+            checkpoint.release();
+            if !teardown {
+                wait_for_settled(&executor, &caller, &caller_invocation).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (resumed, released) = tokio::join!(resume, release);
+        released?;
+        if teardown {
+            assert!(resumed.is_err());
+            assert!(
+                !executor
+                    .stored_oplog(&caller.agent_id)
+                    .await
+                    .iter()
+                    .any(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+            );
+            assert_eq!(held.count(), 0);
+            continue;
+        }
+        resumed?;
+        let entries = executor.stored_oplog(&caller.agent_id).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry,
+                    OplogEntry::Cancelled {
+                        awaited_rpc_binding: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            executor
+                .attached_agent_status(&caller.agent_id)
+                .await?
+                .awaited_rpc
+                .pending_cancellations
+                .len(),
+            1
+        );
+        assert_eq!(
+            cancel_requests(&executor, &callee, &callee_invocation).await,
+            0
+        );
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            while held.count() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        held.release();
+        assert_eq!(
+            wait_for_outcome(&executor, &callee, callee_invocation).await?,
+            InvocationLifecycleState::Cancelled
+        );
+        assert_eq!(
+            cancel_requests(&executor, &callee, &callee_invocation).await,
+            1
+        );
+        assert_eq!(get_value(&executor, &component, &callee_key).await?, 4);
+    }
     Ok(())
 }
 
@@ -815,18 +998,6 @@ async fn wait_for_settled(
         is_settlement_of(entry, invocation_id)
     })
     .await
-}
-
-async fn settled(
-    executor: &TestWorkerExecutor,
-    agent: &OwnedAgentId,
-    invocation_id: &InvocationId,
-) -> bool {
-    executor
-        .stored_oplog(&agent.agent_id)
-        .await
-        .iter()
-        .any(|entry| is_settlement_of(entry, invocation_id))
 }
 
 fn is_settlement_of(entry: &OplogEntry, invocation_id: &InvocationId) -> bool {

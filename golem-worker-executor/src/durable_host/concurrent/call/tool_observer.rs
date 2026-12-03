@@ -381,6 +381,7 @@ mod tests {
             start_idx: OplogIndex::from_u64(17),
             state,
             cancellation_span_id: None,
+            cancellation_recorder: None,
             span_observer: None,
             host_internal_calls: true,
             execution_scope: CallExecutionScope {
