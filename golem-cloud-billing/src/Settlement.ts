@@ -297,8 +297,8 @@ export type HoldReason =
   /** A settlement checkout is `open`: Polar can still take its payment. */
   | "openSettlement"
   /**
-   * Polar took the payment of a settlement checkout (`confirmed`), and the webhook of its
-   * settlement order has not come.
+   * Polar took the payment of a settlement checkout (`confirmed` or `succeeded`), and the app has
+   * not handled the webhook of its settlement order.
    */
   | "paidSettlement"
 

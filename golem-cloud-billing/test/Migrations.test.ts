@@ -259,6 +259,19 @@ describe("database roles", () => {
     })
   })
 
+  it("refuses to start the web app and the cleanup when their roles cannot read settlement_checkouts", async () => {
+    const table = `"${registry.ownerConfig.db.schema}".settlement_checkouts`
+    const unreadable = `the role of the app cannot read ${registry.ownerConfig.db.schema}.settlement_checkouts.`
+    await registry.admin.query(`REVOKE ALL ON ${table} FROM "${registry.roles.web}", "${registry.roles.cleanup}"`)
+    try {
+      await expect(startWebApp(registry.configs.web)).rejects.toThrow(unreadable)
+      await expect(cleanup(registry.configs.cleanup)).rejects.toThrow(unreadable)
+    } finally {
+      await registry.admin.query(`GRANT SELECT, INSERT, UPDATE ON ${table} TO "${registry.roles.web}"`)
+      await registry.admin.query(`GRANT SELECT ON ${table} TO "${registry.roles.cleanup}"`)
+    }
+  })
+
   it("starts the web app, the usage push and the cleanup with the grants of their roles", async () => {
     await expect(startWebApp(registry.configs.web)).resolves.toBeDefined()
     await expect(pushUsage(registry.configs.push)).resolves.toEqual({ created: 0, sent: 0, held: 0 })

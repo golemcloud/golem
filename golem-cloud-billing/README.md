@@ -71,7 +71,9 @@ times.
 In the hosted deployment, `ci-scripts/setup-cloud-billing.sh` of golem-cloud creates one role for
 `migrate` and one for each workload. Each workload role has USAGE on the schemas `billing` and
 `public`, and only the privileges that the workload needs. `test/registry.ts` gives the tests the
-same grants.
+same grants. A table that `migrate` creates gets its grants only when the script runs again. The
+web app and the cleanup refuse to start while their role cannot read `polar_checkouts` and
+`settlement_checkouts`, which every query of the unfinished checkouts reads.
 
 - `golem_cloud_billing` owns the schema `billing` and every table in it. Only `migrate` uses it. It
   has no privilege on the registry tables.
