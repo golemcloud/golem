@@ -41,8 +41,8 @@
 //! It does not check which cards may be revoked (`managed_by`, system cards). Every other RPC
 //! answers `Status::unimplemented` with its name.
 
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, future, stream};
 use golem_api_grpc::proto::golem::common::ErrorBody;
 use golem_api_grpc::proto::golem::registry::v1::registry_service_server::{
     RegistryService, RegistryServiceServer,
@@ -55,7 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::wrappers::{TcpListenerStream, WatchStream};
 use tokio_util::task::AbortOnDropHandle;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status};
@@ -324,25 +324,19 @@ impl Handler {
         &self,
         request: SubscribeRegistryInvalidationsRequest,
     ) -> BoxStream<'static, Result<RegistryInvalidationEvent, Status>> {
-        let events = self.invalidations.subscribe();
-        futures::stream::unfold(
-            (events, request.last_seen_event_id),
-            |(mut events, last_seen_event_id)| async move {
-                loop {
-                    let next = events
-                        .borrow_and_update()
-                        .iter()
-                        .find(|event| last_seen_event_id.is_none_or(|last| event.event_id > last))
-                        .cloned();
-                    if let Some(event) = next {
-                        let event_id = event.event_id;
-                        return Some((Ok(event), (events, Some(event_id))));
-                    }
-                    events.changed().await.ok()?;
+        WatchStream::new(self.invalidations.subscribe())
+            .scan(request.last_seen_event_id, |last_seen_event_id, events| {
+                let new: Vec<_> = events
+                    .into_iter()
+                    .filter(|event| last_seen_event_id.is_none_or(|last| event.event_id > last))
+                    .collect();
+                if let Some(event) = new.last() {
+                    *last_seen_event_id = Some(event.event_id);
                 }
-            },
-        )
-        .boxed()
+                future::ready(Some(stream::iter(new.into_iter().map(Ok))))
+            })
+            .flatten()
+            .boxed()
     }
 }
 
