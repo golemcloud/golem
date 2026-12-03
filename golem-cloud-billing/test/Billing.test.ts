@@ -1914,12 +1914,14 @@ describe("Polar billing", () => {
         customer_email: "octocat@example.com",
         customer_name: "Octo Cat",
         customer_ip_address: "198.51.100.7",
-        success_url: `${baseUrl}/?settlement_orders=order_1`,
+        success_url: `${baseUrl}/`,
         return_url: `${baseUrl}/`,
         allow_discount_codes: false,
         metadata: { golem_settled_order_ids: "order_1" }
       })
-      const returned = await page(jar, "/?settlement_orders=order_1")
+      // Polar has the payment, and returns the person to the page before the webhook comes.
+      upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
+      const returned = await page(jar)
       expect(returned).toContain("Golem records the payment within one minute")
       expect(returned).not.toContain("Settle $")
 
@@ -1929,7 +1931,7 @@ describe("Polar billing", () => {
       expect(await settledOrders()).toEqual([
         { order_id: "order_1", settlement_order_id: "order_settlement_1", currency: "usd", amount: 345 }
       ])
-      const reloaded = await page(jar, "/?settlement_orders=order_1")
+      const reloaded = await page(jar)
       expect(reloaded).not.toContain("Polar has your payment")
       expect(reloaded).toContain("<h1>Free</h1>")
 
@@ -1982,18 +1984,18 @@ describe("Polar billing", () => {
         prices: {
           [polarSettlementProductId]: [{ amount_type: "fixed", price_amount: 4485, price_currency: "usd", tax_behavior: "inclusive" }]
         },
-        success_url: `${baseUrl}/?settlement_orders=${batch.join("%2C")}`,
+        success_url: `${baseUrl}/`,
         metadata: { golem_settled_order_ids: batch.join(",") }
       })
-      const returnedPath = `/?settlement_orders=${batch.join("%2C")}`
-      expect(await page(jar, returnedPath)).toContain("Polar has your payment")
+      upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
+      expect(await page(jar)).toContain("Polar has your payment")
 
       await deliver(
         "order.paid",
         settlementOrder(accountId, { subtotal_amount: 4485, net_amount: 4485, metadata: { golem_settled_order_ids: batch.join(",") } })
       )
 
-      const returned = await page(jar, returnedPath)
+      const returned = await page(jar)
       expect(returned).not.toContain("Polar has your payment")
       expect(returned).toContain("Settle $3.45")
       expect(upstreams.planOf(accountId).planId).toBe(suspendedPlanId)
@@ -2155,14 +2157,13 @@ describe("Polar billing", () => {
       // Polar collects `order_1` itself, and the account owes `order_2` now.
       await deliver("order.paid", order(accountId, { ...lastOrder, ...paidLater }))
       await deliver("order.created", order(accountId, { ...lastOrder, id: "order_2" }))
-      expect(await page(jar)).toContain("Settle $3.45")
+      expect(await page(jar)).toContain("After that time, settle $3.45 here.")
 
       const response = await postSettle(jar)
 
-      const notice = `${baseUrl}/?settlement_open_until=${expiresAt.getTime()}`
-      expect(response.headers.get("location")).toBe(notice)
+      expect(response.headers.get("location")).toBe(`${baseUrl}/`)
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
-      const html = await page(jar, notice.slice(baseUrl.length))
+      const html = await page(jar)
       expect(html).toContain(
         `An earlier checkout for paid overage is open until ${longDateTime.format(expiresAt)} UTC. It is for other invoices or another amount than you owe now, so do not pay it. After that time, settle $3.45 here.`
       )
@@ -2186,10 +2187,13 @@ describe("Polar billing", () => {
       const expiresAt = upstreams.checkouts.get("polar_c_1")!.expiresAt
 
       await deliver("order.updated", order(accountId, { ...withCredit, status: "void", modified_at: new Date().toISOString() }))
-      expect(await page(jar)).toContain("Settle $3.86")
+      expect(await page(jar)).toContain("After that time, settle $3.86 here.")
       const response = await postSettle(jar)
 
-      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_open_until=${expiresAt.getTime()}`)
+      expect(response.headers.get("location")).toBe(`${baseUrl}/`)
+      expect(await page(jar)).toContain(
+        `An earlier checkout for paid overage is open until ${longDateTime.format(expiresAt)} UTC.`
+      )
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
     })
 
@@ -2200,6 +2204,11 @@ describe("Polar billing", () => {
       upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
       await deliver("order.paid", settlementOrder(accountId, { subtotal_amount: 344, net_amount: 344 }))
       expect(await settledOrders()).toEqual([])
+      // The page offers the settlement again, also at the return URL of earlier checkouts: the page
+      // reads the settlement checkouts, not the URL.
+      const html = await page(jar, "/?settlement_orders=order_1")
+      expect(html).not.toContain("Polar has your payment")
+      expect(html).toContain(`action="/billing/settle"`)
 
       const response = await postSettle(jar)
 
@@ -2231,7 +2240,8 @@ describe("Polar billing", () => {
 
       const response = await postSettle(jar)
 
-      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(response.headers.get("location")).toBe(`${baseUrl}/`)
+      expect(await page(jar)).toContain("Polar has your payment")
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
       await deliver("order.paid", settlementOrder(accountId))
       expect(await settledOrders()).toHaveLength(1)
@@ -2258,7 +2268,8 @@ describe("Polar billing", () => {
       )
       const response = await postSettle(jar)
 
-      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(response.headers.get("location")).toBe(`${baseUrl}/`)
+      expect(await page(jar)).toContain("Polar has your payment")
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
     })
 
@@ -2273,18 +2284,13 @@ describe("Polar billing", () => {
         // Polar takes no payment after the expiry, and its job has not closed the checkout yet.
         upstreams.checkouts.get("polar_c_1")!.expiresAt = new Date(Date.now() - MINUTE)
 
-        const before = Date.now()
         const response = await postSettle(jar)
 
-        const location = new URL(response.headers.get("location")!)
-        expect(`${location.origin}${location.pathname}`).toBe(`${baseUrl}/`)
-        const until = Number(location.searchParams.get("settlement_closing_until"))
-        expect(until).toBeGreaterThanOrEqual(before + 15 * MINUTE)
-        expect(until).toBeLessThanOrEqual(Date.now() + 15 * MINUTE)
+        expect(response.headers.get("location")).toBe(`${baseUrl}/`)
         expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
-        const html = await page(jar, `${location.pathname}${location.search}`)
+        const html = await page(jar)
         expect(html).toContain(
-          `An earlier checkout for paid overage has expired, and Polar has not closed it yet. Settle ${debtChanges ? "$6.90" : "$3.45"} here after ${longDateTime.format(new Date(until))} UTC.`
+          `An earlier checkout for paid overage has expired, and Polar has not closed it yet. Polar closes it within 15 minutes. Then reload the page to settle ${debtChanges ? "$6.90" : "$3.45"} here.`
         )
         expect(html).not.toContain(`action="/billing/settle"`)
 
@@ -2299,15 +2305,6 @@ describe("Polar billing", () => {
 
     it("asks the person to wait while Polar reports an expired settlement checkout of another debt open, and then starts a new one", () =>
       waitsForExpiredCheckout(true))
-
-    it("shows the page with a settlement_open_until out of the range of a date", async () => {
-      const { jar, accountId } = await signedIn()
-      await unpaidAfterEnd(accountId)
-
-      const html = await page(jar, "/?settlement_open_until=1e20")
-
-      expect(html).toContain(`action="/billing/settle"`)
-    })
 
     it("holds the account while the settlement checkout is open, also after Polar collects the order, until Polar expires it", async () => {
       const { jar, accountId } = await signedIn()
@@ -2335,7 +2332,8 @@ describe("Polar billing", () => {
 
       const response = await postSettle(jar)
 
-      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(response.headers.get("location")).toBe(`${baseUrl}/`)
+      expect(await page(jar)).toContain("Polar has your payment")
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
       const paidSettlementHold =
         "Polar has a payment for paid overage, and Golem Cloud billing has not recorded it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at sales@golem.cloud."
@@ -2617,6 +2615,7 @@ describe("Polar billing", () => {
         const { jar, accountId } = await signedIn()
         await unpaidAfterEnd(accountId)
         const owedByPolar = ["order_1"]
+        const ordered = new Set(["order_1"])
         const collectedByPolar = new Set<string>()
         let nextOrder = 2
         let lastTab: string | undefined
@@ -2632,7 +2631,7 @@ describe("Polar billing", () => {
           payments.push(payment)
         }
 
-        const checkInvariants = (label: string) => {
+        const checkInvariants = async (label: string) => {
           const settlementCheckouts = [...upstreams.checkouts.keys()]
           // I1: at most one settlement checkout can take a payment.
           expect(settlementCheckouts.filter(payable).length, `${label}: payable checkouts`).toBeLessThanOrEqual(1)
@@ -2640,6 +2639,34 @@ describe("Polar billing", () => {
           // handled yet.
           if (settlementCheckouts.some(payable) || pending.length > 0) {
             expect(upstreams.deletionHolds.has(accountId), `${label}: deletion hold`).toBe(true)
+          }
+          // The page that the person sees, also when Polar returns them to it after a payment.
+          const html = await page(jar)
+          const form = html.includes(`action="/billing/settle"`)
+          const settledIds = new Set((await settledOrders()).map((row) => row.order_id))
+          const owed = [...ordered].filter((id) => !collectedByPolar.has(id) && !settledIds.has(id))
+          const open = settlementCheckouts.filter((id) => upstreams.checkouts.get(id)!.status === "open")
+          // P1: while the account owes orders and Polar has a payment that no webhook handled, the
+          // page says so and offers no settlement.
+          if (pending.length > 0 && owed.length > 0) {
+            expect(html, `${label}: payment notice`).toContain("Polar has your payment")
+            expect(form, `${label}: no settle form while a payment waits`).toBe(false)
+          }
+          // P2: with nothing that waits, the page offers the settlement of what the account owes.
+          if (pending.length === 0 && open.length === 0 && owed.length > 0) {
+            expect(form, `${label}: settle form`).toBe(true)
+          }
+          // P3: the page offers a settlement next to an open checkout only when a click goes to
+          // that checkout: it can take a payment, of the orders and the amount on the page.
+          if (form && open.length > 0) {
+            for (const checkoutId of open) {
+              const { amount, orderIds } = settlementBody(checkoutId)
+              expect(payable(checkoutId), `${label}: settle form next to an expired checkout`).toBe(true)
+              expect(amount, `${label}: settle form of another amount than the open checkout`).toBe(offeredAmount(html))
+              expect([...orderIds].sort(), `${label}: settle form of other orders than the open checkout`).toEqual(
+                [...owed].sort()
+              )
+            }
           }
         }
 
@@ -2690,6 +2717,7 @@ describe("Polar billing", () => {
               const id = `order_${nextOrder++}`
               await deliver("order.created", order(accountId, { ...lastOrder, id }))
               owedByPolar.push(id)
+              ordered.add(id)
               break
             }
             case "polarCollects": {
@@ -2732,7 +2760,7 @@ describe("Polar billing", () => {
               await sweep(new Date(Date.now() + 10 * MINUTE))
               break
           }
-          checkInvariants(label)
+          await checkInvariants(label)
         }
 
         // Polar delivers every webhook in the end.
