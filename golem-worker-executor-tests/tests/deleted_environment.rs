@@ -21,6 +21,8 @@
 use crate::Tracing;
 use anyhow::anyhow;
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::registry::v1::CursorExpiredEvent;
+use golem_api_grpc::proto::golem::registry::v1::registry_invalidation_event::Payload;
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
@@ -33,8 +35,9 @@ use golem_service_base::model::component::Component;
 use golem_test_framework::dsl::{TestDsl, within};
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, assert_worker_error, start_with_overrides,
+    EmulatedRegistryService, LastUniqueId, PrecompiledComponent, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
+    start_with_overrides,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -62,10 +65,21 @@ const LONG_SLEEP_SECS: u64 = 10;
 
 /// The registry's view of deleted environments: the component metadata lookup finds no component
 /// of a deleted environment, as the registry's lookup does.
-#[derive(Default)]
 struct Registry {
     deleted: Mutex<HashSet<EnvironmentId>>,
     held_revision_lookup: HeldLookup,
+    /// One permit for each flush of all component metadata (`invalidate_all`).
+    flushes: Semaphore,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            deleted: Mutex::default(),
+            held_revision_lookup: HeldLookup::default(),
+            flushes: Semaphore::new(0),
+        }
+    }
 }
 
 impl Registry {
@@ -75,6 +89,17 @@ impl Registry {
 
     fn restore(&self, environment_id: EnvironmentId) {
         self.deleted.lock().unwrap().remove(&environment_id);
+    }
+
+    async fn flushed(&self) -> anyhow::Result<()> {
+        within(
+            LOOKUP_TIMEOUT,
+            "a flush of all component metadata",
+            self.flushes.acquire(),
+        )
+        .await??
+        .forget();
+        Ok(())
     }
 
     fn answer(&self, metadata: Component) -> Result<Component, WorkerExecutorError> {
@@ -219,18 +244,22 @@ impl ComponentService for RegistryComponentService {
 
     async fn invalidate_all(&self) {
         self.inner.invalidate_all().await;
+        self.registry.flushes.add_permits(1);
     }
 }
 
 struct Fixture {
     executor: TestWorkerExecutor,
     registry: Arc<Registry>,
+    /// Sends the registry invalidation events that the event handler of the executor handles.
+    registry_service: EmulatedRegistryService,
     component_service: Arc<dyn ComponentService>,
     component: ComponentDto,
 }
 
-/// Starts an executor whose component lookups answer through `registry`. A registry that one
-/// test shares across a restart keeps its deletions.
+/// Starts an executor whose component lookups answer through `registry`, and whose registry
+/// event handler handles the events of `registry_service`. A registry that one test shares
+/// across a restart keeps its deletions.
 async fn start_fixture(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -238,6 +267,7 @@ async fn start_fixture(
     registry: Arc<Registry>,
 ) -> anyhow::Result<Fixture> {
     let wrapped = Arc::new(Mutex::new(None));
+    let registry_service = EmulatedRegistryService::start().await?;
     let executor = start_with_overrides(
         deps,
         context,
@@ -255,7 +285,8 @@ async fn start_fixture(
                 }
             })),
             ..Default::default()
-        },
+        }
+        .with_registry_invalidations(&registry_service),
     )
     .await?;
     let component_service = wrapped
@@ -270,6 +301,7 @@ async fn start_fixture(
     Ok(Fixture {
         executor,
         registry,
+        registry_service,
         component_service,
         component,
     })
@@ -291,16 +323,17 @@ impl Fixture {
             .await;
     }
 
-    /// Handles a `CursorExpired` event as the registry event handler does for the component
-    /// metadata and the agents: it invalidates all component metadata, and then it unloads the
-    /// agents whose environment is deleted. The handler also flushes the other caches and checks
-    /// the tracked cards again, which this method does not do.
-    async fn expire_the_cursor(&self) {
-        self.component_service.invalidate_all().await;
-        self.executor
-            .active_agents()
-            .unload_deleted_environments()
-            .await;
+    /// The registry sends `CursorExpired` to the event handler of the executor, and this method
+    /// waits until the handler has handled it. The registry sends a second `CursorExpired`. The
+    /// handler handles events in order, and it starts each `CursorExpired` with a flush of all
+    /// component metadata. So at the second flush, the handler has handled the first event.
+    async fn expire_the_cursor(&self) -> anyhow::Result<()> {
+        self.registry_service
+            .send_invalidation(Payload::CursorExpired(CursorExpiredEvent {}));
+        self.registry_service
+            .send_invalidation(Payload::CursorExpired(CursorExpiredEvent {}));
+        self.registry.flushed().await?;
+        self.registry.flushed().await
     }
 
     async fn healthcheck(&self, name: &str) -> anyhow::Result<bool> {
@@ -550,7 +583,7 @@ async fn an_agent_whose_delete_event_is_missed_is_unloaded_when_the_cursor_expir
     fixture.registry.delete(fixture.component.environment_id);
     assert!(fixture.is_cached(&agent).await);
 
-    fixture.expire_the_cursor().await;
+    fixture.expire_the_cursor().await?;
 
     // The unload awaits the first retirement, whose stop removes the agent.
     assert!(
@@ -585,7 +618,7 @@ async fn an_agent_of_another_environment_keeps_running_when_the_cursor_expires(
     let oplog_length = fixture.oplog(&agent).await.len();
     fixture.registry.delete(EnvironmentId::new());
 
-    fixture.expire_the_cursor().await;
+    fixture.expire_the_cursor().await?;
 
     assert!(fixture.executor.worker_is_loaded(&agent).await);
     assert_eq!(

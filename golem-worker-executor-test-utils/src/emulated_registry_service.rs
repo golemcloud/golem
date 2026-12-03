@@ -31,9 +31,17 @@
 //! - `RevokeCard` removes the card and its stored descendants and gives the IDs it removed. For
 //!   a card that is unknown or revoked already, it answers `NotFound`.
 //!
-//! It does not check which cards may be revoked (`managed_by`, system cards), and it sends no
-//! registry invalidations. Every other RPC answers `Status::unimplemented` with its name.
+//! It sends the registry invalidation events that a test gives to
+//! [`EmulatedRegistryService::send_invalidation`] on the `SubscribeRegistryInvalidations` stream.
+//! A subscriber gets each event after its last seen event ID, also an event that the test sent
+//! before the subscriber connected. An executor handles these events when the test passes the
+//! service with
+//! [`TestExecutorOverrides::with_registry_invalidations`](crate::TestExecutorOverrides::with_registry_invalidations).
+//!
+//! It does not check which cards may be revoked (`managed_by`, system cards). Every other RPC
+//! answers `Status::unimplemented` with its name.
 
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use golem_api_grpc::proto::golem::common::ErrorBody;
 use golem_api_grpc::proto::golem::registry::v1::registry_service_server::{
@@ -46,6 +54,7 @@ use golem_service_base::clients::registry::{GrpcRegistryService, GrpcRegistrySer
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::codec::CompressionEncoding;
@@ -134,6 +143,8 @@ impl Cards {
 #[derive(Clone)]
 pub struct EmulatedRegistryService {
     cards: Arc<Mutex<Cards>>,
+    /// Every invalidation event that the test sent, in the order of their IDs.
+    invalidations: Arc<watch::Sender<Vec<RegistryInvalidationEvent>>>,
     port: u16,
     _server: Arc<AbortOnDropHandle<()>>,
 }
@@ -143,9 +154,13 @@ impl EmulatedRegistryService {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let cards = Arc::new(Mutex::new(Cards::default()));
-        let service = RegistryServiceServer::new(Handler(cards.clone()))
-            .accept_compressed(CompressionEncoding::Gzip)
-            .send_compressed(CompressionEncoding::Gzip);
+        let invalidations = Arc::new(watch::Sender::new(Vec::new()));
+        let service = RegistryServiceServer::new(Handler {
+            cards: cards.clone(),
+            invalidations: invalidations.clone(),
+        })
+        .accept_compressed(CompressionEncoding::Gzip)
+        .send_compressed(CompressionEncoding::Gzip);
         let server = tokio::spawn(async move {
             if let Err(error) = tonic::transport::Server::builder()
                 .add_service(service)
@@ -157,6 +172,7 @@ impl EmulatedRegistryService {
         });
         Ok(Self {
             cards,
+            invalidations,
             port,
             _server: Arc::new(AbortOnDropHandle::new(server)),
         })
@@ -178,6 +194,23 @@ impl EmulatedRegistryService {
         self.cards.lock().unwrap().revoked.contains(&card_id)
     }
 
+    /// Sends a registry invalidation event with `payload` to each subscriber. The event ID is one
+    /// more than the ID of the event sent before it.
+    pub fn send_invalidation(&self, payload: registry_invalidation_event::Payload) {
+        self.invalidations.send_modify(|events| {
+            let event_id = events.len() as u64 + 1;
+            events.push(RegistryInvalidationEvent {
+                event_id,
+                payload: Some(payload),
+            });
+        });
+    }
+
+    /// The port of this service.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// A production registry client that calls this service.
     pub(crate) fn client(&self) -> GrpcRegistryService {
         GrpcRegistryService::new(&GrpcRegistryServiceConfig {
@@ -188,7 +221,10 @@ impl EmulatedRegistryService {
     }
 }
 
-struct Handler(Arc<Mutex<Cards>>);
+struct Handler {
+    cards: Arc<Mutex<Cards>>,
+    invalidations: Arc<watch::Sender<Vec<RegistryInvalidationEvent>>>,
+}
 
 fn card_not_found(card_id: CardId) -> registry_service_error::Error {
     registry_service_error::Error::NotFound(ErrorBody {
@@ -220,7 +256,7 @@ impl Handler {
         &self,
         request: BatchGetCardsRequest,
     ) -> Result<BatchGetCardsSuccessResponse, registry_service_error::Error> {
-        let cards = self.0.lock().unwrap();
+        let cards = self.cards.lock().unwrap();
         let found = request
             .card_ids
             .into_iter()
@@ -253,7 +289,7 @@ impl Handler {
             ));
         }
         let card = self
-            .0
+            .cards
             .lock()
             .unwrap()
             .create_runtime_card(card, provenance)?;
@@ -273,10 +309,40 @@ impl Handler {
         let card_id = request
             .card_id
             .ok_or_else(|| bad_request("missing card_id field"))?;
-        let removed = self.0.lock().unwrap().revoke_card(CardId(card_id.into()))?;
+        let removed = self
+            .cards
+            .lock()
+            .unwrap()
+            .revoke_card(CardId(card_id.into()))?;
         Ok(RevokeCardSuccessResponse {
             revoked_card_ids: removed.into_iter().map(|id| id.0.into()).collect(),
         })
+    }
+
+    /// The sent events after `last_seen_event_id`, and then each event that the test sends.
+    fn subscribe_registry_invalidations(
+        &self,
+        request: SubscribeRegistryInvalidationsRequest,
+    ) -> BoxStream<'static, Result<RegistryInvalidationEvent, Status>> {
+        let events = self.invalidations.subscribe();
+        futures::stream::unfold(
+            (events, request.last_seen_event_id),
+            |(mut events, last_seen_event_id)| async move {
+                loop {
+                    let next = events
+                        .borrow_and_update()
+                        .iter()
+                        .find(|event| last_seen_event_id.is_none_or(|last| event.event_id > last))
+                        .cloned();
+                    if let Some(event) = next {
+                        let event_id = event.event_id;
+                        return Some((Ok(event), (events, Some(event_id))));
+                    }
+                    events.changed().await.ok()?;
+                }
+            },
+        )
+        .boxed()
     }
 }
 
@@ -345,6 +411,13 @@ registry_service! {
             };
             Ok(Response::new(RevokeCardResponse { result: Some(result) }))
         }
+
+        async fn subscribe_registry_invalidations(
+            &self,
+            request: Request<SubscribeRegistryInvalidationsRequest>,
+        ) -> Result<Response<Self::SubscribeRegistryInvalidationsStream>, Status> {
+            Ok(Response::new(self.subscribe_registry_invalidations(request.into_inner())))
+        }
     }
     unimplemented {
         authenticate_token(AuthenticateTokenRequest) -> AuthenticateTokenResponse;
@@ -379,6 +452,5 @@ registry_service! {
         get_resource_definition_by_id(GetResourceDefinitionByIdRequest) -> GetResourceDefinitionByIdResponse;
         get_resource_definition_by_name(GetResourceDefinitionByNameRequest) -> GetResourceDefinitionByNameResponse;
         batch_get_existing_cards(BatchGetExistingCardsRequest) -> BatchGetExistingCardsResponse;
-        subscribe_registry_invalidations(SubscribeRegistryInvalidationsRequest) -> Self::SubscribeRegistryInvalidationsStream;
     }
 }
