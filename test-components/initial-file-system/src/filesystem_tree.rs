@@ -47,6 +47,10 @@ fn apply_operation(operation: &str, path: &str, argument: &str) -> String {
             let written = outcome(fs::write(path, argument));
             panic!("the agent fails after the write gave {written}")
         }
+        "exit" => {
+            let _ = outcome(fs::write(path, argument));
+            std::process::exit(0)
+        }
         other => format!("err:unknown operation {other}"),
     }
 }
