@@ -84,7 +84,7 @@ use golem_service_base::clients::registry::{
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
-use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_test_framework::config::dsl_impl::{TestUserContext, fixture_agent_secret_defaults};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
     DeploymentBuilder, TestDsl, TestDslExtended, component_update, deployment_from_plan,
@@ -738,7 +738,9 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
     );
     assert_eq!(plan.http_api_deployments[0].domain, domain);
 
-    let deployment = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await?;
+    let mut request = deployment_from_plan(&plan, "0.0.1");
+    request.agent_secret_defaults = fixture_agent_secret_defaults("golem_it_agent_sdk_ts");
+    let deployment = test.deploy(&request).await?;
     assert_eq!(deployment.deployment_hash, plan.deployment_hash);
 
     {
@@ -939,17 +941,33 @@ impl SecretDefaultTest {
     ) -> anyhow::Result<
         Result<CurrentDeployment, golem_client::Error<RegistryServiceDeployEnvironmentError>>,
     > {
+        let mut defaults = Self::other_secret_defaults();
+        defaults.push(DeploymentAgentSecretDefault {
+            path: AgentSecretPath(secret_path()),
+            secret_value,
+        });
         let plan = self.test.plan().await?;
         Ok(self
             .test
             .deploy(&DeploymentCreation {
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path()),
-                    secret_value,
-                }],
+                agent_secret_defaults: defaults,
                 ..deployment_from_plan(&plan, "0.0.1")
             })
             .await)
+    }
+
+    fn other_secret_defaults() -> Vec<DeploymentAgentSecretDefault> {
+        [
+            (&["nested", "nestedSecret"][..], json!(42)),
+            (&["complexSecret"][..], json!({"foo": "foo", "bar": 1})),
+            (&["secretPath"][..], json!("test")),
+        ]
+        .into_iter()
+        .map(|(path, secret_value)| DeploymentAgentSecretDefault {
+            path: AgentSecretPath(path.iter().map(|segment| (*segment).to_string()).collect()),
+            secret_value,
+        })
+        .collect()
     }
 
     /// The `secret` agent secret, after checking that the environment has the component's four
@@ -972,6 +990,51 @@ impl SecretDefaultTest {
         assert_secret_type_is_string(&secret.secret_type);
         Ok(secret)
     }
+}
+
+#[test]
+#[tracing::instrument]
+async fn deploy_rejects_missing_required_secret_without_default(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = SecretDefaultTest::new(deps).await?;
+    fixture.store_component().await?;
+    let plan = fixture.test.plan().await?;
+    let request = DeploymentCreation {
+        agent_secret_defaults: SecretDefaultTest::other_secret_defaults(),
+        ..deployment_from_plan(&plan, "0.0.1")
+    };
+    let result = fixture.test.deploy(&request).await;
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        result
+    else {
+        panic!("expected deployment validation error, got {result:?}");
+    };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
+    assert_eq!(
+        body.errors,
+        vec![format!(
+            "{}: Required agent secret at path secret is not defined in the environment and has no deployment default",
+            error_code::deployment_validation::AGENT_SECRET_REFERENCE_NOT_FOUND
+        )]
+    );
+    assert!(
+        fixture
+            .test
+            .client
+            .list_environment_agent_secrets(&fixture.test.env.id.0)
+            .await?
+            .values
+            .is_empty()
+    );
+    fixture
+        .create_secret(
+            SchemaGraph::anonymous(SchemaType::string()),
+            Some(external(SchemaValue::String("configured".into()))),
+        )
+        .await?;
+    fixture.test.deploy(&request).await?;
+    Ok(())
 }
 
 #[test]
@@ -1855,10 +1918,12 @@ async fn deploy_environment_wide_policy(fixture: &PathPolicyFixture) -> anyhow::
     let user = &test.user;
 
     let plan = test.plan().await?;
-    let built = fixture
+    let mut built = fixture
         .tool_deployment(&plan, "path-policy-e2e")
         .universal_middleware(installation.clone())
         .build()?;
+    built.agent_secret_defaults =
+        fixture_agent_secret_defaults("golem_it_tool_streaming_rust_caller_release");
     let deployment = test.deploy(&built).await?;
 
     let summary = test

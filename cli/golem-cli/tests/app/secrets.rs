@@ -309,6 +309,23 @@ async fn secret_create_update_and_delete(_tracing: &Tracing) {
         .await;
 
         let output = ctx
+            .cli([
+                cmd::SECRET,
+                "update",
+                "api.key",
+                "--destination",
+                destinations[1],
+                "--destination",
+                destinations[0],
+                flag::FORMAT,
+                "json",
+            ])
+            .await;
+        let unchanged = single_json(&output);
+        assert_metadata(&unchanged, true, &destinations);
+        assert_eq!(unchanged["revision"], destination_only["revision"]);
+
+        let output = ctx
             .cli_with_input(
                 visibility.iter().copied().chain([
                     cmd::SECRET,

@@ -76,26 +76,26 @@ Secrets are environment-scoped — each deployment environment has its own set o
 
 ```shell
 # Create secrets in the current environment
-golem secret create apiKey --type String --value "sk-abc123"
+golem secret create api_key --type String --value "sk-abc123"
 golem secret create db.password --type String --value "s3cret"
 
 # Without a value option the value is prompted for (hidden input); or pipe it in
 printenv DB_PASSWORD | golem secret create db.password --type String --value-stdin
 
 # Create, or update the value if the secret already exists
-golem secret create apiKey --type String --value "sk-abc123" --update-existing
+golem secret create api_key --type String --value "sk-abc123" --update-existing
 
 # List all secrets
 golem secret list
 
 # Update a secret value
-golem secret update apiKey --value "new-value"
+golem secret update api_key --value "new-value"
 
 # Remove a secret value
-golem secret update apiKey --unset
+golem secret update api_key --unset
 
 # Delete a secret (asks for confirmation; --yes skips it)
-golem secret delete apiKey
+golem secret delete api_key
 ```
 
 > **Note:** For `update` and `delete`, you can also use `--id <uuid>` instead of the positional path.
@@ -107,7 +107,7 @@ For local development convenience, set placeholder defaults under `secretDefault
 ```yaml
 secretDefaults:
   local:
-    apiKey: "dev-key-123"
+    api_key: "dev-key-123"
     db:
       password: "dev-password"
 ```
@@ -116,10 +116,10 @@ secretDefaults:
 
 - Secrets use the same `@config.Config[T]` constructor injection mechanism as regular typed config
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-moonbit` alongside this skill
-- Secret paths are **normalized to camelCase** by the platform — MoonBit `snake_case` field names like `api_key` become `apiKey` in the CLI and manifest (e.g., `golem secret create apiKey ...`)
+- Secret paths match the exact declared field names (for example, `api_key`).
 - The `--type` argument accepts type names using the project's language syntax (e.g., `String`, `UInt`, `Bool`); if parsing as MoonBit fails, the other supported languages' type syntax is tried
 - Secrets are stored **per-environment**, not per-agent-instance
-- Missing required secrets cause agent creation to fail, not deployment
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
 - Secrets are revealed on `.get()`, and each reveal pins the resolved secret revision for deterministic retries and replay
 - Fresh `.get()` calls can observe runtime updates without restarting the agent
 - `.get()` raises `@common.AgentError` — declare `raise @common.AgentError` or catch the error without logging the credential

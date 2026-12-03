@@ -28796,9 +28796,7 @@ components:
       type: object
       properties:
         path:
-          title: |-
-            Agent secret path in any casing. All agent secret paths
-            are converted to the same casing internally to allow easier cross-language use.
+          title: Agent secret path with exact, case-sensitive segments.
           type: array
           items:
             type: string
@@ -28825,7 +28823,7 @@ components:
           type: string
           format: uuid
         path:
-          title: Canonical representation of an agent secret path (segments are each camelCase)
+          title: Stored agent secret identity, preserving every path segment exactly.
           type: array
           items:
             type: string
@@ -29871,9 +29869,7 @@ components:
       type: object
       properties:
         path:
-          title: |-
-            Agent secret path in any casing. All agent secret paths
-            are converted to the same casing internally to allow easier cross-language use.
+          title: Agent secret path with exact, case-sensitive segments.
           type: array
           items:
             type: string
@@ -33142,7 +33138,7 @@ components:
           keys:
             type: array
             items:
-              title: Canonical representation of an agent secret path (segments are each camelCase)
+              title: Stored agent secret identity, preserving every path segment exactly.
               type: array
               items:
                 type: string

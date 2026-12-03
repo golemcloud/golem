@@ -844,14 +844,14 @@ fn concrete_card(
     })
 }
 
-/// A string agent secret at the path `secretPath`.
+/// A string agent secret at the path `secret_path`.
 fn string_secret(environment_id: EnvironmentId, value: &str) -> AgentSecret {
     AgentSecret {
         owner: AgentSecretOwner::Environment,
         destinations: vec![],
         id: AgentSecretId::new(),
         environment_id,
-        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
+        path: CanonicalAgentSecretPath(vec!["secret_path".to_string()]),
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(value.to_string())),
@@ -8367,7 +8367,7 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
             [
                 config_permission("*"),
                 secret_permission("hold", "*"),
-                secret_permission("reveal", "secretPath"),
+                secret_permission("reveal", "secret_path"),
             ],
         )
         .store()
@@ -8665,7 +8665,7 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
             [
                 config_permission("*"),
                 secret_permission("hold", "*"),
-                secret_permission("reveal", "secretPath"),
+                secret_permission("reveal", "secret_path"),
             ],
         )
         .store()
@@ -8987,7 +8987,7 @@ fn is_stand_in_created(entry: &OplogEntry) -> bool {
     matches!(entry, OplogEntry::SecretStandInCreated { .. })
 }
 
-/// A `SecretHandleAgent` that may hold, but not reveal, the secret at `secretPath`. The card
+/// A `SecretHandleAgent` that may hold, but not reveal, the secret at `secret_path`. The card
 /// service answers from `authority`. The executor never commits by operation count and does not
 /// flush the agent status, so a gated commit holds the stand-in mapping.
 struct SecretDisguiseFixture {
@@ -10182,14 +10182,14 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
     assert_eq!(direct.len(), 2);
     let rendered = serde_json::to_string(&direct)?;
     assert!(!rendered.contains(&token));
-    assert!(rendered.contains("‹secret secretPath›"));
+    assert!(rendered.contains("‹secret secret_path›"));
     assert!(!serde_json::to_string(&history)?.contains(DISGUISED_SECRET_VALUE));
 
     // Oplog search finds the hint by its kind and path, without the token.
     for query in [
         "secretstandincreated",
         "secret-stand-in-created",
-        "secret:secretPath",
+        "secret:secret_path",
     ] {
         let found = fixture
             .executor

@@ -132,5 +132,16 @@ pub fn default_secrets(
                 "bar": 1,
             }),
         },
+        DeploymentAgentSecretDefault {
+            path: AgentSecretPath(vec![
+                "nested".into(),
+                ctx.case_config_path_segment("nested-secret"),
+            ]),
+            secret_value: json!(42),
+        },
+        DeploymentAgentSecretDefault {
+            path: AgentSecretPath(vec![ctx.case_config_path_segment("secret-path")]),
+            secret_value: json!("fixture"),
+        },
     ]
 }

@@ -3356,9 +3356,8 @@ fn resolve_secret_scope(
                     }
                     match crate::args::parse_agent_config_path(raw_path) {
                         Ok(segments) => {
-                            canonical_paths.insert(
-                                CanonicalAgentSecretPath::from_path_in_unknown_casing(&segments),
-                            );
+                            canonical_paths
+                                .insert(CanonicalAgentSecretPath::from_segments(&segments));
                         }
                         Err(error) => issues.push(ToolValidationIssue::error(
                             ToolValidationPhase::BindingSemantics,
