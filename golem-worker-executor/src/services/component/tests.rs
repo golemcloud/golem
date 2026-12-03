@@ -828,6 +828,50 @@ async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kep
 
 #[test]
 #[timeout("10s")]
+async fn an_environment_invalidation_removes_only_the_cached_revisions_of_that_environment() {
+    let deleted_component_id = ComponentId::new();
+    let other_component_id = ComponentId::new();
+    let deleted_environment_id = EnvironmentId::new();
+    let other_environment_id = EnvironmentId::new();
+    let deleted = make_component(deleted_component_id, deleted_environment_id);
+    let other = make_component(other_component_id, other_environment_id);
+    let revisions = [
+        (deleted_component_id, deleted.revision),
+        (other_component_id, other.revision),
+    ];
+    let service = ComponentServiceDefault::new(
+        Arc::new(MockRegistryService::new([deleted, other])),
+        1,
+        8,
+        Duration::from_secs(60),
+        0,
+        Arc::new(CompiledComponentServiceDisabled::new()),
+    );
+    for (component_id, revision) in revisions {
+        service
+            .get_metadata(component_id, Some(revision))
+            .await
+            .unwrap();
+    }
+
+    service
+        .invalidate_all_metadata_for_environment(deleted_environment_id)
+        .await;
+
+    assert_eq!(
+        service
+            .all_cached_metadata()
+            .await
+            .into_iter()
+            .map(|metadata| metadata.id)
+            .collect::<Vec<_>>(),
+        vec![other_component_id],
+        "only the revision of the other environment stays cached"
+    );
+}
+
+#[test]
+#[timeout("10s")]
 async fn revision_lookup_recovers_after_cancellation() {
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();
