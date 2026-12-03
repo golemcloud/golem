@@ -188,8 +188,8 @@ plan.
   Standard Webhooks signature with `POLAR_WEBHOOK_SECRET` (403 when it does not match), skips a
   `webhook-id` that it handled before, and stores the subscription in `polar_subscriptions` or the
   order in `polar_orders`. A subscription links the checkout that started it (`checkout_id`) in
-  `polar_checkouts`. A paid order of the settlement product handles the settlement checkout of its
-  orders in `settlement_checkouts` (`handled_at`), and records a settlement instead. A state
+  `polar_checkouts`. A paid order of the settlement product handles its own settlement checkout
+  (`checkout_id`) in `settlement_checkouts` (`handled_at`), and records a settlement instead. A state
   never replaces a state with a later `modified_at`, so a late delivery cannot undo a newer one.
   The app keeps `modified_at` as Polar sends it, with microseconds, and only PostgreSQL compares
   it: a JavaScript `Date` would make two changes within one millisecond equal. Then it sets the

@@ -1857,6 +1857,7 @@ describe("Polar billing", () => {
       net_amount: 345,
       tax_amount: 0,
       items: [{ product_price_id: "price_ad_hoc", amount: 345, tax_amount: 0 }],
+      checkout_id: "polar_c_1",
       metadata: { golem_settled_order_ids: "order_1" },
       ...overrides
     })
@@ -2201,6 +2202,22 @@ describe("Polar billing", () => {
 
       expect(response.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_2"))
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(2)
+
+      // Polar delivers the refused settlement order again. It handles only its own checkout, so the
+      // new checkout of the same order stays the one that can take a payment.
+      await deliver("order.updated", settlementOrder(accountId, { subtotal_amount: 344, net_amount: 344 }))
+      const again = await postSettle(jar)
+      expect(again.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_2"))
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(2)
+    })
+
+    it("shows the page with a settlement_open_until out of the range of a date", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+
+      const html = await page(jar, "/?settlement_open_until=1e20")
+
+      expect(html).toContain(`action="/billing/settle"`)
     })
 
     it("holds the account while the settlement checkout is open, also after Polar collects the order, until Polar expires it", async () => {
