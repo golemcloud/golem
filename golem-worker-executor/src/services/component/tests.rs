@@ -828,6 +828,44 @@ async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kep
 
 #[test]
 #[timeout("10s")]
+async fn revision_lookup_recovers_after_cancellation() {
+    let component_id = ComponentId::new();
+    let environment_id = EnvironmentId::new();
+    let component = make_component(component_id, environment_id);
+    let revision = component.revision;
+    let registry = Arc::new(MockRegistryService::new([component]));
+    let gate = registry.gate_revision_lookup();
+    let service = Arc::new(ComponentServiceDefault::new(
+        registry.clone(),
+        1,
+        8,
+        Duration::from_secs(60),
+        0,
+        Arc::new(CompiledComponentServiceDisabled::new()),
+    ));
+    let lookup = tokio::spawn({
+        let service = service.clone();
+        async move { service.get_metadata(component_id, Some(revision)).await }
+    });
+    gate.started.notified().await;
+    lookup.abort();
+    assert!(lookup.await.unwrap_err().is_cancelled());
+    gate.release.notify_one();
+
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.get_metadata(component_id, Some(revision)),
+    )
+    .await;
+
+    assert!(
+        matches!(next, Ok(Ok(ref metadata)) if metadata.revision == revision),
+        "a cancelled caller leaves no pending cache entry that blocks the next lookup, got {next:?}"
+    );
+}
+
+#[test]
+#[timeout("10s")]
 async fn a_deployment_keeps_the_cached_metadata_of_a_revision() {
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();

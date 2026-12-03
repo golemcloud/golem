@@ -413,24 +413,22 @@ impl ComponentServiceDefault {
         let generations = self.revision_metadata_generations.clone();
         let fetched = self
             .component_metadata_cache
-            .get_or_insert_simple(&key, || {
-                Box::pin(async move {
-                    let generation = generations.current();
-                    let metadata = client
-                        .get_component_metadata(component_id, component_revision)
-                        .await
-                        .map_err(|error| {
-                            registry_error(
-                                RegistryCall::Metadata,
-                                component_id,
-                                Some(component_revision),
-                                error,
-                            )
-                        })?;
-                    Ok(FetchedMetadata {
-                        generation,
-                        metadata,
-                    })
+            .get_or_insert_simple_spawned(&key, move || async move {
+                let generation = generations.current();
+                let metadata = client
+                    .get_component_metadata(component_id, component_revision)
+                    .await
+                    .map_err(|error| {
+                        registry_error(
+                            RegistryCall::Metadata,
+                            component_id,
+                            Some(component_revision),
+                            error,
+                        )
+                    })?;
+                Ok(FetchedMetadata {
+                    generation,
+                    metadata,
                 })
             })
             .await?;
