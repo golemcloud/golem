@@ -530,6 +530,13 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "retry-policy.update",
         arb_retry_policy_update_result
     ),
+    registry_entry!("VolumeEntryView", "volume.entry", arb_volume_entry_result),
+    registry_entry!("VolumeListView", "volume.list", arb_volume_list_result),
+    registry_entry!(
+        "VolumeDeleteView",
+        "volume.delete",
+        arb_volume_delete_result
+    ),
     registry_entry!(
         "SecretCreateView",
         "secret.create",
@@ -9212,6 +9219,46 @@ fn arb_retry_policy_list_result() -> OutputDocumentStrategy {
         proptest::collection::vec(arb_retry_policy(), 0..5).prop_map(|retry_policies| {
             crate::model::retry_policy::RetryPolicyListView { retry_policies }
         }),
+    )
+}
+
+fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volume> {
+    use golem_common::base_model::agent_secret::AgentSecretPath;
+    use golem_common::base_model::volume::{
+        Volume, VolumeAuthPath, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
+    };
+    (arb_uuid(), arb_uuid(), arb_small_u64(), any::<bool>()).prop_map(
+        |(id, environment_id, revision, custom)| Volume {
+            id: VolumeId(id),
+            environment_id: golem_common::model::environment::EnvironmentId(environment_id),
+            name: "corpus".to_owned(),
+            revision: VolumeRevision::new(revision).unwrap(),
+            config: VolumeConfig {
+                kind: VolumeKind::S3,
+                endpoint: custom.then(|| "https://store.example".to_owned()),
+                bucket: "customer-corpus".to_owned(),
+                prefix: "reports/".to_owned(),
+                region: "us-west-2".to_owned(),
+                auth: VolumeAuthPath(AgentSecretPath(vec!["aws".into(), "corpus-reader".into()])),
+            },
+        },
+    )
+}
+
+fn arb_volume_entry_result() -> OutputDocumentStrategy {
+    serialized_output(arb_volume().prop_map(crate::model::volume::VolumeEntryView))
+}
+
+fn arb_volume_list_result() -> OutputDocumentStrategy {
+    serialized_output(
+        proptest::collection::vec(arb_volume(), 0..4)
+            .prop_map(|volumes| crate::model::volume::VolumeListView { volumes }),
+    )
+}
+
+fn arb_volume_delete_result() -> OutputDocumentStrategy {
+    serialized_output(
+        arb_small_string().prop_map(|name| crate::model::volume::VolumeDeleteView { name }),
     )
 }
 

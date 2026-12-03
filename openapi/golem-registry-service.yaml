@@ -12970,6 +12970,448 @@ paths:
       - Cookie: []
       - Token: []
       operationId: delete_retry_policy
+  /v1/envs/{environment_id}/volumes:
+    post:
+      tags:
+      - RegistryService
+      - Environment
+      summary: Register a volume in an environment.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/VolumeCreation'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: create_volume
+    get:
+      tags:
+      - RegistryService
+      - Environment
+      summary: List active volumes in an environment.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: list_volumes
+  /v1/envs/{environment_id}/volumes/{name}:
+    get:
+      tags:
+      - RegistryService
+      - Environment
+      summary: Get the current revision of a named volume.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: name
+        schema:
+          type: string
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_volume
+  /v1/volumes/{volume_id}:
+    put:
+      tags:
+      - RegistryService
+      - Environment
+      summary: |-
+        Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+        Requires View and Update on the volume. An ID that is not visible returns 404.
+      parameters:
+      - name: volume_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/VolumeUpdate'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+              example:
+                id: 00000000-0000-0000-0000-000000000001
+                environmentId: 00000000-0000-0000-0000-000000000002
+                name: corpus
+                revision: 1
+                config:
+                  kind: s3
+                  endpoint: null
+                  bucket: archive-bucket
+                  prefix: corpus/
+                  region: us-east-1
+                  auth:
+                  - aws
+                  - corpus-reader
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: update_volume
+    delete:
+      tags:
+      - RegistryService
+      - Environment
+      summary: |-
+        Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+        Requires View and Delete on the volume. An ID that is not visible returns 404.
+      parameters:
+      - name: volume_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: current_revision
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        description: The current revision, in the inclusive range 0..=9223372036854775807.
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '204':
+          description: ''
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: delete_volume
   /v1/envs/{environment_id}/security-schemes:
     post:
       tags:
@@ -25167,6 +25609,172 @@ components:
           type: string
         version:
           type: string
+    Volume:
+      type: object
+      title: Volume
+      required:
+      - id
+      - environmentId
+      - name
+      - revision
+      - config
+      properties:
+        id:
+          type: string
+          format: uuid
+        environmentId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        revision:
+          type: integer
+          format: uint64
+        config:
+          $ref: '#/components/schemas/VolumeConfig'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        environmentId: 00000000-0000-0000-0000-000000000002
+        id: 00000000-0000-0000-0000-000000000001
+        name: corpus
+        revision: 0
+    VolumeConfig:
+      type: object
+      title: VolumeConfig
+      description: The storage target and exact credential reference for one volume revision.
+      required:
+      - kind
+      - bucket
+      - prefix
+      - region
+      - auth
+      properties:
+        kind:
+          $ref: '#/components/schemas/VolumeKind'
+        endpoint:
+          type: string
+          nullable: true
+        bucket:
+          type: string
+        prefix:
+          type: string
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+        region:
+          type: string
+        auth:
+          type: array
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
+          items:
+            type: string
+      example:
+        auth:
+        - aws
+        - corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
+    VolumeConfigInput:
+      type: object
+      title: VolumeConfigInput
+      description: |-
+        A storage target and credential reference to save. The path needs at least one segment.
+        Each segment starts with an ASCII letter and contains only ASCII letters, digits, hyphens, and underscores.
+        The catalog stores and returns the submitted segments without normalization.
+      required:
+      - kind
+      - bucket
+      - prefix
+      - region
+      - auth
+      properties:
+        kind:
+          $ref: '#/components/schemas/VolumeKind'
+        endpoint:
+          type: string
+          nullable: true
+        bucket:
+          type: string
+        prefix:
+          type: string
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+        region:
+          type: string
+        auth:
+          type: array
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
+          items:
+            type: string
+      example:
+        auth:
+        - aws
+        - corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
+    VolumeCreation:
+      type: object
+      title: VolumeCreation
+      required:
+      - name
+      - config
+      properties:
+        name:
+          type: string
+        config:
+          $ref: '#/components/schemas/VolumeConfigInput'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        name: corpus
+    VolumeKind:
+      type: string
+      enum:
+      - s3
+    VolumeUpdate:
+      type: object
+      title: VolumeUpdate
+      required:
+      - currentRevision
+      - config
+      properties:
+        currentRevision:
+          type: integer
+          format: uint64
+          description: The current revision, in the inclusive range 0..=9223372036854775807.
+        config:
+          $ref: '#/components/schemas/VolumeConfigInput'
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: archive-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        currentRevision: 0
   securitySchemes:
     Cookie:
       type: apiKey

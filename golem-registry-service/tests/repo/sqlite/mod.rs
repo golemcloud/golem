@@ -45,6 +45,8 @@ use test_r::test;
 use test_r::{inherit_test_dep, test_dep};
 use tracing::info;
 
+mod tests;
+
 inherit_test_dep!(Tracing);
 
 #[test]
