@@ -65,7 +65,7 @@ async fn read(
     scratch: &HostDirectory,
     restore: &CaptureRestore,
     path: &str,
-) -> Result<FileReadResponse, FileReadError> {
+) -> Result<FileReadResponse, SnapshotReadFailure> {
     read_snapshot_file(
         scratch.path(),
         &store.loader,
@@ -105,7 +105,7 @@ async fn a_read_without_a_free_slot_is_busy_until_the_held_body_drops() {
     let held = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
     assert_eq!(
         read(&store, &scratch, &restore, "/a.txt").await.map(drop),
-        Err(FileReadError::Busy)
+        Err(SnapshotReadFailure::Read(FileReadError::Busy))
     );
     drop(held);
     let read_again = read(&store, &scratch, &restore, "/a.txt").await.unwrap();

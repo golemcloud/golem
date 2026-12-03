@@ -48,6 +48,22 @@ pub(crate) trait RestoreFile: Send + Sync {
     ) -> impl Future<Output = Result<SavedEntry, anyhow::Error>> + Send;
 }
 
+/// Why a read from a filesystem snapshot gives no response.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SnapshotReadFailure {
+    /// The read fails with this error.
+    Read(FileReadError),
+    /// The store could not restore the record or the file of the snapshot. A start of the agent
+    /// cannot restore the snapshot either.
+    Restore,
+}
+
+impl From<FileReadError> for SnapshotReadFailure {
+    fn from(error: FileReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
 /// Reads the file at the guest path `path` from the filesystem snapshot that `snapshot` restores,
 /// whose record is at the oplog index of `source`.
 ///
@@ -58,7 +74,8 @@ pub(crate) trait RestoreFile: Send + Sync {
 ///
 /// The read takes a slot of the reads first, and gives `Busy` when every slot is taken. The read
 /// writes into a new directory below `scratch`. The slot and the directory go away when the body
-/// ends or drops. A failure of the store or of the cache gives `Storage`.
+/// ends or drops. A failure of the store gives `Restore`, and a failure of the cache gives
+/// `Storage`.
 pub(crate) async fn read_snapshot_file(
     scratch: &HostPath,
     loader: &FileLoader,
@@ -67,7 +84,7 @@ pub(crate) async fn read_snapshot_file(
     source: FileReadSource,
     path: &str,
     selection: FileByteSelection,
-) -> Result<FileReadResponse, FileReadError> {
+) -> Result<FileReadResponse, SnapshotReadFailure> {
     validate_file_read_path(path)?;
     selection.validate()?;
     let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
@@ -140,7 +157,7 @@ async fn find(
     environment_id: EnvironmentId,
     snapshot: &impl RestoreFile,
     relative: &Path,
-) -> Result<Found, FileReadError> {
+) -> Result<Found, SnapshotReadFailure> {
     if relative.as_os_str().is_empty() {
         return Ok(Found::Rejected(FileReadHead::NotRegular));
     }
@@ -196,7 +213,7 @@ async fn find(
     let entry = snapshot
         .restore_file(&Path::new(TREE_DIRECTORY).join(saved), &into)
         .await
-        .map_err(|error| storage("restore a file of a filesystem snapshot", error))?;
+        .map_err(|error| restore_failure("restore a file of a filesystem snapshot", error))?;
     Ok(match entry {
         SavedEntry::File => Found::File {
             path: into.join(saved.file_name().unwrap_or_default()),
@@ -212,7 +229,7 @@ async fn find(
 async fn read_record(
     directory: &ScratchDirectory,
     snapshot: &impl RestoreFile,
-) -> Result<CaptureRecord, FileReadError> {
+) -> Result<CaptureRecord, SnapshotReadFailure> {
     let into = directory.path().join("record");
     tokio::fs::create_dir(&into)
         .await
@@ -220,19 +237,19 @@ async fn read_record(
     match snapshot
         .restore_file(Path::new(RECORD_FILE), &into)
         .await
-        .map_err(|error| storage("restore the record of a filesystem snapshot", error))?
+        .map_err(|error| restore_failure("restore the record of a filesystem snapshot", error))?
     {
         SavedEntry::File => {}
         other => {
             tracing::warn!(?other, "A filesystem snapshot has no record");
-            return Err(FileReadError::Storage);
+            return Err(FileReadError::Storage.into());
         }
     }
     let bytes = tokio::fs::read(into.join(RECORD_FILE))
         .await
         .map_err(|error| storage("read the record of a filesystem snapshot", error))?;
     serde_json::from_slice(&bytes)
-        .map_err(|error| storage("decode the record of a filesystem snapshot", error))
+        .map_err(|error| storage("decode the record of a filesystem snapshot", error).into())
 }
 
 /// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold
@@ -301,6 +318,12 @@ impl Drop for ScratchDirectory {
             });
         }
     }
+}
+
+/// Logs the failure of the store in `operation` and gives `Restore`.
+fn restore_failure(operation: &str, error: impl std::fmt::Display) -> SnapshotReadFailure {
+    tracing::warn!(%error, operation, "A restore from a filesystem snapshot failed");
+    SnapshotReadFailure::Restore
 }
 
 /// Logs the failure of `operation` and gives `Storage`.
