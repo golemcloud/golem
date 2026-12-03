@@ -287,6 +287,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_is_refused_without_page() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            <crate::command::GolemCliCommand as Parser>::try_parse_from(
+                ["golem", "agent", "log", "CounterAgent(\"c\")"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+
+        let error = parse(&["--cursor", "7-0-"])
+            .expect_err("a cursor without --page would be ignored, so it must be refused");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{error}"
+        );
+        parse(&["--page", "--cursor", "7-0-"]).expect("a cursor with --page reads the next page");
+    }
+
+    #[test]
     fn a_log_record_without_a_message_shows_one_line() {
         let entry = AgentLogEntryView {
             oplog_index: 5,
