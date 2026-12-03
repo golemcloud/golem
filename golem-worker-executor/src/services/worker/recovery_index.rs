@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::OwnedMutexGuard;
 
 const EPOCH: &str = "epoch";
@@ -22,6 +23,8 @@ const CLAIM_ATTEMPTS: usize = 8;
 pub struct RecoveryIndex {
     storage: Arc<dyn KeyValueStorage + Send + Sync>,
     locks: StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>,
+    pub(super) supervisor_started: AtomicBool,
+    pub(super) changed: tokio::sync::Notify,
 }
 
 /// Serializes one agent's membership changes, including storage retries, across worker shells.
@@ -70,7 +73,13 @@ impl RecoveryIndex {
         Arc::new(Self {
             storage,
             locks: StdMutex::new(HashMap::new()),
+            supervisor_started: AtomicBool::new(false),
+            changed: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) fn notify(&self) {
+        self.changed.notify_one();
     }
 
     /// The caller must capture this epoch from its live owned assignment, not from storage.
