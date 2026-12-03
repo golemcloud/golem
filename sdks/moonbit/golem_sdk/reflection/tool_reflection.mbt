@@ -1,5 +1,6 @@
 ///|
 /// A selected argument in a discovered tool command's canonical input.
+#derive(Debug, Eq)
 pub struct ToolArgument {
   kind : String
   name : String
@@ -10,23 +11,26 @@ pub struct ToolArgument {
   schema : SchemaRef
   optional_carrier : Bool
   priv defaulted : Bool
-} derive(Debug, Eq)
+}
 
 ///|
 /// A snapshot of one tool registration visible to the calling component.
+#derive(Debug, Eq)
 pub struct ToolType {
   lookup_name : String
   definition : @toolCommon.Tool
   implemented_by : @types.ComponentId
   priv decoded : @model.DecodedSchemaGraph
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ReflectedToolClient {
   tool : ToolType
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ToolCommand {
   tool : ToolType
   path : Array[String]
@@ -36,7 +40,7 @@ pub struct ToolCommand {
   input_schema : SchemaRef
   priv wire_input : @model.SchemaGraph
   result : SchemaRef?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn ToolArgument::kind(self : ToolArgument) -> String {
@@ -182,10 +186,11 @@ pub fn ToolCommand::is_callable(self : ToolCommand) -> Bool {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedToolCustomError {
   name : String
   payload : @model.TypedSchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 fn reflected_invalid_input(
@@ -252,9 +257,10 @@ pub struct ReflectedToolInvocation {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DynamicToolClient {
   name : String
-} derive(Debug, Eq)
+}
 
 ///|
 /// A caller-owned typed tool definition. The supplied client factory may expose

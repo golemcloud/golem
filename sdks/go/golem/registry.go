@@ -63,6 +63,8 @@ type agentEntry struct {
 	router *routerEntry
 	// deps names the agents this one depends on, in declaration order.
 	deps []string
+	// a2a is the agent's A2A handler declaration, if any.
+	a2a *A2AHandler
 }
 
 // instance is the single agent instance this worker runs. A component may define
@@ -145,6 +147,7 @@ func defineAgentInto[Id any, Cfg any](d *definitions, spec Spec) *AgentDefinitio
 		mode:     spec.Mode.toWit(),
 		mount:    spec.HTTP,
 		snapshot: spec.Snapshot,
+		a2a:      spec.A2A,
 		idType:   idType,
 		idFields: d.StructFields(idType),
 		methods:  map[string]*methodEntry{},

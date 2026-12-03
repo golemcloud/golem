@@ -8,10 +8,169 @@ use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::model::component::ComponentName;
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
+use wasmtime::component::{
+    Component, ComponentType, Lift, Linker, Resource, ResourceTable, ResourceType, Val,
+};
+use wasmtime::{Engine, Store};
+use wasmtime_wasi::{IoCtx, IoData, IoView, WasiCtx, WasiCtxView, WasiView};
 
 test_r::enable!();
 
-async fn smoke_test(guest: &Path, bundle: &Path, expected: &str) -> anyhow::Result<()> {
+struct GuestHost {
+    table: ResourceTable,
+    wasi: WasiCtx,
+    io: IoCtx,
+}
+
+#[derive(Debug, ComponentType, Lift)]
+#[component(record)]
+struct Snapshot {
+    payload: Vec<u8>,
+    #[component(name = "mime-type")]
+    mime_type: String,
+}
+
+impl IoView for GuestHost {
+    fn table(&mut self) -> &mut ResourceTable {
+        &mut self.table
+    }
+
+    fn io_ctx(&mut self) -> &mut IoCtx {
+        &mut self.io
+    }
+
+    fn io_data(&mut self) -> IoData<'_> {
+        IoData {
+            table: &mut self.table,
+            io_ctx: &mut self.io,
+        }
+    }
+}
+
+impl WasiView for GuestHost {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+            io_ctx: &mut self.io,
+        }
+    }
+}
+
+async fn snapshot_rejections(component: &Path, rejections: &[&str]) -> anyhow::Result<()> {
+    let engine = Engine::new(&golem_common::wasmtime_config::create_wasmtime_config(
+        false,
+    ))?;
+    let component = Component::from_file(&engine, component)?;
+    let mut linker = Linker::<GuestHost>::new(&engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+    // Effect reads the invocation's tracing context before running user effects.
+    let mut context = linker.instance("golem:api/context@1.5.0")?;
+    context.resource(
+        "invocation-context",
+        ResourceType::host::<()>(),
+        |mut store, rep| {
+            store
+                .data_mut()
+                .table
+                .delete(Resource::<()>::new_own(rep))?;
+            Ok(())
+        },
+    )?;
+    context.func_wrap("current-context", |mut store, (): ()| {
+        Ok((store.data_mut().table.push(())?,))
+    })?;
+    context.func_wrap(
+        "[method]invocation-context.trace-id",
+        |_, (_context,): (Resource<()>,)| Ok(("00000000000000000000000000000000".to_string(),)),
+    )?;
+    context.func_wrap(
+        "[method]invocation-context.span-id",
+        |_, (_context,): (Resource<()>,)| Ok(("0000000000000000".to_string(),)),
+    )?;
+    context.func_wrap(
+        "[method]invocation-context.trace-context-headers",
+        |_, (_context,): (Resource<()>,)| Ok((Vec::<(String, String)>::new(),)),
+    )?;
+    linker.define_unknown_imports_as_traps(&component)?;
+    let (wasi, io) = WasiCtx::builder()
+        .env("GOLEM_AGENT_TYPE", "JsGuestSmoke")
+        .env("GOLEM_AGENT_ID", "12345678-1234-4234-8234-123456789abc")
+        .inherit_stdout()
+        .inherit_stderr()
+        .build();
+    let mut store = Store::new(
+        &engine,
+        GuestHost {
+            table: ResourceTable::new(),
+            wasi,
+            io,
+        },
+    );
+    store.set_fuel(u64::MAX)?;
+    store.set_epoch_deadline(u64::MAX);
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let (_, guest) = instance
+        .get_export(&mut store, None, "golem:agent/guest@2.0.0")
+        .context("missing guest")?;
+    let (_, initialize) = instance
+        .get_export(&mut store, Some(&guest), "initialize")
+        .context("missing initialize")?;
+    let initialize = instance
+        .get_func(&mut store, initialize)
+        .context("missing initialize function")?;
+    // Dynamic values avoid assigning host resource types to unused schema capability cases.
+    let constructor = Val::Record(vec![
+        (
+            "value-nodes".into(),
+            Val::List(vec![Val::Variant(
+                "record-value".into(),
+                Some(Box::new(Val::List(vec![]))),
+            )]),
+        ),
+        ("root".into(), Val::S32(0)),
+    ]);
+    let mut initialized = [Val::Bool(false)];
+    initialize
+        .call_async(
+            &mut store,
+            &[Val::String("JsGuestSmoke".into()), constructor],
+            &mut initialized,
+        )
+        .await?;
+    assert!(
+        matches!(initialized[0], Val::Result(Ok(None))),
+        "{initialized:?}"
+    );
+    let (_, snapshot) = instance
+        .get_export(&mut store, None, "golem:api/save-snapshot@1.5.0")
+        .context("missing save-snapshot")?;
+    let (_, save) = instance
+        .get_export(&mut store, Some(&snapshot), "save")
+        .context("missing save")?;
+    let save = instance
+        .get_func(&mut store, save)
+        .context("missing save function")?
+        .typed::<(), (Result<Snapshot, String>,)>(&store)?;
+    for expected in rejections {
+        let (result,) = save.call_async(&mut store, ()).await?;
+        assert_eq!(result.unwrap_err(), *expected);
+    }
+    // A later successful save on the same instance proves that no rejection trapped it.
+    let (result,) = save.call_async(&mut store, ()).await?;
+    let snapshot = result.map_err(|error| anyhow::anyhow!("unexpected decline: {error}"))?;
+    assert_eq!(snapshot.mime_type, "application/octet-stream");
+    assert!(snapshot.payload.ends_with(&[17, 43]));
+    Ok(())
+}
+
+async fn smoke_test(
+    guest: &Path,
+    bundle: &Path,
+    expected: &str,
+    rejections: &[&str],
+) -> anyhow::Result<()> {
     ensure!(
         std::fs::metadata(guest)
             .with_context(|| format!(
@@ -60,6 +219,7 @@ async fn smoke_test(guest: &Path, bundle: &Path, expected: &str) -> anyhow::Resu
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].type_name.0, "JsGuestSmoke");
     assert_eq!(agents[0].description, expected);
+    snapshot_rejections(&initialized, rejections).await?;
     Ok(())
 }
 
@@ -236,6 +396,7 @@ async fn typescript_guest() -> anyhow::Result<()> {
         &root.join("sdks/ts/packages/golem-ts-sdk/wasm/agent_guest.wasm"),
         &bundle("ts")?,
         "TS initialized value: 41, clock: 0",
+        &["save string rejection", "save Error rejection"],
     )
     .await
 }
@@ -248,6 +409,11 @@ async fn effect_guest() -> anyhow::Result<()> {
         &root.join("sdks/effect/wasm/agent_guest.wasm"),
         &bundle("effect")?,
         "Effect initialized value: 29, clock: 0",
+        &[
+            "save string rejection",
+            "save Error rejection",
+            "save defect",
+        ],
     )
     .await
 }

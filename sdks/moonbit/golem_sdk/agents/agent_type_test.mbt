@@ -73,6 +73,7 @@ fn sample_agent_type() -> @common.AgentType raise {
         default_value: Some(@model.Record([@model.S32(42)])),
       },
     ],
+    a2a: None,
   }
   def.to_agent_type()
 }
@@ -176,6 +177,7 @@ test "unit method output encodes as OutputSchema::Unit" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let at = def.to_agent_type()
   debug_inspect(at.methods[0].output_schema, content="Unit")
@@ -245,6 +247,7 @@ test "router metadata is preserved exactly" {
     http_mount: Some(mount),
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let agent_type = def.to_agent_type()
   assert_eq(agent_type.kind, HTTP_ROUTER)
@@ -314,6 +317,7 @@ test "conflicting same-id definitions are rejected" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let raised = try {
     let _ = def.to_agent_type()

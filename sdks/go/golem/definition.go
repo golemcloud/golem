@@ -96,9 +96,6 @@ func init() {
 		return scopeCardHandle(card.(ScopeCard))
 	}
 	link.InvocationMetadata = func(m host.InvocationMetadata) any { return invocationMetadataFrom(m) }
-	link.ScheduledInvocation = func(m host.InvocationMetadata, token *host.CancellationToken) any {
-		return &ScheduledInvocation{Metadata: invocationMetadataFrom(m), token: token}
-	}
 }
 
 // discover derives every agent type and collects every problem, purely: it reads
@@ -123,6 +120,9 @@ func (d *definitions) discover() ([]common.AgentType, []engine.DefError) {
 		if err != nil {
 			errs = append(errs, engine.DefError{Agent: name, Detail: err.Error()})
 			continue
+		}
+		if problem := e.a2aProblem(); problem != "" {
+			errs = append(errs, engine.DefError{Agent: name, Detail: problem})
 		}
 		for _, reason := range invalids {
 			// reason already names the offending type (e.g. "int has a

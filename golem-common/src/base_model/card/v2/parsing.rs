@@ -15,7 +15,6 @@
 use super::{Grant, OwnerPattern, ResourcePattern};
 use crate::base_model::authority::Class;
 use crate::base_model::caller::read_string;
-use std::collections::BTreeMap;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -106,7 +105,6 @@ impl FromStr for Grant {
             .find(|c| c.name() == class)
             .ok_or_else(|| ParseError::UnknownClass(class.into()))?;
         let owner = OwnerPattern::parse_for_class(class, owner)?;
-        owner.validate_for_class(class)?;
         let (recipient, tail) =
             split_at_top_level(tail, ':')?.ok_or(ParseError::MissingSeparator(":"))?;
         let recipient = recipient.trim().parse()?;
@@ -129,20 +127,10 @@ impl FromStr for Grant {
             )
         };
         let resource = resource.trim();
-        if ["?account", "?app", "?env", "?agent", "?component", "${"]
-            .iter()
-            .any(|slot| resource.contains(slot))
-        {
+        if super::grant::contains_placeholder(resource) {
             return Err(ParseError::PlaceholderInResource);
         }
         let resource = ResourcePattern::parse(class, resource)?;
-        Ok(Self {
-            class,
-            owner,
-            recipient,
-            verb,
-            resource,
-            agent_fingerprints: BTreeMap::new(),
-        })
+        Grant::new(class, owner, recipient, verb, resource)
     }
 }

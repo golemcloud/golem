@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 use golem_common::model::oplog::host_functions::{
     host_request_from_typed_schema_value, host_response_from_typed_schema_value,
 };
@@ -7,6 +8,7 @@ use golem_common::model::oplog::{
     HostResponseP3MonotonicClockUnit, HostResponsePollResult, PublicAgentInvocation,
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SleepRecord {
@@ -43,48 +45,29 @@ pub(super) fn invocation(
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<OplogIndex> {
-    let mut current = false;
-    let mut starts = Vec::new();
-    let mut ends = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                if current {
-                    starts.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => ends += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        starts.len() == 1 && ends == finished,
-        "{key}: {starts:?} Started/{ends} Finished"
-    );
-    Ok(starts[0])
-}
-
-fn terminals(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    entries
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
+    let start = entries
         .iter()
-        .filter(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(end) => end.start_index == start,
-            _ => false,
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if &method.invocation_id == key))
         })
-        .count()
+        .expect("the rules require one Started of the invocation");
+    Ok(start.oplog_index)
 }
 
 fn deliveries(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == start => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .call(start)
+        .deliveries
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
 
@@ -95,7 +78,7 @@ pub(super) fn sleep_record(
     finished: bool,
 ) -> anyhow::Result<Option<SleepRecord>> {
     let (clock_name, wait_name) = names(abi);
-    let waits: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == wait_name)).collect();
+    let waits = entries.starts_of(wait_name);
     if waits.is_empty() {
         return Ok(None);
     }
@@ -104,11 +87,11 @@ pub(super) fn sleep_record(
         "one original sleep wait, not a new replay Start: {waits:?}"
     );
     let invocation = invocation(entries, key, usize::from(finished))?;
-    let clocks: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == clock_name)).collect();
+    let clocks = entries.starts_of(clock_name);
     if abi == Abi::P3
         && !finished
         && clocks.is_empty()
-        && terminals(entries, waits[0].oplog_index) == 0
+        && entries.call(waits[0].oplog_index).terminal_count() == 0
         && deliveries(entries, waits[0].oplog_index).is_empty()
     {
         // The outer wait Start precedes its host-internal clock input.
@@ -180,13 +163,13 @@ pub(super) fn sleep_record(
     if abi == Abi::P3
         && !finished
         && clock_ends.is_empty()
-        && terminals(entries, clock) == 0
-        && terminals(entries, wait) == 0
+        && entries.call(clock).terminal_count() == 0
+        && entries.call(wait).terminal_count() == 0
         && deliveries(entries, wait).is_empty()
     {
         return Ok(None);
     }
-    ensure!(terminals(entries, clock) == 1 && clock_ends.len() == 1);
+    ensure!(entries.call(clock).terminal_count() == 1 && clock_ends.len() == 1);
     let (clock_end, end) = clock_ends[0];
     let response = host_response_from_typed_schema_value(
         clock_name,
@@ -230,7 +213,7 @@ pub(super) fn sleep_record(
                 _ => None,
             })
             .collect();
-        ensure!(terminals(entries, wait) == 1 && ends.len() == 1);
+        ensure!(entries.call(wait).terminal_count() == 1 && ends.len() == 1);
         let (end_index, end) = ends[0];
         let response = host_response_from_typed_schema_value(
             wait_name,
@@ -264,7 +247,7 @@ pub(super) fn sleep_record(
         }
     } else {
         ensure!(
-            terminals(entries, wait) == 0 && deliveries(entries, wait).is_empty(),
+            entries.call(wait).terminal_count() == 0 && deliveries(entries, wait).is_empty(),
             "pending wait must have no invented terminal or observation"
         );
     }
@@ -282,43 +265,46 @@ pub(super) fn sleep_record(
 }
 
 pub(super) fn settled(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<()> {
-    ensure!(
-        entries
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Suspend(_)))
-            .count()
-            == 1,
-        "only the accepted monthly stop may suspend this invocation"
-    );
-    let last_finish = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("Finished")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => ensure!(
-                entry.oplog_index < last_finish && terminals(entries, entry.oplog_index) == 1,
-                "unsettled Start: {entry:?}"
-            ),
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last_finish),
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::Error(_)
-            | PublicOplogEntry::Interrupted(_)
-            | PublicOplogEntry::Exited(_) => {
-                anyhow::bail!("unexpected terminal: {entry:?}")
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    let last = entries
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .context("Finished")?;
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::exactly(1))
+        .count_indexed(
+            "Start or End at or after last",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .count(
+            "Cancelled, Error, Interrupted or Exited",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::Error(_)
+                        | PublicOplogEntry::Interrupted(_)
+                        | PublicOplogEntry::Exited(_)
+                )
+            },
+        )
+        .count("Suspend", Count::exactly(1), |entry| {
+            matches!(entry, PublicOplogEntry::Suspend(_))
+        })
+        .ensure()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_test_framework::dsl::TestDsl;
+    use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, spin_until, within};
     use golem_worker_executor_test_utils::start;
     use test_r::test;
 
@@ -360,30 +346,29 @@ mod tests {
                     .await
             }
         }));
-        let (record, entries) = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&id.agent_id).await?;
-                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-                let clock = entries.iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start) if start.function_name == names(Abi::P3).0 => {
-                        Some(entry.oplog_index)
+        let (record, entries) = {
+            let executor = &executor;
+            let id = &id;
+            let stored_key = &stored_key;
+            spin_until(
+                GATE_TIMEOUT,
+                "clock input End did not become visible",
+                move || async move {
+                    let entries = executor.committed_oplog(id).await?;
+                    let clock = entries
+                        .starts_of(names(Abi::P3).0)
+                        .first()
+                        .map(|entry| entry.oplog_index);
+                    if clock.is_some_and(|clock| !entries.call(clock).ends.is_empty()) {
+                        let record = sleep_record(&entries, stored_key, Abi::P3, false)?
+                            .context("complete recorded clock input")?;
+                        return Ok(Ok((record, entries)));
                     }
-                    _ => None,
-                });
-                if clock.is_some_and(|clock| {
-                    entries.iter().any(|entry| {
-                        matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == clock)
-                    })
-                }) {
-                    let record = sleep_record(&entries, &stored_key, Abi::P3, false)?
-                        .context("complete recorded clock input")?;
-                    return Ok::<_, anyhow::Error>((record, entries));
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("clock input End did not become visible")??;
+                    Ok(Err("no clock input End yet".to_string()))
+                },
+            )
+            .await?
+        };
         // These are read-only prefixes of the real history, not oplog mutations.
         let parent_prefix: Vec<_> = entries
             .iter()
@@ -398,7 +383,7 @@ mod tests {
         let before_clock_end = sleep_record(&clock_start_prefix, &stored_key, Abi::P3, false);
         executor.interrupt(&id).await?;
         ensure!(
-            tokio::time::timeout(Duration::from_secs(10), invocation)
+            within(GATE_TIMEOUT, "interrupted sleep invocation", invocation)
                 .await??
                 .is_err()
         );

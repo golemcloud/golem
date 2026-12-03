@@ -201,9 +201,11 @@ removed decorator surface.
   `getById(agentId)` take no overrides. Secret overrides are rejected because secrets remain
   host-provisioned.
 - **Cancelable / abortable RPC.** Pass `{ signal }` to an awaited client method, for example
-  `await client.run(input, { signal })`. `client.run.schedule(at, input)` returns a
-  `CancellationToken` whose `.cancel()` cancels the scheduled invocation. Fire-and-forget remains
-  `client.run.trigger(input)`. There are no `.abortable` or `.scheduleCancelable` client methods.
+  `await client.run(input, { signal })`; aborting withdraws a not-yet-started invocation on a
+  best-effort basis. `await client.run.trigger(input)` and `await client.run.schedule(at, input)`
+  resolve to an `Invocation` handle once the target accepted the invocation; its `.cancel()`
+  withdraws it before it starts, and `Invocation.get(id, Def.methods.run)` rebuilds it from a
+  stored ID. There are no `.abortable`, `.scheduleCancelable` or cancellation-token APIs.
 - **The caller comes from the invocation context.** Every method handler receives the invocation context as its second argument, and `init` receives it as `ctx`: `ctx.caller.original` is the principal that started the call chain, and `ctx.caller.immediate` made this call. A `Principal` or `Caller` is a live value: it cannot be a method input, a result or part of a value type. To keep an identity as data, store `ctx.caller.original.ref`, a `PrincipalRef`, declared with `s.principalRef()`; compare with `equals`. The default snapshot cannot save a `PrincipalRef` value yet, so with it keep `ref.toString()` in a string field and parse it back with `PrincipalRef.parse` when you use it.
 
 **Known remaining deltas (verify against `src/` before assuming this list is exhaustive):**

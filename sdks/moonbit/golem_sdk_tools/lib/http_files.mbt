@@ -1,8 +1,9 @@
 ///|
+#derive(Debug, Eq)
 pub(all) enum HttpFileMapping {
   Exact(Array[String], String)
   Subtree(Array[String], String)
-} derive(Debug, Eq)
+}
 
 ///|
 fn http_fail(category : String) -> Unit raise AgentParseError {

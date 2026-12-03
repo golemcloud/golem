@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::SchemaValue;
-use crate::agentic::{
-    MultimodalSchema, Schema, StructuredSchema, UnstructuredBinary, UnstructuredText,
-};
-use crate::schema::SchemaGraph;
-use crate::schema::VariantValuePayload;
+use crate::agentic::{MultimodalSchema, Schema, UnstructuredBinary, UnstructuredText};
+use crate::schema::conversion::default_type_id_from;
+pub use crate::schema::multimodal::{BinaryPartContent, PartAnnotations, StandardPart, TaskUpdate};
 use crate::schema::wit::{direct, wire};
+use crate::schema::{
+    FromSchema, FromSchemaError, IntoSchema, SchemaBuilder, SchemaGraph, SchemaType, SchemaValue,
+    TypeId, VariantValuePayload,
+};
 
 #[doc(hidden)]
 pub trait MultimodalWire {
@@ -116,7 +117,7 @@ impl<T: MultimodalWire> direct::WireSchema for MultimodalAdvanced<T> {
     }
 }
 
-impl<T: MultimodalSchema> MultimodalAdvanced<T> {
+impl<T> MultimodalAdvanced<T> {
     /// Create a Multimodal input data for agent functions.
     /// Note that you cannot mix a multimodal input with other input types
     ///
@@ -146,7 +147,7 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     /// my_agent_method(multimodal_data);
     /// ```
     ///
-    /// If you need a predefined basic multimodal type with text and binary data, you can use `Multimodal` .
+    /// For the standard multimodal value of text, binary and data parts that A2A and MCP share, use `Multimodal`.
     ///
     pub fn new<I>(items: I) -> Self
     where
@@ -156,18 +157,18 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
             items: items.into_iter().collect(),
         }
     }
+}
 
+impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     pub fn get_schema() -> Vec<(String, SchemaGraph)> {
         T::get_multimodal_schema()
     }
 
     // With Multimodal schema we get name and schema value
     pub fn to_name_and_schema_values(self) -> Result<Vec<(String, SchemaValue)>, String> {
-        let items = self.items;
-
         let mut elements = Vec::new();
 
-        for item in items {
+        for item in &self.items {
             let serialized = <T as MultimodalSchema>::to_schema_value(item)?;
             elements.push(serialized);
         }
@@ -181,18 +182,18 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
         let mut items = Vec::new();
 
         for (name, value) in elems {
-            let item = <T as MultimodalSchema>::from_schema_value(name, value)?;
+            let item = <T as MultimodalSchema>::from_schema_value(&name, &value)?;
             items.push(item);
         }
 
         Ok(MultimodalAdvanced { items })
     }
 
-    pub fn convert_to_schema_value(self) -> Result<SchemaValue, String> {
+    pub fn convert_to_schema_value(&self) -> Result<SchemaValue, String> {
         let schemas = T::get_multimodal_schema();
         let mut elements = Vec::new();
-        for item in self.items {
-            let name = <T as MultimodalSchema>::get_name(&item);
+        for item in &self.items {
+            let name = <T as MultimodalSchema>::get_name(item);
             let (value_name, element) = <T as MultimodalSchema>::to_schema_value(item)?;
             if value_name != name {
                 return Err(format!(
@@ -215,7 +216,7 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     }
 
     pub fn convert_from_schema_value(
-        value: SchemaValue,
+        value: &SchemaValue,
         case_names: Vec<String>,
     ) -> Result<Self, String> {
         match value {
@@ -226,11 +227,12 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
                         return Err(format!("Expected multimodal variant item, got {value:?}"));
                     };
                     let name = case_names
-                        .get(case as usize)
+                        .get(*case as usize)
                         .ok_or_else(|| format!("Unknown multimodal case index: {case}"))?;
                     let payload = payload
+                        .as_deref()
                         .ok_or_else(|| format!("Missing payload for multimodal item '{name}'"))?;
-                    let item = <T as MultimodalSchema>::from_schema_value(name.clone(), *payload)?;
+                    let item = <T as MultimodalSchema>::from_schema_value(name, payload)?;
                     items.push(item);
                 }
                 Ok(MultimodalAdvanced { items })
@@ -240,156 +242,186 @@ impl<T: MultimodalSchema> MultimodalAdvanced<T> {
     }
 }
 
-impl<T: MultimodalSchema> Schema for MultimodalAdvanced<T> {
-    fn get_type() -> StructuredSchema {
-        StructuredSchema::Default(crate::agentic::multimodal_schema_graph(
-            &T::get_multimodal_schema(),
-        ))
+impl<T: MultimodalSchema> IntoSchema for MultimodalAdvanced<T> {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
     }
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        let SchemaGraph { defs, root } =
+            crate::agentic::multimodal_schema_graph(&T::get_multimodal_schema());
+        for def in defs {
+            if !builder.is_registered(&def.id) {
+                builder.commit(def.id, def.name, def.body.metadata().clone(), def.body);
+            }
+        }
+        root
+    }
+
+    fn to_value(&self) -> SchemaValue {
         self.convert_to_schema_value()
-    }
-
-    fn from_schema_value(value: SchemaValue, schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
-        let StructuredSchema::Default(schema) = schema;
-        Self::convert_from_schema_value(
-            value,
-            multimodal_case_names_from_schema_graph(&schema)
-                .ok_or_else(|| "Expected Multimodal schema".to_string())?,
-        )
+            .expect("failed to encode multimodal value")
     }
 }
 
-fn multimodal_case_names_from_schema_graph(schema: &SchemaGraph) -> Option<Vec<String>> {
-    if schema.root.metadata().role.as_ref() != Some(&crate::schema::Role::Multimodal) {
-        return None;
+impl<T: MultimodalSchema> FromSchema for MultimodalAdvanced<T> {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        let case_names = T::get_multimodal_schema()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        Self::convert_from_schema_value(value, case_names).map_err(FromSchemaError::custom)
     }
-
-    let crate::schema::SchemaType::List { element, .. } = &schema.root else {
-        return None;
-    };
-    let crate::schema::SchemaType::Variant { cases, .. } = element.as_ref() else {
-        return None;
-    };
-
-    Some(cases.iter().map(|case| case.name.clone()).collect())
 }
 
+/// The standard multimodal value: a list of text, binary and data parts.
+///
+/// It is the value that A2A, MCP and the other Golem protocols share, and the
+/// only multimodal type an A2A handler accepts.
+///
+/// # Example
+/// ```
+/// use golem_rust::agentic::*;
+///
+/// let multimodal_data = Multimodal::new([
+///     BasicModality::text("foo"),
+///     BasicModality::binary(vec![1, 2, 3], "image/png"),
+///     BasicModality::url("https://example.com/report.pdf"),
+///     BasicModality::data(r#"{"pages": 3}"#),
+/// ]);
+///
+/// fn my_agent_method(input: Multimodal) {
+///     // handle the multimodal input here
+/// }
+///
+/// my_agent_method(multimodal_data);
+/// ```
+///
+/// If you need your own modalities, use `MultimodalCustom<T>` or
+/// `MultimodalAdvanced<T>`.
 pub struct Multimodal {
-    value: MultimodalAdvanced<BasicModality>,
+    parts: Vec<StandardPart>,
 }
 
-macro_rules! wire_wrapper {
-    ($wrapper:ty, $inner:ty $(, $t:ident)?) => {
-        impl<$($t: Schema + direct::IntoWire)?> direct::IntoWire for $wrapper {
-            fn preflight(&self, resources: &mut direct::WirePreflight) -> Result<(), direct::WireError> {
-                direct::IntoWire::preflight(&self.value, resources)
-            }
-
-            async fn prepare_wire(&self) -> Result<(), direct::WireError> {
-                direct::IntoWire::prepare_wire(&self.value).await
-            }
-
-            fn write_wire(&self, writer: &mut direct::WireWriter) -> Result<wire::ValueNodeIndex, direct::WireError> {
-                direct::IntoWire::write_wire(&self.value, writer)
-            }
-        }
-
-        impl<$($t: Schema + direct::FromWire)?> direct::FromWire for $wrapper {
-            fn read_wire(reader: &mut direct::WireReader, index: wire::ValueNodeIndex) -> Result<Self, direct::WireError> {
-                Ok(Self { value: <$inner as direct::FromWire>::read_wire(reader, index)? })
-            }
-        }
-
-        impl<$($t: Schema + direct::WireSchema)?> direct::WireSchema for $wrapper {
-            fn contains_stream(seen: &mut std::collections::HashSet<&'static str>) -> bool {
-                <$inner as direct::WireSchema>::contains_stream(seen)
-            }
-
-            fn append_schema(builder: &mut direct::WireSchemaBuilder) -> wire::TypeNodeIndex {
-                <$inner as direct::WireSchema>::append_schema(builder)
-            }
-        }
-    };
-}
-
-wire_wrapper!(Multimodal, MultimodalAdvanced<BasicModality>);
-wire_wrapper!(
-    MultimodalCustom<T>,
-    MultimodalAdvanced<CustomModality<T>>,
-    T
-);
+/// One part of a [`Multimodal`] value.
+pub type BasicModality = StandardPart;
 
 impl Multimodal {
-    /// Create a Multimodal input data for agent functions with basic types: Text and Binary.
-    ///
-    /// # Example
-    /// ```
-    /// use golem_rust::agentic::*;
-    /// use golem_rust::MultimodalSchema;
-    ///
-    /// // Create a multimodal dataset with text and binary inputs
-    /// let multimodal_data = Multimodal::new([
-    ///     BasicModality::text("foo".to_string()),
-    ///     BasicModality::binary(vec![1, 2, 3], "image/png")
-    /// ]);
-    ///
-    /// // Function that shows how an agent might receive multimodal input
-    /// fn my_agent_method(input: Multimodal) {
-    ///     // handle the multimodal input here
-    /// }
-    ///
-    /// my_agent_method(multimodal_data);
-    /// ```
-    ///
-    /// The dynamic representation of this type would have two variants: "text" and "binary",
-    /// holding `UnstructuredText` and `UnstructuredBinary` respectively.
-    ///
-    /// If you need a user defined type along with these two variants, you can use `MultimodalCustom<T>` where `T` is your custom type.
-    ///
     pub fn new<I>(items: I) -> Self
     where
-        I: IntoIterator<Item = BasicModality>,
+        I: IntoIterator<Item = StandardPart>,
     {
-        let advanced = MultimodalAdvanced::new(items);
-
-        Multimodal { value: advanced }
+        Multimodal {
+            parts: items.into_iter().collect(),
+        }
     }
 
-    pub fn items(&self) -> &Vec<BasicModality> {
-        &self.value.items
+    pub fn items(&self) -> &Vec<StandardPart> {
+        &self.parts
+    }
+
+    pub fn into_items(self) -> Vec<StandardPart> {
+        self.parts
     }
 }
 
-impl Schema for Multimodal {
-    fn get_type() -> StructuredSchema {
-        MultimodalAdvanced::<BasicModality>::get_type()
-    }
+impl direct::IntoWire for Multimodal {
+    const NEEDS_PREPARATION: bool = false;
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
-        self.value.to_schema_value()
-    }
-
-    fn from_schema_value(value: SchemaValue, schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
-        let advanced = MultimodalAdvanced::<BasicModality>::from_schema_value(value, schema)?;
-        Ok(Multimodal { value: advanced })
+    fn write_wire(
+        &self,
+        writer: &mut direct::WireWriter,
+    ) -> Result<wire::ValueNodeIndex, direct::WireError> {
+        self.parts.write_wire(writer)
     }
 }
 
+impl direct::FromWire for Multimodal {
+    fn read_wire(
+        reader: &mut direct::WireReader,
+        index: wire::ValueNodeIndex,
+    ) -> Result<Self, direct::WireError> {
+        Ok(Multimodal {
+            parts: Vec::read_wire(reader, index)?,
+        })
+    }
+}
+
+impl direct::WireSchema for Multimodal {
+    fn append_schema(builder: &mut direct::WireSchemaBuilder) -> wire::TypeNodeIndex {
+        crate::schema::multimodal::append_standard_multimodal_schema(builder)
+    }
+}
+
+impl IntoSchema for Multimodal {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
+    }
+
+    fn register_in(_: &mut SchemaBuilder) -> SchemaType {
+        crate::schema::multimodal::standard_multimodal_schema_type()
+    }
+
+    fn to_value(&self) -> SchemaValue {
+        crate::schema::multimodal::standard_multimodal_value(&self.parts)
+    }
+}
+
+impl FromSchema for Multimodal {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        Ok(Multimodal {
+            parts: crate::schema::multimodal::standard_multimodal_from_value(value)
+                .map_err(FromSchemaError::custom)?,
+        })
+    }
+}
+
+impl<T: Schema + direct::IntoWire> direct::IntoWire for MultimodalCustom<T> {
+    fn preflight(&self, resources: &mut direct::WirePreflight) -> Result<(), direct::WireError> {
+        direct::IntoWire::preflight(&self.value, resources)
+    }
+
+    async fn prepare_wire(&self) -> Result<(), direct::WireError> {
+        direct::IntoWire::prepare_wire(&self.value).await
+    }
+
+    fn write_wire(
+        &self,
+        writer: &mut direct::WireWriter,
+    ) -> Result<wire::ValueNodeIndex, direct::WireError> {
+        direct::IntoWire::write_wire(&self.value, writer)
+    }
+}
+
+impl<T: Schema + direct::FromWire> direct::FromWire for MultimodalCustom<T> {
+    fn read_wire(
+        reader: &mut direct::WireReader,
+        index: wire::ValueNodeIndex,
+    ) -> Result<Self, direct::WireError> {
+        Ok(Self {
+            value: direct::FromWire::read_wire(reader, index)?,
+        })
+    }
+}
+
+impl<T: Schema + direct::WireSchema> direct::WireSchema for MultimodalCustom<T> {
+    fn contains_stream(seen: &mut std::collections::HashSet<&'static str>) -> bool {
+        <MultimodalAdvanced<CustomModality<T>> as direct::WireSchema>::contains_stream(seen)
+    }
+
+    fn append_schema(builder: &mut direct::WireSchemaBuilder) -> wire::TypeNodeIndex {
+        <MultimodalAdvanced<CustomModality<T>> as direct::WireSchema>::append_schema(builder)
+    }
+}
+
+/// The text and binary modalities of [`MultimodalCustom`].
 #[derive(crate::FromWire, crate::IntoWire)]
-pub enum BasicModality {
+pub enum UnstructuredModality {
     Text(UnstructuredText),
     Binary(UnstructuredBinary<String>),
 }
 
-impl MultimodalWire for BasicModality {
+impl MultimodalWire for UnstructuredModality {
     fn append_modality_cases(
         builder: &mut direct::WireSchemaBuilder,
     ) -> Vec<wire::VariantCaseType> {
@@ -412,17 +444,17 @@ impl MultimodalWire for BasicModality {
     }
 }
 
-impl BasicModality {
-    pub fn text(text: String) -> BasicModality {
-        BasicModality::Text(UnstructuredText::from_inline_any(text))
+impl UnstructuredModality {
+    pub fn text(text: String) -> UnstructuredModality {
+        UnstructuredModality::Text(UnstructuredText::from_inline_any(text))
     }
 
-    pub fn binary<MT: ToString>(data: Vec<u8>, mime_type: MT) -> BasicModality {
-        BasicModality::Binary(UnstructuredBinary::from_inline(data, mime_type.to_string()))
+    pub fn binary<MT: ToString>(data: Vec<u8>, mime_type: MT) -> UnstructuredModality {
+        UnstructuredModality::Binary(UnstructuredBinary::from_inline(data, mime_type.to_string()))
     }
 }
 
-impl MultimodalSchema for BasicModality {
+impl MultimodalSchema for UnstructuredModality {
     fn get_multimodal_schema() -> Vec<(String, SchemaGraph)> {
         vec![
             (
@@ -442,37 +474,34 @@ impl MultimodalSchema for BasicModality {
 
     fn get_name(&self) -> String {
         match self {
-            BasicModality::Text(_) => "Text".to_string(),
-            BasicModality::Binary(_) => "Binary".to_string(),
+            UnstructuredModality::Text(_) => "Text".to_string(),
+            UnstructuredModality::Binary(_) => "Binary".to_string(),
         }
     }
 
-    fn to_schema_value(self) -> Result<(String, SchemaValue), String>
+    fn to_schema_value(&self) -> Result<(String, SchemaValue), String>
     where
         Self: Sized,
     {
         match self {
-            BasicModality::Text(text) => Ok(("Text".to_string(), text.to_schema_value()?)),
-            BasicModality::Binary(binary) => Ok(("Binary".to_string(), binary.to_schema_value()?)),
+            UnstructuredModality::Text(text) => Ok(("Text".to_string(), text.to_value())),
+            UnstructuredModality::Binary(binary) => Ok(("Binary".to_string(), binary.to_value())),
         }
     }
 
-    fn from_schema_value(name: String, value: SchemaValue) -> Result<Self, String>
+    fn from_schema_value(name: &str, value: &SchemaValue) -> Result<Self, String>
     where
         Self: Sized,
     {
-        match name.as_str() {
+        match name {
             "Text" => {
-                let text =
-                    UnstructuredText::from_schema_value(value, <UnstructuredText>::get_type())?;
-                Ok(BasicModality::Text(text))
+                let text = UnstructuredText::from_value(value).map_err(|err| err.to_string())?;
+                Ok(UnstructuredModality::Text(text))
             }
             "Binary" => {
-                let binary = UnstructuredBinary::<String>::from_schema_value(
-                    value,
-                    <UnstructuredBinary<String>>::get_type(),
-                )?;
-                Ok(BasicModality::Binary(binary))
+                let binary = UnstructuredBinary::<String>::from_value(value)
+                    .map_err(|err| err.to_string())?;
+                Ok(UnstructuredModality::Binary(binary))
             }
             _ => Err(format!("Unknown modality name: {}", name)),
         }
@@ -527,27 +556,30 @@ impl<T: Schema> MultimodalCustom<T> {
     }
 }
 
-impl<T: Schema> Schema for MultimodalCustom<T> {
-    fn get_type() -> StructuredSchema {
-        MultimodalAdvanced::<CustomModality<T>>::get_type()
+impl<T: IntoSchema + FromSchema> IntoSchema for MultimodalCustom<T> {
+    fn type_id() -> TypeId {
+        default_type_id_from(std::any::type_name::<Self>())
     }
 
-    fn to_schema_value(self) -> Result<SchemaValue, String> {
-        self.value.to_schema_value()
+    fn register_in(builder: &mut SchemaBuilder) -> SchemaType {
+        MultimodalAdvanced::<CustomModality<T>>::register_in(builder)
     }
 
-    fn from_schema_value(value: SchemaValue, schema: StructuredSchema) -> Result<Self, String>
-    where
-        Self: Sized,
-    {
-        let advanced = MultimodalAdvanced::<CustomModality<T>>::from_schema_value(value, schema)?;
+    fn to_value(&self) -> SchemaValue {
+        self.value.to_value()
+    }
+}
 
-        Ok(MultimodalCustom { value: advanced })
+impl<T: IntoSchema + FromSchema> FromSchema for MultimodalCustom<T> {
+    fn from_value(value: &SchemaValue) -> Result<Self, FromSchemaError> {
+        Ok(Self {
+            value: MultimodalAdvanced::from_value(value)?,
+        })
     }
 }
 
 pub enum CustomModality<T: Schema> {
-    Basic(BasicModality),
+    Basic(UnstructuredModality),
     Custom(T),
 }
 
@@ -559,7 +591,7 @@ impl<T: Schema + direct::WireSchema> MultimodalWire for CustomModality<T> {
     fn append_modality_cases(
         builder: &mut direct::WireSchemaBuilder,
     ) -> Vec<wire::VariantCaseType> {
-        let mut cases = BasicModality::append_modality_cases(builder);
+        let mut cases = UnstructuredModality::append_modality_cases(builder);
         cases.push(wire::VariantCaseType {
             name: "Custom".to_string(),
             payload: Some(T::append_schema(builder)),
@@ -615,14 +647,12 @@ impl<T: Schema + direct::FromWire> direct::FromWire for CustomModality<T> {
             .payload
             .ok_or(direct::WireError::Shape("modality payload"))?;
         match variant.case {
-            0 => Ok(Self::Basic(BasicModality::Text(
+            0 => Ok(Self::Basic(UnstructuredModality::Text(
                 UnstructuredText::read_wire(reader, payload)?,
             ))),
-            1 => Ok(Self::Basic(BasicModality::Binary(UnstructuredBinary::<
-                String,
-            >::read_wire(
-                reader, payload
-            )?))),
+            1 => Ok(Self::Basic(UnstructuredModality::Binary(
+                UnstructuredBinary::<String>::read_wire(reader, payload)?,
+            ))),
             2 => Ok(Self::Custom(T::read_wire(reader, payload)?)),
             _ => Err(direct::WireError::Shape("modality case")),
         }
@@ -631,11 +661,11 @@ impl<T: Schema + direct::FromWire> direct::FromWire for CustomModality<T> {
 
 impl<T: Schema> CustomModality<T> {
     pub fn text(text: String) -> CustomModality<T> {
-        CustomModality::Basic(BasicModality::text(text))
+        CustomModality::Basic(UnstructuredModality::text(text))
     }
 
     pub fn binary<MT: ToString>(data: Vec<u8>, mime_type: MT) -> CustomModality<T> {
-        CustomModality::Basic(BasicModality::binary(data, mime_type.to_string()))
+        CustomModality::Basic(UnstructuredModality::binary(data, mime_type.to_string()))
     }
 
     pub fn custom(value: T) -> CustomModality<T> {
@@ -643,9 +673,9 @@ impl<T: Schema> CustomModality<T> {
     }
 }
 
-impl<T: Schema> MultimodalSchema for CustomModality<T> {
+impl<T: IntoSchema + FromSchema> MultimodalSchema for CustomModality<T> {
     fn get_multimodal_schema() -> Vec<(String, SchemaGraph)> {
-        let mut schema = BasicModality::get_multimodal_schema();
+        let mut schema = UnstructuredModality::get_multimodal_schema();
 
         schema.push((
             "Custom".to_string(),
@@ -663,30 +693,118 @@ impl<T: Schema> MultimodalSchema for CustomModality<T> {
         }
     }
 
-    fn to_schema_value(self) -> Result<(String, SchemaValue), String>
+    fn to_schema_value(&self) -> Result<(String, SchemaValue), String>
     where
         Self: Sized,
     {
         match self {
             CustomModality::Basic(basic) => basic.to_schema_value(),
-            CustomModality::Custom(custom) => Ok(("Custom".to_string(), custom.to_schema_value()?)),
+            CustomModality::Custom(custom) => Ok(("Custom".to_string(), custom.to_value())),
         }
     }
 
-    fn from_schema_value(name: String, value: SchemaValue) -> Result<Self, String>
+    fn from_schema_value(name: &str, value: &SchemaValue) -> Result<Self, String>
     where
         Self: Sized,
     {
-        match name.as_str() {
+        match name {
             "Text" | "Binary" => {
-                let basic = BasicModality::from_schema_value(name, value)?;
+                let basic = UnstructuredModality::from_schema_value(name, value)?;
                 Ok(CustomModality::Basic(basic))
             }
             "Custom" => {
-                let custom = T::from_schema_value(value, T::get_type())?;
+                let custom = T::from_value(value).map_err(|err| err.to_string())?;
                 Ok(CustomModality::Custom(custom))
             }
             _ => Err(format!("Unknown modality name: {}", name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::multimodal::check_role_shape;
+    use crate::schema::wit::decode_value;
+    use test_r::test;
+
+    fn decoded_schema<T: direct::WireSchema>() -> SchemaGraph {
+        crate::schema::wit::decode_graph(&direct::schema::<T>()).unwrap()
+    }
+
+    #[test]
+    fn standard_wire_schemas_have_the_host_role_shapes() {
+        let multimodal = decoded_schema::<Multimodal>();
+        assert_eq!(
+            multimodal.root.metadata().role,
+            Some(crate::schema::Role::StandardMultimodal)
+        );
+        check_role_shape(&multimodal, &multimodal.root).unwrap();
+
+        let update = decoded_schema::<TaskUpdate>();
+        assert_eq!(
+            update.root.metadata().role,
+            Some(crate::schema::Role::TaskUpdate)
+        );
+        check_role_shape(&update, &update.root).unwrap();
+    }
+
+    #[test]
+    fn standard_values_round_trip_through_the_wire() {
+        let mut annotated = StandardPart::binary(vec![0, 159, 255], "image/png");
+        annotated.annotations_mut().filename = Some("photo.png".to_string());
+        annotated.annotations_mut().metadata = Some(vec![
+            ("z".to_string(), r#"{"n":[1,null]}"#.to_string()),
+            ("a".to_string(), "true".to_string()),
+        ]);
+        let mut empty_metadata = StandardPart::url("https://example.com/r.pdf");
+        empty_metadata.annotations_mut().metadata = Some(vec![]);
+        let parts = vec![
+            StandardPart::text("hello"),
+            annotated,
+            empty_metadata,
+            StandardPart::data(r#"{"b":[1.5],"a":"x"}"#),
+        ];
+
+        let multimodal = Multimodal::new(parts.clone());
+        let decoded = decode_value(direct::encode(&multimodal).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            crate::schema::multimodal::standard_multimodal_value(&parts)
+        );
+        let read: Multimodal = direct::decode(direct::encode(&multimodal).unwrap()).unwrap();
+        assert_eq!(read.into_items(), parts);
+
+        for update in [
+            TaskUpdate::progress([StandardPart::text("working")]),
+            TaskUpdate::Artifact {
+                id: "summary".to_string(),
+                parts: parts.clone(),
+                append: true,
+                last: false,
+            },
+            TaskUpdate::Artifact {
+                id: "summary".to_string(),
+                parts: vec![],
+                append: false,
+                last: true,
+            },
+        ] {
+            assert_eq!(
+                decode_value(direct::encode(&update).unwrap()).unwrap(),
+                TaskUpdate::to_schema_value(&update)
+            );
+            let tree = direct::encode(&update).unwrap();
+            assert_eq!(direct::decode::<TaskUpdate>(tree).unwrap(), update);
+        }
+    }
+
+    #[test]
+    fn invalid_json_in_a_data_part_is_rejected_on_write() {
+        let multimodal = Multimodal::new([StandardPart::data("{not json")]);
+        assert!(matches!(
+            direct::encode(&multimodal),
+            Err(direct::WireError::InvalidJson(_))
+        ));
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use golem_test_framework::dsl::GATE_TIMEOUT;
 use golem_worker_executor::worker::EvictionClass;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -17,12 +18,6 @@ async fn identical_live_work_has_equal_compute_charge_after_real_reconstruction(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut charges = Vec::new();
-    let context = TestContext::new(last_unique_id);
-    let metering = ResourceUsageMeteringConfig {
-        compute: true,
-        memory: false,
-        filesystem: false,
-    };
     let policy = MonthlyResourcePolicy {
         period: AccountUsagePeriod::current(),
         mode: MonthlyUsageMode::AllowOverage,
@@ -34,26 +29,17 @@ async fn identical_live_work_has_equal_compute_charge_after_real_reconstruction(
         available_ephemeral_storage_byte_seconds: 0,
         available_ephemeral_storage_byte_nanoseconds_remainder: 0,
     };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy));
-    let shutdown = CancellationToken::new();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| config.resource_usage_metering = metering),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, counters)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Compute)
+        .policy(policy)
+        .start(deps, last_unique_id)
         .await?;
+    let QuotaHarness {
+        registry,
+        limits,
+        executor,
+        ..
+    } = &quota;
+    let component = quota.store(counters).await?;
     let name = agent_key!("Counter", "reconstruction-charge");
     // Compare the identical increment work after setup. Initialization remains charged, but
     // its SDK maps and random inputs can change instruction counts across fresh incarnations.
@@ -61,7 +47,7 @@ async fn identical_live_work_has_equal_compute_charge_after_real_reconstruction(
     for reconstruct in [false, true] {
         let setup = registry.applied_updates().len();
         let id = executor.start_agent(&component.id, name.clone()).await?;
-        wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
+        wait_for_invocation_pair(executor, &id.agent_id, OplogIndex::INITIAL).await?;
         limits.run_batch_for_test().await;
         assert!(
             registry.applied_updates()[setup..]
@@ -79,10 +65,13 @@ async fn identical_live_work_has_equal_compute_charge_after_real_reconstruction(
                     .await
                     .unwrap()
                     .primary();
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while worker.eviction_class().await != Some(EvictionClass::LoadedIdle) {
-                        tokio::task::yield_now().await;
-                    }
+                spin_until(GATE_TIMEOUT, "the loaded idle worker", || async {
+                    let class = worker.eviction_class().await;
+                    Ok(if class == Some(EvictionClass::LoadedIdle) {
+                        Ok(())
+                    } else {
+                        Err(format!("eviction class {class:?}"))
+                    })
                 })
                 .await?;
                 assert!(worker.stop_if_evictable(EvictionClass::LoadedIdle).await);
@@ -114,7 +103,7 @@ async fn identical_live_work_has_equal_compute_charge_after_real_reconstruction(
         );
     }
     executor.shutdown_and_wait_for_invocation_loops().await?;
-    shutdown.cancel();
+    quota.shutdown();
     assert!(charges[0] > 0, "live instructions must remain billable");
     assert_eq!(
         charges[1], charges[0],

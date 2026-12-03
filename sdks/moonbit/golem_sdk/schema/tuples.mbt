@@ -4,7 +4,8 @@
 
 ///|
 /// A singleton tuple, distinct from its element and from a record payload.
-pub(all) struct Tuple1[T](T) derive(Eq, Debug)
+#derive(Eq, Debug)
+pub(all) struct Tuple1[T](T)
 
 ///|
 pub impl[T : IntoSchema] IntoSchema for Tuple1[T] with fn type_id() {
