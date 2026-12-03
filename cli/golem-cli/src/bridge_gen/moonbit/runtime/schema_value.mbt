@@ -21,6 +21,7 @@
 /// schema.
 ///
 /// Host-managed capabilities and futures are intentionally omitted.
+#derive(Debug, Eq)
 pub(all) enum SchemaValue {
   // Primitives
   BoolValue(Bool)
@@ -36,6 +37,7 @@ pub(all) enum SchemaValue {
   F64Value(Double)
   CharValue(Int32)
   StringValue(String)
+  JsonValue(String)
   UuidValue(Uuid)
   // Structural composites
   RecordValue(Array[SchemaValue])
@@ -59,7 +61,7 @@ pub(all) enum SchemaValue {
   StreamReferenceValue(String?, String?)
   // Discriminated union
   UnionValue(String, SchemaValue)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaValue with Debug::{to_repr}
@@ -69,10 +71,11 @@ pub extend SchemaValue with Eq::{equal, not_equal}
 
 ///|
 /// An entry of a [SchemaValue::MapValue].
+#derive(Debug, Eq)
 pub(all) struct SchemaMapEntry {
   key : SchemaValue
   value : SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaMapEntry with Debug::{to_repr}
@@ -82,10 +85,11 @@ pub extend SchemaMapEntry with Eq::{equal, not_equal}
 
 ///|
 /// Result payload: exactly one of ok/err, each optionally carrying a value.
+#derive(Debug, Eq)
 pub(all) enum SchemaResult {
   ResultOk(SchemaValue?)
   ResultErr(SchemaValue?)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaResult with Debug::{to_repr}

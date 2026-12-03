@@ -138,7 +138,7 @@ fn component_metadata_grpc_roundtrip_preserves_agent_initial_permissions() {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -413,9 +413,11 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![],
+        a2a: None,
     };
     let allocated_agent = agent("grep");
     let unallocated_agent = agent("unallocated");

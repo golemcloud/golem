@@ -140,7 +140,17 @@ pub(super) fn decode_tool_terminal(
         SerializableToolOperationTerminal::from_value(value.value()).map_err(|error| {
             WorkerExecutorError::runtime(format!("invalid durable tool terminal: {error}"))
         })?;
-    match terminal.result {
+    let result = terminal
+        .result
+        .into_inline()
+        .map_err(WorkerExecutorError::runtime)?;
+    decode_tool_result(result)
+}
+
+pub(super) fn decode_tool_result(
+    result: Result<SerializableToolStructuredResult, SerializableToolRpcError>,
+) -> Result<ToolInvokeResponse, WorkerExecutorError> {
+    match result {
         Ok(result) => {
             let result = result
                 .result
@@ -293,7 +303,7 @@ pub(super) async fn encode_tool_operation_terminal(
     encode_tool_terminal(
         SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Executed,
-            result,
+            result: result.into(),
             admission_refusal: None,
         },
         "failed to encode durable tool operation terminal",
@@ -329,20 +339,15 @@ pub(super) fn first_output_limit_error(
 }
 
 pub(super) fn publish_output_completions(
-    stage_attachments: bool,
     stdout_completion_only: bool,
     stderr_completion_only: bool,
     stdout: Option<&AttachmentController>,
     stderr: Option<&AttachmentController>,
 ) {
-    if (stage_attachments || stdout_completion_only)
-        && let Some(stdout) = stdout
-    {
+    if stdout_completion_only && let Some(stdout) = stdout {
         stdout.publish_completion();
     }
-    if (stage_attachments || stderr_completion_only)
-        && let Some(stderr) = stderr
-    {
+    if stderr_completion_only && let Some(stderr) = stderr {
         stderr.publish_completion();
     }
 }

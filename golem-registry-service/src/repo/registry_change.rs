@@ -834,8 +834,9 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
     }
 
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
-        let cutoff =
-            SqlDateTime::new(chrono::Utc::now() - chrono::Duration::seconds(retention_seconds));
+        let cutoff = SqlDateTime::new(
+            jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
+        );
         let result = self
             .with_rw("cleanup_old_events")
             .execute(
@@ -960,8 +961,9 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
     }
 
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
-        let cutoff =
-            SqlDateTime::new(chrono::Utc::now() - chrono::Duration::seconds(retention_seconds));
+        let cutoff = SqlDateTime::new(
+            jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
+        );
         let result = self
             .with_rw("cleanup_old_events")
             .execute(
@@ -1114,8 +1116,9 @@ fn serialize_card_ids(card_ids: &[Uuid]) -> RepoResult<Option<Vec<u8>>> {
 
 fn deserialize_card_ids(bytes: Option<Vec<u8>>) -> RepoResult<Vec<Uuid>> {
     match bytes {
-        Some(bytes) => serialization::deserialize(&bytes)
-            .map_err(|e| RepoError::InternalError(anyhow::anyhow!(e))),
+        Some(bytes) => {
+            serialization::decode(&bytes).map_err(|e| RepoError::InternalError(anyhow::anyhow!(e)))
+        }
         None => Ok(Vec::new()),
     }
 }

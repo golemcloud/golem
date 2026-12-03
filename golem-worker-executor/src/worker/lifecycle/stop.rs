@@ -405,7 +405,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.resolve_pending_readiness_awaiters_on_stop(startup_failure)
             .await;
         let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
+        queue.prune_abandoned();
         if pending_live_invocations == PendingLiveInvocationDisposition::Fail && !queue.is_empty() {
             let status = self.get_last_known_status().await;
             let error = Self::ensure_not_failed(
@@ -419,34 +419,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .unwrap_or_else(|| {
                 WorkerExecutorError::runtime("Worker stopped with queued resident work")
             });
-            for invocation in queue.drain(..) {
-                invocation.fail(&error);
-            }
+            queue.fail_all(&error);
         }
     }
     pub(in crate::worker) async fn resolve_pending_readiness_awaiters_on_stop(
         &self,
         startup_failure: Option<&WorkerExecutorError>,
     ) {
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        if let Some(error) = startup_failure {
-            for invocation in queue.drain(..) {
-                invocation.fail(error);
-            }
-        }
-        let items = queue.drain(..).collect::<Vec<_>>();
-        for item in items {
-            match item {
-                QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
-                    let _ = sender.send(match startup_failure {
-                        Some(err) => Err(err.clone()),
-                        None => Ok(()),
-                    });
-                }
-                other => queue.push_back(other),
-            }
-        }
+        self.queue
+            .write()
+            .await
+            .resolve_readiness_awaiters(startup_failure);
     }
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
@@ -465,9 +448,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 error
             };
-            for item in self.queue.write().await.drain(..) {
-                item.fail(&error);
-            }
+            self.queue.write().await.fail_all(&error);
             // Actor loss cannot supply a fresh FIFO status receipt. Fail resident
             // observers only, leaving persisted outcomes and the result cache untouched.
             let status = self.last_known_status.load_full();
@@ -532,12 +513,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         } else {
             error
         };
-        let queued_items = self.queue.write().await.drain(..).collect::<VecDeque<_>>();
-
         // Publishing the provided initialization error to all queued internal operations
-        for item in queued_items {
-            item.fail(&error);
-        }
+        self.queue.write().await.fail_all(&error);
 
         // A stop continuation can resume after deletion has already drained and closed actors.
         // Its resident waiters still need cleanup, but durable outcome publication is finished.
@@ -754,10 +731,10 @@ pub(in crate::worker) fn invocation_keys_to_fail(
         }
     }
 
-    if let Some(current_key) = status.current_idempotency_key()
-        && !keys.contains(current_key)
-    {
-        keys.push(*current_key);
+    for running in status.running.executing() {
+        if !keys.contains(running.key()) {
+            keys.push(*running.key());
+        }
     }
 
     keys

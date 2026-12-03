@@ -47,8 +47,11 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, OplogIndex, Timestamp};
-use golem_common::schema::{IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{
+    IntoTypedSchemaValue, ResultValuePayload, SchemaValue, TypedSchemaValue, VariantValuePayload,
+};
 use serde::Serialize;
+use uuid::Uuid;
 
 /// One rendered entry with what the coverage document needs from it.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +104,69 @@ pub fn render_entry(
             .map(|direction| HostTypeMismatchRef { index, direction })
             .collect(),
     }
+}
+
+/// Decodes canonical tagged schema-value JSON. The CLI sends stream arguments as
+/// `{"kind":"stream",...}` references, which the external decoder rejects. Each one becomes a
+/// stream leaf, which the obfuscator redacts.
+fn tagged_method_input(json: &str) -> Option<SchemaValue> {
+    fn mark_streams(json: &mut serde_json::Value, marker: &str) {
+        match json {
+            serde_json::Value::Object(object) => {
+                if object.len() == 2
+                    && object.contains_key("value")
+                    && object.get("kind").and_then(|kind| kind.as_str()) == Some("stream")
+                {
+                    *json = serde_json::json!({"kind": "string", "value": marker});
+                } else {
+                    object
+                        .values_mut()
+                        .for_each(|value| mark_streams(value, marker));
+                }
+            }
+            serde_json::Value::Array(values) => values
+                .iter_mut()
+                .for_each(|value| mark_streams(value, marker)),
+            _ => {}
+        }
+    }
+    fn restore_streams(value: &mut SchemaValue, marker: &str) {
+        let restore = |value: &mut SchemaValue| restore_streams(value, marker);
+        match value {
+            SchemaValue::String(text) if text == marker => {
+                *value = SchemaValue::Stream(
+                    golem_common::schema::stream::SchemaValueStream::from_host_endpoint(()),
+                )
+            }
+            SchemaValue::Record { fields: values }
+            | SchemaValue::Tuple { elements: values }
+            | SchemaValue::List { elements: values }
+            | SchemaValue::FixedList { elements: values } => values.iter_mut().for_each(restore),
+            SchemaValue::Map { entries } => entries.iter_mut().for_each(|(key, value)| {
+                restore_streams(key, marker);
+                restore_streams(value, marker);
+            }),
+            SchemaValue::Variant(VariantValuePayload {
+                payload: Some(inner),
+                ..
+            })
+            | SchemaValue::Option { inner: Some(inner) }
+            | SchemaValue::Result(
+                ResultValuePayload::Ok { value: Some(inner) }
+                | ResultValuePayload::Err { value: Some(inner) },
+            ) => restore(inner),
+            SchemaValue::Union(union) => restore(&mut union.body),
+            _ => {}
+        }
+    }
+    let mut json = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let marker = format!("stream:{}", Uuid::new_v4());
+    mark_streams(&mut json, &marker);
+    let mut value = serde_json::from_value::<golem_common::schema::ExternalSchemaValue>(json)
+        .ok()?
+        .into_inner();
+    restore_streams(&mut value, &marker);
+    Some(value)
 }
 
 /// An oplog region, Golem metadata in clear.
@@ -169,6 +235,15 @@ impl Fields {
 
 fn idx(index: &OplogIndex) -> ReportNode {
     number(index.as_u64())
+}
+
+fn durable_invocation_id(
+    DurableInvocationId { anchor, ordinal }: &DurableInvocationId,
+) -> ReportNode {
+    Fields::new()
+        .add("anchor", idx(anchor))
+        .add("ordinal", number(*ordinal))
+        .build()
 }
 
 fn timestamp(value: &Timestamp) -> ReportNode {
@@ -383,9 +458,15 @@ impl Walker<'_, '_> {
                 case("Native", 0, self.schemaless(&value, Region::Customer))
             }
             Ok(PublicMethodInput::PublicJson(json)) => {
-                let payload = match serde_json::from_str::<serde_json::Value>(&json) {
-                    Ok(json) => self.schemaless(&json_schema_value(json), Region::Customer),
-                    Err(_) => self.str_leaf(&json, Region::Customer),
+                // Canonical tagged schema-value JSON, as the CLI sends, keeps its value types and
+                // is obfuscated as a native input is. Other public JSON has no value types.
+                let payload = if let Some(value) = tagged_method_input(&json) {
+                    self.schemaless(&value, Region::Customer)
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&json) {
+                        Ok(json) => self.schemaless(&json_schema_value(json), Region::Customer),
+                        Err(_) => self.str_leaf(&json, Region::Customer),
+                    }
                 };
                 case("PublicJson", 1, payload)
             }
@@ -425,11 +506,11 @@ impl Walker<'_, '_> {
     /// A time chosen by the guest, such as when a scheduled invocation may start: a datetime
     /// token that `--keep-scalars` shows.
     fn datetime(&mut self, value: &Timestamp) -> ReportNode {
-        match chrono::DateTime::from_timestamp_millis(value.to_millis() as i64) {
-            Some(datetime) => {
+        match jiff::Timestamp::from_millisecond(value.to_millis() as i64) {
+            Ok(datetime) => {
                 self.schemaless(&SchemaValue::Datetime { value: datetime }, Region::Customer)
             }
-            None => self.tok(value),
+            Err(_) => self.tok(value),
         }
     }
 
@@ -501,20 +582,12 @@ impl Walker<'_, '_> {
                     )
                     .opt(
                         "invocationId",
-                        call.invocation_id.as_ref().map(
-                            |DurableInvocationId { anchor, ordinal }| {
-                                Fields::new()
-                                    .add("anchor", idx(anchor))
-                                    .add("ordinal", number(*ordinal))
-                                    .build()
-                            },
-                        ),
+                        call.invocation_id.as_ref().map(durable_invocation_id),
                     )
                     .opt(
                         "observationalOwner",
                         call.observational_owner.as_ref().map(idx),
                     )
-                    .opt("driver", call.driver.as_ref().map(idx))
                     .add("carriesRequest", flag(call.carries_request))
                     .opt("request", request)
                     .build();
@@ -1053,6 +1126,7 @@ impl Walker<'_, '_> {
                 local_agent_config,
                 instance_id,
                 never_live,
+                standalone_tool,
             }) => Fields::new()
                 .add(
                     "agentId",
@@ -1112,6 +1186,20 @@ impl Walker<'_, '_> {
                 )
                 .add("instanceId", text(instance_id.to_string()))
                 .add("neverLive", self.boolean(*never_live))
+                .opt(
+                    "standaloneTool",
+                    standalone_tool.as_ref().map(|tool| {
+                        Fields::new()
+                            .add(
+                                "toolName",
+                                self.str_leaf(tool.tool_name.as_str(), Region::Customer),
+                            )
+                            .add("commandPath", self.tok(&tool.command_path))
+                            .add("invocationId", self.tok(&tool.invocation_id))
+                            .add("caller", self.caller(&tool.caller))
+                            .build()
+                    }),
+                )
                 .build(),
             PublicOplogEntry::Start(StartParams {
                 timestamp: _,
@@ -1119,7 +1207,6 @@ impl Walker<'_, '_> {
                 function_name,
                 invocation_id,
                 observational_owner,
-                driver,
                 request,
                 durable_function_type,
                 span_started,
@@ -1129,17 +1216,9 @@ impl Walker<'_, '_> {
                 .add("functionName", text(function_name.clone()))
                 .opt(
                     "invocationId",
-                    invocation_id
-                        .as_ref()
-                        .map(|DurableInvocationId { anchor, ordinal }| {
-                            Fields::new()
-                                .add("anchor", idx(anchor))
-                                .add("ordinal", number(*ordinal))
-                                .build()
-                        }),
+                    invocation_id.as_ref().map(durable_invocation_id),
                 )
                 .opt("observationalOwner", observational_owner.as_ref().map(idx))
-                .opt("driver", driver.as_ref().map(idx))
                 .opt(
                     "request",
                     request
@@ -1210,6 +1289,18 @@ impl Walker<'_, '_> {
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
                 .build(),
+            PublicOplogEntry::AgentInvocationReturned(AgentInvocationReturnedParams {
+                timestamp: _,
+                invocation_id,
+                result,
+                method_name,
+                component_revision,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("result", self.customer(result))
+                .opt("methodName", method_name.as_ref().map(|m| text(m.clone())))
+                .add("componentRevision", number(component_revision.get()))
+                .build(),
             PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
                 timestamp: _,
                 invocation_id,
@@ -1271,18 +1362,14 @@ impl Walker<'_, '_> {
                     invocation_id.as_ref().map(|id| self.tok(id)),
                 )
                 .build(),
-            PublicOplogEntry::Jump(JumpParams { timestamp: _, jump })
-            | PublicOplogEntry::Revert(RevertParams {
+            PublicOplogEntry::Revert(RevertParams {
                 timestamp: _,
-                dropped_region: jump,
-            }) => {
-                let field = if matches!(entry, PublicOplogEntry::Jump(_)) {
-                    "jump"
-                } else {
-                    "droppedRegion"
-                };
-                Fields::new().add(field, oplog_region(jump)).build()
-            }
+                dropped_region,
+                restored_revision,
+            }) => Fields::new()
+                .add("droppedRegion", oplog_region(dropped_region))
+                .add("restoredRevision", number(restored_revision.get()))
+                .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
                 invocation,
@@ -1461,6 +1548,7 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                 timestamp: _,
+                invocation_id,
                 policy,
             }) => {
                 let golem_common::model::oplog::PublicNamedRetryPolicy {
@@ -1470,6 +1558,10 @@ impl Walker<'_, '_> {
                     policy,
                 } = policy;
                 Fields::new()
+                    .opt(
+                        "invocationId",
+                        invocation_id.as_ref().map(durable_invocation_id),
+                    )
                     .add(
                         "policy",
                         Fields::new()
@@ -1486,8 +1578,13 @@ impl Walker<'_, '_> {
             }
             PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
                 timestamp: _,
+                invocation_id,
                 name: policy_name,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(durable_invocation_id),
+                )
                 .add("name", self.str_leaf(policy_name, Region::Customer))
                 .build(),
             PublicOplogEntry::CardEventQueued(CardEventQueuedParams {
@@ -1654,6 +1751,14 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 start_index,
             }) => Fields::new().add("startIndex", idx(start_index)).build(),
+            PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+                timestamp: _,
+                anchor,
+                point,
+            }) => Fields::new()
+                .add("anchor", idx(anchor))
+                .add("point", number(*point))
+                .build(),
             PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
                 timestamp: _,
                 filesystem_snapshot,
@@ -1668,6 +1773,10 @@ impl Walker<'_, '_> {
                 .opt("resourceStartIndex", resource_start_index.as_ref().map(idx))
                 .add("spanFinished", self.span_finished(span_finished))
                 .build(),
+            PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                timestamp: _,
+                secret,
+            }) => Fields::new().add("secret", self.tok(secret)).build(),
         };
         (body, provenance_unknown)
     }

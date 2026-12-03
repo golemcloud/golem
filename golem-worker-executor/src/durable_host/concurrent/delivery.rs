@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::tail_work::TailActivity;
+use crate::worker::suspension::GuestBlockWaiter;
 
 #[derive(Debug)]
 pub struct MarkerReceipt(tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>);
@@ -216,7 +217,7 @@ impl TeardownProbe {
         (self.runtime_teardown)()
     }
 
-    pub(super) fn is_tearing_down(&self) -> bool {
+    pub fn is_tearing_down(&self) -> bool {
         self.is_executor_shutting_down() || self.is_runtime_tearing_down()
     }
 }
@@ -567,6 +568,17 @@ impl CompletionDelivery {
         &mut self,
         activity: Option<&TailActivity>,
     ) -> Result<(), WorkerExecutorError> {
+        self.prepare_delivery_for(activity, GuestBlockWaiter::Input)
+            .await
+    }
+
+    /// [`Self::prepare_delivery`] whose guest block `waiter` waits for: the delivery of an
+    /// import's own result may use a block that the import holds.
+    async fn prepare_delivery_for(
+        &mut self,
+        activity: Option<&TailActivity>,
+        waiter: GuestBlockWaiter,
+    ) -> Result<(), WorkerExecutorError> {
         let runtime = match &self.state {
             CompletionDeliveryState::Live(live)
             | CompletionDeliveryState::ReplayDelivered(ReplayDelivery::AtReplayTail(live)) => {
@@ -580,9 +592,9 @@ impl CompletionDelivery {
         self.prepare_host_delivery(activity).await?;
         if let Some(runtime) = runtime {
             if let Some(activity) = activity {
-                activity.park(runtime.await_guest_blocked()).await;
+                activity.park(runtime.await_guest_blocked(waiter)).await;
             } else {
-                runtime.await_guest_blocked().await;
+                runtime.await_guest_blocked(waiter).await;
             }
         }
         Ok(())
@@ -793,7 +805,11 @@ impl CompletionDelivery {
             return Ok(());
         }
         if store.has_guest_visible_subtask() {
-            self.prepare_delivery(None).await?;
+            self.prepare_delivery_for(
+                None,
+                GuestBlockWaiter::of_activity(store.runtime_activity()),
+            )
+            .await?;
         } else {
             self.prepare_host_delivery(None).await?;
         }
@@ -933,6 +949,7 @@ impl CompletionDelivery {
             oplog.current_oplog_index().await,
             None,
             false,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await?;
         let recorder = CompletionMarkerRecorder::new(oplog, replay_state);

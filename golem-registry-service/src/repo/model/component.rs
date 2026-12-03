@@ -210,21 +210,10 @@ impl ComponentRevisionRecord {
                     )
                 })
                 .collect(),
-            plugins_by_grant_id: provision
+            plugins_by_installation_name: provision
                 .plugins
                 .iter()
-                .map(|plugin| {
-                    (
-                        plugin.environment_plugin_grant_id.0,
-                        diff::PluginInstallation {
-                            priority: plugin.priority.0,
-                            name: plugin.plugin_name.clone(),
-                            version: plugin.plugin_version.clone(),
-                            grant_id: plugin.environment_plugin_grant_id.0,
-                            parameters: plugin.parameters.clone(),
-                        },
-                    )
-                })
+                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                 .collect(),
         }
         .into();
@@ -275,19 +264,13 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: config
+                            plugins_by_installation_name: config
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
-                                        diff::PluginInstallation {
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
+                                        plugin.installation_name.clone(),
+                                        plugin.to_diff(),
                                     )
                                 })
                                 .collect(),
@@ -339,22 +322,11 @@ impl ComponentRevisionRecord {
                                 )
                             })
                             .collect(),
-                        plugins_by_grant_id: metadata
+                        plugins_by_installation_name: metadata
                             .provision
                             .plugins
                             .iter()
-                            .map(|plugin| {
-                                (
-                                    plugin.environment_plugin_grant_id.0,
-                                    diff::PluginInstallation {
-                                        priority: plugin.priority.0,
-                                        name: plugin.plugin_name.clone(),
-                                        version: plugin.plugin_version.clone(),
-                                        grant_id: plugin.environment_plugin_grant_id.0,
-                                        parameters: plugin.parameters.clone(),
-                                    },
-                                )
-                            })
+                            .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
                         environment_binding: metadata.environment_binding.clone(),
                         component_bindings: metadata
@@ -418,22 +390,11 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: metadata
+                            plugins_by_installation_name: metadata
                                 .provision
                                 .plugins
                                 .iter()
-                                .map(|plugin| {
-                                    (
-                                        plugin.environment_plugin_grant_id.0,
-                                        diff::PluginInstallation {
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
-                                    )
-                                })
+                                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                                 .collect(),
                         }
                         .into(),

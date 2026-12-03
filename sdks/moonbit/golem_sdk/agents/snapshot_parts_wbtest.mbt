@@ -52,10 +52,11 @@ test "multipart framing preserves payload tails and exact delimiter near misses"
 }
 
 ///|
+#derive(ToJson, FromJson, Debug, Eq)
 priv struct SnapshotSavedState {
   revision : Int32
   label : String
-} derive(ToJson, FromJson, Debug, Eq)
+}
 
 ///|
 test "multipart carrier roundtrip Unicode dynamic names and all bytes" {

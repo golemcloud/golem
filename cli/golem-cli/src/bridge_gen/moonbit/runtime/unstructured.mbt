@@ -16,10 +16,11 @@
 /// Ergonomic wrapper for the role-marked unstructured-text schema type
 /// (`variant { inline: text<restrictions>, url: url }`). A value is either
 /// inline text (with an optional language code) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredText {
   TextInline(String, String?)
   TextUrl(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UnstructuredText with Debug::{to_repr}
@@ -31,10 +32,11 @@ pub extend UnstructuredText with Eq::{equal, not_equal}
 /// Ergonomic wrapper for the role-marked unstructured-binary schema type
 /// (`variant { inline: binary<restrictions>, url: url }`). A value is either
 /// inline bytes (with an optional MIME type) or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum UnstructuredBinary {
   BinaryInline(Bytes, String?)
   BinaryUrl(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UnstructuredBinary with Debug::{to_repr}
@@ -60,22 +62,10 @@ pub fn unstructured_text_to_schema_value(
 pub fn unstructured_text_from_schema_value(
   parameter_name : String,
   value : SchemaValue,
-  allowed_codes : Array[String],
 ) -> UnstructuredText raise {
   match value {
     VariantValue(1, Some(UrlValue(url))) => TextUrl(url)
-    VariantValue(0, Some(TextValue(text, language))) => {
-      match language {
-        Some(l) =>
-          if allowed_codes.length() > 0 && !allowed_codes.contains(l) {
-            raise BridgeError(
-              "Invalid value for parameter \{parameter_name}. Language code `\{l}` is not allowed.",
-            )
-          }
-        None => ()
-      }
-      TextInline(text, language)
-    }
+    VariantValue(0, Some(TextValue(text, language))) => TextInline(text, language)
     other =>
       raise BridgeError(
         "Invalid value for parameter \{parameter_name}. Expected an unstructured-text variant, got \{@debug.to_string(other)}",
@@ -98,22 +88,11 @@ pub fn unstructured_binary_to_schema_value(
 pub fn unstructured_binary_from_schema_value(
   parameter_name : String,
   value : SchemaValue,
-  allowed_mimes : Array[String],
 ) -> UnstructuredBinary raise {
   match value {
     VariantValue(1, Some(UrlValue(url))) => BinaryUrl(url)
-    VariantValue(0, Some(BinaryValue(bytes, mime_type))) => {
-      match mime_type {
-        Some(m) =>
-          if allowed_mimes.length() > 0 && !allowed_mimes.contains(m) {
-            raise BridgeError(
-              "Invalid value for parameter \{parameter_name}. MIME type `\{m}` is not allowed.",
-            )
-          }
-        None => ()
-      }
+    VariantValue(0, Some(BinaryValue(bytes, mime_type))) =>
       BinaryInline(bytes, mime_type)
-    }
     other =>
       raise BridgeError(
         "Invalid value for parameter \{parameter_name}. Expected an unstructured-binary variant, got \{@debug.to_string(other)}",

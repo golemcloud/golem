@@ -25,17 +25,17 @@ use super::{
     HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
-    ToolAttachmentCounterparty, ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost,
-    ToolName, ToolOutputEntry, ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError,
-    ToolStdinClosedEntry, ToolStdinEntry, ToolStdinStreamConsumer, ToolStdinStreamPumpTask,
-    ToolStdinWriterEntry, TypedSchemaValue, UnderlyingError, UnderlyingInvokeResultEntry,
-    UnderlyingToolEntry, WitRegisteredTool, WorkerCtx, admit_tool_response_secret_holds,
-    attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
-    create_underlying_stdin, dispatch_tool_attempt, dispatch_tool_call, durability,
-    get_tool_invoke_results, input, invoke_tool_terminal, mpsc, observe_tool_invoke_plans,
-    project_tool_response, project_tool_unit, read_tool_attempt, reject_output,
-    reserve_invocation_id_before_await, resolve_tool_command, spawn_tool_execution,
-    tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
+    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
+    ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
+    ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
+    UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
+    WorkerCtx, admit_tool_response_secret_holds, attachment_pair, boundary,
+    cleanup_failed_tool_dispatch, close_stdin, create_output_attachment, create_underlying_stdin,
+    dispatch_tool_attempt, dispatch_tool_call, durability, get_tool_invoke_results, input,
+    invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
+    project_tool_unit, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
+    resolve_tool_command, spawn_tool_execution, tool_admission_activity,
+    tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -223,6 +223,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         source: StreamReader<Result<Vec<u8>, ByteStreamFailure>>,
     ) -> anyhow::Result<Resource<ToolStdinEntry>> {
         let ctx = access.get();
+        if ctx.state.durability_is_suppressed() {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything.
+            ctx.check_read_only_allows("golem::tool::host::create-stdin-from-stream")
+                .map_err(wasmtime::Error::from)?;
+        }
         let memory = AttachmentMemory::for_store(
             ctx.public_state.worker().active_agents(),
             ctx.state.is_live(),
@@ -256,9 +262,19 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         use golem_common::model::oplog::HostResponseToolAttachmentCreated;
         use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
         use golem_common::model::oplog::host_functions::GolemToolCreateOutput;
+        use golem_common::model::oplog::payload::HostPayloadPair;
         use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
 
         if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            accessor
+                .with(|mut access| {
+                    access
+                        .get()
+                        .check_read_only_allows(GolemToolCreateOutput::FQFN)
+                })
+                .map_err(wasmtime::Error::from)?;
             let (target, consumer) = create_output_attachment(accessor, false)?;
             return accessor.with(|mut access| {
                 match StreamReader::new(&mut access, consumer.into_stream_producer()) {
@@ -462,7 +478,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             EntityCallMode::Asynchronous,
             None,
             caller,
-            ToolAttachmentCounterparty::Guest,
         )
         .await;
         let state = match dispatch {
@@ -844,9 +859,14 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         use golem_common::model::oplog::HostResponseToolAttachmentCreated;
         use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
         use golem_common::model::oplog::host_functions::GolemToolCreateStdin;
+        use golem_common::model::oplog::payload::HostPayloadPair;
         use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
 
         if self.state.durability_is_suppressed() {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            self.check_read_only_allows(GolemToolCreateStdin::FQFN)
+                .map_err(wasmtime::Error::from)?;
             return allocate_stdin(
                 self,
                 self.state.config.limits.max_tool_attachment_bytes,

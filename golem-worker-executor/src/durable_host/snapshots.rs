@@ -15,6 +15,27 @@
 use super::*;
 use crate::golem_started::GolemStartedWork;
 
+/// The text of a failed snapshot hook. A read-only violation names the hook and the host function
+/// that it refused, so the failure says which call the hook must not make.
+pub(crate) fn snapshot_hook_error_text(
+    error: &golem_common::model::oplog::AgentError,
+    stderr: &str,
+) -> String {
+    match error {
+        golem_common::model::oplog::AgentError::ReadOnlyViolation(
+            golem_common::model::oplog::ReadOnlyViolationError {
+                method,
+                host_function,
+            },
+        ) => golem_service_base::error::worker_executor::GolemSpecificWasmTrap::WorkerReadOnlyViolation {
+            method: method.clone(),
+            host_function: host_function.clone(),
+        }
+        .to_string(),
+        _ => error.to_string(stderr),
+    }
+}
+
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Best-effort mid-invocation clean status checkpoint. Called from `end_durable_function` after
     /// it commits, so the worker's `last_known_status` reflects the committed tip. Writes a
@@ -85,7 +106,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             agent_type_provision_config
                                 .into_iter()
                                 .flat_map(|c| c.plugins)
-                                .map(|installation| installation.environment_plugin_grant_id),
+                                .map(|installation| installation.installation_id),
                         ),
                         start_outcome::success_details_of(&reference),
                         bootstrap,
@@ -211,7 +232,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Err(ManualLoadResult::Failed(format!(
                     "Manual update failed to load snapshot: {error}"
                 )))
@@ -480,6 +501,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
 
+        // A snapshot-only recovery cursor may already have published liveness.
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .recovery_snapshot_load = true;
         let load_result = invoke_observed_and_traced(lowered, store, instance, None, None).await;
         store.as_context_mut().data().set_suspended();
 
@@ -563,7 +591,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Some((
                     format!("Snapshot recovery failed to load snapshot: {error}"),
                     provenance,
@@ -721,7 +749,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
-        self.state.snapshot_boundary_blocker()
+        self.state.snapshot_boundary_blocker(self.holds_file_lock())
     }
 
     fn begin_call_snapshotting_function(&mut self) {
@@ -738,6 +766,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn end_call_snapshotting_function(&mut self) {
         if self.state.snapshotting_mode {
             self.state.snapshotting_mode = false;
+            self.state.recovery_snapshot_load = false;
         } else {
             warn!(
                 "end_call_snapshotting_function called without a matching begin_call_snapshotting_function"
@@ -759,9 +788,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<
-            golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-        >,
+        new_active_plugins: HashSet<golem_common::base_model::component::PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {
@@ -819,12 +846,16 @@ impl PrivateDurableWorkerState {
     /// The sampled conditions must stay in sync with [`Self::at_clean_checkpoint_boundary`]:
     /// `blocker() == None` is equivalent to
     /// a clean checkpoint with no in-flight host call or open tool attachment.
-    pub fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
+    pub fn snapshot_boundary_blocker(
+        &self,
+        held_file_lock: bool,
+    ) -> Option<SnapshotBoundaryBlocker> {
         SnapshotBoundaryConditions {
             replaying: !self.is_live(),
             snapshotting: self.snapshotting_mode,
             in_flight_host_call: self.has_in_flight_live_host_calls(),
             open_tool_attachment: self.replay_state.has_open_tool_attachments(),
+            held_file_lock,
         }
         .blocker()
     }
@@ -842,6 +873,8 @@ impl SnapshotBoundaryConditions {
             Some(SnapshotBoundaryBlocker::InFlightHostCall)
         } else if self.open_tool_attachment {
             Some(SnapshotBoundaryBlocker::OpenToolAttachment)
+        } else if self.held_file_lock {
+            Some(SnapshotBoundaryBlocker::HeldFileLock)
         } else {
             None
         }

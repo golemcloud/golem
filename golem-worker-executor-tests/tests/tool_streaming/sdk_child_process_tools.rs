@@ -6,12 +6,9 @@
 //
 //     http://license.golem.cloud/LICENSE
 
+use super::support::{environment_string_secret, extracted_metadata};
 use super::*;
-use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-};
 use golem_common::model::oplog::LogLevel;
-use golem_service_base::model::agent_secret::AgentSecret;
 use test_r::{test, timeout};
 
 // Each JavaScript SDK template routes `node:child_process` to the tools bound to the calling
@@ -32,21 +29,15 @@ async fn sdk_templates_dispatch_child_processes_to_bound_tools(
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     // The Effect caller declares this secret in its agent config.
-    environment_state.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("child-process-secret".to_string())),
-    });
+    environment_state.set_agent_secret(environment_string_secret(
+        context.default_environment_id,
+        "secret",
+        "child-process-secret",
+    ));
     let executor = start_with_overrides(
         deps,
         &context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
 
@@ -54,15 +45,9 @@ async fn sdk_templates_dispatch_child_processes_to_bound_tools(
         .component_dep(&context.default_environment_id, rust_provider)
         .store()
         .await?;
-    let provider_tools = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", rust_provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?
-    .tools;
+    let provider_tools = extracted_metadata(deps, &rust_provider.wasm_name)
+        .await?
+        .tools;
 
     for (language, component, agent_type) in [
         ("typescript", typescript_caller, "TsToolStreamingCaller"),
@@ -77,14 +62,11 @@ async fn sdk_templates_dispatch_child_processes_to_bound_tools(
             context.default_environment_id,
             caller.id,
             caller.revision,
-            Some(deployment_state(
-                context.account_id,
-                provider.id,
-                provider.revision,
-                "golem-it:tool-streaming-rust-provider",
-                agent_type,
-                provider_tools.clone(),
-            )),
+            Some(
+                rust_provider_deployment(context.account_id, &provider, provider_tools.clone())
+                    .bound_to(agent_type)
+                    .build(),
+            ),
         );
 
         let agent_id = agent_key!(agent_type, format!("child-process-{language}"));

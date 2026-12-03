@@ -883,7 +883,7 @@ fn create_request(authenticated: bool) -> Request {
     if authenticated {
         request = request.header("x-golem-session", r#"{"subject":"create-user"}"#);
     }
-    request.body(r#"{"parameters":{"kind":"record","value":{"fields":[]}}}"#)
+    request.body("{}")
 }
 
 #[test]
@@ -939,11 +939,15 @@ async fn create_dispatch_rejects_overrides_before_creating_an_agent() {
                 ),
                 ("config", serde_json::json!([])),
                 ("config", serde_json::Value::Null),
+                ("keyed", serde_json::json!(true)),
+                ("keyed", serde_json::json!(false)),
+                (
+                    "parameters",
+                    serde_json::json!({"kind": "record", "value": {"fields": []}}),
+                ),
                 ("unexpected", serde_json::json!(true)),
             ] {
-                let mut body = serde_json::json!({
-                    "parameters": {"kind": "record", "value": {"fields": []}}
-                });
+                let mut body = serde_json::json!({});
                 body[field] = value;
                 harness
                     .creates
@@ -970,8 +974,46 @@ async fn create_dispatch_rejects_overrides_before_creating_an_agent() {
     }
 }
 
+/// A create route reads `Idempotency-Key` with the same parser as a call route: an empty or a
+/// non-ASCII key is refused with 400 before any agent is created, so it never deduplicates.
 #[test]
-async fn create_dispatch_returns_reference_and_selector_location_without_caller_scope() {
+async fn create_dispatch_rejects_an_empty_or_non_ascii_idempotency_key() {
+    for kind in ["create-path", "create-query"] {
+        for authenticated in [false, true] {
+            for value in [&b""[..], &b"caf\xc3\xa9"[..]] {
+                let harness = invocation_harness();
+                let endpoint = create_endpoint(&harness, kind, authenticated);
+                harness
+                    .creates
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Box::pin(async {
+                        Ok(golem_common::model::AgentFingerprint::new())
+                    }));
+                let mut request = create_request(authenticated);
+                request.headers_mut().insert(
+                    "idempotency-key",
+                    http::HeaderValue::from_bytes(value).unwrap(),
+                );
+                let response = endpoint.execute(request).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{kind}: {authenticated}: {value:?}"
+                );
+                assert!(!response.headers().contains_key(http::header::LOCATION));
+                let error: serde_json::Value = response.into_body().into_json().await.unwrap();
+                assert!(error.to_string().contains("Idempotency-Key"), "{error}");
+                assert!(harness.creates.calls.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+async fn create_dispatch_returns_reference_and_selector_location_and_scopes_the_key_by_the_session_user()
+ {
     use crate::api::agents::AgentReference;
     use golem_common::model::AgentFingerprint;
     use golem_service_base::model::auth::AuthCtx;
@@ -989,13 +1031,7 @@ async fn create_dispatch_returns_reference_and_selector_location_without_caller_
                     .lock()
                     .unwrap()
                     .push_back(Box::pin(async move { Ok(fingerprint) }));
-                let mut request = create_request(authenticated);
-                if index == 1 {
-                    request.set_body(
-                        r#"{"parameters":{"kind":"record","value":{"fields":[]}},"keyed":false}"#,
-                    );
-                }
-                let response = endpoint.execute(request).await;
+                let response = endpoint.execute(create_request(authenticated)).await;
                 assert_eq!(
                     response.status(),
                     StatusCode::CREATED,
@@ -1048,7 +1084,6 @@ async fn create_dispatch_returns_reference_and_selector_location_without_caller_
                         golem_common::model::caller::Caller::anonymous()
                     );
                 }
-                assert!(call.auth.idempotency_scope().is_none());
                 assert!(!call.ignore_already_existing);
                 assert!(call.environment_variables.is_empty());
                 assert!(call.config.is_empty());
@@ -1064,12 +1099,16 @@ async fn create_dispatch_returns_reference_and_selector_location_without_caller_
                 );
                 ids.push(reference.agent_id);
             }
-            assert_ne!(
-                ids[0], ids[1],
-                "an authenticated HTTP session is not an idempotency scope"
-            );
             let calls = harness.creates.calls.lock().unwrap();
-            assert_ne!(calls[0].idempotency_key, calls[1].idempotency_key);
+            if authenticated {
+                // The signed-in user sends the same key again: the retry names the first agent.
+                assert_eq!(ids[0], ids[1], "the key of a signed-in caller deduplicates");
+                assert_eq!(calls[0].idempotency_key, calls[1].idempotency_key);
+            } else {
+                // An anonymous caller has no caller scope, so its key is ignored.
+                assert_ne!(ids[0], ids[1], "the key of an anonymous caller is ignored");
+                assert_ne!(calls[0].idempotency_key, calls[1].idempotency_key);
+            }
         }
     }
 }
@@ -1139,7 +1178,7 @@ async fn create_dispatch_waits_for_worker_completion_and_preserves_worker_failur
 }
 
 #[test]
-async fn oidc_create_dispatch_does_not_turn_a_session_into_an_idempotency_scope() {
+async fn oidc_create_dispatch_scopes_the_idempotency_key_by_the_session_user() {
     use crate::api::agents::AgentReference;
     use crate::custom_api::model::OidcSession;
     use crate::custom_api::poem_endpoint::CustomApiPoemEndpoint;
@@ -1167,7 +1206,7 @@ async fn oidc_create_dispatch_does_not_turn_a_session_into_an_idempotency_scope(
         let (store, _db) =
             crate::custom_api::oidc::session_store::sqlite_test_session_store().await;
         let session_id = SessionId(uuid::Uuid::new_v4());
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
         store
             .store_authenticated_session(
                 &session_id,
@@ -1184,8 +1223,8 @@ async fn oidc_create_dispatch_does_not_turn_a_session_into_an_idempotency_scope(
                     claims: openidconnect::IdTokenClaims::new(
                         openidconnect::IssuerUrl::new("https://idp.example".into()).unwrap(),
                         vec![],
-                        expires_at,
-                        chrono::Utc::now(),
+                        std::time::SystemTime::try_from(expires_at).unwrap().into(),
+                        std::time::SystemTime::now().into(),
                         openidconnect::StandardClaims::new(openidconnect::SubjectIdentifier::new(
                             "create-user".into(),
                         )),
@@ -1262,14 +1301,13 @@ async fn oidc_create_dispatch_does_not_turn_a_session_into_an_idempotency_scope(
             let reference: AgentReference = response.into_body().into_json().await.unwrap();
             ids.push(reference.agent_id);
         }
-        assert_ne!(ids[0], ids[1]);
+        assert_eq!(
+            ids[0], ids[1],
+            "the same session user and the same key name one agent"
+        );
         let calls = harness.creates.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        assert!(
-            calls
-                .iter()
-                .all(|call| call.auth.is_system() && call.auth.idempotency_scope().is_none())
-        );
+        assert!(calls.iter().all(|call| call.auth.is_system()));
         for call in calls.iter() {
             let Principal::User(user) = &call.caller.original else {
                 panic!("an authenticated HTTP constructor must receive its session user");
@@ -1277,7 +1315,7 @@ async fn oidc_create_dispatch_does_not_turn_a_session_into_an_idempotency_scope(
             assert_eq!(user.pair, Pair::new("https://idp.example", "create-user"));
             assert!(call.caller.original.equals(&call.caller.immediate));
         }
-        assert_ne!(calls[0].idempotency_key, calls[1].idempotency_key);
+        assert_eq!(calls[0].idempotency_key, calls[1].idempotency_key);
     }
 }
 
@@ -1294,19 +1332,13 @@ async fn create_dispatch_inherits_auth_and_cors_and_does_not_require_an_incoming
                 StatusCode::BAD_REQUEST,
                 Some("REQUEST_BODY_INVALID_JSON"),
             ),
+            // The route's constructor declares no parameters, so a field it does not declare is
+            // rejected before the create service is called.
             (
                 true,
-                r#"{"parameters":{"kind":"record","value":{"fields":[]}},"keyed":true}"#,
+                r#"{"name":"bad"}"#,
                 StatusCode::BAD_REQUEST,
-                Some("REQUEST_VALUE_PARSING_FAILED"),
-            ),
-            // This reaches the real create service without an incoming agent ID. The
-            // constructor rejects the extra field before any worker can be created.
-            (
-                true,
-                r#"{"parameters":{"kind":"record","value":{"fields":[{"kind":"string","value":"bad"}]}}}"#,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_AGENT_EXECUTION_FAILED"),
+                Some("REQUEST_JSON_BODY_PARSING_FAILED"),
             ),
         ] {
             let mut request = Request::builder()
@@ -1328,13 +1360,6 @@ async fn create_dispatch_inherits_auth_and_cors_and_does_not_require_an_incoming
             if let Some(code) = code {
                 let body: serde_json::Value = response.into_body().into_json().await.unwrap();
                 assert_eq!(body["code"], code, "{kind}: {body}");
-                if status == StatusCode::INTERNAL_SERVER_ERROR {
-                    assert!(
-                        body.to_string()
-                            .contains("Agent constructor parameters type error"),
-                        "{body}"
-                    );
-                }
             }
         }
         for (headers, expected) in [
@@ -1457,6 +1482,7 @@ async fn agent_selector_runs_after_auth_and_before_etag_revalidation() {
                 owner_kind: OwnerKind::ComponentAgent,
                 agent_type_name: Some(AgentTypeName("mcp-agent".into())),
                 canonical_key: None,
+                origin: golem_common::model::agent::AgentOrigin::Created,
                 constructor_parameters: None,
                 environment_id: harness.environment_id,
                 created_by: harness.account_id,
@@ -2050,9 +2076,11 @@ fn route_harness(
             methods,
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: golem_common::model::agent::Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         },
         component_id,
         EnvironmentId(uuid::Uuid::nil()),
@@ -2575,9 +2603,8 @@ async fn durable_stream_selector_keeps_named_forks_in_the_selected_root() {
     let source_fork =
         golem_common::model::invocation_session_public::new_durable_stream_session_id();
     let environment_id = EnvironmentId(uuid::Uuid::nil());
-    let named_fork = |root: AgentId, scope: &str, name: &str| {
-        AgentId::durable_stream_fork(environment_id, root, scope, name)
-    };
+    let named_fork =
+        |root: AgentId, name: &str| AgentId::durable_stream_fork(environment_id, root, name);
     for path_selector in [false, true] {
         for root in [p, q] {
             for nested in [false, true] {
@@ -2693,15 +2720,12 @@ async fn durable_stream_selector_keeps_named_forks_in_the_selected_root() {
                 assert_eq!(
                     source_agent_id,
                     if nested {
-                        named_fork(root_id, &forks[0].route_scope, &source_fork)
+                        named_fork(root_id, &source_fork)
                     } else {
                         root_id
                     }
                 );
-                assert_eq!(
-                    target_agent_id,
-                    named_fork(root_id, &forks[0].route_scope, &target_fork)
-                );
+                assert_eq!(target_agent_id, named_fork(root_id, &target_fork));
                 assert_eq!(target_agent_id.type_tag(), root_id.type_tag());
                 assert_eq!(forks[0].source_path, source);
             }

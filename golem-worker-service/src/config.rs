@@ -22,7 +22,7 @@ use golem_common::model::base64::Base64;
 use golem_common::tracing::TracingConfig;
 use golem_service_base::clients::registry::GrpcRegistryServiceConfig;
 use golem_service_base::clients::shard_manager::GrpcShardManagerConfig;
-use golem_service_base::config::BlobStorageConfig;
+use golem_service_base::config::{AuditConfig, BlobStorageConfig};
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::http_server::HttpServerConfig;
@@ -78,6 +78,8 @@ pub struct WorkerServiceConfig {
     /// (`/v1/components/:component_id/workers/:agent_name/connect`).
     #[serde(default)]
     pub connect_websocket: WebSocketTransportLimits,
+    #[serde(default)]
+    pub audit: AuditConfig,
 }
 
 impl WorkerServiceConfig {
@@ -242,6 +244,8 @@ impl SafeDisplay for WorkerServiceConfig {
             "connect WebSocket limits: {:?}",
             self.connect_websocket
         );
+        let _ = writeln!(&mut result, "audit:");
+        let _ = writeln!(&mut result, "{}", self.audit.to_safe_string_indented());
 
         result
     }
@@ -279,6 +283,7 @@ impl Default for WorkerServiceConfig {
             http_server: HttpServerConfig::default(),
             body_limits: RequestBodyLimits::default(),
             connect_websocket: WebSocketTransportLimits::default(),
+            audit: AuditConfig::default(),
         }
     }
 }
@@ -1107,7 +1112,7 @@ pub struct InvocationSessionTokenKeyConfig {
 const CONFIG_FILE_NAME: &str = "config/worker-service.toml";
 
 pub fn make_worker_service_config_loader() -> ConfigLoader<WorkerServiceConfig> {
-    ConfigLoader::new_with_examples(&PathBuf::from(CONFIG_FILE_NAME))
+    ConfigLoader::new_with_examples(&PathBuf::from(CONFIG_FILE_NAME)).for_service("worker_service")
 }
 
 #[cfg(test)]
@@ -1423,7 +1428,7 @@ mod tests {
         Jail::expect_with(|jail| {
             with_worker_service_config_file(jail)?;
             jail.set_env(
-                "GOLEM__ROUTE_RESOLVER__TRUSTED_INGRESS_ADDRESSES",
+                "GOLEM_ADVANCED__WORKER_SERVICE__ROUTE_RESOLVER__TRUSTED_INGRESS_ADDRESSES",
                 r#"["172.18.128.0/19","172.18.160.0/19","172.18.192.0/19"]"#,
             );
 
@@ -1447,7 +1452,7 @@ mod tests {
         Jail::expect_with(|jail| {
             with_worker_service_config_file(jail)?;
             jail.set_env(
-                "GOLEM__ROUTE_RESOLVER__TRUSTED_INGRESS_ADDRESSES",
+                "GOLEM_ADVANCED__WORKER_SERVICE__ROUTE_RESOLVER__TRUSTED_INGRESS_ADDRESSES",
                 r#"["10.0.0.1"]"#,
             );
 

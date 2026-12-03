@@ -21,7 +21,7 @@ pub use etcd::{EtcdRoutingTablePersistence, STATE_KEY};
 use super::error::ShardManagerError;
 use super::model::ShardLeaseState;
 use async_trait::async_trait;
-use golem_common::serialization::try_deserialize;
+use golem_common::serialization::decode;
 
 /// An opaque, backend-assigned version of the persisted [`ShardLeaseState`].
 ///
@@ -84,14 +84,11 @@ pub trait RoutingTablePersistence: Send + Sync {
 
 /// Decodes a persisted state blob and refuses to load one that violates the state invariants.
 fn decode_shard_state(bytes: &[u8]) -> Result<ShardLeaseState, ShardManagerError> {
-    let shard_state: ShardLeaseState = try_deserialize(bytes)
-        .map_err(ShardManagerError::SerializationError)?
-        .ok_or_else(|| {
-            ShardManagerError::SerializationError(
-                "persisted shard lease state is empty or has an unknown serialization version"
-                    .to_string(),
-            )
-        })?;
+    let shard_state: ShardLeaseState = decode(bytes).map_err(|error| {
+        ShardManagerError::SerializationError(format!(
+            "failed to decode persisted shard lease state: {error}"
+        ))
+    })?;
     shard_state.check_invariants().map_err(|violation| {
         ShardManagerError::SerializationError(format!(
             "persisted shard lease state violates invariants: {violation}"
@@ -143,20 +140,19 @@ mod tests {
 
     use super::*;
     use crate::sharding::model::{ExecutorAddr, ExecutorId, ShardAssignmentEntry, ShardEpoch};
-    use chrono::{DateTime, Utc};
     use golem_common::model::{Pod, ShardId};
     use golem_common::serialization::{
         SERIALIZATION_VERSION_V1, SERIALIZATION_VERSION_V2, serialize,
     };
+    use jiff::Timestamp;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::time::Duration;
     use uuid::Uuid;
 
     const TTL: Duration = Duration::from_secs(60);
 
-    fn t0() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    fn t0() -> Timestamp {
+        Timestamp::new(1_700_000_000, 0).unwrap()
     }
 
     fn pod(last_octet: u8, port: u16) -> Pod {
@@ -207,7 +203,10 @@ mod tests {
     fn empty_blob_is_rejected() {
         match decode_shard_state(&[]) {
             Err(ShardManagerError::SerializationError(msg)) => {
-                assert!(msg.contains("empty"), "{msg}");
+                assert_eq!(
+                    msg,
+                    "failed to decode persisted shard lease state: missing serialization version"
+                );
             }
             other => panic!("expected SerializationError, got {other:?}"),
         }
@@ -263,38 +262,14 @@ mod tests {
         bytes
     }
 
-    fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-        payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("<non-string panic payload>")
-    }
-
-    /// Characterisation, not a guarantee: a negative length prefix crashes rather than errors.
-    ///
-    /// Catchable only because cargo forces `panic = "unwind"` on test targets; the profiles the
-    /// shard manager ships in abort the process instead. The panic message on stderr is expected.
+    /// desert rejects a negative length prefix with an error, so a corrupted blob is refused
+    /// instead of crashing the shard manager.
     #[test]
-    fn a_negative_length_prefix_panics_the_decoder() {
+    fn a_negative_length_prefix_is_rejected() {
         let blob = blob_with_a_negative_pod_name_length();
-        let caught = catch_unwind(AssertUnwindSafe(|| decode_shard_state(&blob)));
-        match caught {
-            // With overflow checks on the add traps; without them the following slice index
-            // panics instead.
-            Err(payload) => {
-                let message = panic_message(&*payload);
-                assert!(
-                    message.contains("attempt to add with overflow")
-                        || message.contains("slice index starts at"),
-                    "the panic did not come from desert's bounds check: {message}"
-                );
-            }
-            Ok(Ok(_)) => panic!("a negative length prefix decoded successfully"),
-            Ok(Err(err)) => panic!(
-                "a negative length prefix now returns {err:?}; if the decoder rejects it, replace \
-                 this characterisation with an assertion on the error and restore the guard"
-            ),
+        match decode_shard_state(&blob) {
+            Err(ShardManagerError::SerializationError(_)) => {}
+            other => panic!("expected SerializationError, got {other:?}"),
         }
     }
 

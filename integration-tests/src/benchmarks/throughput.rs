@@ -12,26 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::agents::agent_type_id;
 use crate::benchmarks::{
     cleanup_user_state, delete_workers, deployment_base_url, deployment_domain,
-    invoke_and_await_agent, invoke_and_await_http, lookup_keyed_agent, lookup_keyed_agents,
+    invoke_and_await_agent, invoke_and_await_http, lookup_keyed_agents,
 };
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue};
 use futures_concurrency::future::Join;
 use golem_client::api::RegistryServiceClient;
-use golem_common::model::RoutingTable;
-use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
-use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::base_model::type_id::TypeId;
+use golem_common::model::agent::{AgentKey, AgentTypeName, ParsedAgentKey};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
 };
+use golem_common::model::{AgentId, Pod, RoutingTable};
 use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::{BenchmarkLanguage, LANGUAGE_GROUPS};
 use golem_test_framework::benchmark::{
-    Benchmark, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
+    Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
 };
 use golem_test_framework::config::benchmark::TestMode;
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -41,25 +44,46 @@ use indoc::indoc;
 use reqwest::{Body, Method, Request, Url};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{Instrument, Level, info};
 
-pub struct ThroughputEcho<const AGGREGATE: bool> {
+pub struct ThroughputEcho<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
+    iteration: AtomicUsize,
 }
-pub struct ThroughputLargeInput<const AGGREGATE: bool> {
+pub struct ThroughputLargeInput<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
+    iteration: AtomicUsize,
 }
-pub struct ThroughputCpuIntensive<const AGGREGATE: bool> {
+pub struct ThroughputCpuIntensive<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
+    iteration: AtomicUsize,
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputEcho<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-echo-aggregate-effect",
+                    "throughput-echo-aggregate-scala",
+                    "throughput-echo-aggregate-moonbit",
+                    "throughput-echo-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-echo-effect",
+                    "throughput-echo-scala",
+                    "throughput-echo-moonbit",
+                    "throughput-echo-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-echo-aggregate"
         } else {
@@ -87,19 +111,12 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
-            "echo",
+            LANGUAGE_GROUPS[SDK],
             "echo",
             Box::new(|_| data_value!("benchmark")),
             Box::new(|base_url, idx, _length| {
                 let url =
                     Url::parse(&format!("{base_url}/test-{idx}-http/echo/test-message")).unwrap();
-                Request::new(Method::POST, url)
-            }),
-            Box::new(|base_url, idx, _length| {
-                let url = Url::parse(&format!(
-                    "{base_url}/rust/test-{idx}-http/echo/test-message"
-                ))
-                .unwrap();
                 Request::new(Method::POST, url)
             }),
             mode,
@@ -118,15 +135,24 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
     }
 
     async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            iteration: AtomicUsize::new(0),
+        })
     }
 
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        Ok(benchmark_context.setup_iteration(&self.config).await)
+        benchmark_context
+            .setup_iteration(
+                &self.config,
+                self.iteration.fetch_add(1, Ordering::Relaxed),
+                recorder,
+            )
+            .await
     }
 
     async fn warmup(
@@ -134,8 +160,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
         benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
-        benchmark_context.warmup(context).await;
-        Ok(())
+        benchmark_context.warmup(context).await
     }
 
     async fn run(
@@ -144,8 +169,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder, AGGREGATE).await;
-        Ok(())
+        benchmark_context.run(context, recorder, AGGREGATE).await
     }
 
     async fn cleanup_iteration(
@@ -160,11 +184,28 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputLargeInput<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-large-input-aggregate-effect",
+                    "throughput-large-input-aggregate-scala",
+                    "throughput-large-input-aggregate-moonbit",
+                    "throughput-large-input-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-large-input-effect",
+                    "throughput-large-input-scala",
+                    "throughput-large-input-moonbit",
+                    "throughput-large-input-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-large-input-aggregate"
         } else {
@@ -192,22 +233,14 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
+            LANGUAGE_GROUPS[SDK],
             "large_input",
-            "largeInput",
             Box::new(|length| {
                 let bytes = vec![0u8; length];
                 data_value!(bytes)
             }),
             Box::new(|base_url, idx, length| {
                 let url = Url::parse(&format!("{base_url}/test-{idx}-http/large-input")).unwrap();
-                let json_body = json!({"input": vec![0u8; length]}).to_string();
-                let mut request = Request::new(Method::POST, url);
-                *request.body_mut() = Some(Body::wrap(json_body));
-                request
-            }),
-            Box::new(|base_url, idx, length| {
-                let url =
-                    Url::parse(&format!("{base_url}/rust/test-{idx}-http/large-input")).unwrap();
                 let json_body = json!({"input": vec![0u8; length]}).to_string();
                 let mut request = Request::new(Method::POST, url);
                 *request.body_mut() = Some(Body::wrap(json_body));
@@ -229,15 +262,24 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
     }
 
     async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            iteration: AtomicUsize::new(0),
+        })
     }
 
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        Ok(benchmark_context.setup_iteration(&self.config).await)
+        benchmark_context
+            .setup_iteration(
+                &self.config,
+                self.iteration.fetch_add(1, Ordering::Relaxed),
+                recorder,
+            )
+            .await
     }
 
     async fn warmup(
@@ -245,8 +287,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
         benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
-        benchmark_context.warmup(context).await;
-        Ok(())
+        benchmark_context.warmup(context).await
     }
 
     async fn run(
@@ -255,8 +296,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder, AGGREGATE).await;
-        Ok(())
+        benchmark_context.run(context, recorder, AGGREGATE).await
     }
 
     async fn cleanup_iteration(
@@ -271,11 +311,28 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputCpuIntensive<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-cpu-intensive-aggregate-effect",
+                    "throughput-cpu-intensive-aggregate-scala",
+                    "throughput-cpu-intensive-aggregate-moonbit",
+                    "throughput-cpu-intensive-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-cpu-intensive-effect",
+                    "throughput-cpu-intensive-scala",
+                    "throughput-cpu-intensive-moonbit",
+                    "throughput-cpu-intensive-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-cpu-intensive-aggregate"
         } else {
@@ -303,19 +360,11 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
+            LANGUAGE_GROUPS[SDK],
             "cpu_intensive",
-            "cpuIntensive",
             Box::new(|length| data_value!(length as f64)),
             Box::new(|base_url, idx, length| {
                 let url = Url::parse(&format!("{base_url}/test-{idx}-http/cpu-intensive")).unwrap();
-                let json_body = json!({"length": length}).to_string();
-                let mut request = Request::new(Method::POST, url);
-                *request.body_mut() = Some(Body::wrap(json_body));
-                request
-            }),
-            Box::new(|base_url, idx, length| {
-                let url =
-                    Url::parse(&format!("{base_url}/rust/test-{idx}-http/cpu-intensive")).unwrap();
                 let json_body = json!({"length": length}).to_string();
                 let mut request = Request::new(Method::POST, url);
                 *request.body_mut() = Some(Body::wrap(json_body));
@@ -337,15 +386,24 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
     }
 
     async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            iteration: AtomicUsize::new(0),
+        })
     }
 
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        Ok(benchmark_context.setup_iteration(&self.config).await)
+        benchmark_context
+            .setup_iteration(
+                &self.config,
+                self.iteration.fetch_add(1, Ordering::Relaxed),
+                recorder,
+            )
+            .await
     }
 
     async fn warmup(
@@ -353,8 +411,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
         benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
-        benchmark_context.warmup(context).await;
-        Ok(())
+        benchmark_context.warmup(context).await
     }
 
     async fn run(
@@ -363,8 +420,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder, AGGREGATE).await;
-        Ok(())
+        benchmark_context.run(context, recorder, AGGREGATE).await
     }
 
     async fn cleanup_iteration(
@@ -380,32 +436,107 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
 
 #[derive(Debug, Clone)]
 pub struct AgentIdPair {
-    pub component_id: ComponentId,
     pub parent: ParsedAgentKey,
     pub child: ParsedAgentKey,
+    parent_agent_id: AgentId,
+    child_agent_id: AgentId,
 }
 
 impl AgentIdPair {
-    async fn at_same_worker_executor(
-        &self,
-        user: &TestUserContext<BenchmarkTestDependencies>,
-        component: &ComponentDto,
-        routing_table: &RoutingTable,
-    ) -> bool {
-        let parent_agent_id = lookup_keyed_agent(user, component, &self.parent)
-            .await
-            .expect("Failed to look up the parent agent");
-        let child_agent_id = lookup_keyed_agent(user, component, &self.child)
-            .await
-            .expect("Failed to look up the child agent");
-        let parent_pod = routing_table.lookup(&parent_agent_id.agent_id);
-        let child_pod = routing_table.lookup(&child_agent_id.agent_id);
+    fn assigned_pods(&self, routing_table: &RoutingTable) -> BenchmarkResultValue<(Pod, Pod)> {
+        if routing_table.number_of_shards.value == 0 {
+            return Err(BenchmarkError::new(
+                "rpc-routing",
+                "Routing table has no shards",
+            ));
+        }
+        let parent_pod = routing_table.lookup(&self.parent_agent_id);
+        let child_pod = routing_table.lookup(&self.child_agent_id);
 
         match (parent_pod, child_pod) {
-            (Some(parent_pod), Some(child_pod)) => parent_pod == child_pod,
-            _ => panic!("Failed to find the pod of parent and child agents in RPC benchmark"),
+            (Some(parent_pod), Some(child_pod)) => Ok((*parent_pod, *child_pod)),
+            _ => Err(BenchmarkError::new(
+                "rpc-routing",
+                format!(
+                    "Missing assignment for RPC pair {} / {}",
+                    self.parent, self.child
+                ),
+            )),
         }
     }
+
+    fn at_same_worker_executor(&self, routing_table: &RoutingTable) -> bool {
+        let (parent, child) = self
+            .assigned_pods(routing_table)
+            .expect("Invalid RPC routing");
+        parent == child
+    }
+
+    fn ensure_unchanged(
+        &self,
+        expected: &RoutingTable,
+        current: &RoutingTable,
+    ) -> BenchmarkResultValue {
+        let assigned = self.assigned_pods(expected)?;
+        if self.assigned_pods(current)? != assigned {
+            return Err(BenchmarkError::new(
+                "rpc-routing",
+                format!(
+                    "RPC assignment changed for {} / {}",
+                    self.parent, self.child
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn select_rpc_agent_pairs(
+    environment_id: EnvironmentId,
+    (parent_type, parent_type_id): (&str, TypeId),
+    (child_type, child_type_id): (&str, TypeId),
+    size: usize,
+    iteration: usize,
+    routing_table: Option<&RoutingTable>,
+) -> BenchmarkResultValue<Vec<AgentIdPair>> {
+    (0..size).map(|target| {
+        let pair = |name: String| -> BenchmarkResultValue<AgentIdPair> {
+            let parent = agent_key!(parent_type, name.clone());
+            let child = agent_key!(child_type, name);
+            let parent_key = AgentKey::new(parent.agent_type.clone(), parent.parameters.clone())
+                .map_err(|error| BenchmarkError::new("rpc-routing", error))?;
+            let child_key = AgentKey::new(child.agent_type.clone(), child.parameters.clone())
+                .map_err(|error| BenchmarkError::new("rpc-routing", error))?;
+            Ok(AgentIdPair {
+                parent_agent_id: AgentId::keyed(environment_id, parent_type_id, &parent_key),
+                child_agent_id: AgentId::keyed(environment_id, child_type_id, &child_key),
+                parent,
+                child,
+            })
+        };
+        let Some(table) = routing_table else {
+            return pair(format!("rpc-test-{target}"));
+        };
+        // Keep each target's route stable across iterations so every measured route
+        // has complete iteration evidence. Size 1 measures local only.
+        let local = table.all().len() == 1 || target % 2 == 0;
+        const MAX_CANDIDATES: usize = 10_000;
+        for candidate in 0..MAX_CANDIDATES {
+            let selected = pair(format!("rpc-test-{target}-{candidate}"))?;
+            let (parent_pod, child_pod) = selected.assigned_pods(table)?;
+            if (parent_pod == child_pod) == local {
+                info!(rpc_selection = %serde_json::json!({
+                    "environment_id": environment_id.to_string(), "parent": selected.parent.to_string(),
+                    "child": selected.child.to_string(), "parent_pod": parent_pod.to_string(),
+                    "child_pod": child_pod.to_string(), "local": local, "iteration": iteration,
+                    "target": target, "candidate": candidate
+                }),
+                      "Selected RPC benchmark pair");
+                return Ok(selected);
+            }
+        }
+        Err(BenchmarkError::new("rpc-routing", format!("No {parent_type}/{child_type} pair for local={local}, target={target} after {MAX_CANDIDATES} candidates")))
+    }).collect()
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -435,17 +566,12 @@ impl AgentInvocationTarget {
         }
     }
 
-    pub async fn prefix(
-        &self,
-        user: &TestUserContext<BenchmarkTestDependencies>,
-        prefix: &str,
-        routing_table: &Option<RoutingTable>,
-    ) -> String {
+    pub fn prefix(&self, prefix: &str, routing_table: &Option<RoutingTable>) -> String {
         match self {
             AgentInvocationTarget::Single { .. } => prefix.to_string(),
-            AgentInvocationTarget::Pair { component, pair } => {
+            AgentInvocationTarget::Pair { pair, .. } => {
                 if let Some(rt) = routing_table {
-                    if pair.at_same_worker_executor(user, component, rt).await {
+                    if pair.at_same_worker_executor(rt) {
                         format!("{prefix}local-")
                     } else {
                         format!("{prefix}remote-")
@@ -463,36 +589,38 @@ impl AgentInvocationTarget {
 pub struct IterationContext {
     user: TestUserContext<BenchmarkTestDependencies>,
     domain: Domain,
-    rust_agent_component: ComponentDto,
-    ts_agent_component: ComponentDto,
-    rust_agent_ids: Vec<ParsedAgentKey>,
-    ts_agent_ids: Vec<ParsedAgentKey>,
-    rust_agent_ids_for_http: Vec<ParsedAgentKey>,
-    ts_agent_ids_for_http: Vec<ParsedAgentKey>,
+    languages: Vec<LanguageIterationContext>,
     length: usize,
     /// `None` when shard-manager host/port are not configured (cloud mode
     /// without port-forward). When `None`, RPC pairs go into a single unlabeled
     /// bucket instead of being split into local/remote.
     routing_table: Option<RoutingTable>,
-    ts_rpc_agent_id_pairs: Vec<AgentIdPair>,
-    rust_rpc_agent_id_pairs: Vec<AgentIdPair>,
     env_id: EnvironmentId,
 }
 
+struct LanguageIterationContext {
+    language: &'static BenchmarkLanguage,
+    component: ComponentDto,
+    agent_ids: Vec<ParsedAgentKey>,
+    agent_ids_for_http: Vec<ParsedAgentKey>,
+    rpc_agent_id_pairs: Vec<AgentIdPair>,
+}
+
 /// Type for HTTP request builder closures used by the throughput benchmark.
-/// Receives `(base_url, agent_index, length)` where `base_url` is the full
-/// scheme+host+port prefix (e.g. `http://localhost:8084` in local mode or
-/// `https://myenv.apps.golem.dev` in cloud mode).
+/// Receives `(base_url, agent_index, length)` where `base_url` includes the
+/// scheme, host, port and language-specific path prefix (e.g.
+/// `http://localhost:8084/rust` for Rust in local mode).
 type HttpRequestFn = Box<dyn for<'a> Fn(&'a str, usize, usize) -> Request + Send + Sync + 'static>;
 
 pub struct ThroughputBenchmark {
-    rust_method_name: String,
-    ts_method_name: String,
+    languages: &'static [BenchmarkLanguage],
+    method_name: &'static str,
     agent_params: Box<dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static>,
     http_request: HttpRequestFn,
-    rust_http_request: HttpRequestFn,
     deps: BenchmarkTestDependencies,
     call_count: usize,
+    routing_required: bool,
+    spawned_cluster_size: Option<usize>,
     /// Pre-built HTTP client for cloud-mode apps-domain calls
     /// (`https://{env_id}.{apps_base_domain}`).  Cached here so the
     /// connection pool is warm across benchmark iterations.
@@ -528,11 +656,10 @@ fn record_throughput(
 
 impl ThroughputBenchmark {
     pub async fn new(
-        rust_method_name: &str,
-        ts_method_name: &str,
+        languages: &'static [BenchmarkLanguage],
+        method_name: &'static str,
         agent_params: Box<dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static>,
         http_request: HttpRequestFn,
-        rust_http_request: HttpRequestFn,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
@@ -566,13 +693,23 @@ impl ThroughputBenchmark {
         });
 
         Self {
-            rust_method_name: rust_method_name.to_string(),
-            ts_method_name: ts_method_name.to_string(),
+            languages,
+            method_name,
             agent_params,
             http_request,
-            rust_http_request,
             deps,
             call_count,
+            routing_required: !matches!(
+                mode,
+                TestMode::Cloud {
+                    shard_manager_grpc_host: None,
+                    ..
+                } | TestMode::Cloud {
+                    shard_manager_grpc_port: None,
+                    ..
+                }
+            ),
+            spawned_cluster_size: matches!(mode, TestMode::Spawned { .. }).then_some(cluster_size),
             cloud_http_client,
         }
     }
@@ -581,72 +718,79 @@ impl ThroughputBenchmark {
         self.deps.kill_all().await
     }
 
-    pub async fn setup_iteration(&self, config: &RunConfig) -> IterationContext {
-        let mut rust_agent_ids = vec![];
-        let mut ts_agent_ids = vec![];
-        let mut rust_agent_ids_for_http = vec![];
-        let mut ts_agent_ids_for_http = vec![];
-        let mut ts_rpc_agent_id_pairs = vec![];
-        let mut rust_rpc_agent_id_pairs = vec![];
-
+    pub async fn setup_iteration(
+        &self,
+        config: &RunConfig,
+        iteration: usize,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue<IterationContext> {
         // Fetch routing table when shard-manager is configured; fall back to
         // None (unlabeled single-bucket RPC) when not configured (e.g. cloud
         // mode without a port-forward to the shard-manager).
         let routing_table: Option<RoutingTable> =
             match self.deps.shard_manager().get_routing_table().await {
                 Ok(rt) => {
-                    info!("Fetched routing table: {rt}");
+                    info!(routing_table = %rt, "Fetched routing table");
                     Some(rt)
+                }
+                Err(err) if self.routing_required => {
+                    return Err(BenchmarkError::new("rpc-routing", err));
                 }
                 Err(err) => {
                     info!(
-                        "Shard-manager not available, skipping routing table (RPC pairs \
-                         will be unlabeled): {err:#}"
+                        error = %err, "Shard-manager not configured; RPC pairs will be unlabeled"
                     );
                     None
                 }
             };
 
+        if let (Some(expected), Some(table)) = (self.spawned_cluster_size, &routing_table)
+            && table.all().len() != expected
+        {
+            return Err(BenchmarkError::new(
+                "rpc-routing",
+                format!(
+                    "Expected {expected} assigned executors, found {}",
+                    table.all().len()
+                ),
+            ));
+        }
+
         let user = self.deps.user().await.unwrap();
         let (_, env) = user.app_and_env().await.unwrap();
 
-        let (rust_agent_component, ts_agent_component) = async {
-            let rust_agent_component = user
-                .component(&env.id, "benchmark_agent_rust_release")
-                .name("benchmark:agent-rust")
-                .store()
-                .await
-                .unwrap();
-
-            let ts_agent_component = user
-                .component(&env.id, "benchmark_agent_ts")
-                .name("benchmark:agent-ts")
-                .store()
-                .await
-                .unwrap();
-
-            (rust_agent_component, ts_agent_component)
+        let mut languages = async {
+            let mut languages = Vec::new();
+            for language in self.languages {
+                let component = user
+                    .component(&env.id, language.fixture)
+                    .name(language.component)
+                    .store()
+                    .await
+                    .unwrap();
+                languages.push(LanguageIterationContext {
+                    language,
+                    component,
+                    agent_ids: Vec::new(),
+                    agent_ids_for_http: Vec::new(),
+                    rpc_agent_id_pairs: Vec::new(),
+                });
+            }
+            languages
         }
         .instrument(tracing::info_span!("register_components"))
         .await;
 
         for n in 0..config.size {
-            rust_agent_ids.push(agent_key!("RustBenchmarkAgent", format!("test-{n}")));
-            ts_agent_ids.push(agent_key!("BenchmarkAgent", format!("test-{n}")));
-            rust_agent_ids_for_http
-                .push(agent_key!("RustBenchmarkAgent", format!("test-{n}-http")));
-            ts_agent_ids_for_http.push(agent_key!("BenchmarkAgent", format!("test-{n}-http")));
-
-            ts_rpc_agent_id_pairs.push(AgentIdPair {
-                component_id: ts_agent_component.id,
-                parent: agent_key!("RpcBenchmarkAgent", format!("rpc-test-{n}")),
-                child: agent_key!("BenchmarkAgent", format!("rpc-test-{n}")),
-            });
-            rust_rpc_agent_id_pairs.push(AgentIdPair {
-                component_id: rust_agent_component.id,
-                parent: agent_key!("RustRpcBenchmarkAgent", format!("rpc-test-{n}")),
-                child: agent_key!("RustBenchmarkAgent", format!("rpc-test-{n}")),
-            });
+            for context in &mut languages {
+                context
+                    .agent_ids
+                    .push(agent_key!(context.language.agent_type, format!("test-{n}")));
+                context.agent_ids_for_http.push(agent_key!(
+                    context.language.agent_type,
+                    format!("test-{n}-http")
+                ));
+            }
         }
 
         let client = user.registry_service_client().await;
@@ -674,16 +818,12 @@ impl ThroughputBenchmark {
                 webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
                 openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(
                 ),
-                agents: BTreeMap::from_iter([
+                agents: BTreeMap::from_iter(self.languages.iter().map(|language| {
                     (
-                        AgentTypeName("BenchmarkAgent".to_string()),
+                        AgentTypeName(language.agent_type.to_string()),
                         HttpApiDeploymentAgentOptions::default(),
-                    ),
-                    (
-                        AgentTypeName("RustBenchmarkAgent".to_string()),
-                        HttpApiDeploymentAgentOptions::default(),
-                    ),
-                ]),
+                    )
+                })),
             };
 
             client
@@ -702,24 +842,99 @@ impl ThroughputBenchmark {
         .instrument(tracing::info_span!("deploy_environment"))
         .await;
 
-        IterationContext {
+        let pairs = async {
+            let mut type_ids = Vec::new();
+            for context in languages.iter().rev() {
+                let parent_type = AgentTypeName(context.language.rpc_agent_type.to_string());
+                let child_type = AgentTypeName(context.language.agent_type.to_string());
+                let parent_type_id = agent_type_id(&user, &context.component, &parent_type)
+                    .await
+                    .map_err(|error| BenchmarkError::new("rpc-routing", error))?;
+                let child_type_id = agent_type_id(&user, &context.component, &child_type)
+                    .await
+                    .map_err(|error| BenchmarkError::new("rpc-routing", error))?;
+                type_ids.push((parent_type_id, child_type_id));
+            }
+            for (context, (parent_type_id, child_type_id)) in
+                languages.iter_mut().rev().zip(type_ids)
+            {
+                context.rpc_agent_id_pairs = select_rpc_agent_pairs(
+                    env.id,
+                    (context.language.rpc_agent_type, parent_type_id),
+                    (context.language.agent_type, child_type_id),
+                    config.size,
+                    iteration,
+                    routing_table.as_ref(),
+                )?;
+            }
+            BenchmarkResultValue::Ok(())
+        }
+        .await;
+        if let Err(error) = pairs {
+            cleanup_user_state(&user, &env.id, &recorder).await;
+            return Err(error);
+        }
+
+        for context in &languages {
+            if context.language.fixture != "benchmark_agent_rust_release"
+                && context.language.fixture != "benchmark_agent_ts"
+            {
+                for agent_type in [context.language.agent_type, context.language.rpc_agent_type] {
+                    let agent = agent_key!(agent_type, "fixture-validation");
+                    if let Err(error) = crate::benchmarks::validate_sdk_fixture(
+                        &user,
+                        &context.component,
+                        &agent,
+                        context.language,
+                        &recorder,
+                        &["", "http-", "rpc-"].map(|path| {
+                            ResultKey::primary(format!(
+                                "{}{path}throughput-ops-per-sec",
+                                context.language.series_prefix
+                            ))
+                        }),
+                    )
+                    .await
+                    {
+                        cleanup_user_state(&user, &env.id, &recorder).await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        Ok(IterationContext {
             user,
             domain,
-            rust_agent_component,
-            ts_agent_component,
-            rust_agent_ids,
-            ts_agent_ids,
-            rust_agent_ids_for_http,
-            ts_agent_ids_for_http,
+            languages,
             length: config.length,
             routing_table,
-            ts_rpc_agent_id_pairs,
-            rust_rpc_agent_id_pairs,
             env_id: env.id,
-        }
+        })
     }
 
-    pub async fn warmup(&self, iteration: &IterationContext) {
+    async fn ensure_rpc_routing(&self, iteration: &IterationContext) -> BenchmarkResultValue {
+        if let Some(expected) = &iteration.routing_table {
+            let current = self
+                .deps
+                .shard_manager()
+                .get_routing_table()
+                .await
+                .map_err(|error| BenchmarkError::new("rpc-routing", error))?;
+            for pair in iteration
+                .languages
+                .iter()
+                .rev()
+                .flat_map(|context| &context.rpc_agent_id_pairs)
+            {
+                pair.ensure_unchanged(expected, &current)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn warmup(&self, iteration: &IterationContext) -> BenchmarkResultValue {
+        self.ensure_rpc_routing(iteration).await?;
         async fn warmup_agents(
             user: &TestUserContext<BenchmarkTestDependencies>,
             component: &ComponentDto,
@@ -746,79 +961,58 @@ impl ThroughputBenchmark {
             let _ = result_futures.join().await;
         }
 
-        warmup_agents(
-            &iteration.user,
-            &iteration.rust_agent_component,
-            &iteration.rust_agent_ids,
-            &self.rust_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_rust_agents"))
-        .await;
+        for context in &iteration.languages {
+            warmup_agents(
+                &iteration.user,
+                &context.component,
+                &context.agent_ids,
+                context.language.method_name(self.method_name),
+                &self.agent_params,
+                iteration.length,
+            )
+            .instrument(tracing::info_span!(
+                "warmup_agents",
+                language = context.language.series_prefix
+            ))
+            .await;
+        }
 
-        warmup_agents(
-            &iteration.user,
-            &iteration.ts_agent_component,
-            &iteration.ts_agent_ids,
-            &self.ts_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_ts_agents"))
-        .await;
+        for context in &iteration.languages {
+            warmup_agents(
+                &iteration.user,
+                &context.component,
+                &context.agent_ids_for_http,
+                context.language.method_name(self.method_name),
+                &self.agent_params,
+                iteration.length,
+            )
+            .instrument(tracing::info_span!(
+                "warmup_agents_http",
+                language = context.language.series_prefix
+            ))
+            .await;
+        }
 
-        warmup_agents(
-            &iteration.user,
-            &iteration.rust_agent_component,
-            &iteration.rust_agent_ids_for_http,
-            &self.rust_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_rust_agents_http"))
-        .await;
-
-        warmup_agents(
-            &iteration.user,
-            &iteration.ts_agent_component,
-            &iteration.ts_agent_ids_for_http,
-            &self.ts_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_ts_agents_http"))
-        .await;
-
-        warmup_agents(
-            &iteration.user,
-            &iteration.ts_agent_component,
-            &iteration
-                .ts_rpc_agent_id_pairs
-                .iter()
-                .map(|pair| pair.parent.clone())
-                .collect::<Vec<_>>(),
-            &self.ts_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_ts_rpc_agents"))
-        .await;
-
-        warmup_agents(
-            &iteration.user,
-            &iteration.rust_agent_component,
-            &iteration
-                .rust_rpc_agent_id_pairs
-                .iter()
-                .map(|pair| pair.parent.clone())
-                .collect::<Vec<_>>(),
-            &self.rust_method_name,
-            &self.agent_params,
-            iteration.length,
-        )
-        .instrument(tracing::info_span!("warmup_rust_rpc_agents"))
-        .await;
+        for context in iteration.languages.iter().rev() {
+            warmup_agents(
+                &iteration.user,
+                &context.component,
+                &context
+                    .rpc_agent_id_pairs
+                    .iter()
+                    .map(|pair| pair.parent.clone())
+                    .collect::<Vec<_>>(),
+                context.language.method_name(self.method_name),
+                &self.agent_params,
+                iteration.length,
+            )
+            .instrument(tracing::info_span!(
+                "warmup_rpc_agents",
+                language = context.language.series_prefix
+            ))
+            .await;
+        }
+        self.ensure_rpc_routing(iteration).await
     }
 
     pub async fn run(
@@ -826,7 +1020,8 @@ impl ThroughputBenchmark {
         iteration: &IterationContext,
         recorder: BenchmarkRecorder,
         aggregate: bool,
-    ) {
+    ) -> BenchmarkResultValue {
+        self.ensure_rpc_routing(iteration).await?;
         async fn measure_agents(
             user: &TestUserContext<BenchmarkTestDependencies>,
             routing_table: &Option<RoutingTable>,
@@ -875,7 +1070,7 @@ impl ThroughputBenchmark {
                 );
             }
             for (idx, (results, target)) in results.iter().zip(targets).enumerate() {
-                let prefix = target.prefix(user, prefix, routing_table).await;
+                let prefix = target.prefix(prefix, routing_table);
                 for result in results {
                     if aggregate {
                         for failure in &result.failures {
@@ -889,51 +1084,33 @@ impl ThroughputBenchmark {
             }
         }
 
-        measure_agents(
-            &iteration.user,
-            &iteration.routing_table,
-            &recorder,
-            iteration.length,
-            self.call_count,
-            &iteration
-                .rust_agent_ids
-                .iter()
-                .cloned()
-                .map(|id| AgentInvocationTarget::Single {
-                    component: iteration.rust_agent_component.clone(),
-                    agent_id: id,
-                })
-                .collect::<Vec<_>>(),
-            &self.rust_method_name,
-            &self.agent_params,
-            "rust-agent-",
-            aggregate,
-        )
-        .instrument(tracing::info_span!("measure_rust_agents"))
-        .await;
-
-        measure_agents(
-            &iteration.user,
-            &iteration.routing_table,
-            &recorder,
-            iteration.length,
-            self.call_count,
-            &iteration
-                .ts_agent_ids
-                .iter()
-                .cloned()
-                .map(|id| AgentInvocationTarget::Single {
-                    component: iteration.ts_agent_component.clone(),
-                    agent_id: id,
-                })
-                .collect::<Vec<_>>(),
-            &self.ts_method_name,
-            &self.agent_params,
-            "ts-agent-",
-            aggregate,
-        )
-        .instrument(tracing::info_span!("measure_ts_agents"))
-        .await;
+        for context in &iteration.languages {
+            measure_agents(
+                &iteration.user,
+                &iteration.routing_table,
+                &recorder,
+                iteration.length,
+                self.call_count,
+                &context
+                    .agent_ids
+                    .iter()
+                    .cloned()
+                    .map(|id| AgentInvocationTarget::Single {
+                        component: context.component.clone(),
+                        agent_id: id,
+                    })
+                    .collect::<Vec<_>>(),
+                context.language.method_name(self.method_name),
+                &self.agent_params,
+                context.language.series_prefix,
+                aggregate,
+            )
+            .instrument(tracing::info_span!(
+                "measure_agents",
+                language = context.language.series_prefix
+            ))
+            .await;
+        }
 
         // Resolve the base URL prefix and HTTP client for the code-first HTTP
         // API benchmark paths. The request-builder closures append the route
@@ -960,161 +1137,99 @@ impl ThroughputBenchmark {
                 .expect("Failed to create HTTP client")
         };
 
-        async {
-            let client = client.clone();
-            let base = http_base_url.clone();
-            let result_futures = iteration
-                .rust_agent_ids_for_http
-                .iter()
-                .enumerate()
-                .map(move |(idx, _agent_id)| {
-                    let client = client.clone();
-                    let base = base.clone();
-                    async move {
-                        let mut results = vec![];
-                        for _ in 0..self.call_count {
-                            results.push(
-                                invoke_and_await_http(client.clone(), || {
-                                    (self.rust_http_request)(&base, idx, iteration.length)
-                                })
-                                .await,
-                            )
+        for context in &iteration.languages {
+            async {
+                let prefix = format!("{}http-", context.language.series_prefix);
+                let base = format!("{http_base_url}{}", context.language.http_path_prefix);
+                let client = client.clone();
+                let result_futures = context
+                    .agent_ids_for_http
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, _agent_id)| {
+                        let client = client.clone();
+                        let base = base.clone();
+                        async move {
+                            let mut results = vec![];
+                            for _ in 0..self.call_count {
+                                results.push(
+                                    invoke_and_await_http(client.clone(), || {
+                                        (self.http_request)(&base, idx, iteration.length)
+                                    })
+                                    .await,
+                                )
+                            }
+                            results
                         }
-                        results
-                    }
-                })
-                .collect::<Vec<_>>();
+                    })
+                    .collect::<Vec<_>>();
 
-            let start = Instant::now();
-            let results = result_futures.join().await;
-            let elapsed = start.elapsed();
-            record_throughput(
-                &recorder,
-                "rust-agent-http-",
-                iteration.rust_agent_ids_for_http.len() * self.call_count,
-                elapsed,
-            );
-            if aggregate {
-                recorder.duration(&"rust-agent-http-batch-duration".into(), elapsed);
-                recorder.count(
-                    &"rust-agent-http-batch-completions".into(),
-                    results.iter().map(Vec::len).sum::<usize>() as u64,
+                let start = Instant::now();
+                let results = result_futures.join().await;
+                let elapsed = start.elapsed();
+                record_throughput(
+                    &recorder,
+                    &prefix,
+                    context.agent_ids_for_http.len() * self.call_count,
+                    elapsed,
                 );
-            }
-            for (idx, results) in results.iter().enumerate() {
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder.failure(&"rust-agent-http-invocation".into(), failure.clone());
+                if aggregate {
+                    recorder.duration(&format!("{prefix}batch-duration").into(), elapsed);
+                    recorder.count(
+                        &format!("{prefix}batch-completions").into(),
+                        results.iter().map(Vec::len).sum::<usize>() as u64,
+                    );
+                }
+                for (idx, results) in results.iter().enumerate() {
+                    for result in results {
+                        if aggregate {
+                            for failure in &result.failures {
+                                recorder.failure(
+                                    &format!("{prefix}invocation").into(),
+                                    failure.clone(),
+                                );
+                            }
+                        } else {
+                            result.record(&recorder, &prefix, idx.to_string().as_str());
                         }
-                    } else {
-                        result.record(&recorder, "rust-agent-http-", idx.to_string().as_str());
                     }
                 }
             }
+            .instrument(tracing::info_span!(
+                "measure_agents_http",
+                language = context.language.series_prefix
+            ))
+            .await;
         }
-        .instrument(tracing::info_span!("measure_rust_agents_http"))
-        .await;
 
-        async {
-            let result_futures = iteration
-                .ts_agent_ids_for_http
-                .iter()
-                .enumerate()
-                .map(move |(idx, _agent_id)| {
-                    let client = client.clone();
-                    let base = http_base_url.clone();
-                    async move {
-                        let mut results = vec![];
-                        for _ in 0..self.call_count {
-                            results.push(
-                                invoke_and_await_http(client.clone(), || {
-                                    (self.http_request)(&base, idx, iteration.length)
-                                })
-                                .await,
-                            )
-                        }
-                        results
-                    }
-                })
-                .collect::<Vec<_>>();
-
-            let start = Instant::now();
-            let results = result_futures.join().await;
-            let elapsed = start.elapsed();
-            record_throughput(
+        for context in iteration.languages.iter().rev() {
+            measure_agents(
+                &iteration.user,
+                &iteration.routing_table,
                 &recorder,
-                "ts-agent-http-",
-                iteration.ts_agent_ids_for_http.len() * self.call_count,
-                elapsed,
-            );
-            if aggregate {
-                recorder.duration(&"ts-agent-http-batch-duration".into(), elapsed);
-                recorder.count(
-                    &"ts-agent-http-batch-completions".into(),
-                    results.iter().map(Vec::len).sum::<usize>() as u64,
-                );
-            }
-            for (idx, results) in results.iter().enumerate() {
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder.failure(&"ts-agent-http-invocation".into(), failure.clone());
-                        }
-                    } else {
-                        result.record(&recorder, "ts-agent-http-", idx.to_string().as_str());
-                    }
-                }
-            }
+                iteration.length,
+                self.call_count,
+                &context
+                    .rpc_agent_id_pairs
+                    .iter()
+                    .cloned()
+                    .map(|pair| AgentInvocationTarget::Pair {
+                        component: context.component.clone(),
+                        pair,
+                    })
+                    .collect::<Vec<_>>(),
+                context.language.method_name(self.method_name),
+                &self.agent_params,
+                &format!("{}rpc-", context.language.series_prefix),
+                aggregate,
+            )
+            .instrument(tracing::info_span!(
+                "measure_rpc",
+                language = context.language.series_prefix
+            ))
+            .await;
         }
-        .instrument(tracing::info_span!("measure_ts_agents_http"))
-        .await;
-
-        measure_agents(
-            &iteration.user,
-            &iteration.routing_table,
-            &recorder,
-            iteration.length,
-            self.call_count,
-            &iteration
-                .ts_rpc_agent_id_pairs
-                .iter()
-                .cloned()
-                .map(|pair| AgentInvocationTarget::Pair {
-                    component: iteration.ts_agent_component.clone(),
-                    pair,
-                })
-                .collect::<Vec<_>>(),
-            &self.ts_method_name,
-            &self.agent_params,
-            "ts-agent-rpc-",
-            aggregate,
-        )
-        .instrument(tracing::info_span!("measure_ts_rpc"))
-        .await;
-
-        measure_agents(
-            &iteration.user,
-            &iteration.routing_table,
-            &recorder,
-            iteration.length,
-            self.call_count,
-            &iteration
-                .rust_rpc_agent_id_pairs
-                .iter()
-                .cloned()
-                .map(|pair| AgentInvocationTarget::Pair {
-                    component: iteration.rust_agent_component.clone(),
-                    pair,
-                })
-                .collect::<Vec<_>>(),
-            &self.rust_method_name,
-            &self.agent_params,
-            "rust-agent-rpc-",
-            aggregate,
-        )
-        .instrument(tracing::info_span!("measure_rust_rpc"))
-        .await;
+        self.ensure_rpc_routing(iteration).await
     }
 
     pub async fn cleanup_iteration(
@@ -1122,74 +1237,40 @@ impl ThroughputBenchmark {
         iteration: IterationContext,
         recorder: BenchmarkRecorder,
     ) {
-        delete_workers(
-            &iteration.user,
-            &lookup_keyed_agents(
+        for context in &iteration.languages {
+            delete_workers(
                 &iteration.user,
-                &iteration.rust_agent_component,
-                &iteration.rust_agent_ids,
+                &lookup_keyed_agents(&iteration.user, &context.component, &context.agent_ids).await,
+                &recorder,
             )
-            .await,
-            &recorder,
-        )
-        .await;
-        delete_workers(
-            &iteration.user,
-            &lookup_keyed_agents(
+            .await;
+        }
+        for context in &iteration.languages {
+            delete_workers(
                 &iteration.user,
-                &iteration.ts_agent_component,
-                &iteration.ts_agent_ids,
+                &lookup_keyed_agents(
+                    &iteration.user,
+                    &context.component,
+                    &context.agent_ids_for_http,
+                )
+                .await,
+                &recorder,
             )
-            .await,
-            &recorder,
-        )
-        .await;
-        delete_workers(
-            &iteration.user,
-            &lookup_keyed_agents(
+            .await;
+        }
+        for context in iteration.languages.iter().rev() {
+            let workers = lookup_keyed_agents(
                 &iteration.user,
-                &iteration.rust_agent_component,
-                &iteration.rust_agent_ids_for_http,
+                &context.component,
+                &context
+                    .rpc_agent_id_pairs
+                    .iter()
+                    .flat_map(|pair| [pair.parent.clone(), pair.child.clone()])
+                    .collect::<Vec<_>>(),
             )
-            .await,
-            &recorder,
-        )
-        .await;
-        delete_workers(
-            &iteration.user,
-            &lookup_keyed_agents(
-                &iteration.user,
-                &iteration.ts_agent_component,
-                &iteration.ts_agent_ids_for_http,
-            )
-            .await,
-            &recorder,
-        )
-        .await;
-
-        let ts_rpc_workers = lookup_keyed_agents(
-            &iteration.user,
-            &iteration.ts_agent_component,
-            &iteration
-                .ts_rpc_agent_id_pairs
-                .iter()
-                .flat_map(|pair| [pair.parent.clone(), pair.child.clone()])
-                .collect::<Vec<_>>(),
-        )
-        .await;
-        delete_workers(&iteration.user, &ts_rpc_workers, &recorder).await;
-
-        let rust_rpc_workers = lookup_keyed_agents(
-            &iteration.user,
-            &iteration.rust_agent_component,
-            &iteration
-                .rust_rpc_agent_id_pairs
-                .iter()
-                .flat_map(|pair| [pair.parent.clone(), pair.child.clone()])
-                .collect::<Vec<_>>(),
-        )
-        .await;
-        delete_workers(&iteration.user, &rust_rpc_workers, &recorder).await;
+            .await;
+            delete_workers(&iteration.user, &workers, &recorder).await;
+        }
         cleanup_user_state(&iteration.user, &iteration.env_id, &recorder).await;
     }
 }
@@ -1197,7 +1278,208 @@ impl ThroughputBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_api_grpc::proto::golem::shardmanager::{
+        RoutingTable as GrpcRoutingTable, RoutingTableEntry,
+    };
+    use golem_common::model::ShardId;
+    use std::collections::HashSet;
     use test_r::test;
+
+    fn routing_table(pods: usize) -> RoutingTable {
+        GrpcRoutingTable {
+            number_of_shards: 64,
+            shard_assignments: (0..64)
+                .map(|shard| RoutingTableEntry {
+                    shard_id: Some(ShardId::new(shard).into()),
+                    pod: Some(
+                        Pod {
+                            ip: "127.0.0.1".parse().unwrap(),
+                            port: 9100 + (shard as usize % pods) as u16,
+                        }
+                        .into(),
+                    ),
+                })
+                .collect(),
+        }
+        .try_into()
+        .unwrap()
+    }
+
+    #[test]
+    fn rpc_selector_balances_routes_without_changing_target_count() {
+        let table = routing_table(5);
+        for environment in [1, 0x123456789abcdef0123456789abcdef0] {
+            let environment_id = EnvironmentId(uuid::Uuid::from_u128(environment));
+            for (parent, parent_type_id, child, child_type_id) in [
+                ("RustRpcBenchmarkAgent", 1u32, "RustBenchmarkAgent", 2u32),
+                ("RpcBenchmarkAgent", 37u32, "BenchmarkAgent", 91u32),
+            ] {
+                let parent_type_id = TypeId::try_from(parent_type_id).unwrap();
+                let child_type_id = TypeId::try_from(child_type_id).unwrap();
+                for size in [1, 3, 10] {
+                    let mut local_counts = vec![];
+                    for iteration in 0..5 {
+                        let pairs = select_rpc_agent_pairs(
+                            environment_id,
+                            (parent, parent_type_id),
+                            (child, child_type_id),
+                            size,
+                            iteration,
+                            Some(&table),
+                        )
+                        .unwrap();
+                        assert_eq!(pairs.len(), size);
+                        let mut names = HashSet::new();
+                        for pair in &pairs {
+                            assert!(names.insert(pair.parent.to_string()));
+                            assert_eq!(pair.parent.parameters, pair.child.parameters);
+                            let caller = AgentId::keyed(
+                                environment_id,
+                                parent_type_id,
+                                &AgentKey::new(
+                                    pair.parent.agent_type.clone(),
+                                    pair.parent.parameters.clone(),
+                                )
+                                .unwrap(),
+                            );
+                            let callee = AgentId::keyed(
+                                environment_id,
+                                child_type_id,
+                                &AgentKey::new(
+                                    pair.child.agent_type.clone(),
+                                    pair.child.parameters.clone(),
+                                )
+                                .unwrap(),
+                            );
+                            assert_eq!(pair.parent_agent_id, caller);
+                            assert_eq!(pair.child_agent_id, callee);
+                            assert_eq!(
+                                table.lookup(&caller) == table.lookup(&callee),
+                                (names.len() - 1) % 2 == 0
+                            );
+                        }
+                        local_counts.push(
+                            pairs
+                                .iter()
+                                .filter(|pair| pair.at_same_worker_executor(&table))
+                                .count(),
+                        );
+                    }
+                    assert_eq!(local_counts, vec![size.div_ceil(2); 5]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_selector_rejects_unreachable_or_incomplete_routing() {
+        let environment = EnvironmentId(uuid::Uuid::from_u128(42));
+        let parent_type_id = TypeId::try_from(1u32).unwrap();
+        let child_type_id = TypeId::try_from(2u32).unwrap();
+        let table = routing_table(5);
+        // Identical agent types cannot form a remote pair for any shared name.
+        assert!(
+            select_rpc_agent_pairs(
+                environment,
+                ("BenchmarkAgent", child_type_id),
+                ("BenchmarkAgent", child_type_id),
+                2,
+                1,
+                Some(&table)
+            )
+            .is_err()
+        );
+        let mut incomplete: GrpcRoutingTable = table.into();
+        incomplete.shard_assignments.clear();
+        assert!(
+            select_rpc_agent_pairs(
+                environment,
+                ("RpcBenchmarkAgent", parent_type_id),
+                ("BenchmarkAgent", child_type_id),
+                1,
+                0,
+                Some(&incomplete.clone().try_into().unwrap())
+            )
+            .is_err()
+        );
+        incomplete.number_of_shards = 0;
+        assert!(
+            select_rpc_agent_pairs(
+                environment,
+                ("RpcBenchmarkAgent", parent_type_id),
+                ("BenchmarkAgent", child_type_id),
+                1,
+                0,
+                Some(&incomplete.try_into().unwrap())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rpc_selector_handles_single_executor_and_unavailable_cloud_routing() {
+        let environment = EnvironmentId(uuid::Uuid::from_u128(42));
+        let parent_type_id = TypeId::try_from(1u32).unwrap();
+        let child_type_id = TypeId::try_from(2u32).unwrap();
+        for iteration in 0..2 {
+            let table = routing_table(1);
+            let pairs = select_rpc_agent_pairs(
+                environment,
+                ("RpcBenchmarkAgent", parent_type_id),
+                ("BenchmarkAgent", child_type_id),
+                3,
+                iteration,
+                Some(&table),
+            )
+            .unwrap();
+            assert!(
+                pairs
+                    .iter()
+                    .all(|pair| pair.at_same_worker_executor(&table))
+            );
+        }
+        let pairs = select_rpc_agent_pairs(
+            environment,
+            ("RpcBenchmarkAgent", parent_type_id),
+            ("BenchmarkAgent", child_type_id),
+            1,
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pairs[0].parent,
+            agent_key!("RpcBenchmarkAgent", "rpc-test-0")
+        );
+        assert_eq!(pairs[0].child, agent_key!("BenchmarkAgent", "rpc-test-0"));
+    }
+
+    #[test]
+    fn rpc_routing_rejects_movement_even_when_locality_is_unchanged() {
+        let table = routing_table(5);
+        let pairs = select_rpc_agent_pairs(
+            EnvironmentId(uuid::Uuid::from_u128(42)),
+            ("RpcBenchmarkAgent", TypeId::try_from(1u32).unwrap()),
+            ("BenchmarkAgent", TypeId::try_from(2u32).unwrap()),
+            2,
+            0,
+            Some(&table),
+        )
+        .unwrap();
+        let mut moved: GrpcRoutingTable = table.clone().into();
+        for assignment in &mut moved.shard_assignments {
+            assignment.pod.as_mut().unwrap().port += 10;
+        }
+        let moved: RoutingTable = moved.try_into().unwrap();
+        for pair in pairs {
+            pair.ensure_unchanged(&table, &table).unwrap();
+            assert_eq!(
+                pair.at_same_worker_executor(&table),
+                pair.at_same_worker_executor(&moved)
+            );
+            assert!(pair.ensure_unchanged(&table, &moved).is_err());
+        }
+    }
 
     #[test]
     fn aggregate_variants_have_distinct_benchmark_names() {

@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::OplogPayloadDownloadError;
 use crate::services::oplog::multilayer::OplogArchiveError;
 use golem_common::model::AgentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
-use golem_common::serialization::{deserialize, serialize};
+use golem_common::serialization::{decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -49,6 +50,11 @@ pub enum OplogReadError {
     Gap {
         start: OplogIndex,
         end: OplogIndex,
+    },
+    /// The read reaches below the retained start of the oplog, and the oplog keeps no entry before
+    /// that start.
+    Expired {
+        retained_start: OplogIndex,
     },
     Corruption {
         source: OplogReadSource,
@@ -96,6 +102,19 @@ impl OplogReadError {
         }
     }
 
+    /// Identifies the payload entry and retains whether its storage can recover.
+    pub fn of_payload(
+        source: OplogReadSource,
+        index: OplogIndex,
+        error: OplogPayloadDownloadError,
+    ) -> Self {
+        let detail = format!("failed to load payload at oplog index {index}: {error:#}");
+        match error {
+            OplogPayloadDownloadError::Backend(_) => Self::source_unavailable(source, detail),
+            OplogPayloadDownloadError::Corrupt(_) => Self::corruption(source, detail),
+        }
+    }
+
     /// Whether a later read can pass: the storage did not answer. Corrupt data, a gap or an invalid
     /// range gives the same answer on every read.
     pub fn is_transient(&self) -> bool {
@@ -114,6 +133,12 @@ impl Display for OplogReadError {
             }
             Self::Gap { start, end } => {
                 write!(f, "missing oplog entries in range [{start}..={end}]")
+            }
+            Self::Expired { retained_start } => {
+                write!(
+                    f,
+                    "the oplog starts at index {retained_start}; the entries before it expired"
+                )
             }
             Self::Corruption { source, detail } => {
                 write!(f, "corrupt oplog data from {source}: {detail}")
@@ -148,6 +173,20 @@ impl UnreadableOplog {
             error,
         }
     }
+
+    /// The payload of the entry at `index` in the oplog of `agent_id`, which `source` names,
+    /// did not download. The error keeps whether a later read can pass.
+    pub fn of_payload(
+        agent_id: &AgentId,
+        source: &'static str,
+        index: OplogIndex,
+        error: OplogPayloadDownloadError,
+    ) -> Self {
+        Self::new(
+            agent_id,
+            OplogReadError::of_payload(OplogReadSource::Other(source), index, error),
+        )
+    }
 }
 
 impl Display for UnreadableOplog {
@@ -167,16 +206,38 @@ impl UnreadableOplog {
     pub fn is_transient(&self) -> bool {
         self.error.is_transient()
     }
+
+    /// Archive maintenance reports the storage detail for a failed tail lookup.
+    pub(crate) fn into_tail_maintenance_error(self) -> String {
+        match self.error {
+            OplogReadError::Corruption {
+                source: OplogReadSource::Archive(_),
+                detail,
+            }
+            | OplogReadError::SourceUnavailable {
+                source: OplogReadSource::Archive(_),
+                detail,
+            }
+            | OplogReadError::SourceFailure {
+                source: OplogReadSource::Primary | OplogReadSource::Archive(_),
+                detail,
+            } => detail,
+            _ => self.to_string(),
+        }
+    }
 }
 
 /// A transient failure is `RecoveryRequired`, which the start and the invocation retry with
-/// backoff. Any other failure is `OplogFailed`, which fails the agent for good.
+/// backoff. A read below the retained start is `OplogFailed` with the expired cause, which names
+/// the start. Any other failure is `OplogFailed`, which fails the agent for good.
 impl From<UnreadableOplog> for WorkerExecutorError {
     fn from(value: UnreadableOplog) -> Self {
-        if value.is_transient() {
-            WorkerExecutorError::recovery_required(value.to_string())
-        } else {
-            WorkerExecutorError::oplog_failed(value.agent_id, value.error.to_string())
+        match value.error {
+            OplogReadError::Expired { retained_start } => {
+                WorkerExecutorError::oplog_expired(value.agent_id, retained_start)
+            }
+            _ if value.is_transient() => WorkerExecutorError::recovery_required(value.to_string()),
+            error => WorkerExecutorError::oplog_failed(value.agent_id, error.to_string()),
         }
     }
 }
@@ -262,7 +323,7 @@ pub fn verify_persisted_entries(
             format!("failed to encode transferred oplog entries: {error}"),
         )
     })?;
-    let expected_entries: Vec<OplogEntry> = deserialize(&encoded).map_err(|error| {
+    let expected_entries: Vec<OplogEntry> = decode(&encoded).map_err(|error| {
         OplogReadError::corruption(
             source,
             format!("failed to decode transferred oplog entries: {error}"),
@@ -417,6 +478,7 @@ impl<T: PartialEq> OplogRead<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_service_base::error::worker_executor::OplogFailure;
     use test_r::test;
 
     #[test]
@@ -462,8 +524,36 @@ mod tests {
         assert!(!failed.is_transient());
         assert!(matches!(
             WorkerExecutorError::from(failed),
-            WorkerExecutorError::OplogFailed { .. }
+            WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Failed { .. },
+                ..
+            }
         ));
+        let retained_start = OplogIndex::from_u64(7);
+        assert_eq!(
+            WorkerExecutorError::from(UnreadableOplog::new(
+                &agent_id,
+                OplogReadError::Expired { retained_start }
+            )),
+            WorkerExecutorError::oplog_expired(agent_id, retained_start)
+        );
+        // A gap is missing data, not an expired read: the layer gives a gap that ends below the
+        // retained start as `Expired` before this conversion.
+        assert_eq!(
+            WorkerExecutorError::from(UnreadableOplog::new(
+                &agent_id,
+                OplogReadError::Gap {
+                    start: OplogIndex::from_u64(2),
+                    end: OplogIndex::from_u64(4),
+                }
+            )),
+            WorkerExecutorError::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Failed {
+                    details: "missing oplog entries in range [2..=4]".to_string(),
+                },
+            }
+        );
         assert!(
             !UnreadableOplog::new(
                 &agent_id,

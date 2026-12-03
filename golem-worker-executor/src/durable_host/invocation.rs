@@ -13,14 +13,33 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::replay_state::{InvocationOverlap, TerminalRead};
+use golem_common::model::durable_stream::SessionFailure;
 use golem_common::schema::SchemaValue;
 
-/// Reads the recorded terminal of the invocation the loop replays from its open invocation
-/// anchor, while the background work of the invocation replays.
-pub(crate) struct InvocationTerminalReader {
+pub(super) fn stream_session_failure(
+    trap_type: &TrapType,
+    giving_up: bool,
+    authoritative: bool,
+) -> Option<SessionFailure> {
+    match trap_type {
+        TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => {
+            Some(SessionFailure::Interrupted(*kind))
+        }
+        TrapType::Exit | TrapType::Error { .. } if giving_up && authoritative => {
+            Some(SessionFailure::Invocation)
+        }
+        _ => None,
+    }
+}
+
+/// Reads the recorded terminal of the invocation the loop replays, inside the event loop, while
+/// other work of the agent replays.
+pub struct InvocationTerminalReader {
     replay_state: ReplayState,
     invocation_id: golem_common::model::InvocationId,
     runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
+    read: TerminalRead,
 }
 
 impl InvocationTerminalReader {
@@ -28,18 +47,41 @@ impl InvocationTerminalReader {
     ///
     /// The read runs cursor operations and oplog reads outside the Store's runtime. Only while
     /// it waits for cursor progress, which only the owner's runtime makes, can the driver of
-    /// the Store report a deadlock.
+    /// the Store report a deadlock. Until it returns, the replay of the busy period does not
+    /// reach its end, so the invocation receives a terminal the read consumed before replay
+    /// hands it over.
     pub(crate) async fn read(
         &self,
     ) -> Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError> {
+        let _reading = self.replay_state.begin_terminal_read();
         let outside = self
             .runtime
             .as_ref()
             .map(|runtime| runtime.root_waits_outside());
         self.replay_state
-            .get_oplog_entry_agent_invocation_terminal_in_open_anchor(&self.invocation_id, || {
-                outside.as_ref().map(|outside| outside.parked())
-            })
+            .get_oplog_entry_agent_invocation_terminal_in_open_anchor(
+                &self.invocation_id,
+                self.read,
+                || outside.as_ref().map(|outside| outside.parked()),
+            )
+            .await
+    }
+}
+
+/// Walks the cursor to the recorded `AgentInvocationSettled` of the invocation the loop
+/// replays, which closes its open invocation anchor.
+pub(crate) struct SettlementWalk {
+    replay_state: ReplayState,
+    anchor: OplogIndex,
+    invocation_id: golem_common::model::InvocationId,
+}
+
+impl SettlementWalk {
+    /// Where the invocation settles: at its recorded `AgentInvocationSettled`, or at the replay
+    /// tail.
+    pub(crate) async fn run(self) -> Result<replay_state::SettledAt, WorkerExecutorError> {
+        self.replay_state
+            .close_invocation_anchor(self.anchor, &self.invocation_id)
             .await
     }
 }
@@ -60,20 +102,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .replay_state
             .open_invocation_anchor(anchor, export_returned)
             .await?;
-        self.state.open_invocation_anchor = Some(anchor);
+        self.state.loop_invocation_state_mut().open_replay_anchor = Some(anchor);
         Ok(())
     }
 
-    /// The reader of the recorded terminal of the invocation the loop replays, when the Store
-    /// replays and the invocation has an open invocation anchor.
-    pub(crate) fn invocation_terminal_reader(&self) -> Option<InvocationTerminalReader> {
-        if self.state.is_live() || self.state.open_invocation_anchor.is_none() {
+    /// The reader of the recorded terminal of the invocation the loop replays, which lies where
+    /// `read` says, when the Store replays. A terminal at the export's return needs an open
+    /// invocation anchor of the invocation.
+    pub fn invocation_terminal_reader(
+        &self,
+        read: TerminalRead,
+    ) -> Option<InvocationTerminalReader> {
+        if self.state.is_live()
+            || (read == TerminalRead::AtReturn
+                && self.state.invocation_state().open_replay_anchor.is_none())
+        {
             return None;
         }
         Some(InvocationTerminalReader {
             replay_state: self.state.replay_state.clone(),
             invocation_id: self.state.get_current_idempotency_key()?,
             runtime: self.runtime_suspension.clone(),
+            read,
         })
     }
 
@@ -83,7 +133,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         terminal: Result<(OplogIndex, OplogEntry), WorkerExecutorError>,
     ) {
-        self.state.replayed_invocation_terminal = Some(terminal);
+        self.state.invocation_state_mut().replayed_terminal = Some(terminal);
     }
 
     /// Applies the authority cut-off of `invocation` once its export returned: its scope card
@@ -123,56 +173,155 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Whether replay stashed the terminal of the invocation, or the failure of reading it, for
     /// the result reader of the invocation.
     pub(crate) fn has_replayed_invocation_terminal(&self) -> bool {
-        self.state.replayed_invocation_terminal.is_some()
+        self.state.invocation_state().replayed_terminal.is_some()
     }
 
     /// Takes the terminal that replay stashed for the result reader of the invocation.
     pub(crate) fn take_replayed_invocation_terminal(
         &mut self,
     ) -> Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>> {
-        self.state.replayed_invocation_terminal.take()
+        self.state.invocation_state_mut().replayed_terminal.take()
     }
 
     /// Marks that the loop's invocation recorded its result at the export's return. A later
     /// failure of the invocation's background work is then an ordinary trap of the agent: it
     /// neither replaces nor publishes the recorded result.
     pub(crate) fn mark_result_recorded_at_return(&mut self) {
-        self.state.result_recorded_at_return = true;
+        self.state
+            .loop_invocation_state_mut()
+            .result_recorded_at_return = true;
+    }
+
+    /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
+    /// focuses an invocation in flight before it records its result, drains its background work
+    /// or ends its call.
+    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) {
+        self.state.focus_invocation(invocation);
+    }
+
+    /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
+    /// invocation while other invocations are in flight.
+    pub fn focus_agent_level(&mut self) {
+        self.state.focus_agent_level();
+    }
+
+    /// Marks whether the export call of the open invocation `invocation` is in flight. The
+    /// beginning of another invocation keeps the entry of an invocation in flight open.
+    pub fn set_invocation_in_flight(
+        &mut self,
+        invocation: attribution::InvocationKey,
+        in_flight: bool,
+    ) {
+        self.state.set_invocation_in_flight(invocation, in_flight);
+    }
+
+    /// Reports the start of the loop's invocation to the read-only cache misses that callers
+    /// watch: a read-only method (`reads_only`) with whether it starts alongside a writer in
+    /// flight or background work of a settled invocation (task groups that outlived their
+    /// invocation, or active agent-level store tasks); any other invocation as a writer, which
+    /// every running miss then ran alongside. A serial agent starts an invocation only at idle
+    /// (D8), where a task group that outlived its invocation waits on in-guest state, which is
+    /// not background work, so only an agent that is not serial counts those task groups.
+    pub async fn report_start_to_read_only_misses(&self, reads_only: bool) {
+        let worker = self.public_state.worker();
+        let misses = worker.read_only_misses();
+        if !reads_only {
+            misses.writer_started();
+            return;
+        }
+        let key = self.invocation_key();
+        if let Some(id) = key.invocation_id() {
+            let overlapping = self.state.replay_state.invocation_overlap().await
+                == InvocationOverlap::Overlapping;
+            let invocations = &self.state.invocations;
+            let overlapped = invocations.writer_open_besides(key)
+                || (overlapping
+                    && self
+                        .state
+                        .attribution
+                        .has_task_group_of(|group| !invocations.is_open(group)))
+                || self.state.tail_work.counts().agent_level() > 0;
+            misses.started(&id, overlapped);
+        }
     }
 
     /// Whether the loop's invocation recorded its result at the export's return.
     pub(crate) fn result_recorded_at_return(&self) -> bool {
-        self.state.result_recorded_at_return
+        self.state.loop_invocation_state().result_recorded_at_return
+    }
+
+    /// The invocations in flight that a failure of the agent stops now, when more than one is.
+    fn overlapping_failure(&self) -> Option<OverlappingFailure> {
+        let stopped = self
+            .state
+            .invocations
+            .stopped_by_failure()
+            .collect::<Vec<_>>();
+        if stopped.len() < 2 {
+            return None;
+        }
+        let trapped = self
+            .state
+            .attribution
+            .trapped()
+            .filter(|trapped| stopped.iter().any(|(key, _)| key == trapped))
+            .and_then(|trapped| trapped.invocation_id());
+        let oldest_start = stopped
+            .iter()
+            .filter_map(|(_, entry)| entry.start_index)
+            .min()?;
+        Some(OverlappingFailure {
+            trapped,
+            oldest_start,
+            result_recorded: stopped
+                .iter()
+                .any(|(_, entry)| entry.result_recorded_at_return),
+        })
+    }
+
+    /// The walk of a replayed invocation of the loop to its recorded `AgentInvocationSettled`,
+    /// which closes its invocation anchor; `None` when the invocation has no open anchor. The
+    /// walk needs no Store, so it runs inside the event loop, where the work that recorded the
+    /// entries before the settlement can still run.
+    pub(crate) fn take_settlement_walk(&mut self) -> Option<SettlementWalk> {
+        let invocation_id = self.state.get_current_idempotency_key()?;
+        let anchor = self
+            .state
+            .loop_invocation_state_mut()
+            .open_replay_anchor
+            .take()?;
+        Some(SettlementWalk {
+            replay_state: self.state.replay_state.clone(),
+            anchor,
+            invocation_id,
+        })
     }
 
     /// Ends an invocation whose result was recorded at the export's return, after its
-    /// background work drained, with `consumed_fuel` the fuel of the drain.
+    /// background work drained, with `consumed_fuel` the fuel of the drain. `walked` is where
+    /// the [`SettlementWalk`] of a replayed invocation found its end.
     ///
-    /// A replayed invocation closes its invocation anchor. A recorded `AgentInvocationSettled`
-    /// ends it. At the replay tail the Store switches to live and ends it as a live invocation
-    /// does: the producers are disposed, the open custom durable scopes are checked, the
-    /// retained `Start`s are released, and `AgentInvocationSettled` is appended and committed at
-    /// the level of `AgentInvocationFinished`. A live invocation of a durable agent whose next
-    /// work is a due queued invocation leaves the commit to the `AgentInvocationStarted` of that
-    /// invocation ([`crate::worker::Worker::defer_settlement_commit`]).
+    /// A recorded `AgentInvocationSettled` ends a replayed invocation. At the replay tail the
+    /// Store switches to live and ends it as a live invocation does: the producers are
+    /// disposed, the open custom durable scopes are checked, the retained `Start`s are
+    /// released, and `AgentInvocationSettled` is appended and committed at the level of
+    /// `AgentInvocationFinished`. A live invocation of a durable agent whose next work is a due
+    /// queued invocation leaves the commit to the `AgentInvocationStarted` of that invocation
+    /// ([`crate::worker::Worker::defer_settlement_commit`]).
     pub(crate) async fn on_agent_invocation_settled(
         &mut self,
         consumed_fuel: u64,
+        walked: Option<replay_state::SettledAt>,
     ) -> Result<(), WorkerExecutorError> {
-        self.state.replayed_invocation_terminal = None;
         let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
             WorkerExecutorError::runtime("agent invocation settled without a current invocation")
         })?;
+        self.state.loop_invocation_state_mut().replayed_terminal = None;
         let invocation = self.invocation_key();
         let mut live_from_start = true;
-        if let Some(anchor) = self.state.open_invocation_anchor.take() {
+        if let Some(walked) = walked {
             live_from_start = false;
-            match self
-                .state
-                .replay_state
-                .close_invocation_anchor(anchor, &invocation_id)
-                .await?
-            {
+            match walked {
                 replay_state::SettledAt::Recorded(_) => {
                     self.state.close_loop_invocation();
                     return self.close_custom_durability_state(invocation);
@@ -194,7 +343,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if matches!(self.state.store_replay_state, StoreReplayState::Primary) {
             self.state
                 .replay_state
-                .release_retained_starts_at_live_invocation_end()
+                .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
         let worker = self.public_state.worker();
@@ -251,17 +400,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         use crate::worker::MethodFailureSettlementError;
 
         let mut store = store.as_context_mut();
+        // A failure read from replay, also one that replay consumed at the export's return before
+        // the Store switched to live, was settled by the run that recorded it.
+        let replayed = store
+            .data()
+            .durable_ctx()
+            .has_replayed_invocation_terminal();
         store
             .data_mut()
             .record_agent_method_failure(full_function_name, error.clone(), recorded_at)
             .await
             .map_err(MethodFailureSettlementError::Invocation)?;
-        if !store.data().durable_ctx().is_live() {
+        if replayed || !store.data().durable_ctx().is_live() {
             return Ok(());
         }
 
         let worker = store.data().durable_ctx().public_state.worker();
-        if uses_streams {
+        if uses_streams && recorded_at != ResultRecordedAt::ExportReturn {
             let key = store
                 .data()
                 .durable_ctx()
@@ -650,18 +805,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.invocation_state().strictness
     }
 
-    pub(crate) fn enter_operator_authorized_oplog_processor_invocation(
-        &mut self,
-    ) -> OperatorAuthorizedOplogProcessorInvocationGuard {
-        OperatorAuthorizedOplogProcessorInvocationGuard::enter(
-            &self.state.operator_authorized_oplog_processor_invocation,
-        )
+    /// Sets whether the operator authorizes the host calls of the invocation the loop runs, for
+    /// the duration of an oplog-processor batch.
+    pub(crate) fn authorize_loop_invocation_by_operator(&mut self, authorized: bool) {
+        self.state
+            .loop_invocation_state_mut()
+            .authorize_by_operator(authorized);
     }
 
+    /// Whether the operator authorizes the host calls of the invocation the calling code is
+    /// attributed to.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {
-        self.state
-            .operator_authorized_oplog_processor_invocation
-            .load(Ordering::Acquire)
+        self.state.invocation_state().operator_authorized()
     }
 
     /// Whether a completed invocation with `result` can change the state of the agent. Every
@@ -759,8 +914,9 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
         // unwind into the appropriate timeout failure.
         if self
             .state
-            .invocation_deadline_exceeded
+            .invocation_deadlines_exceeded
             .load(Ordering::Acquire)
+            != 0
             || self
                 .state
                 .tail_work_deadline_exceeded
@@ -803,32 +959,7 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
     }
 
     fn set_running(&self) {
-        let mut execution_status = self.execution_status.write().unwrap();
-        let current_execution_status = execution_status.clone();
-        match current_execution_status {
-            ExecutionStatus::Running { .. } => {}
-            ExecutionStatus::Suspended { agent_mode, .. } => {
-                let (tx, _) = tokio::sync::broadcast::channel(128);
-                let interrupt_signal = Arc::new(tx);
-                *execution_status = ExecutionStatus::Running {
-                    agent_mode,
-                    timestamp: Timestamp::now_utc(),
-                    interrupt_signal,
-                };
-            }
-            ExecutionStatus::Interrupting { .. } => {}
-            ExecutionStatus::Loading {
-                agent_mode,
-                interrupt_signal,
-                ..
-            } => {
-                *execution_status = ExecutionStatus::Running {
-                    agent_mode,
-                    timestamp: Timestamp::now_utc(),
-                    interrupt_signal,
-                };
-            }
-        }
+        self.execution_status.write().unwrap().start_running();
     }
 }
 
@@ -864,7 +995,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 if let Some(idempotency_key) = self
                     .state
                     .get_current_idempotency_key()
-                    .filter(|_| !self.state.result_recorded_at_return)
+                    .filter(|_| !self.result_recorded_at_return())
                 {
                     self.public_state
                         .worker()
@@ -982,6 +1113,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&golem_common::model::InvocationId, String)>,
     ) -> InvocationFailureDecision {
         let current_idempotency_key = self.get_current_idempotency_key().await;
 
@@ -1059,6 +1191,11 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         let trap_type = monthly_trap.as_ref().unwrap_or(trap_type);
         let suspend_trap = ephemeral_suspend_trap(self.agent_mode(), trap_type, retry_from);
         let trap_type = suspend_trap.as_ref().unwrap_or(trap_type);
+        let overlapping = self.overlapping_failure();
+        let agent_trap = overlapping
+            .as_ref()
+            .and_then(|overlapping| overlapping.agent_trap(trap_type));
+        let trap_type = agent_trap.as_ref().unwrap_or(trap_type);
 
         if let TrapType::Error { error, .. } = trap_type {
             match error {
@@ -1109,13 +1246,23 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         };
         let decision = terminal_decision;
 
-        let after_result = self.state.result_recorded_at_return;
-        let retry_policy_state =
-            drain_give_up_retry_state(after_result, &decision, retry_policy_state);
+        let after_result = self.result_recorded_at_return();
+        let retry_policy_state = drain_give_up_retry_state(
+            after_result
+                || overlapping
+                    .as_ref()
+                    .is_some_and(|overlapping| overlapping.result_recorded),
+            &decision,
+            retry_policy_state,
+        );
+        let attribution = failure_attribution(current_idempotency_key, trap_type, after_result);
         let FailureAttribution {
             failed_invocation,
             rejection,
-        } = failure_attribution(current_idempotency_key, trap_type, after_result);
+        } = match &overlapping {
+            Some(overlapping) => overlapping.attribute(attribution),
+            None => attribution,
+        };
 
         let entity_parent_start_index = self.entity_parent_start_index();
         // A rejected invocation is recorded as its cancellation followed by the rejection error,
@@ -1240,6 +1387,37 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .reach_final_outcome();
             self.rederive_agent_effective_surface_from_wallet();
             self.clear_invocation_scope_card().await;
+        }
+        // The durable failure precedes the session terminal, and both precede notification:
+        // a start-side observer must not select a different cause for the same failure.
+        if let Some((key, details)) = streaming_session
+            && let Some(cause) = stream_session_failure(
+                trap_type,
+                giving_up,
+                self.state.is_live()
+                    || self
+                        .state
+                        .authoritative_replay_failure
+                        .load(Ordering::Acquire),
+            )
+        {
+            let worker = self.public_state.worker();
+            let finished = match cause {
+                SessionFailure::Interrupted(_) | SessionFailure::Protocol(_) => {
+                    worker
+                        .finish_durable_streaming_session(key, Err((cause, details)))
+                        .await
+                }
+                SessionFailure::Invocation => {
+                    worker.fail_durable_streaming_session(key, details).await
+                }
+            };
+            if let Err(error) = finished {
+                worker.retire_if_shard_lost(&error);
+                return InvocationFailureDecision::Infrastructure(error);
+            }
+        }
+        if giving_up {
             // Terminal worker failures also fail queued invocations. A rejected request completes
             // only its own idempotency key so later queued work remains available. An invocation
             // that recorded its result keeps it.
@@ -1306,12 +1484,18 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             .state
             .get_current_idempotency_key()
             .ok_or_else(|| WorkerExecutorError::runtime("method failure has no idempotency key"))?;
-        if !self.state.is_live() {
-            concurrent::drain_queued_dropped_call_events(self)
-                .await
-                .map_err(|error| error.source)?;
+        // As for a success, a terminal that replay consumed at the export's return is the
+        // recorded failure even when background work switched the Store to live since.
+        let replayed_terminal = self.take_replayed_invocation_terminal();
+        let is_live = self.state.is_live();
+        if !is_live || replayed_terminal.is_some() {
+            if !is_live {
+                concurrent::drain_queued_dropped_call_events(self)
+                    .await
+                    .map_err(|error| error.source)?;
+            }
             let parent = self.entity_parent_start_index();
-            let recorded = match self.state.replayed_invocation_terminal.take() {
+            let recorded = match replayed_terminal {
                 Some(terminal) => Some(ReplayState::agent_method_failure(
                     terminal?, anchor, &error, parent,
                 )?),
@@ -1344,7 +1528,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         if !at_return && matches!(self.state.store_replay_state, StoreReplayState::Primary) {
             self.state
                 .replay_state
-                .release_retained_starts_at_live_invocation_end()
+                .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
         let worker = self.public_state.worker();
@@ -1432,16 +1616,22 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             WorkerExecutorError::runtime("agent invocation finished without a current invocation")
         })?;
 
-        if !is_live {
+        // A terminal that replay consumed at the export's return is this invocation's recorded
+        // result even when the Store switched to live since: background work of the invocation
+        // can continue live at the replay tail before the result is recorded.
+        let replayed_terminal = self.take_replayed_invocation_terminal();
+        if !is_live || replayed_terminal.is_some() {
             // Mirror the live-path drain: events enqueued from synchronous drops during replay
             // (e.g. cleanup for a p3 HTTP response dropped unconsumed) must settle
             // their durable operations before the
             // `AgentInvocationFinished` entry is read.
-            concurrent::drain_queued_dropped_call_events(self)
-                .await
-                .map_err(|err| err.source)?;
+            if !is_live {
+                concurrent::drain_queued_dropped_call_events(self)
+                    .await
+                    .map_err(|err| err.source)?;
+            }
 
-            let response = match self.state.replayed_invocation_terminal.take() {
+            let response = match replayed_terminal {
                 Some(terminal) => Some(
                     self.state
                         .replay_state
@@ -1456,7 +1646,40 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 }
             };
             if let Some((finished_index, recorded_result)) = response {
-                if !recorded_result.replay_equivalent(&output.result) {
+                let worker = self.public_state.worker();
+                let refers_to_return = if let OplogEntry::AgentInvocationFinished {
+                    result: golem_common::model::oplog::FinishedResult::Returned(index),
+                    ..
+                } = worker.oplog().read(finished_index).await?
+                {
+                    let producer = worker.durable_stream_producer().await?;
+                    let session_key = producer.qualify_session(
+                        &golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
+                            invocation_id,
+                        ),
+                    );
+                    let status = worker
+                        .oplog()
+                        .raw_durable_stream_session_status(&session_key)
+                        .await;
+                    let expected = status
+                        .status
+                        .map_err(|error| {
+                            error.into_worker_executor_error(WorkerExecutorError::runtime)
+                        })?
+                        .and_then(|status| status.invocation_result);
+                    if expected != Some(index) {
+                        return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            finished_index,
+                            format!("FinishedResult::Returned({expected:?})"),
+                            format!("FinishedResult::Returned({index})"),
+                        ));
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !refers_to_return && !recorded_result.replay_equivalent(&output.result) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
                         finished_index,
                         format!(
@@ -1491,7 +1714,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             if !at_return && matches!(self.state.store_replay_state, StoreReplayState::Primary) {
                 self.state
                     .replay_state
-                    .release_retained_starts_at_live_invocation_end()
+                    .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                     .await?;
             }
             let component_revision = output.component_revision.ok_or_else(|| {
@@ -1513,6 +1736,17 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 _ => None,
             };
 
+            let status = self.public_state.worker().get_repaired_status().await?;
+            let returned = status
+                .running
+                .get(&invocation_id)
+                .and_then(|running| running.returned());
+            // Only a prepared, unfinished stream session has finishing work for the
+            // maintenance loop once this invocation's result is committed.
+            let finishes_stream_session = status
+                .durable_stream_sessions
+                .get(&invocation_id)
+                .is_some_and(|session| session.prepared.is_some() && session.finished.is_none());
             let finished_index = self
                 .public_state
                 .worker()
@@ -1520,6 +1754,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .add_agent_invocation_finished(
                     invocation_id,
                     &output.result,
+                    returned,
                     method_name,
                     consumed_fuel,
                     component_revision,
@@ -1541,7 +1776,15 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_before_status_update(commit_level)
                 .await?;
+            if finishes_stream_session {
+                self.public_state.worker().notify_stream_invocation_result();
+            }
             self.close_loop_invocation_at_settled_terminal(at_return);
+            // Before the result is published, so a caller that caches it sees the miss ended.
+            self.public_state
+                .worker()
+                .read_only_misses()
+                .ended(&invocation_id);
 
             // Bump the read-only cache epoch after the
             // `AgentInvocationFinished` entry is committed, but *before*
@@ -1639,27 +1882,6 @@ impl<Ctx: WorkerCtx> InvocationContextManagement for DurableWorkerCtx<Ctx> {
     }
 }
 
-impl OperatorAuthorizedOplogProcessorInvocationGuard {
-    pub(in crate::durable_host) fn enter(active: &Arc<AtomicBool>) -> Self {
-        active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .expect("operator-authorized oplog-processor invocation mode cannot be nested");
-        Self {
-            active: active.clone(),
-        }
-    }
-}
-
-impl Drop for OperatorAuthorizedOplogProcessorInvocationGuard {
-    fn drop(&mut self) {
-        let was_active = self.active.swap(false, Ordering::AcqRel);
-        debug_assert!(
-            was_active,
-            "operator-authorized oplog-processor invocation mode was not active"
-        );
-    }
-}
-
 pub(crate) fn terminal_entry_refusal(
     error: &crate::services::oplog::OplogError,
 ) -> TerminalEntryRefusal {
@@ -1669,6 +1891,52 @@ pub(crate) fn terminal_entry_refusal(
         }
         Some(error) => TerminalEntryRefusal::OplogFailed(error),
         None => TerminalEntryRefusal::Unpublished,
+    }
+}
+
+/// The invocations in flight that a failure of the agent stops, when more than one is in flight.
+/// A trap stops every running invocation, and the retry policy applies to the agent: the
+/// failure entry names the invocation whose code trapped when Wasmtime can tell, and none
+/// otherwise.
+struct OverlappingFailure {
+    /// The invocation in flight whose code trapped the Store, when Wasmtime could tell.
+    trapped: Option<golem_common::model::InvocationId>,
+    /// The `AgentInvocationStarted` index of the oldest invocation in flight.
+    oldest_start: OplogIndex,
+    /// Whether an invocation in flight recorded its result at the export's return, so that a
+    /// give-up fails its background work.
+    result_recorded: bool,
+}
+
+impl OverlappingFailure {
+    /// `trap_type` with the retry point of the agent's retries: the start of the oldest
+    /// invocation in flight, which stays the same whichever invocation traps, so that the
+    /// retries of the agent count against one retry state. `None` for a rejection, which fails
+    /// only its own invocation, and for a failure that is not an error.
+    fn agent_trap(&self, trap_type: &TrapType) -> Option<TrapType> {
+        if trap_type.is_invocation_rejection() {
+            return None;
+        }
+        let mut trap_type = trap_type.clone();
+        match &mut trap_type {
+            TrapType::Error { retry_from, .. } => *retry_from = self.oldest_start,
+            _ => return None,
+        }
+        Some(trap_type)
+    }
+
+    /// Narrows `attribution` to the invocation whose code trapped. A rejection keeps its own
+    /// invocation.
+    fn attribute(&self, attribution: FailureAttribution) -> FailureAttribution {
+        if attribution.rejection {
+            return attribution;
+        }
+        FailureAttribution {
+            failed_invocation: attribution
+                .failed_invocation
+                .filter(|failed| self.trapped == Some(*failed)),
+            rejection: false,
+        }
     }
 }
 

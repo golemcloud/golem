@@ -41,7 +41,7 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         sb.append("No entries found.\n")
       case Some(entries) =>
         entries.zipWithIndex.foreach { case (entry, i) =>
-          sb.append(s"[$i] ${describeEntry(entry)}\n")
+          sb.append(s"[$i] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
     }
     sb.toString()
@@ -60,11 +60,19 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         sb.append("No matching entries.\n")
       case Some(results) =>
         results.foreach { case (idx, entry) =>
-          sb.append(s"  [oplog#$idx] ${describeEntry(entry)}\n")
+          sb.append(s"  [oplog#$idx] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
     }
     sb.toString()
   }
+
+  private def describeAttribution(attribution: OplogApi.Attribution): String =
+    attribution match {
+      case OplogApi.Attribution.Agent           => "by=agent"
+      case OplogApi.Attribution.Entity(context) =>
+        val chain = (context.ancestors :+ context.invocation).map(i => s"${i.entity.name}#${i.startIndex}")
+        s"by=entity(${chain.mkString(">")})"
+    }
 
   private def describeEntry(e: OplogApi.OplogEntry): String = {
     val ts = s"${e.timestamp.seconds}s"
@@ -96,6 +104,9 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         val reqCount = p.request.size
         s"EXPORT @ $ts func=${p.functionName} params=$reqCount inv=${p.invocationId}"
 
+      case OplogApi.OplogEntry.AgentInvocationReturned(p) =>
+        s"RETURNED @ $ts inv=${p.invocationId} result=${summarizeTyped(p.result)}"
+
       case OplogApi.OplogEntry.AgentInvocationFinished(p) =>
         val resp = p.response.map(summarizeTyped).getOrElse("void")
         s"COMPLETED @ $ts response=$resp fuel=${p.consumedFuel}"
@@ -107,7 +118,6 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.Error(p)   =>
         s"ERROR @ $ts kind=${p.kind} '${p.error}' retryFrom=${p.retryFrom}"
       case OplogApi.OplogEntry.RecoverySucceeded(t)      => s"RECOVERY_SUCCEEDED @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Jump(p)                   => s"JUMP @ $ts range=[${p.jump.start},${p.jump.end}]"
       case OplogApi.OplogEntry.Interrupted(t)            => s"INTERRUPTED @ ${t.seconds}s"
       case OplogApi.OplogEntry.Exited(t)                 => s"EXITED @ ${t.seconds}s"
       case OplogApi.OplogEntry.SetRetryPolicy(p)         => s"SET_RETRY_POLICY @ $ts name=${p.name}"
@@ -167,6 +177,8 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
       case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
+      case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
+        s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"
       case OplogApi.OplogEntry.OplogProcessorCheckpoint(p) =>
         s"OPLOG_CHECKPOINT @ $ts plugin=${p.plugin.name} confirmed=${p.confirmedUpTo}"
     }

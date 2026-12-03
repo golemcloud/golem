@@ -25,6 +25,8 @@ extend = [{ path = "Makefile.sdk-validation.toml" }, { path = "Makefile.main-val
 # - `cargo make check-docs-openapi`: regenerates the docs/src/content/next/rest-api/ MDX in place and fails if the checked-in version is stale (for CI)
 # - `cargo make generate-docs-skills`: regenerates docs/src/content/next/how-to-guides/ MDX from golem-skills/skills/
 # - `cargo make check-docs-skills`: regenerates the docs/src/content/next/how-to-guides/ MDX in place and fails if the checked-in version is stale (for CI)
+# - `cargo make generate-docs-metrics`: regenerates docs/src/content/next/operate/metrics.mdx from the metric catalog in golem-common
+# - `cargo make check-docs-metrics`: fails if docs/src/content/next/operate/metrics.mdx is stale vs. the metric catalog (for CI)
 # - `cargo make check-diff-model-fingerprint`: verifies golem-common diff model fingerprint against goldenfile
 # - `cargo make update-diff-model-fingerprint`: updates golem-common diff model fingerprint goldenfile
 # - `cargo make publish-shared-crates`: publishes the shared Rust crates from their exact release tag
@@ -958,12 +960,13 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-worker-service --test "*" -- --nocapture --report-time %{JUNIT_OPTS}
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-shard-manager --test integration -- --nocapture --report-time %{JUNIT_OPTS}
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-test-framework --test signal_unreaped_child -- --nocapture --report-time %{JUNIT_OPTS}
+exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integration-tests --test volume-client -- --nocapture --report-time %{JUNIT_OPTS}
 '''
 
 [tasks.integration-tests-group6]
 description = "Runs integration tests (group 6/11 - sharding)"
 dependencies = ["build-bins-non-ci"]
-env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
+env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integration-tests --test sharding -- --nocapture --report-time %{JUNIT_OPTS}
@@ -974,7 +977,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integr
 [tasks.integration-tests-group6-coordinated]
 description = "Runs integration tests (group 6/11 - sharding, coordinated scenarios only)"
 dependencies = ["build-bins-non-ci"]
-env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
+env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integration-tests --test sharding coordinated_scenario -- --nocapture --report-time %{JUNIT_OPTS}
@@ -983,7 +986,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integr
 [tasks.integration-tests-group6-rest]
 description = "Runs integration tests (group 6/11 - sharding, everything except the coordinated scenarios)"
 dependencies = ["build-bins-non-ci"]
-env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
+env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS" = "20", "GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_DELAY" = "1s" }
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integration-tests --test sharding -- --skip coordinated_scenario --nocapture --report-time %{JUNIT_OPTS}
@@ -1101,7 +1104,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 [tasks.cli-integration-tests-agents-streaming]
 dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_streaming' shard (the two long generated streaming drivers)"
-env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true", "GOLEM_LOG_FILTER" = "golem_worker_executor::durable_host=debug,golem_worker_executor::grpc=debug,golem_worker_service::api::invocation_session=debug" }
+env = { "RUST_LOG" = "info,golem_worker_executor::durable_host=debug,golem_worker_executor::grpc=debug,golem_worker_service::api::invocation_session=debug", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-cli --test integration ":tag:agents_streaming" -- --nocapture --test-threads=%{CLI_TEST_THREADS} --report-time %{JUNIT_OPTS}
@@ -1195,11 +1198,11 @@ exec --fail-on-error mkdir -pv logs data
 
 set_env RUST_LOG info,golem_test_framework::components=WARN
 set_env RUST_BACKTRACE 1
-set_env GOLEM__TRACING__FILE_DIR ../logs
-set_env GOLEM__TRACING__FILE_TRUNCATE false
-set_env GOLEM__TRACING__FILE__ENABLED true
-set_env GOLEM__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS 20
-set_env GOLEM__WORKER_EXECUTOR_RETRIES__MAX_DELAY 1s
+set_env GOLEM__LOGGING__FILE_DIR ../logs
+set_env GOLEM__LOGGING__FILE_TRUNCATE false
+set_env GOLEM__LOGGING__FILE__ENABLED true
+set_env GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_ATTEMPTS 20
+set_env GOLEM_ADVANCED__WORKER_SERVICE__WORKER_EXECUTOR_RETRIES__MAX_DELAY 1s
 
 arguments = array_join ${@} " "
 exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integration-tests --test sharding %{arguments} -- --nocapture --test-threads=1
@@ -1250,7 +1253,7 @@ dependencies = ["merge-openapi", "diff-openapi", "check-docs-openapi"]
 
 [tasks.unit-tests-and-checks]
 description = "Runs unit tests and source drift checks in one cargo-make invocation"
-dependencies = ["check-openapi", "check-docs-skills", "check-reflection-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
+dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-reflection-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
 
 [tasks.diff-openapi]
 description = "Checks if the generated openapi spec is the same as the one in the openapi directory"
@@ -1408,6 +1411,22 @@ script = '''
       git --no-pager diff -- docs/src/content/next/how-to-guides/ docs/src/content/next/how-to-guides.mdx 1>&2
       exit 1
   fi
+'''
+
+[tasks.generate-docs-metrics]
+description = "Regenerates docs/src/content/next/operate/metrics.mdx from the metric catalog in golem-common"
+script_runner = "@duckscript"
+script = '''
+set_env UPDATE_GOLDENFILES 1
+exec --fail-on-error cargo test -p golem-common --lib -- metrics::catalog::tests::docs_page_matches_the_catalog
+'''
+
+[tasks.check-docs-metrics]
+description = "Fails if docs/src/content/next/operate/metrics.mdx is stale vs. the metric catalog in golem-common"
+script_runner = "@duckscript"
+script = '''
+unset_env UPDATE_GOLDENFILES
+exec --fail-on-error cargo test -p golem-common --lib -- metrics::catalog::tests::docs_page_matches_the_catalog
 '''
 
 [tasks.sync-reflection-conformance]
@@ -3178,7 +3197,7 @@ rm -rf build-out
 
 [tasks.build-benchmark-components]
 description = "Rebuilds and verifies the test WASM components required by the CI benchmark suite"
-dependencies = ["wit", "build-sdk-ts", "build-sdk-effect"]
+dependencies = ["wit", "build-sdk-ts", "build-sdk-effect", "build-sdk-scala", "prepare-sdk-moonbit"]
 script_runner = "@duckscript"
 script = '''
 golem_cli = get_env GOLEM_CLI
@@ -3195,68 +3214,14 @@ cd ..
 exec --fail-on-error cargo run --profile benchmarks -p integration-tests --bin benchmarks -- suite --check-artifacts integration-tests/benchmark_suites/ci.yaml spawned
 '''
 
-[tasks.run-benchmark-suite-orb]
-description = "Builds and runs the nightly spawned benchmark suite in an Amp orb"
-script_runner = "@duckscript"
-env = { CI = "true", CARGO_INCREMENTAL = "false", WASI_SDK_VERSION = "25", WASI_SDK_PATH = "/opt/wasi-sdk", WASM_RQUICKJS_VERSION = "0.5.4" }
-script = '''
-exec --fail-on-error docker info
-exec --fail-on-error cargo make --profile ci build-release
-golem_cli = set "${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/release/golem-cli"
-set_env GOLEM_CLI ${golem_cli}
-exec --fail-on-error cargo make build-benchmark-components
-
-results = get_env GOLEM_BENCHMARK_RESULTS_PATH
-results_empty = is_empty ${results}
-if ${results_empty}
-    mkdir tmp
-    results = set "tmp/orb-benchmark-results.json"
-end
-
-registry_http_port = get_env GOLEM_BENCHMARK_REGISTRY_HTTP_PORT
-registry_http_port_empty = is_empty ${registry_http_port}
-if ${registry_http_port_empty}
-    registry_http_port = set "18081"
-end
-
-runner_id = get_env GOLEM_BENCHMARK_RUNNER_ID
-runner_id_empty = is_empty ${runner_id}
-if ${runner_id_empty}
-    runner_id = set "amp-orb-a1.xxlarge"
-end
-
-runner_label = get_env GOLEM_BENCHMARK_RUNNER_LABEL
-runner_label_empty = is_empty ${runner_label}
-if ${runner_label_empty}
-    runner_label = set "Amp orb (a1.xxlarge)"
-end
-
-source_commit_result = exec git rev-parse HEAD
-source_commit_ok = eq ${source_commit_result.code} 0
-if not ${source_commit_ok}
-    echo ${source_commit_result.stderr}
-    trigger_error "Failed to determine source commit"
-end
-source_commit = trim ${source_commit_result.stdout}
-
-source_ref_result = exec git rev-parse --symbolic-full-name HEAD
-source_ref_ok = eq ${source_ref_result.code} 0
-if not ${source_ref_ok}
-    echo ${source_ref_result.stderr}
-    trigger_error "Failed to determine source ref"
-end
-source_ref = trim ${source_ref_result.stdout}
-
-exec --fail-on-error cargo run --profile benchmarks -p integration-tests --bin benchmarks -- --primary-only --retain-details --retain-selected-zero-counts suite --save-to-json ${results} --runner-id ${runner_id} --runner-label ${runner_label} --source-repository golemcloud/golem --source-commit-sha ${source_commit} --source-ref ${source_ref} integration-tests/benchmark_suites/ci.yaml spawned --registry-service-http-port ${registry_http_port}
-'''
-
 [tasks.publish-benchmark-results]
 description = "Validates and publishes one completed benchmark run"
 command = "./integration-tests/benchmark_suites/publish_results.sh"
 
-[tasks.run-and-publish-benchmark-suite-orb]
-description = "Runs and publishes the nightly Amp orb benchmark suite"
-command = "./integration-tests/benchmark_suites/run_orb_nightly.sh"
+[tasks.analyze-ci-benchmarks]
+description = "Analyzes the published CI benchmark run for the exact checked-out commit without measuring or publishing"
+command = "bash"
+args = ["./integration-tests/benchmark_suites/analyze_ci_benchmarks.sh"]
 
 [tasks.clean-test-components]
 description = "Runs golem clean for test apps, then removes component caches, dependencies, and copied WASMs"

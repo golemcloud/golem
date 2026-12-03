@@ -15,6 +15,7 @@
 use crate::Tracing;
 use crate::oplog_blob_archive::new_s3_test;
 use golem_common::config::DbSqliteConfig;
+use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
@@ -30,8 +31,8 @@ use golem_worker_executor::metrics::storage::{
 };
 use golem_worker_executor::services::blob_store::DefaultBlobStoreService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -45,6 +46,31 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// Fails with `what` when the oplog of `worker_id` holds an `Error` entry, which the executor writes
+/// before it retries a failed call.
+async fn assert_no_retry_entries(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    what: &str,
+) -> anyhow::Result<()> {
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        oplog
+            .iter()
+            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
+        "{what}: {oplog:?}"
+    );
+    Ok(())
+}
+
+/// The answer of one `blobstore_probe` call with a root container name.
+#[derive(Debug)]
+struct RootProbe {
+    root: &'static str,
+    operation: &'static str,
+    result: Result<(), String>,
+}
+
 #[test]
 #[tracing::instrument]
 async fn blobstore_exists_return_true_if_the_container_was_created(
@@ -53,13 +79,11 @@ async fn blobstore_exists_return_true_if_the_container_was_created(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "blob-store-service-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -103,13 +127,11 @@ async fn blobstore_exists_return_false_if_the_container_was_not_created(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "blob-store-service-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -141,19 +163,21 @@ async fn blobstore_rejects_root_container_names_without_retrying(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "root-container-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
-    for (root, operation, result) in
-        probe_the_root_container_names(&executor, &component, &agent_id, "destination").await?
+    for RootProbe {
+        root,
+        operation,
+        result,
+    } in probe_the_root_container_names(&executor, &component, &agent_id, "destination").await?
     {
         let error = result.expect_err("a namespace root is not a container");
         assert!(
@@ -162,13 +186,12 @@ async fn blobstore_rejects_root_container_names_without_retrying(
         );
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        oplog
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "permanent root-container errors must not produce retry entries: {oplog:?}"
-    );
+    assert_no_retry_entries(
+        &executor,
+        &worker_id,
+        "permanent root-container errors must not produce retry entries",
+    )
+    .await?;
 
     Ok(())
 }
@@ -181,10 +204,14 @@ async fn blobstore_rejects_root_object_names_without_hiding_the_container(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        host_api_tests,
         TestExecutorOverrides {
             wrap_blob_store_service: Some(Arc::new(|_| {
                 Arc::new(DefaultBlobStoreService::new(Arc::new(
@@ -195,10 +222,6 @@ async fn blobstore_rejects_root_object_names_without_hiding_the_container(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
     let agent_id = agent_key!("BlobStore", "root-object-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -331,13 +354,12 @@ async fn blobstore_rejects_root_object_names_without_hiding_the_container(
         );
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        oplog
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "permanent root-object errors must not produce retry entries: {oplog:?}"
-    );
+    assert_no_retry_entries(
+        &executor,
+        &worker_id,
+        "permanent root-object errors must not produce retry entries",
+    )
+    .await?;
 
     Ok(())
 }
@@ -350,12 +372,11 @@ async fn blobstore_missing_copy_and_move_return_without_retrying(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "missing-copy-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -378,13 +399,12 @@ async fn blobstore_missing_copy_and_move_return_without_retrying(
         );
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        oplog
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "permanent missing-source errors must not produce retry entries: {oplog:?}"
-    );
+    assert_no_retry_entries(
+        &executor,
+        &worker_id,
+        "permanent missing-source errors must not produce retry entries",
+    )
+    .await?;
 
     Ok(())
 }
@@ -400,12 +420,11 @@ async fn blobstore_writes_an_object_below_an_object_and_over_a_container_without
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "object-below-object");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -455,13 +474,12 @@ async fn blobstore_writes_an_object_below_an_object_and_over_a_container_without
         assert_eq!(read, data, "get-data({object})");
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        oplog
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "the writes must pass without a retry: {oplog:?}"
-    );
+    assert_no_retry_entries(
+        &executor,
+        &worker_id,
+        "the writes must pass without a retry",
+    )
+    .await?;
 
     Ok(())
 }
@@ -474,25 +492,21 @@ async fn blobstore_write_increments_storage_bytes_written_metric(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "blob-store-metrics-write-1");
 
     let container_name = format!("{}-metrics-write-container", component.id);
     let data: Vec<u8> = vec![1u8; 128];
-    let account_id = context.account_id.to_string();
-    let environment_id = context.default_environment_id.to_string();
 
     let bytes_before = STORAGE_BYTES_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
     let objects_before = STORAGE_OBJECTS_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
 
     executor
@@ -524,19 +538,19 @@ async fn blobstore_write_increments_storage_bytes_written_metric(
 
     drop(executor);
 
-    assert_eq!(
+    assert!(
         STORAGE_BYTES_WRITTEN_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        bytes_before + 256.0,
-        "bytes_written should increase by 128 + 128 = 256"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= bytes_before + 256.0,
+        "bytes_written should increase by at least 128 + 128 = 256"
     );
-    assert_eq!(
+    assert!(
         STORAGE_OBJECTS_WRITTEN_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        objects_before + 2.0,
-        "objects_written should increase by 2"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= objects_before + 2.0,
+        "objects_written should increase by at least 2"
     );
 
     Ok(())
@@ -550,19 +564,15 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "blob-store-metrics-delete-1");
 
     let container_name = format!("{}-metrics-delete-container", component.id);
     let data: Vec<u8> = vec![42u8; 64];
-    let account_id = context.account_id.to_string();
-    let environment_id = context.default_environment_id.to_string();
 
     executor
         .invoke_and_await_agent(
@@ -587,7 +597,7 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
         .await?;
 
     let objects_deleted_before = STORAGE_OBJECTS_DELETED_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
 
     executor
@@ -601,12 +611,12 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
 
     drop(executor);
 
-    assert_eq!(
+    assert!(
         STORAGE_OBJECTS_DELETED_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        objects_deleted_before + 1.0,
-        "objects_deleted should increase by 1 after delete_object"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= objects_deleted_before + 1.0,
+        "objects_deleted should increase by at least 1 after delete_object"
     );
 
     Ok(())
@@ -620,13 +630,11 @@ async fn blobstore_get_data_outside_the_object_gives_the_guest_an_error(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "blob-store-range-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -791,10 +799,14 @@ async fn check_the_root_container_names(
     host_api_tests: &PrecompiledComponent,
     storage: Arc<dyn BlobStorage + Send + Sync>,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        host_api_tests,
         TestExecutorOverrides {
             wrap_blob_store_service: Some(Arc::new(move |_| {
                 Arc::new(DefaultBlobStoreService::new(storage.clone()))
@@ -803,11 +815,6 @@ async fn check_the_root_container_names(
         },
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
     let agent_id = agent_key!("BlobStore", "blob-store-root-name-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -826,21 +833,22 @@ async fn check_the_root_container_names(
     let results =
         probe_the_root_container_names(&executor, &component, &agent_id, &container_name).await?;
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        oplog
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
-        "permanent root-container errors must not produce retry entries: {oplog:?}"
-    );
+    assert_no_retry_entries(
+        &executor,
+        &worker_id,
+        "permanent root-container errors must not produce retry entries",
+    )
+    .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     drop(executor);
 
     assert!(
-        results.iter().all(|(_, _, result)| result
-            .as_ref()
-            .is_err_and(|error| error.contains("Invalid input: the blob path has no name in it"))),
+        results
+            .iter()
+            .all(|probe| probe.result.as_ref().is_err_and(
+                |error| error.contains("Invalid input: the blob path has no name in it")
+            )),
         "{results:?}"
     );
 
@@ -856,7 +864,7 @@ async fn probe_the_root_container_names(
     component: &ComponentDto,
     agent_id: &ParsedAgentKey,
     container: &str,
-) -> anyhow::Result<Vec<(&'static str, &'static str, Result<(), String>)>> {
+) -> anyhow::Result<Vec<RootProbe>> {
     let mut results = Vec::new();
     for root in ["", ".", "./", "././"] {
         for (operation, source, destination) in [
@@ -878,7 +886,11 @@ async fn probe_the_root_container_names(
                 )
                 .await?
                 .into_typed::<Result<(), String>>()?;
-            results.push((root, operation, result));
+            results.push(RootProbe {
+                root,
+                operation,
+                result,
+            });
         }
     }
     Ok(results)

@@ -2,9 +2,25 @@ use super::*;
 use golem_common::model::oplog::{OplogEntry, OplogPayload, PayloadId};
 use std::collections::BTreeMap;
 
+/// The indices of the `AgentInvocationStarted` entries of the invocation `key`.
+fn stored_key_starts(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    key: &InvocationId,
+) -> Vec<OplogIndex> {
+    entries
+        .iter()
+        .filter_map(|(index, entry)| match entry {
+            OplogEntry::AgentInvocationStarted { invocation_id, .. } if invocation_id == key => {
+                Some(*index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn completed_invocation_payload(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-    key: &golem_common::model::InvocationId,
+    key: &InvocationId,
 ) -> anyhow::Result<(OplogIndex, OplogIndex, PayloadId)> {
     let starts: Vec<_> = entries
         .iter()
@@ -37,7 +53,7 @@ fn completed_invocation_payload(
     anyhow::ensure!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. })),
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. })),
         "completed reconstruction must not depend on discarded history"
     );
     let OplogPayload::External {

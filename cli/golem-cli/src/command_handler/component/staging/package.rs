@@ -42,6 +42,17 @@ impl ComponentCommandHandler {
         &self,
         app_ctx: &ApplicationContext,
     ) -> anyhow::Result<(PackageDigest, Vec<u8>)> {
+        ensure!(
+            !app_ctx.has_development_packages,
+            "Cannot pack an application with development path packages"
+        );
+        ensure!(
+            app_ctx
+                .installed_components
+                .values()
+                .all(|component| component.package_metadata.tool_guest_names.is_empty()),
+            "Cannot pack a component with renamed installed tools"
+        );
         let app = app_ctx.application();
         let mut config = PackageConfig {
             application: app.application_name().to_string(),
@@ -401,6 +412,10 @@ impl PackageStage<'_> {
         files: &[InitialComponentFile],
     ) -> anyhow::Result<()> {
         package::validate_default(&provision.config)?;
+        provision
+            .plugins
+            .iter()
+            .try_for_each(|plugin| plugin.source().map(|_| ()))?;
         if !files.is_empty() {
             let mut loaded = expand_package_files(files, self.root).await?;
             loaded.sort_by(|a, b| a.target.path.as_abs_str().cmp(b.target.path.as_abs_str()));
@@ -560,6 +575,7 @@ mod tests {
                         source: "fixture.tar".into(),
                         package_digest: "unused".into(),
                         layer_digest: "unused".into(),
+                        tool_guest_names: Default::default(),
                     },
                 },
             );

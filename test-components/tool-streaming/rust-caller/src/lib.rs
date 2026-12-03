@@ -532,6 +532,62 @@ pub struct EnvironmentProbeEvidence {
     pub reserved: bool,
 }
 
+/// A caller whose invocations run in one busy period, for the tool-call cancellations of
+/// `ToolStreamingCaller` on an agent that is not serial.
+#[agent_definition(serial = false)]
+pub trait ConcurrentStreamingCaller {
+    fn new(name: String) -> Self;
+
+    fn replay_probe(&self) -> String;
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String;
+}
+
+struct ConcurrentStreamingCallerImpl;
+
+#[agent_implementation]
+impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    fn replay_probe(&self) -> String {
+        "replayed".to_string()
+    }
+
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
+        cancel_run_then_receive(mode, websocket_url).await
+    }
+}
+
+// Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the
+// cancelled result, connects a WebSocket to `websocket_url` and makes one receive that times out
+// at once.
+async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let invocation = rpc.async_invoke_and_await(
+        &["run".to_string()],
+        raw_input(&mode),
+        Some(closed_raw_stdin()),
+        Some(stdout_target),
+        None,
+    );
+    let first = raw_chunk(&mut stdout).await;
+    invocation.cancel();
+    let result = raw_result(&invocation).await;
+    let connection =
+        golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
+            .expect("connect the WebSocket after the cancelled result");
+    let received = connection
+        .receive_with_timeout(0)
+        .await
+        .expect("receive with timeout after the cancelled result");
+    format!(
+        "{}:{result:?}:{received:?}",
+        String::from_utf8_lossy(&first)
+    )
+}
+
 #[agent_definition]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
@@ -726,9 +782,11 @@ pub trait ToolStreamingCaller {
     async fn filesystem_policy_read(&self, path: String) -> Result<String, String>;
     async fn consume_typed_output(&self, decorated: bool, tag: String) -> Vec<TypedOutputEvidence>;
     async fn produce_typed_input(&self, decorated: bool) -> Vec<TypedInputEvidence>;
+    async fn cancel_typed_input(&self) -> bool;
     async fn native_modes_stream_cancel_overlap(&self) -> Vec<String>;
     fn native_veto_gate(&self) -> golem_rust::PromiseId;
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String>;
+    async fn sqlite_scenario(&self, scenario: String) -> Vec<String>;
     async fn native_effect_count(&self) -> String;
     async fn native_config(&self, key: String) -> String;
     async fn native_replay_upgrade_rejection(&self) -> Vec<String>;
@@ -760,11 +818,14 @@ pub trait ToolStreamingCaller {
     async fn stdout_drop_preserves_sibling(&self) -> Vec<String>;
     async fn hold_open_stdin(&self, calls: u32);
     async fn hold_unread_stdout(&self, calls: u32);
-    async fn hold_capable_stdout_before_result(&self, path: String, input: Vec<u8>);
-    async fn hold_synchronous_capable_staging(&self, input: Vec<u8>);
-    async fn hold_fire_and_forget_capable_staging(&self, input: Vec<u8>);
-    async fn hold_capable_publication_checkpoint(&self, path: String, input: Vec<u8>);
-    async fn capable_modes_and_cohorts(&self) -> Vec<String>;
+    async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8>;
+    async fn hold_synchronous_capable_input(&self, input: Vec<u8>);
+    async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>);
+    async fn hold_capable_child_after_return(&self, input: Vec<u8>);
+    async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>);
+    async fn capable_modes(&self) -> Vec<String>;
+    async fn capable_file_views(&self) -> Vec<String>;
+    async fn capable_body_overlaps_its_caller(&self, input: Vec<u8>) -> Vec<u8>;
     async fn collect_capable(&self, path: String, input: Vec<u8>) -> StreamEvidence;
     async fn collect_capable_dual(&self, path: String, output_size: u64) -> Vec<Vec<u8>>;
     async fn completed_capable_tool_then_promise(&self, path: String, input: Vec<u8>) -> Vec<u8>;
@@ -777,11 +838,10 @@ pub trait ToolStreamingCaller {
     async fn fire_and_forget_trap(&self);
     async fn hold_incapable_checkpoint(&self, checkpoint: String);
     async fn hold_dual_reconstruction(&self, checkpoint: String) -> Vec<Vec<u8>>;
-    async fn hold_capable_staging_checkpoint(&self, input: Vec<u8>);
+    async fn hold_capable_open_input_checkpoint(&self, input: Vec<u8>);
     async fn hold_capable_checkpoint(&self, path: String, input: Vec<u8>);
     async fn hold_capable_terminal_checkpoint(&self, path: String, input: Vec<u8>);
     async fn hold_capable_published_checkpoint(&self, path: String, input: Vec<u8>);
-    async fn hold_capable_overflow_terminal(&self, input: Vec<u8>);
     async fn hold_completed_reconstruction_barrier(&self);
     async fn hold_completed_attachment_reconstruction_under_pressure(
         &self,
@@ -1521,29 +1581,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("stdin") => {
-                for _ in 0..2 {
-                    let (writer, stdin, closed) = tool_host::create_stdin();
-                    writer.write(vec![19, 255, 0]).await.unwrap();
-                    writer.finish().await.unwrap();
-                    assert!(matches!(
-                        closed.wait().await,
-                        tool_host::ByteStreamCloseCause::Finished
-                    ));
-                    drop((writer, stdin, closed));
-                }
-            }
-            Ok("output") => {
-                for _ in 0..2 {
-                    let (target, mut output) = tool_host::create_output();
-                    drop(target);
-                    assert!(matches!(
-                        output.next().await,
-                        Some(Err(ByteStreamFailure::Abandoned))
-                    ));
-                    assert!(output.next().await.is_none());
-                }
-            }
+            Ok("stdin") => drop(tool_host::create_stdin()),
+            Ok("output") => drop(tool_host::create_output()),
+            Ok("stream") => drop(closed_raw_stdin()),
             _ => {}
         }
         Ok(Vec::new())
@@ -1553,19 +1593,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
-        let result = Self {
+        match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
+            Ok("load-stdin") => drop(tool_host::create_stdin()),
+            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stream") => drop(closed_raw_stdin()),
+            _ => {}
+        }
+        Ok(Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
-        };
-        if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("retained") {
-            let (writer, stdin, closed) = tool_host::create_stdin();
-            writer.finish().await.unwrap();
-            drop((writer, stdin));
-            *result.retained_stdin_closed.borrow_mut() = Some(closed);
-        } else {
-            result.save_snapshot().await?;
-        }
-        Ok(result)
+        })
     }
 
     fn record_native_order(&self, marker: String) -> String {
@@ -3409,33 +3446,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         matches!(result, Err(ToolRpcError::Cancelled))
     }
 
-    // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After
-    // the cancelled result, connects a WebSocket to `websocket_url` and makes one receive that
-    // times out at once.
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
-        let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(&mode),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
-        let first = raw_chunk(&mut stdout).await;
-        invocation.cancel();
-        let result = raw_result(&invocation).await;
-        let connection =
-            golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
-                .expect("connect the WebSocket after the cancelled result");
-        let received = connection
-            .receive_with_timeout(0)
-            .await
-            .expect("receive with timeout after the cancelled result");
-        format!(
-            "{}:{result:?}:{received:?}",
-            String::from_utf8_lossy(&first)
-        )
+        cancel_run_then_receive(mode, websocket_url).await
     }
 
     async fn filesystem_policy_write_read(
@@ -3643,8 +3655,37 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         Vec::<TypedInputEvidence>::from_value(value.value()).expect("typed input evidence shape")
     }
 
+    async fn cancel_typed_input(&self) -> bool {
+        let (mut writer, input) = AgentStream::new();
+        spawn_local(async move {
+            writer
+                .write_one(TypedInputEvidence {
+                    label: "cancelled-input".to_string(),
+                    ordinal: 37,
+                })
+                .await
+                .unwrap();
+            writer.close().await.unwrap();
+        });
+        let input = RawDirectTypedInput { input }
+            .into_typed_schema_value()
+            .unwrap();
+        let input = golem_rust::encode_typed_schema_value_async(&input)
+            .await
+            .unwrap();
+        let rpc = ToolRpc::create("typed-input-stream").unwrap();
+        let result = rpc.async_invoke_and_await(&["consume".to_string()], input, None, None, None);
+        wait_at_promise_checkpoint("typed-input-before-cancel").await;
+        result.cancel();
+        matches!(raw_result(&result).await, Err(ToolRpcError::Cancelled))
+    }
+
     fn native_veto_gate(&self) -> golem_rust::PromiseId {
         golem_rust::create_promise()
+    }
+
+    async fn sqlite_scenario(&self, scenario: String) -> Vec<String> {
+        sqlite_scenario(&scenario).await
     }
 
     async fn native_veto_with_long_clock(&self, gate: golem_rust::PromiseId) -> Vec<String> {
@@ -4575,21 +4616,28 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("backpressured streaming tool only completes after interruption");
     }
 
-    async fn hold_capable_stdout_before_result(&self, path: String, input: Vec<u8>) {
+    async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let (stdout_target, mut stdout) = tool_host::create_output();
-        let _result = rpc.async_invoke_and_await(
+        let result = rpc.async_invoke_and_await(
             &["run-capable".to_string()],
             raw_capable_input(&path),
             Some(raw_stdin(vec![input])),
             Some(stdout_target),
             None,
         );
-        let item = stdout.next().await;
-        panic!("capable stdout became visible before result-await admission: {item:?}");
+        let item = stdout
+            .next()
+            .await
+            .expect("capable stdout is live before the result is awaited")
+            .expect("capable stdout chunk must succeed");
+        raw_result(&result)
+            .await
+            .expect("capable result after its live stdout");
+        item
     }
 
-    async fn hold_synchronous_capable_staging(&self, input: Vec<u8>) {
+    async fn hold_synchronous_capable_input(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let mut expected_output = b"body-checkpoint".to_vec();
         expected_output.extend_from_slice(&input);
@@ -4598,39 +4646,56 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (stdout_target, stdout) = tool_host::create_output();
         let result = rpc.invoke_and_await(
             vec!["run-capable".to_string()],
-            raw_capable_input("hold-body:/sync-capable-staging.bin"),
+            raw_capable_input("hold-body:/sync-capable-input.bin"),
             Some(pump_tool_stdin(stdin)),
             Some(stdout_target),
             None,
         );
         let control = async move {
             assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-            wait_at_crash_checkpoint("sync-capable-staging").await;
+            wait_at_crash_checkpoint("sync-capable-input").await;
             drop(source);
             read_all(stdout).await
         };
         let (result, output) = (result, control).join().await;
-        result.expect("synchronous capable staging result");
+        result.expect("synchronous capable result");
         assert_eq!(output, expected_output);
     }
 
-    async fn hold_fire_and_forget_capable_staging(&self, input: Vec<u8>) {
+    async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let (mut source, stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         rpc.invoke(
             &["run-capable".to_string()],
-            raw_capable_input("hold-body:/fire-capable-staging.bin"),
+            raw_capable_input("hold-body:/fire-capable-input.bin"),
             Some(pump_tool_stdin(stdin)),
         )
-        .expect("fire-and-forget capable staging admission");
+        .expect("fire-and-forget capable admission");
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-        wait_at_crash_checkpoint("fire-capable-staging").await;
+        wait_at_crash_checkpoint("fire-capable-input").await;
         drop(source);
-        wait_at_crash_checkpoint("fire-capable-ready-parent-open").await;
+        wait_at_crash_checkpoint("fire-capable-parent-open").await;
     }
 
-    async fn hold_capable_publication_checkpoint(&self, path: String, input: Vec<u8>) {
+    async fn hold_capable_child_after_return(&self, input: Vec<u8>) {
+        spawn_local(async move {
+            wait_at_crash_checkpoint("capable-child-after-return").await;
+            let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+            let (mut source, stdin) =
+                golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
+            rpc.invoke(
+                &["run-capable".to_string()],
+                raw_capable_input("hold-body:/after-return-hold.bin"),
+                Some(pump_tool_stdin(stdin)),
+            )
+            .expect("capable admission after the return");
+            assert!(source.write_all(vec![Ok(input)]).await.is_empty());
+            drop(source);
+        });
+    }
+
+    async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>) {
         let invocation = CapableStreamingClient::default()
             .run_capable(
                 format!("hold-publication:{path}"),
@@ -4645,22 +4710,22 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 stdout
                     .next()
                     .await
-                    .expect("capable output must be published after lane return")
+                    .expect("capable output is live while the body runs")
                     .expect("capable output chunk must succeed"),
                 input
             );
             std::fs::write("/capable-publication-observed.bin", b"observed")
-                .expect("lane must have returned before capable stdout publication");
+                .expect("record the observed capable output");
             golem_rust::oplog_commit(0);
             wait_at_crash_checkpoint("caller-observed-capable-publication").await;
             read_tool_stdout(stdout).await
         };
         let (result, remaining_output) = (result, output).join().await;
-        result.expect("capable publication checkpoint result");
+        result.expect("capable live output checkpoint result");
         assert!(remaining_output.is_empty());
     }
 
-    async fn capable_modes_and_cohorts(&self) -> Vec<String> {
+    async fn capable_modes(&self) -> Vec<String> {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let path = ["run-capable".to_string()];
 
@@ -4706,7 +4771,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let reverse_first = (reverse_first, read_all(reverse_first_stdout)).join().await;
         reverse_first
             .0
-            .expect("first reverse-staged synchronous call");
+            .expect("first reverse-ordered synchronous call");
         assert_eq!(reverse_first.1, b"reverse-first");
         assert!(
             reverse_second_source
@@ -4720,9 +4785,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await;
         reverse_second
             .0
-            .expect("second reverse-staged synchronous call");
+            .expect("second reverse-ordered synchronous call");
         assert_eq!(reverse_second.1, b"reverse-second");
 
+        // The second call starts after the first and ends before it: concurrent capable bodies
+        // do not run in their start order.
         let (mut first_source, first_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         let (mut second_source, second_stdin) =
@@ -4750,6 +4817,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         drop(second_source);
+        let second_results = tool_host::get_invoke_results(vec![&second]).await;
+        assert!(second_results.into_iter().all(|result| result.is_ok()));
+        assert_eq!(read_all(second_stdout).await, b"second");
         assert!(
             first_source
                 .write_all(vec![Ok(b"first".to_vec())])
@@ -4757,47 +4827,103 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         drop(first_source);
-        let results = tool_host::get_invoke_results(vec![&first, &second]).await;
-        assert!(results.into_iter().all(|result| result.is_ok()));
+        let first_results = tool_host::get_invoke_results(vec![&first]).await;
+        assert!(first_results.into_iter().all(|result| result.is_ok()));
         assert_eq!(read_all(first_stdout).await, b"first");
-        assert_eq!(read_all(second_stdout).await, b"second");
 
         let (dropped_target, dropped_stdout) = tool_host::create_output();
         let dropped = rpc.async_invoke_and_await(
             &path,
-            raw_capable_input("order:P1:/capable-parent-async.bin"),
-            Some(raw_stdin(vec![b"parent-async".to_vec()])),
+            raw_capable_input("order:P1:/capable-dropped-async.bin"),
+            Some(raw_stdin(vec![b"dropped-async".to_vec()])),
             Some(dropped_target),
             None,
         );
         drop(dropped);
         drop(dropped_stdout);
-        let (no_body_target, no_body_stdout) = tool_host::create_output();
-        let no_body = rpc.async_invoke_and_await(
+        let (mut cancelled_source, cancelled_stdin) =
+            golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
+        let (cancelled_target, cancelled_stdout) = tool_host::create_output();
+        let cancelled = rpc.async_invoke_and_await(
             &path,
-            raw_capable_input("order:PN:/capable-parent-no-body.bin"),
-            Some(raw_stdin(vec![b"must-not-run".to_vec()])),
-            Some(no_body_target),
+            raw_capable_input("order:PN:/capable-cancelled.bin"),
+            Some(pump_tool_stdin(cancelled_stdin)),
+            Some(cancelled_target),
             None,
         );
-        no_body.cancel();
-        drop(no_body);
-        drop(no_body_stdout);
+        assert!(
+            cancelled_source
+                .write_all(vec![Ok(b"must-not-finish".to_vec())])
+                .await
+                .is_empty()
+        );
+        cancelled.cancel();
+        let _ = raw_result(&cancelled).await;
+        drop(cancelled_source);
+        drop(cancelled);
+        drop(cancelled_stdout);
         rpc.invoke(
             &path,
-            raw_capable_input("order:P2:/capable-parent-fire.bin"),
-            Some(raw_stdin(vec![b"parent-fire".to_vec()])),
+            raw_capable_input("order:P2:/capable-fire.bin"),
+            Some(raw_stdin(vec![b"fire".to_vec()])),
         )
         .expect("fire-and-forget capable admission");
 
         vec![
             "synchronous".to_string(),
             "reverse-synchronous".to_string(),
-            "reverse-result-cohort".to_string(),
-            "parent-end-async".to_string(),
-            "parent-end-no-body".to_string(),
-            "parent-end-fire-and-forget".to_string(),
+            "out-of-start-order".to_string(),
+            "dropped-async".to_string(),
+            "cancelled-before-input-end".to_string(),
+            "fire-and-forget".to_string(),
         ]
+    }
+
+    async fn capable_file_views(&self) -> Vec<String> {
+        let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+        let path = ["run-capable".to_string()];
+        let (a_target, a_stdout) = tool_host::create_output();
+        let (b_target, b_stdout) = tool_host::create_output();
+        let a = rpc.async_invoke_and_await(
+            &path,
+            raw_capable_input("file-view:a:b"),
+            Some(raw_stdin(vec![b"a".to_vec()])),
+            Some(a_target),
+            None,
+        );
+        let b = rpc.async_invoke_and_await(
+            &path,
+            raw_capable_input("file-view:b:a"),
+            Some(raw_stdin(vec![b"b".to_vec()])),
+            Some(b_target),
+            None,
+        );
+        let results = tool_host::get_invoke_results(vec![&a, &b]).await;
+        assert!(results.into_iter().all(|result| result.is_ok()));
+        let (a_view, b_view) = (read_all(a_stdout), read_all(b_stdout)).join().await;
+        vec![
+            String::from_utf8(a_view).expect("file view is UTF-8"),
+            String::from_utf8(b_view).expect("file view is UTF-8"),
+        ]
+    }
+
+    async fn capable_body_overlaps_its_caller(&self, input: Vec<u8>) -> Vec<u8> {
+        let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
+        let (target, stdout) = tool_host::create_output();
+        let body = rpc.async_invoke_and_await(
+            &["run-capable".to_string()],
+            raw_capable_input("file-write-hold:/capable-overlap.bin"),
+            Some(raw_stdin(vec![input])),
+            Some(target),
+            None,
+        );
+        wait_at_crash_checkpoint("caller-read-window").await;
+        let seen = std::fs::read("/capable-overlap.bin").unwrap_or_else(|_| b"missing".to_vec());
+        raw_result(&body)
+            .await
+            .expect("overlapping capable body result");
+        drop(stdout);
+        seen
     }
 
     async fn permanent_tool_trap_isolation(&self) -> Vec<String> {
@@ -5204,7 +5330,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         ]
     }
 
-    async fn hold_capable_staging_checkpoint(&self, input: Vec<u8>) {
+    async fn hold_capable_open_input_checkpoint(&self, input: Vec<u8>) {
         let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
         let command = ["run-capable".to_string()];
         let (mut source, stdin) =
@@ -5212,13 +5338,13 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (stdout_target, stdout) = tool_host::create_output();
         let result = rpc.async_invoke_and_await(
             &command,
-            raw_capable_input("/must-remain-staged.bin"),
+            raw_capable_input("/must-not-finish.bin"),
             Some(pump_tool_stdin(stdin)),
             Some(stdout_target),
             None,
         );
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
-        wait_at_crash_checkpoint("capable-staging").await;
+        wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
         drop(source);
         drop(stdout);
@@ -5276,24 +5402,6 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("record post-publication capable checkpoint");
         golem_rust::oplog_commit(0);
         wait_at_crash_checkpoint("capable-published").await;
-    }
-
-    async fn hold_capable_overflow_terminal(&self, input: Vec<u8>) {
-        let invocation = CapableStreamingClient::default()
-            .run_capable(
-                "/must-not-run-after-overflow.bin".to_string(),
-                input_stream(vec![input]),
-            )
-            .await
-            .expect("start capable overflow operation");
-        let error = invocation
-            .result()
-            .await
-            .expect_err("capable stdin overflow must select a no-body terminal");
-        assert!(format!("{error:?}").contains("ResourceExhausted"));
-        golem_rust::oplog_commit(0);
-        wait_at_crash_checkpoint("capable-stdin-overflow-terminal").await;
-        drop(invocation);
     }
 
     async fn hold_completed_reconstruction_barrier(&self) {
@@ -5833,5 +5941,194 @@ impl RustResourceToolStreamingCaller for RustResourceToolStreamingCallerImpl {
             typed_values: typed.typed_values,
             ..empty_matrix_resource_observation()
         }
+    }
+}
+
+/// The outcome of a SQLite statement: `ok`, or `busy` when the database was locked.
+fn sqlite_outcome(result: rusqlite::Result<usize>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            "busy".to_string()
+        }
+        Err(error) => panic!("SQLite statement failed: {error}"),
+    }
+}
+
+fn sqlite_database(path: &str) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    connection
+        .execute("CREATE TABLE IF NOT EXISTS t (v TEXT)", ())
+        .expect("create the table");
+    connection
+}
+
+fn sqlite_rows(path: &str) -> String {
+    let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+    let mut statement = connection
+        .prepare("SELECT v FROM t ORDER BY rowid")
+        .expect("prepare the row query");
+    statement
+        .query_map((), |row| row.get::<_, String>(0))
+        .expect("query the rows")
+        .map(|row| row.expect("read a row"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn sqlite_sleep_ms(millis: u64) {
+    golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
+}
+
+/// The outcome a SQLite tool call returned, or `error` when the call failed.
+fn sqlite_tool_outcome<E>(result: Result<String, E>) -> String {
+    result.unwrap_or_else(|_| "error".to_string())
+}
+
+/// The file-lock scenarios. Each uses its own database files, and returns what the agent and
+/// its tool calls observed.
+async fn sqlite_scenario(scenario: &str) -> Vec<String> {
+    let tool = || CapableStreamingClient::default();
+    match scenario {
+        // The agent holds a write transaction while a tool body inserts into the same file: the
+        // tool waits until the agent commits.
+        "agent-holds-tool-waits" => {
+            let path = "/sqlite-agent-holds.db";
+            let connection = sqlite_database(path);
+            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
+                "ok"
+            );
+            let commit = async {
+                sqlite_sleep_ms(500).await;
+                sqlite_outcome(connection.execute("COMMIT", ()))
+            };
+            let (tool_outcome, commit) =
+                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
+                    .join()
+                    .await;
+            vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
+        }
+        // Like the first scenario, with the agent's commit after a promise checkpoint, so the
+        // test can restart the executor while the tool waits.
+        "restart-while-tool-waits" => {
+            let path = "/sqlite-restart.db";
+            let connection = sqlite_database(path);
+            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
+                "ok"
+            );
+            let commit = async {
+                wait_at_promise_checkpoint("sqlite-agent-holds").await;
+                sqlite_outcome(connection.execute("COMMIT", ()))
+            };
+            let (tool_outcome, commit) =
+                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
+                    .join()
+                    .await;
+            vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
+        }
+        // A tool body traps with a transaction open: its lock ends with its Store, and the
+        // agent's next write rolls the transaction back.
+        "trapped-tool" => {
+            let path = "/sqlite-trapped.db";
+            drop(sqlite_database(path));
+            let trapped = sqlite_tool_outcome(
+                tool()
+                    .sqlite(path.to_string(), "trap:lost".to_string())
+                    .await,
+            );
+            let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
+            connection
+                .busy_timeout(std::time::Duration::ZERO)
+                .expect("set the busy timeout");
+            let after =
+                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
+            vec![trapped, after, sqlite_rows(path)]
+        }
+        // Two connections of the agent's own Store: the second writer is refused at once instead
+        // of sleeping through the busy timeout.
+        "two-connections" => {
+            let path = "/sqlite-two-connections.db";
+            let first = sqlite_database(path);
+            let second = rusqlite::Connection::open(path).expect("open the second connection");
+            assert_eq!(sqlite_outcome(first.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())), "ok");
+            let started = std::time::Instant::now();
+            let refused = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
+            let waited = if started.elapsed() < std::time::Duration::from_secs(1) {
+                "fast"
+            } else {
+                "slow"
+            };
+            let reader = second
+                .query_row("SELECT count(*) FROM t", (), |row| row.get::<_, i64>(0))
+                .expect("a reader shares the file with the writer");
+            assert_eq!(sqlite_outcome(first.execute("COMMIT", ())), "ok");
+            let accepted = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
+            vec![
+                refused,
+                waited.to_string(),
+                reader.to_string(),
+                accepted,
+                sqlite_rows(path),
+            ]
+        }
+        // Two tool bodies each hold one file and then ask for the other's: the request that
+        // closes the cycle is refused at once, and the other body completes.
+        "cycle" => {
+            let (a, b) = ("/sqlite-cycle-a.db", "/sqlite-cycle-b.db");
+            drop((sqlite_database(a), sqlite_database(b)));
+            let started = std::time::Instant::now();
+            let (first, second) = (
+                tool().sqlite(a.to_string(), format!("cross:500:{b}:x")),
+                tool().sqlite(b.to_string(), format!("cross:500:{a}:y")),
+            )
+                .join()
+                .await;
+            let mut outcomes = vec![sqlite_tool_outcome(first), sqlite_tool_outcome(second)];
+            outcomes.sort();
+            outcomes.push(
+                if started.elapsed() < std::time::Duration::from_secs(4) {
+                    "fast"
+                } else {
+                    "slow"
+                }
+                .to_string(),
+            );
+            outcomes
+        }
+        // A tool body holds the file longer than the executor's wait bound: the agent's write
+        // is refused after the bound.
+        "timeout" => {
+            let path = "/sqlite-timeout.db";
+            drop(sqlite_database(path));
+            let agent = async {
+                sqlite_sleep_ms(500).await;
+                let connection =
+                    rusqlite::Connection::open(path).expect("open the SQLite database");
+                let started = std::time::Instant::now();
+                let outcome =
+                    sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ()));
+                (outcome, started.elapsed())
+            };
+            let (tool_outcome, (agent_outcome, waited)) = (
+                tool().sqlite(path.to_string(), "hold:8000:tool".to_string()),
+                agent,
+            )
+                .join()
+                .await;
+            vec![
+                sqlite_tool_outcome(tool_outcome),
+                agent_outcome,
+                (waited.as_secs() >= 4 && waited.as_secs() < 7).to_string(),
+                sqlite_rows(path),
+            ]
+        }
+        _ => panic!("unknown SQLite scenario {scenario}"),
     }
 }

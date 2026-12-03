@@ -12,25 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The two RPC cancel methods of a never-live fork (`agent-rpc-rust`): the cancellation token of a
-//! scheduled invocation, and the cancel of a future invoke result. Neither sends a remote cancel.
+//! The invocation-handle cancel of a never-live fork (`agent-rpc-rust`): it sends no remote
+//! cancel.
 
 use super::{assert_successes, marked_update, tip};
 use crate::Tracing;
-use golem_common::model::OplogIndex;
-use golem_common::model::component::ComponentDto;
+use async_trait::async_trait;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess,
+};
+use golem_common::model::caller::Caller;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::{OplogIndex, OwnedInvocationId};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
+use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, RecordingRpc, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies,
+    LastUniqueId, PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::watch;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -40,186 +47,99 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-struct Cancels {
-    executor: TestWorkerExecutor,
-    component: ComponentDto,
-    /// Every call that reaches the executor's RPC service.
-    rpc_calls: Arc<AtomicUsize>,
-    /// The remote invocation cancellations that reach the worker proxy.
-    evidence: Arc<crate::fork::RemoteRpcEvidence>,
-}
+/// Counts the invocation-handle cancellations that reach the executor's RPC service.
+struct CountingCancels(watch::Sender<usize>);
 
-impl Cancels {
-    async fn start(
-        last_unique_id: &LastUniqueId,
-        deps: &WorkerExecutorTestDependencies,
-        agent_rpc_rust: &PrecompiledComponent,
-    ) -> anyhow::Result<Self> {
-        let context = TestContext::new(last_unique_id);
-        let rpc_calls = Arc::new(Mutex::new(None::<Arc<AtomicUsize>>));
-        let (executor, evidence) = crate::fork::start_with_local_resume_and_evidence(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                wrap_rpc: Some(Arc::new({
-                    let rpc_calls = rpc_calls.clone();
-                    move |inner| {
-                        let recording = RecordingRpc::new(inner, "", Arc::default());
-                        *rpc_calls.lock().unwrap() = Some(recording.call_count());
-                        Arc::new(recording)
-                    }
-                })),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, agent_rpc_rust)
-            .store()
-            .await?;
-        let rpc_calls = rpc_calls
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the executor wraps its RPC service");
-        Ok(Self {
-            executor,
-            component,
-            rpc_calls,
-            evidence,
-        })
-    }
-
-    fn rpc_calls(&self) -> usize {
-        self.rpc_calls.load(Ordering::SeqCst)
-    }
-
-    fn cancel_invocations(&self) -> usize {
-        self.evidence.cancel_invocations.load(Ordering::SeqCst)
+#[async_trait]
+impl RpcDecorator for CountingCancels {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn Rpc,
+        invocation_id: &OwnedInvocationId,
+        caller: &Caller,
+        operation: InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
+        if operation == InvocationHandleOperation::Cancel {
+            self.0.send_modify(|count| *count += 1);
+        }
+        inner
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
     }
 }
 
-/// The cancellation token: a source schedules an invocation and cancels it through
-/// its cancellation token. A never-live fork cut after the `Start` of the cancel, so that the
-/// cancel is incomplete, and one cut after its `End`, each write one `SuccessfulUpdate` and send no
-/// remote cancel. The control is the unmarked twin of the incomplete cut: it repairs the cancel,
-/// which reaches the RPC service again.
+/// A source schedules an invocation and cancels it through its invocation handle. A never-live
+/// fork cut after the `Start` of the cancel, so that the cancel is incomplete, and one cut after
+/// its `End`, each write one `SuccessfulUpdate` and send no remote cancel. The control is the
+/// unmarked twin of the incomplete cut: it repairs the cancel, which reaches the RPC service again.
 #[test]
 #[timeout("4m")]
-async fn the_cancellation_token_of_a_never_live_fork_sends_no_remote_cancel(
+async fn the_invocation_cancel_of_a_never_live_fork_sends_no_remote_cancel(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let cancels = Cancels::start(last_unique_id, deps, agent_rpc_rust).await?;
-    let (name, server) = ("p10-token", "p10-token-server");
-    let agent = agent_key!("ScheduledInvocationClient", name);
-    let source_id = cancels
-        .executor
-        .start_agent(&cancels.component.id, agent.clone())
+    let context = TestContext::new(last_unique_id);
+    let (cancels, mut cancelled) = watch::channel(0usize);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_rpc: Some(Arc::new(CountingCancels(cancels)).wrap_rpc()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
         .await?;
-    let due = chrono::Utc::now() + chrono::Duration::hours(1);
-    cancels
-        .executor
+    let agent = agent_key!("ScheduledInvocationClient", "never-live-cancel");
+    let source_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    executor
         .invoke_and_await_agent(
-            &cancels.component,
+            &component,
             &agent,
             "schedule_at",
-            data_value!(server.to_string(), due.timestamp() as u64, 0u32),
+            data_value!(
+                "never-live-cancel-server".to_string(),
+                due.as_second() as u64,
+                0u32
+            ),
         )
         .await?;
-    cancels
-        .executor
-        .invoke_and_await_agent(
-            &cancels.component,
-            &agent,
-            "cancel_scheduled",
-            data_value!(),
-        )
+    executor
+        .invoke_and_await_agent(&component, &agent, "cancel_scheduled", data_value!())
         .await?;
-    let incomplete = cancels
-        .executor
+    let incomplete = executor
         .get_oplog(&source_id, OplogIndex::INITIAL)
         .await?
         .iter()
         .find(|entry| {
             matches!(&entry.entry, PublicOplogEntry::Start(start)
-                if start.function_name == "golem::rpc::cancellation-token::cancel")
+                if start.function_name == "golem::rpc::invocation::cancel")
         })
         .map(|entry| entry.oplog_index)
         .expect("the cancel has a Start");
-    let complete = tip(&cancels.executor, &source_id).await?;
-    let (rpc_calls, cancel_invocations) = (cancels.rpc_calls(), cancels.cancel_invocations());
+    let complete = tip(&executor, &source_id).await?;
+    let sent = *cancelled.borrow_and_update();
+    assert_eq!(sent, 1, "the source cancels live");
+
     for cut in [incomplete, complete] {
-        let (_, outcomes) = marked_update(
-            &cancels.executor,
-            &source_id,
-            cut,
-            cancels.component.revision,
-        )
-        .await?;
+        let (_, outcomes) = marked_update(&executor, &source_id, cut, component.revision).await?;
         assert_successes(&outcomes, 1);
-        assert_eq!(cancels.rpc_calls(), rpc_calls, "cut {cut}");
-        assert_eq!(
-            cancels.cancel_invocations(),
-            cancel_invocations,
-            "cut {cut}"
-        );
+        assert_eq!(*cancelled.borrow(), sent, "cut {cut}");
     }
 
-    cancels.executor.fork_worker(&source_id, incomplete).await?;
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while cancels.rpc_calls() == rpc_calls {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the unmarked twin did not repair its cancel"))?;
-    Ok(())
-}
-
-/// The future invoke result: a source starts an RPC call and cancels its future, so
-/// the live cancel sends one remote invocation cancellation. A never-live fork of the whole
-/// history replays the cancel, writes one `SuccessfulUpdate`, and sends no further cancellation
-/// and no RPC call.
-#[test]
-#[timeout("4m")]
-async fn the_future_cancel_of_a_never_live_fork_sends_no_remote_cancel(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let cancels = Cancels::start(last_unique_id, deps, agent_rpc_rust).await?;
-    let name = "p10-future";
-    let agent = agent_key!("CancelTester", name);
-    let source_id = cancels
-        .executor
-        .start_agent(&cancels.component.id, agent.clone())
-        .await?;
-    cancels
-        .executor
-        .invoke_and_await_agent(
-            &cancels.component,
-            &agent,
-            "test_cancel_before_await",
-            data_value!("p10-future-counter"),
-        )
-        .await?;
-    assert_eq!(cancels.cancel_invocations(), 1, "the source cancels live");
-    let cut = tip(&cancels.executor, &source_id).await?;
-    let (rpc_calls, cancel_invocations) = (cancels.rpc_calls(), cancels.cancel_invocations());
-
-    let (_, outcomes) = marked_update(
-        &cancels.executor,
-        &source_id,
-        cut,
-        cancels.component.revision,
+    executor.fork_worker(&source_id, incomplete).await?;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        cancelled.wait_for(|count| *count > sent),
     )
-    .await?;
-    assert_successes(&outcomes, 1);
-    assert_eq!(cancels.rpc_calls(), rpc_calls);
-    assert_eq!(cancels.cancel_invocations(), cancel_invocations);
+    .await
+    .map_err(|_| anyhow::anyhow!("the unmarked twin did not repair its cancel"))??;
     Ok(())
 }

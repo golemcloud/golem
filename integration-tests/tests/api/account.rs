@@ -12,20 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateAccountError,
-    RegistryServiceCreatePermissionShareError, RegistryServiceGetAccountByEmailError,
-    RegistryServiceSetAccountPlanError,
-};
+use anyhow::Context;
+use golem_client::api::RegistryServiceClient;
 use golem_client::model::AccountUpdate;
 use golem_common::model::account::{
     AccountCreation, AccountEmail, AccountRevision, AccountSetPlan,
 };
 use golem_common::model::account_usage::StorageResourceLimitValue;
+use golem_common::model::api::error_code;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::share_permissions;
 use pretty_assertions::{assert_eq, assert_matches};
 use test_r::{inherit_test_dep, test};
 use uuid::Uuid;
@@ -36,53 +37,58 @@ inherit_test_dep!(EnvBasedTestDependencies);
 #[tracing::instrument]
 async fn get_account(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
-    {
-        let account = client.get_account(&user.account_id.0).await?;
+    let account = client.get_account(&user.account_id.0).await?;
 
-        assert_eq!(account.id, user.account_id);
-        assert_eq!(account.email, user.account_email);
-        assert_eq!(account.revision, AccountRevision::INITIAL);
-        assert_eq!(account.roles, Vec::new());
+    assert_eq!(account.id, user.account_id);
+    assert_eq!(account.email, user.account_email);
+    assert_eq!(account.revision, AccountRevision::INITIAL);
+    assert_eq!(account.roles, Vec::new());
 
-        let account_by_email = client
-            .get_account_by_email(user.account_email.as_str())
-            .await?;
-        assert_eq!(account_by_email, account);
+    let account_by_email = client
+        .get_account_by_email(user.account_email.as_str())
+        .await?;
+    assert_eq!(account_by_email, account);
 
-        let other_user = deps.user().await?;
-        let other_client = deps.registry_service().client(&other_user.token).await;
-        let result = other_client
-            .get_account_by_email(user.account_email.as_str())
-            .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountByEmailError::Error404(_)
-            ))
-        );
-    }
+    let other_user = deps.user().await?;
+    let other_client = other_user.registry_service_client().await;
+    let result = other_client
+        .get_account_by_email(user.account_email.as_str())
+        .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
-    // get account plan
-    {
-        let plan = client.get_account_plan(&user.account_id.0).await?;
-        assert_matches!(
-            plan.max_storage_per_agent,
-            StorageResourceLimitValue::Disabled(_)
-        );
-        assert_matches!(
-            plan.max_storage_per_agent_ceiling,
-            StorageResourceLimitValue::Disabled(_)
-        );
-        assert!(!plan.max_storage_per_agent_user_configurable);
-    }
+    Ok(())
+}
 
-    // get account tokens
-    {
-        let tokens = client.list_account_tokens(&user.account_id.0).await?;
-        assert_eq!(tokens.values.len(), 1)
-    }
+#[test]
+#[tracing::instrument]
+async fn get_account_plan(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = user.registry_service_client().await;
+
+    let plan = client.get_account_plan(&user.account_id.0).await?;
+    assert_matches!(
+        plan.max_storage_per_agent,
+        StorageResourceLimitValue::Disabled(_)
+    );
+    assert_matches!(
+        plan.max_storage_per_agent_ceiling,
+        StorageResourceLimitValue::Disabled(_)
+    );
+    assert!(!plan.max_storage_per_agent_user_configurable);
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn list_account_tokens(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = user.registry_service_client().await;
+
+    let tokens = client.list_account_tokens(&user.account_id.0).await?;
+    assert_eq!(tokens.values.len(), 1);
 
     Ok(())
 }
@@ -91,7 +97,7 @@ async fn get_account(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 #[tracing::instrument]
 async fn update_account(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let new_name = Uuid::new_v4().to_string();
 
@@ -123,7 +129,7 @@ async fn create_account_with_duplicate_email_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let admin = deps.admin().await;
-    let client = deps.registry_service().client(&admin.token).await;
+    let client = admin.registry_service_client().await;
 
     let email = AccountEmail::new(format!("{}@golem.cloud", Uuid::new_v4()));
 
@@ -148,37 +154,32 @@ async fn create_account_with_duplicate_email_fails(
             })
             .await;
 
-        assert!(matches!(
-            failed_account_creation,
-            Err(golem_client::Error::Item(
-                RegistryServiceCreateAccountError::Error409(_)
-            ))
-        ));
+        assert_api_error(
+            &failed_account_creation,
+            409,
+            error_code::ACCOUNT_EMAIL_ALREADY_IN_USE,
+        );
     }
 
     Ok(())
 }
 
-fn account_share(
+/// The patterns that grant `recipient` the account verbs `verbs` on `account`.
+fn account_patterns(
     account: &AccountEmail,
     recipient: &AccountEmail,
     verbs: &[&str],
-) -> PermissionShareData {
-    PermissionShareData {
-        lower_positive: verbs
-            .iter()
-            .map(|verb| {
-                format!(
-                    "account({}) @ {} : {verb} :",
-                    account.as_str(),
-                    recipient.as_str()
-                )
-            })
-            .collect(),
-        lower_negative: Vec::new(),
-        upper_positive: Vec::new(),
-        upper_negative: Vec::new(),
-    }
+) -> Vec<String> {
+    verbs
+        .iter()
+        .map(|verb| {
+            format!(
+                "account({}) @ {} : {verb} :",
+                account.as_str(),
+                recipient.as_str()
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -186,24 +187,23 @@ fn account_share(
 async fn owner_cannot_change_the_plan_of_the_own_account(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_fuel_plan()
+        .context("fixture requires the low-fuel plan")?;
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let result = client
         .set_account_plan(
             &user.account_id.0,
             &AccountSetPlan {
                 current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_fuel_plan(),
+                plan,
             },
         )
         .await;
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceSetAccountPlanError::Error403(_)
-        ))
-    );
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     let account = client.get_account(&user.account_id.0).await?;
     assert_eq!(account.plan_id, deps.registry_service().default_plan());
@@ -216,20 +216,24 @@ async fn owner_cannot_change_the_plan_of_the_own_account(
 async fn admin_can_change_the_plan_of_an_account(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_fuel_plan()
+        .context("fixture requires the low-fuel plan")?;
     let user = deps.user().await?;
     let admin = deps.admin().await;
-    let admin_client = deps.registry_service().client(&admin.token).await;
+    let admin_client = admin.registry_service_client().await;
 
     let account = admin_client
         .set_account_plan(
             &user.account_id.0,
             &AccountSetPlan {
                 current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_fuel_plan(),
+                plan,
             },
         )
         .await?;
-    assert_eq!(account.plan_id, deps.registry_service().low_fuel_plan());
+    assert_eq!(account.plan_id, plan);
 
     Ok(())
 }
@@ -239,46 +243,41 @@ async fn admin_can_change_the_plan_of_an_account(
 async fn set_plan_permission_share_lets_the_recipient_change_a_plan(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_fuel_plan()
+        .context("fixture requires the low-fuel plan")?;
     let customer = deps.user().await?;
     let billing = deps.user().await?;
     let admin = deps.admin().await;
-    let admin_client = deps.registry_service().client(&admin.token).await;
-    let billing_client = deps.registry_service().client(&billing.token).await;
+    let billing_client = billing.registry_service_client().await;
 
     let set_plan = AccountSetPlan {
         current_revision: AccountRevision::INITIAL,
-        plan: deps.registry_service().low_fuel_plan(),
+        plan,
     };
     // Without the share the customer account is not visible to the billing account.
     let before_share = billing_client
         .set_account_plan(&customer.account_id.0, &set_plan)
         .await;
-    assert_matches!(
-        before_share,
-        Err(golem_client::Error::Item(
-            RegistryServiceSetAccountPlanError::Error404(_)
-        ))
-    );
+    assert_api_error(&before_share, 404, error_code::ACCOUNT_NOT_FOUND);
 
-    admin_client
-        .create_permission_share(
-            &admin.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: billing.account_email.clone(),
-                name: PermissionShareName(format!("set-plan-{}", customer.account_id.0)),
-                data: account_share(
-                    &customer.account_email,
-                    &billing.account_email,
-                    &["view", "set-plan"],
-                ),
-            },
-        )
-        .await?;
+    share_permissions(
+        &admin,
+        &billing,
+        &format!("set-plan-{}", customer.account_id.0),
+        account_patterns(
+            &customer.account_email,
+            &billing.account_email,
+            &["view", "set-plan"],
+        ),
+    )
+    .await?;
 
     let account = billing_client
         .set_account_plan(&customer.account_id.0, &set_plan)
         .await?;
-    assert_eq!(account.plan_id, deps.registry_service().low_fuel_plan());
+    assert_eq!(account.plan_id, plan);
 
     Ok(())
 }
@@ -290,7 +289,7 @@ async fn owner_cannot_share_set_plan_on_the_own_account(
 ) -> anyhow::Result<()> {
     let owner = deps.user().await?;
     let other = deps.user().await?;
-    let client = deps.registry_service().client(&owner.token).await;
+    let client = owner.registry_service_client().await;
 
     let result = client
         .create_permission_share(
@@ -298,16 +297,20 @@ async fn owner_cannot_share_set_plan_on_the_own_account(
             &PermissionShareCreation {
                 target_account_email: other.account_email.clone(),
                 name: PermissionShareName("set-plan".to_string()),
-                data: account_share(&owner.account_email, &other.account_email, &["set-plan"]),
+                data: PermissionShareData {
+                    lower_positive: account_patterns(
+                        &owner.account_email,
+                        &other.account_email,
+                        &["set-plan"],
+                    ),
+                    lower_negative: Vec::new(),
+                    upper_positive: Vec::new(),
+                    upper_negative: Vec::new(),
+                },
             },
         )
         .await;
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePermissionShareError::Error403(_)
-        ))
-    );
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
 }

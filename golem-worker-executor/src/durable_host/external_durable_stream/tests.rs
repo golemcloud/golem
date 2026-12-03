@@ -17,13 +17,17 @@ use golem_common::schema::schema_value::SecretValuePayload;
 use test_r::test;
 use wasmtime::component::ResourceTable;
 
-fn auth() -> SecretValuePayload {
-    SecretValuePayload {
-        secret_id: uuid::Uuid::from_u128(37),
-        config_key: Some(vec!["streams".into(), "credential".into()]),
-        version: 9,
-        resolved_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-        category: Some("external".into()),
+fn auth() -> DurableStreamAuth {
+    DurableStreamAuth {
+        secret: SecretValuePayload {
+            secret_id: uuid::Uuid::from_u128(37),
+            environment_id: uuid::Uuid::from_u128(38).into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            config_key: Some(vec!["streams".into(), "credential".into()]),
+            resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
+            category: Some("external".into()),
+        },
+        revision: Ok(golem_common::model::agent_secret::AgentSecretRevision::INITIAL),
     }
 }
 
@@ -38,7 +42,7 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
         auth: Some(auth()),
     };
     let mut reconstructed = recorded.clone();
-    reconstructed.auth.as_mut().unwrap().resolved_at += chrono::Duration::seconds(123);
+    reconstructed.auth.as_mut().unwrap().secret.resolved_at += jiff::SignedDuration::from_secs(123);
     let guest = DurableStreamReaderEntry::from_request(reconstructed.clone()).unwrap();
     let restored = DurableStreamReaderEntry::from_request(recorded).unwrap();
     validate_resource_id(
@@ -47,7 +51,7 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
         &restored.resource_id,
     )
     .unwrap();
-    assert_eq!(restored.auth.as_ref().unwrap().to_snapshot(), auth());
+    assert_eq!(restored.auth.as_ref().unwrap().selected(), Some(auth()));
 
     let mut before = ResourceTable::new();
     let first = before.push(guest).unwrap();
@@ -61,6 +65,8 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
     );
     let request = HostRequestDurableStreamRead {
         resource_id: restored.resource_id.clone(),
+        options: restored.options.clone(),
+        auth: restored.auth.as_ref().and_then(StreamAuth::selected),
         checkpoint: DurableStreamCheckpoint {
             offset: "offset-17".into(),
             cursor: Some("cursor-23".into()),
@@ -82,7 +88,11 @@ fn reader_restores_recorded_auth_and_expands_request_independently_of_table_inde
             timeout_ms: 7123,
         }
     );
-    reconstructed.auth.as_mut().unwrap().version += 1;
+    reconstructed.auth.as_mut().unwrap().revision = Ok(
+        golem_common::model::agent_secret::AgentSecretRevision::INITIAL
+            .next()
+            .unwrap(),
+    );
     let rotated = DurableStreamReaderEntry::from_request(reconstructed).unwrap();
     assert!(
         validate_resource_id(
@@ -117,15 +127,19 @@ fn writer_keeps_immutable_descriptor_and_caller_owned_sequence_after_resource_dr
     let entry = DurableStreamWriterEntry::from_request(request).unwrap();
     let mut table = ResourceTable::new();
     let secret = table
-        .push(SecretHandleRep::from(entry.auth.clone().unwrap()))
+        .push(SecretHandleRep::from(
+            SecretEntry::from_snapshot(&entry.auth.as_ref().unwrap().secret).unwrap(),
+        ))
         .unwrap();
     let resource = table.push(entry).unwrap();
     table.delete(secret).unwrap();
     let pending = table.get(&resource).unwrap().clone();
     table.delete(resource).unwrap();
-    assert_eq!(pending.auth.as_ref().unwrap().to_snapshot(), auth());
+    assert_eq!(pending.auth.as_ref().unwrap().selected(), Some(auth()));
     let mut append = HostRequestDurableStreamAppend {
         resource_id: pending.resource_id.clone(),
+        options: pending.options.clone(),
+        auth: pending.auth.as_ref().and_then(StreamAuth::selected),
         payload: DurableStreamAppendPayload::Json(vec!["[7,3]".into(), "9007199254740993".into()]),
         sequence: 17,
         close: false,

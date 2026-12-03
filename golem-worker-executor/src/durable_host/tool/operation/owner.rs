@@ -13,19 +13,18 @@
 // limitations under the License.
 
 use super::{
-    AdmissionRefusalState, Arc, AtomicU64, AtomicUsize, AttachmentController,
-    DeferredAdmissionTable, EntityInvocationId, FutureExt, HashMap, InterruptKind, Mutex, Notify,
-    OperationLease, OperationState, Ordering, OwnerFailureCleanupOwner, OwnerFailureCleanupToken,
-    OwnerFailureWinner, OwnerInvocationId, OwnerPhase, OwnerToolOperation,
-    OwnerToolOperationContext, OwnerToolOperations, OwnerToolOperationsState,
-    ProvisionalOwnerToolOperation, RegisteredOperation, ToolLiveAdmissionState,
-    ToolOperationMetadata, ToolOperationSetMetadata, ToolOperationWinner, WorkerExecutorError,
-    drain_lane_ownerships, watch,
+    AdmissionRefusalState, Arc, AtomicU64, AtomicUsize, AttachmentController, EntityInvocationId,
+    FutureExt, HashMap, InterruptKind, Mutex, Notify, OperationLease, OperationState, Ordering,
+    OwnerFailureCleanupOwner, OwnerFailureCleanupToken, OwnerFailureWinner, OwnerInvocationId,
+    OwnerPhase, OwnerToolOperation, OwnerToolOperationContext, OwnerToolOperations,
+    OwnerToolOperationsState, ProvisionalOwnerToolOperation, RegisteredOperation,
+    ToolLiveAdmissionState, ToolOperationMetadata, ToolOperationSetMetadata, ToolOperationWinner,
+    WorkerExecutorError, watch,
 };
 
 impl OwnerToolOperations {
     /// Store tasks settle terminal selections. Keep driving them even if a different abandoned
-    /// task returns an error, without dropping the in-progress owner election or lane drain.
+    /// task returns an error, without dropping the in-progress owner election.
     pub async fn fence_for_jump<T: Send + 'static>(
         self: &Arc<Self>,
         store: &mut wasmtime::StoreContextMut<'_, T>,
@@ -37,7 +36,7 @@ impl OwnerToolOperations {
             operations
                 .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Jump))
                 .await;
-            operations.drain_owner_failure_lanes().await;
+            operations.remove_owner_failure_operations();
         }
         .boxed()
         .shared();
@@ -265,21 +264,13 @@ impl OwnerToolOperations {
         }
     }
 
-    pub(crate) async fn drain_owner_failure_lanes(&self) {
-        let lanes = {
+    /// Removes the operations that the selected owner failure fenced and that no handle keeps.
+    pub(crate) fn remove_owner_failure_operations(&self) {
+        let _removed = {
             let mut state = self.state.lock().unwrap();
             if state.phase.is_open() {
                 return;
             }
-            state
-                .operations
-                .values_mut()
-                .map(|operation| operation.state.take_lane_for_drain())
-                .collect()
-        };
-        drain_lane_ownerships(lanes).await;
-        let _removed = {
-            let mut state = self.state.lock().unwrap();
             let previous_count = state.operations.len();
             state.operations.retain(|_, operation| {
                 !matches!(
@@ -393,7 +384,7 @@ impl OwnerToolOperations {
             .operations
             .iter()
             .map(|(operation_id, operation)| {
-                let (admission, lane, winner) = operation.state.metadata();
+                let (admission, winner) = operation.state.metadata();
                 ToolOperationMetadata {
                     operation_id: *operation_id,
                     start_index: operation
@@ -403,7 +394,6 @@ impl OwnerToolOperations {
                     call_mode: operation.context.call_mode,
                     filesystem: operation.context.activation.filesystem(),
                     admission,
-                    lane,
                     winner,
                     attachment_count: usize::from(operation.stdin.is_some())
                         + usize::from(operation.stdout.is_some())
@@ -452,48 +442,6 @@ impl OwnerToolOperations {
         };
         for child in children {
             child.cancel_body();
-        }
-    }
-
-    /// Waits until every tool operation of `parent` settled, except the capable operations whose
-    /// body waits in `deferred` for a release that nothing requested yet. Those keep waiting for
-    /// a result await of the parent or for the end of the parent.
-    pub(crate) async fn wait_parent_admitted_settled(
-        &self,
-        parent: &OwnerInvocationId,
-        deferred: &DeferredAdmissionTable,
-    ) {
-        loop {
-            let changed = self.changed.notified();
-            let deferred_changed = deferred.changed.notified();
-            tokio::pin!(changed, deferred_changed);
-            changed.as_mut().enable();
-            deferred_changed.as_mut().enable();
-            let starts = self
-                .state
-                .lock()
-                .unwrap()
-                .operations
-                .values()
-                .filter(|operation| &operation.context.parent == parent)
-                .map(|operation| {
-                    operation
-                        .invocation_id
-                        .as_ref()
-                        .map(EntityInvocationId::start_index)
-                })
-                .collect::<Option<Vec<_>>>();
-            if starts.is_some_and(|starts| {
-                starts
-                    .into_iter()
-                    .all(|start| deferred.waits_for_unrequested_release(parent, start))
-            }) {
-                return;
-            }
-            tokio::select! {
-                _ = changed => {}
-                _ = deferred_changed => {}
-            }
         }
     }
 

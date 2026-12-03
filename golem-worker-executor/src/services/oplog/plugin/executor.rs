@@ -15,6 +15,7 @@
 use super::*;
 use crate::golem_started::{GolemStartedWork, agent_principal};
 use golem_common::model::golem_issuer::GolemIssuer;
+use std::sync::OnceLock;
 
 /// An implementation of the `OplogProcessorPlugin` trait that runs a single instance of each
 /// used plugin on each worker executor node.
@@ -24,14 +25,14 @@ pub struct PerExecutorOplogProcessorPlugin<Ctx: WorkerCtx> {
     shard_service: Arc<dyn ShardService>,
     worker_activator: Arc<dyn WorkerActivator<Ctx>>,
     worker_proxy: Arc<dyn WorkerProxy>,
-    golem_issuer: GolemIssuer,
+    golem_issuer: Arc<OnceLock<GolemIssuer>>,
 }
 
 // TODO: Once cross-environment RPC is enabled via host.wit, the cache key should
 // use the component's canonical environment_id rather than the caller-provided one.
 // Currently all plugin workers live in the same environment as their callers so
 // the inconsistency is harmless — a cache miss just triggers a component lookup.
-type WorkerKey = (EnvironmentId, PluginRegistrationId);
+type WorkerKey = (EnvironmentId, PluginInstallationId);
 
 #[derive(Debug, Clone)]
 struct RunningPlugin {
@@ -46,7 +47,7 @@ impl<Ctx: WorkerCtx> PerExecutorOplogProcessorPlugin<Ctx> {
         shard_service: Arc<dyn ShardService>,
         worker_activator: Arc<dyn WorkerActivator<Ctx>>,
         worker_proxy: Arc<dyn WorkerProxy>,
-        golem_issuer: GolemIssuer,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Self {
         Self {
             workers: Arc::new(RwLock::new(HashMap::new())),
@@ -64,7 +65,7 @@ impl<Ctx: WorkerCtx> PerExecutorOplogProcessorPlugin<Ctx> {
         plugin: &InstalledPlugin,
     ) -> Result<RunningPlugin, WorkerExecutorError> {
         let workers = self.workers.upgradable_read().await;
-        let key = (environment_id, plugin.plugin_registration_id);
+        let key = (environment_id, plugin.installation_id);
         match workers.get(&key) {
             Some(running_plugin) => Ok(running_plugin.clone()),
             None => {
@@ -161,16 +162,20 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
         let idempotency_key = oplog_processor_idempotency_key(
             worker_metadata.environment_id,
             &worker_metadata.agent_id,
-            &plugin.environment_plugin_grant_id,
+            &plugin.installation_id,
             initial_oplog_index,
             batch_last_index,
         );
 
+        let golem_issuer = self
+            .golem_issuer
+            .get()
+            .expect("the Golem issuer must be pinned before processing an oplog batch");
         let caller = GolemStartedWork::OplogProcessorBatch {
-            issuer: self.golem_issuer.clone(),
+            issuer: golem_issuer.clone(),
             installed_by: plugin.installed_by,
             processed_agent: agent_principal(
-                &self.golem_issuer,
+                golem_issuer,
                 &worker_metadata.owned_agent_id(),
                 &worker_metadata,
             ),
@@ -213,6 +218,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
                 use std::collections::HashMap;
                 let latest_status = &worker_metadata.last_known_status;
                 golem_api_grpc::proto::golem::worker::AgentMetadata {
+                    origin: i32::from(worker_metadata.origin()),
                     agent_id: Some(worker_metadata.agent_id.into()),
                     owner_kind: worker_metadata.owner_kind.into(),
                     agent_type_name: worker_metadata
@@ -282,6 +288,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
                         .map(|region| region.clone().into())
                         .collect(),
                     oplog_idx: u64::from(latest_status.oplog_idx),
+                    state_oplog_idx: u64::from(latest_status.state_oplog_idx),
                     fingerprint: Some(worker_metadata.fingerprint.0.into()),
                 }
             };
@@ -327,7 +334,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
 
     async fn invalidate_target(&self, environment_id: EnvironmentId, plugin: &InstalledPlugin) {
         let mut workers = self.workers.write().await;
-        workers.remove(&(environment_id, plugin.plugin_registration_id));
+        workers.remove(&(environment_id, plugin.installation_id));
     }
 
     async fn is_local(&self, agent_id: &AgentId) -> Result<bool, WorkerExecutorError> {

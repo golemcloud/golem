@@ -15,12 +15,13 @@
 //! The Go SDK's logging against the real host: slog, the standard log package
 //! and `logging.Log` reach the oplog as log entries with their levels.
 
+use super::go_agent;
 use crate::Tracing;
+use golem_common::data_value;
 use golem_common::model::oplog::{LogLevel, OplogIndex, PublicOplogEntry};
-use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -33,6 +34,14 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// A guest log record as the oplog keeps it.
+#[derive(Debug)]
+struct LogRecord {
+    level: LogLevel,
+    context: String,
+    message: String,
+}
+
 /// Each record lands as one oplog log entry at its level; a record below the
 /// default Info level is not emitted, and slog attributes follow the message.
 #[test]
@@ -44,32 +53,33 @@ async fn go_log_records_reach_the_oplog_with_their_levels(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("LogAgent", "go-log-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let logger = go_agent(&test, "LogAgent", "go-log-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     executor
-        .invoke_and_await_agent(&component, &agent_id, "emit", data_value!("x1"))
+        .invoke_and_await_agent(&component, &logger.key, "emit", data_value!("x1"))
         .await?;
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    let oplog = executor.get_oplog(&logger.id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&logger.id).await?;
     drop(executor);
 
-    let records: Vec<(LogLevel, String, String)> = oplog
+    let records: Vec<LogRecord> = oplog
         .iter()
         .filter_map(|e| match &e.entry {
             PublicOplogEntry::Log(log)
                 if log.level != LogLevel::Stdout && log.level != LogLevel::Stderr =>
             {
-                Some((log.level, log.context.clone(), log.message.clone()))
+                Some(LogRecord {
+                    level: log.level,
+                    context: log.context.clone(),
+                    message: log.message.clone(),
+                })
             }
             _ => None,
         })
@@ -77,23 +87,26 @@ async fn go_log_records_reach_the_oplog_with_their_levels(
     let find = |message: &str| {
         records
             .iter()
-            .find(|(_, _, m)| m == message)
+            .find(|record| record.message == message)
             .unwrap_or_else(|| panic!("no log record {message:?} in {records:?}"))
     };
 
-    assert_eq!(find("info x1 n=1").0, LogLevel::Info);
-    assert_eq!(find("warn x1").0, LogLevel::Warn);
-    assert_eq!(find("error x1").0, LogLevel::Error);
-    assert_eq!(find("stdlog x1").0, LogLevel::Info);
+    assert_eq!(find("info x1 n=1").level, LogLevel::Info);
+    assert_eq!(find("warn x1").level, LogLevel::Warn);
+    assert_eq!(find("error x1").level, LogLevel::Error);
+    assert_eq!(find("stdlog x1").level, LogLevel::Info);
     let trace = find("trace x1");
-    assert_eq!((trace.0, trace.1.as_str()), (LogLevel::Trace, "raw"));
+    assert_eq!(
+        (trace.level, trace.context.as_str()),
+        (LogLevel::Trace, "raw")
+    );
     let critical = find("critical x1");
     assert_eq!(
-        (critical.0, critical.1.as_str()),
+        (critical.level, critical.context.as_str()),
         (LogLevel::Critical, "raw")
     );
     assert!(
-        !records.iter().any(|(_, _, m)| m == "debug x1"),
+        !records.iter().any(|record| record.message == "debug x1"),
         "a debug record is below the default level: {records:?}"
     );
     Ok(())

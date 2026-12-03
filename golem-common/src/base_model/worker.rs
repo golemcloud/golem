@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::base_model::account::AccountId;
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::component::{AgentFilePermissions, ComponentRevision};
 use crate::base_model::environment::EnvironmentId;
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::json::NormalizedJsonValue;
 use crate::base_model::oplog::{
     AgentResourceId, OplogErrorKind, ReplayDivergence, UpdateFailureClass,
@@ -132,6 +132,8 @@ declare_structs! {
         pub agent_type_name: Option<crate::base_model::agent::AgentTypeName>,
         /// The canonical key text of a keyed agent. An agent without a key has none.
         pub canonical_key: Option<String>,
+        /// How the agent came to exist: keyed, created without a key, or forked.
+        pub origin: crate::base_model::agent::AgentOrigin,
         /// The canonical constructor parameter text of a component agent, without its type
         /// name. Agents without a key have it too.
         pub constructor_parameters: Option<String>,
@@ -152,7 +154,7 @@ declare_structs! {
         pub component_size: u64,
         pub total_linear_memory_size: u64,
         pub exported_resource_instances: Vec<ExportedResourceMetadata>,
-        pub active_plugins: HashSet<EnvironmentPluginGrantId>,
+        pub active_plugins: HashSet<PluginInstallationId>,
         /// Oplog regions that are skipped during the worker's state recovery, but describe
         /// the history of the worker.
         pub skipped_regions: Vec<OplogRegion>,

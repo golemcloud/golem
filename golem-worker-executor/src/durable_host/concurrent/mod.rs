@@ -34,15 +34,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Error;
 use async_trait::async_trait;
+use golem_common::model::InterruptKind;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::{
     DeniablePair, DurableFunctionType, HostPayloadPair, HostRequest, HostResponse, OplogEntry,
     OplogIndex, OplogPayload, host_functions::HostFunctionName,
 };
 use golem_common::model::{RetryProperties, Timestamp};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, HasData, TerminalConsumption};
@@ -80,7 +79,8 @@ pub(super) use super::call_coordinator::{
     process_pending_replay_events_access,
 };
 pub(crate) use super::call_coordinator::{
-    authorize_live_permissions_at_serialized_access, try_agent_auth_ctx_at_serialized_access,
+    authorize_live_permissions_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with,
 };
 pub(in crate::durable_host) use access::prepare_access_terminal_effect;
 use access::*;

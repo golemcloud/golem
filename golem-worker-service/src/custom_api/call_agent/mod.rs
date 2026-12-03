@@ -38,7 +38,9 @@ use golem_common::model::Timestamp;
 use golem_common::model::agent::{InvocationFreshnessDisposition, ParsedAgentKey, ReadOnlyConfig};
 use golem_common::model::caller::{Caller, Principal, UserPrincipal};
 use golem_common::model::caller::{Claims, Pair};
-use golem_common::model::{AgentFingerprint, AgentId, InvocationRequestKey, OwnedAgentId};
+use golem_common::model::{
+    AgentFingerprint, AgentId, IdempotencyScope, InvocationRequestKey, OwnedAgentId,
+};
 use golem_common::schema::unstructured::wrap_unstructured_inline_for_schema;
 use golem_common::schema::validation::validate_value;
 use golem_common::schema::{
@@ -48,6 +50,7 @@ use golem_service_base::custom_api::{
     AgentSelection, CallAgentBehaviour, ConstructorParameter, MethodParameter, RequestBodySchema,
 };
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use http::{Method, StatusCode};
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -91,7 +94,12 @@ impl CallAgentHandler {
         } else {
             request.idempotency_key()?
         };
-        let request_key = InvocationRequestKey::external(None, supplied_key.as_ref());
+        // The caller of the route's verified session is the scope of the idempotency key, so the
+        // retry of a signed-in caller reaches the invocation of its first attempt. An anonymous
+        // caller has no scope, so its key is forwarded but does not deduplicate.
+        let caller = caller_from_request(request)?;
+        let request_key =
+            InvocationRequestKey::external(IdempotencyScope::of(&caller), supplied_key.as_ref());
         let (target, component, freshness_disposition) = self
             .worker_service
             .bound_invocation_target(
@@ -102,6 +110,7 @@ impl CallAgentHandler {
                 &request_key,
                 &behaviour.method_name,
                 &AuthCtx::System,
+                Surface::HttpRoute,
             )
             .await?;
         let agent_id = OwnedAgentId::new(resolved_route.route.environment_id, &target.agent_id);
@@ -111,7 +120,7 @@ impl CallAgentHandler {
         // For read-only methods bound to GET/HEAD routes with a revalidatable
         // cache policy, try to serve a `304 Not Modified` without invoking the
         // executor when the client's `If-None-Match` value matches the agent's
-        // current oplog index. `get_metadata` is safe here because the
+        // current state oplog index. The metadata read is safe here because the
         // executor implementation reads cached metadata / persisted oplog
         // state and does **not** wake or load the worker.
         if let Some(read_only) = behaviour.read_only.as_ref()
@@ -147,7 +156,6 @@ impl CallAgentHandler {
             tracing: Some(request.invocation_context().into()),
         });
 
-        let caller = caller_from_request(request)?;
         debug!(kind = %caller.original.kind(), "Using caller for invocation");
         let proto_caller: golem_api_grpc::proto::golem::component::Caller = caller.clone().into();
 
@@ -171,6 +179,7 @@ impl CallAgentHandler {
                 proto_caller,
                 None,
                 None,
+                false,
             )
             .await;
         let agent_response = match agent_response {
@@ -195,8 +204,9 @@ impl CallAgentHandler {
 
         debug!("Received agent response: {agent_response:?}");
 
-        // The executor returns the oplog index of the agent right after the
-        // invocation, paired with the per-instance agent fingerprint of the
+        // The executor returns the index of the invocation's
+        // `AgentInvocationFinished`, which is the agent's state oplog index until
+        // a later entry other than its settlement, paired with the per-instance agent fingerprint of the
         // worker that produced it. Using this index+fingerprint pair as the
         // ETag validator avoids TOCTOU: because the cached entry stores the
         // same pair, a subsequent cache hit produces the same ETag; any
@@ -305,20 +315,23 @@ impl CallAgentHandler {
         }))
     }
 
-    /// Fetch the agent's current `(fingerprint, last_oplog_index)` pair, used
+    /// Fetch the agent's current `(fingerprint, state oplog index)` pair, used
     /// as the strong-validator value for `If-None-Match` revalidation. The
     /// pair must come from the same metadata snapshot so the fingerprint and
-    /// the oplog index describe the same agent instance.
+    /// the oplog index describe the same agent instance. The state oplog index
+    /// skips `AgentInvocationSettled`: a read-only result names the index of its
+    /// `AgentInvocationFinished`, and the settlement that follows it after the
+    /// background work does not change the state the result describes.
     async fn fetch_current_validator(
         &self,
         agent_id: &OwnedAgentId,
     ) -> Result<Option<(AgentFingerprint, OplogIndex)>, RequestHandlerError> {
         match self
             .worker_service
-            .get_metadata(agent_id, None, AuthCtx::System)
+            .get_state_validator(agent_id, AuthCtx::System, Surface::HttpRoute)
             .await
         {
-            Ok(metadata) => Ok(Some((metadata.fingerprint, metadata.last_oplog_index))),
+            Ok(validator) => Ok(Some(validator)),
             Err(err) => {
                 // Failing to fetch metadata must not block the response. We
                 // simply skip the cache-headers / 304 path and let the regular
@@ -412,14 +425,14 @@ impl CallAgentHandler {
                         [usize::from(*path_segment_index)]
                     .clone();
 
-                    parse_path_segment_value(raw, parameter_type).map_err(&invalid)?
+                    parse_path_segment_value(raw, parameter_type).map_err(invalid)?
                 }
 
                 MethodParameter::Query {
                     query_parameter_name,
                     parameter_type,
                 } => parse_query_parameter(query_parameter_name, query_params, parameter_type)
-                    .map_err(&invalid)?,
+                    .map_err(invalid)?,
 
                 MethodParameter::Header {
                     header_name,
@@ -437,7 +450,7 @@ impl CallAgentHandler {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
 
-                    parse_query_or_header_value(&vals, parameter_type).map_err(&invalid)?
+                    parse_query_or_header_value(&vals, parameter_type).map_err(invalid)?
                 }
 
                 MethodParameter::JsonObjectBodyField { field_index } => match &body {
@@ -701,12 +714,12 @@ mod tests {
     use test_r::test;
 
     fn oidc_session(issuer: &str, subject: &str) -> crate::custom_api::model::OidcSession {
-        use chrono::{TimeDelta, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use openidconnect::{
             EmptyAdditionalClaims, IdTokenClaims, IssuerUrl, StandardClaims, SubjectIdentifier,
         };
 
-        let issued_at = Utc::now();
+        let issued_at = Timestamp::now();
         crate::custom_api::model::OidcSession {
             subject: subject.to_string(),
             issuer: issuer.to_string(),
@@ -720,13 +733,15 @@ mod tests {
             claims: IdTokenClaims::new(
                 IssuerUrl::new(issuer.to_string()).unwrap(),
                 Vec::new(),
-                issued_at + TimeDelta::hours(1),
-                issued_at,
+                std::time::SystemTime::try_from(issued_at + SignedDuration::from_hours(1))
+                    .unwrap()
+                    .into(),
+                std::time::SystemTime::try_from(issued_at).unwrap().into(),
                 StandardClaims::new(SubjectIdentifier::new(subject.to_string())),
                 EmptyAdditionalClaims {},
             ),
             scopes: Default::default(),
-            expires_at: issued_at + TimeDelta::hours(1),
+            expires_at: issued_at + SignedDuration::from_hours(1),
         }
     }
 
@@ -1041,6 +1056,109 @@ mod tests {
         }
         let calls = harness.contexts.lock().unwrap();
         assert_ne!(calls[1].request_key, calls[2].request_key);
+    }
+
+    #[test]
+    async fn a_call_route_scopes_the_idempotency_key_by_its_session_caller() {
+        use crate::mcp::InvocationHarness;
+        use golem_common::model::{AgentInvocationOutput, AgentInvocationResult, InvocationId};
+        use golem_common::schema::{AgentConstructorSchema, AgentMethodSchema, OutputSchema};
+        use golem_service_base::custom_api::{CompiledSchema, RouteBehaviour};
+
+        let harness = InvocationHarness::new(
+            AgentInvocationOutput {
+                result: AgentInvocationResult::AgentInitialization,
+                consumed_fuel: None,
+                invocation_status: None,
+                component_revision: None,
+                agent_id: Some(AgentId::from_parts(7, 19)),
+                idempotency_key: Some(InvocationId(Uuid::from_u128(91))),
+                oplog_index: None,
+                agent_fingerprint: None,
+                background_failure: None,
+            },
+            AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::Parameters(vec![]),
+            },
+            vec![AgentMethodSchema {
+                name: "run".into(),
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::Parameters(vec![]),
+                output_schema: OutputSchema::Unit,
+                http_endpoint: vec![],
+                read_only: None,
+            }],
+        );
+        let handler = CallAgentHandler::new(harness.worker_service.clone());
+        let mut compiled = test_route(1, "/", Some("POST"), "typed");
+        let RouteBehaviour::CallAgent(behaviour) = &mut compiled.behavior else {
+            unreachable!()
+        };
+        behaviour.component_id = harness.component_id;
+        behaviour.agent_type = harness.agent_type.type_name.clone();
+        behaviour.body = RequestBodySchema::JsonBody {
+            expected: CompiledSchema {
+                graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+            },
+        };
+        let resolver = test_resolver(vec![compiled]);
+
+        let issuer = "https://login.acme.example/";
+        let mut request_keys = Vec::new();
+        for (subject, key) in [
+            (Some("alice"), "k1"),
+            (Some("alice"), "k1"),
+            (Some("bob"), "k1"),
+            (Some("alice"), "k2"),
+            (None, "k1"),
+        ] {
+            let request = poem::Request::builder()
+                .method(Method::POST)
+                .uri("/".parse().unwrap())
+                .header("host", "example.com")
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", key)
+                .body("{}".to_string());
+            let route = resolver.resolve_matching_route(&request).await.unwrap();
+            let super::super::RichRouteBehaviour::CallAgent(behaviour) = &route.route.behavior
+            else {
+                unreachable!()
+            };
+            let mut request = RichRequest::new(request);
+            if let Some(subject) = subject {
+                request.set_authenticated_session(oidc_session(issuer, subject));
+            }
+            handler
+                .handle_call_agent_behaviour(&mut request, &route, behaviour)
+                .await
+                .unwrap();
+            let calls = harness.contexts.lock().unwrap();
+            request_keys.push(calls.last().unwrap().request_key.clone());
+        }
+
+        // The key of a signed-in caller is scoped by the pair of the session's user.
+        let InvocationRequestKey::External { scope, key } = &request_keys[0] else {
+            panic!("expected a keyed request: {:?}", request_keys[0]);
+        };
+        assert_eq!(
+            scope,
+            &IdempotencyScope::Pair {
+                issuer: issuer.to_string(),
+                subject: "alice".to_string(),
+            }
+        );
+        assert_eq!(key.value, "k1");
+        // alice's retry with the same key reaches the invocation of her first attempt.
+        assert_eq!(request_keys[0], request_keys[1]);
+        // bob's key k1 is not alice's key k1, and alice's other key is another invocation.
+        assert_ne!(request_keys[0], request_keys[2]);
+        assert_ne!(request_keys[0], request_keys[3]);
+        // An anonymous caller has no scope, so its key does not deduplicate.
+        assert!(matches!(request_keys[4], InvocationRequestKey::Unkeyed(_)));
     }
 
     #[test]

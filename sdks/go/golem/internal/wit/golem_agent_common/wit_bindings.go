@@ -23,6 +23,7 @@
 //     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -64,6 +65,26 @@ const (
 )
 
 type AgentMode = uint8
+
+// One skill listed on the agent type's A2A Agent Card.
+type A2aSkill struct {
+	Id          string
+	Name        string
+	Description witTypes.Option[string]
+	Tags        []string
+	Examples    []string
+}
+
+// The A2A handler declaration of an agent type.
+type A2aDetails struct {
+	// Name of the method that handles A2A messages.
+	Handler string
+	// Media types the handler accepts. Empty when not declared.
+	Accepts []string
+	// Media types the handler produces. Empty when not declared.
+	Produces []string
+	Skills   []A2aSkill
+}
 
 const (
 	AgentTypeKindRegular    uint8 = 0
@@ -575,9 +596,14 @@ type AgentType struct {
 	Methods        []AgentMethod
 	Dependencies   []AgentDependency
 	Mode           AgentMode
-	HttpMount      witTypes.Option[HttpMountDetails]
-	Snapshotting   Snapshotting
-	Config         []AgentConfigDeclaration
+	// Whether the agent starts an invocation only while it is idle. A serial agent runs one
+	// invocation at a time; a non-serial agent admits invocations while others wait.
+	Serial       bool
+	HttpMount    witTypes.Option[HttpMountDetails]
+	Snapshotting Snapshotting
+	Config       []AgentConfigDeclaration
+	// The agent type's A2A handler. Present only when the type declares one.
+	A2a witTypes.Option[A2aDetails]
 }
 
 // An agent type deployed in the current environment

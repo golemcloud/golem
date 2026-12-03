@@ -110,7 +110,7 @@ owns the one replay/tool-generation reset. Acceptance and typed notification are
 | Inside a background call after the result | `Finished` + background `Start` without terminal | The background call repairs under its own `Start`; its effect happens once | The anchor stays open past `Finished` (`a_restart_inside_a_background_call_completes_it_once`) |
 | Trap, interrupt or suspension during the drain | `Finished` + background prefix + `Error`/`Interrupted`/`Suspend` hint | Retry policy or resume reconstructs as above; the method does not run again and the result stays. Give-up fails the agent and the queued invocations; an interrupt fails the queued invocations; neither publishes a failure for the recorded invocation | A failure after the result names no invocation (`a_trap_after_the_result_keeps_the_result`, `an_interrupt_during_the_drain_keeps_the_result`, `a_transient_failure_in_the_drain_is_retried_and_keeps_the_result`) |
 | After `AgentInvocationSettled` | `Finished` + background calls + `Settled` | Nothing of the invocation runs again; the next invocation starts | `Settled` closes the replay anchor (`a_restart_after_the_background_work_ended_repeats_nothing`) |
-| Spawned store task still active at the terminal of an invocation on the settled path (a method that uses streams, through stream inputs or a stream result, snapshot save or load including a manual update's, an oplog-processor batch or an external-tool invocation) | must not happen | `tail_work.rs` blocks the terminal until no task is active (bounded by `tail_work_settle_timeout`) | On this settled path the terminal is the last *positional* entry of the invocation; hints (stream session completion) may follow |
+| Spawned store task still active at the terminal of an invocation on the settled path (a method that uses streams, through stream inputs or a stream result, snapshot save or load including a manual update's, an oplog-processor batch or an external-tool invocation) | must not happen | `tail_work.rs` blocks the terminal until no task is active (bounded by `tail_work_settle_timeout`); on an agent that is not serial, a method that uses streams or an external-tool invocation blocks it until none of its own tasks is active or the agent is idle (`InFlightPhase::Draining`) | On this settled path the terminal is the last *positional* entry of the invocation; hints (stream session completion) may follow |
 
 ## Durable RPC (`durable_host/rpc/mod.rs`)
 
@@ -126,7 +126,7 @@ owns the one replay/tool-generation reset. Acceptance and typed notification are
 |---|---|---|
 | Durable target before `PendingAgentInvocation` commits | Caller retry re-enqueues once | Acceptance after commit |
 | Durable target mid-invocation | Target replays its own prefix and finishes; caller retry attaches | Target oplog |
-| Ephemeral target lost after acceptance | Fail-stop: no resumption, same-key retry does not re-execute; caller receives an error, not a duplicate | `reconstructed_ephemeral`, deterministic phantom id |
+| Ephemeral target lost after acceptance | Fail-stop: no resumption, same-key retry does not re-execute; caller receives an error, not a duplicate | `reconstructed_ephemeral`, deterministic target ID |
 
 ## Snapshots and updates (`durable_host/mod.rs::prepare_instance`, `worker/lifecycle.rs`)
 
@@ -234,7 +234,7 @@ stages do not.
 
 | Crash window | Recovery |
 |---|---|
-| Batch sent, plugin not confirmed | `sending_up_to` is not persisted as confirmed; the batch is re-sent with the same deterministic key (`oplog_processor_idempotency_key`: source agent, grant id, first/last index → UUIDv5), so the processor deduplicates |
+| Batch sent, plugin not confirmed | `sending_up_to` is not persisted as confirmed; the batch is re-sent with the same deterministic key (`oplog_processor_idempotency_key`: environment, source agent, installation ID, first/last index → UUIDv5), so the processor deduplicates |
 | Plugin confirmed, checkpoint not persisted | Same re-send with the same key; `confirmed_up_to` is seeded from `AgentStatusRecord.oplog_processor_checkpoints` on reload |
 
 ## External effects (not covered by Golem guarantees)

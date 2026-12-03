@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Utc};
 use golem_common::model::Pod;
 use golem_common::model::quota::{
     EnforcementAction, LeaseEpoch, ResourceDefinitionId, ResourceLimit,
 };
-use std::time::SystemTime;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum QuotaLease {
@@ -26,14 +25,14 @@ pub enum QuotaLease {
         pod: Pod,
         epoch: LeaseEpoch,
         allocated_amount: u64,
-        expires_at: DateTime<Utc>,
+        lease_ttl: Duration,
         resource_limit: ResourceLimit,
         enforcement_action: EnforcementAction,
         total_available_amount: u64,
     },
     Unlimited {
         pod: Pod,
-        expires_at: DateTime<Utc>,
+        lease_ttl: Duration,
     },
 }
 
@@ -52,13 +51,16 @@ impl From<QuotaLease> for golem_api_grpc::proto::golem::common::QuotaLease {
     fn from(value: QuotaLease) -> Self {
         use golem_api_grpc::proto::golem::common::quota_lease;
 
+        let encode_ttl = |ttl: Duration| {
+            prost_types::Duration::try_from(ttl).expect("quota lease duration fits protobuf")
+        };
         match value {
             QuotaLease::Bounded {
                 resource_definition_id,
                 pod,
                 epoch,
                 allocated_amount,
-                expires_at,
+                lease_ttl,
                 resource_limit,
                 enforcement_action,
                 total_available_amount,
@@ -68,7 +70,7 @@ impl From<QuotaLease> for golem_api_grpc::proto::golem::common::QuotaLease {
                     pod: Some(pod.into()),
                     epoch: epoch.0,
                     allocation: allocated_amount,
-                    expires_at: Some(prost_types::Timestamp::from(SystemTime::from(expires_at))),
+                    lease_ttl: Some(encode_ttl(lease_ttl)),
                     resource_limit: Some(resource_limit.into()),
                     enforcement_action:
                         golem_api_grpc::proto::golem::common::EnforcementAction::from(
@@ -78,10 +80,10 @@ impl From<QuotaLease> for golem_api_grpc::proto::golem::common::QuotaLease {
                     total_available_amount,
                 })),
             },
-            QuotaLease::Unlimited { pod, expires_at } => Self {
+            QuotaLease::Unlimited { pod, lease_ttl } => Self {
                 kind: Some(quota_lease::Kind::Unlimited(quota_lease::Unlimited {
                     pod: Some(pod.into()),
-                    expires_at: Some(prost_types::Timestamp::from(SystemTime::from(expires_at))),
+                    lease_ttl: Some(encode_ttl(lease_ttl)),
                 })),
             },
         }

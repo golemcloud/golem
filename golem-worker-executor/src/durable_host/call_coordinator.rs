@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::authorization::context::OperatorBypass;
 use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{AccessorContext, DurableAccess};
 use crate::durable_host::{
@@ -243,10 +244,31 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
+    authorize_live_permissions_at_serialized_access_with(
+        store,
+        get_ctx,
+        targets,
+        OperatorBypass::Allowed,
+    )
+    .await
+}
+
+pub(crate) async fn authorize_live_permissions_at_serialized_access_with<T, D, Ctx>(
+    store: &(impl DurableAccess<T, D> + ?Sized),
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    targets: &[golem_common::model::card::PermissionTarget],
+    bypass: OperatorBypass,
+) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError>
+where
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+{
     let mut context = AccessorContext::new(store, get_ctx);
-    authorize_live_permissions_at_serialized_initiation(
+    authorize_live_permissions_at_serialized_initiation_with(
         &mut InlineInitiationAccess::new(&mut context),
         targets,
+        bypass,
     )
     .await
 }
@@ -254,6 +276,19 @@ where
 pub(crate) async fn authorize_live_permissions_at_serialized_initiation<Ctx: WorkerCtx>(
     access: &mut (impl InitiationAccess<Ctx> + ?Sized),
     targets: &[golem_common::model::card::PermissionTarget],
+) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
+    authorize_live_permissions_at_serialized_initiation_with(
+        access,
+        targets,
+        OperatorBypass::Allowed,
+    )
+    .await
+}
+
+pub(crate) async fn authorize_live_permissions_at_serialized_initiation_with<Ctx: WorkerCtx>(
+    access: &mut (impl InitiationAccess<Ctx> + ?Sized),
+    targets: &[golem_common::model::card::PermissionTarget],
+    bypass: OperatorBypass,
 ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
     enum FastResult {
         OperatorAuthorized,
@@ -272,14 +307,14 @@ pub(crate) async fn authorize_live_permissions_at_serialized_initiation<Ctx: Wor
             if !ctx.state.replay_applications.is_empty() {
                 return FastResult::Slow;
             }
-            if ctx.operator_authorizes_current_invocation() {
+            if bypass == OperatorBypass::Allowed && ctx.operator_authorizes_current_invocation() {
                 return FastResult::OperatorAuthorized;
             }
             let published_generation = ctx
                 .state
                 .published_authority_generation
                 .load(Ordering::Acquire);
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             if ctx.state.authority().is_current_at(
                 ctx.state.card_interest_index.authority_is_open(),
                 published_generation,
@@ -321,7 +356,8 @@ pub(crate) async fn authorize_live_permissions_at_serialized_initiation<Ctx: Wor
         let owned_targets = targets.to_vec();
         let result = access
             .window(move |ctx| {
-                if ctx.operator_authorizes_current_invocation() {
+                if bypass == OperatorBypass::Allowed && ctx.operator_authorizes_current_invocation()
+                {
                     return Some(Ok(()));
                 }
                 let generation = ctx
@@ -350,25 +386,6 @@ pub(crate) async fn authorize_live_permissions_at_serialized_initiation<Ctx: Wor
         }
         drop(boundary_guard);
     }
-}
-
-pub(crate) async fn try_agent_auth_ctx_at_serialized_access<T, D, Ctx>(
-    store: &(impl DurableAccess<T, D> + ?Sized),
-    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-) -> Result<Option<AuthCtx>, WorkerExecutorError>
-where
-    T: 'static,
-    D: HasData + ?Sized,
-    Ctx: WorkerCtx,
-{
-    let mut context = AccessorContext::new(store, get_ctx);
-    let mut access = InlineInitiationAccess::new(&mut context);
-    let Some(_boundary_guard) =
-        lock_synchronized_card_event_boundary_initiation_inner(&mut access, true, false).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(access.window(|ctx| ctx.agent_auth_ctx()).await?))
 }
 
 pub(crate) async fn agent_auth_ctx_at_serialized_access<T, D, Ctx>(

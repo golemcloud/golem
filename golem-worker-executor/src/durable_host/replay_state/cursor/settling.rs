@@ -368,7 +368,7 @@ impl ReplayState {
             }
             BootstrapTail::Live if self.cursor.never_live => {
                 Err(WorkerExecutorError::Interrupted {
-                    kind: golem_service_base::error::worker_executor::InterruptKind::NeverLive,
+                    kind: golem_common::model::InterruptKind::NeverLive,
                 })
             }
             BootstrapTail::Live => {
@@ -404,7 +404,7 @@ impl ReplayState {
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::NeverLive,
+                kind: golem_common::model::InterruptKind::NeverLive,
             });
         }
         self.validate_consumed_replay_prefix().await?;

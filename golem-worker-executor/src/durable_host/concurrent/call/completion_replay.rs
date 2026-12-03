@@ -335,11 +335,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         ));
                     }
                     // Do not acquire a live-call permit while later invocations must still
-                    // replay, or for an invocation the recorded history closed; that permit
-                    // would hold their settlement open.
+                    // replay, or before the loop runs an invocation the recorded history did
+                    // not close: the repair must follow that invocation's start.
                     replay_state.await_natural_tail_end(Some(activity)).await?;
                     if primary {
-                        replay_state.await_driving_invocation(activity).await;
+                        replay_state.await_unclosed_invocation(activity).await;
                     }
                 }
                 self.prepare_incomplete_live_repair_at(

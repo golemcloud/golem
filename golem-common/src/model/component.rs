@@ -69,19 +69,13 @@ impl ComponentDto {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: config
+                            plugins_by_installation_name: config
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
-                                        diff::PluginInstallation {
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
+                                        plugin.installation_name.clone(),
+                                        plugin.to_diff(),
                                     )
                                 })
                                 .collect(),
@@ -129,22 +123,11 @@ impl ComponentDto {
                                 )
                             })
                             .collect(),
-                        plugins_by_grant_id: metadata
+                        plugins_by_installation_name: metadata
                             .provision
                             .plugins
                             .iter()
-                            .map(|plugin| {
-                                (
-                                    plugin.environment_plugin_grant_id.0,
-                                    diff::PluginInstallation {
-                                        priority: plugin.priority.0,
-                                        name: plugin.plugin_name.clone(),
-                                        version: plugin.plugin_version.clone(),
-                                        grant_id: plugin.environment_plugin_grant_id.0,
-                                        parameters: plugin.parameters.clone(),
-                                    },
-                                )
-                            })
+                            .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
                         environment_binding: metadata.environment_binding.clone(),
                         component_bindings: metadata
@@ -218,22 +201,11 @@ impl ComponentDto {
                         )
                     })
                     .collect(),
-                plugins_by_grant_id: metadata
+                plugins_by_installation_name: metadata
                     .component_provision_config()
                     .plugins
                     .iter()
-                    .map(|plugin| {
-                        (
-                            plugin.environment_plugin_grant_id.0,
-                            diff::PluginInstallation {
-                                priority: plugin.priority.0,
-                                name: plugin.plugin_name.clone(),
-                                version: plugin.plugin_version.clone(),
-                                grant_id: plugin.environment_plugin_grant_id.0,
-                                parameters: plugin.parameters.clone(),
-                            },
-                        )
-                    })
+                    .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                     .collect(),
             }
             .into(),
@@ -264,22 +236,11 @@ impl ComponentDto {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: metadata
+                            plugins_by_installation_name: metadata
                                 .provision
                                 .plugins
                                 .iter()
-                                .map(|plugin| {
-                                    (
-                                        plugin.environment_plugin_grant_id.0,
-                                        diff::PluginInstallation {
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
-                                    )
-                                })
+                                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                                 .collect(),
                         }
                         .into(),
@@ -362,7 +323,7 @@ mod tests {
             account_id: AccountId::new(),
             component_size: 0,
             metadata: metadata.into(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             wasm_hash,
             package_metadata: None,
         };
@@ -379,7 +340,7 @@ mod tests {
                     config,
                     env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
                     files_by_path: BTreeMap::new(),
-                    plugins_by_grant_id: BTreeMap::new(),
+                    plugins_by_installation_name: BTreeMap::new(),
                     environment_binding: None,
                     component_bindings: BTreeMap::new(),
                     agent_bindings: BTreeMap::new(),
@@ -403,11 +364,13 @@ mod protobuf {
     impl From<InstalledPlugin> for golem_api_grpc::proto::golem::component::PluginInstallation {
         fn from(value: InstalledPlugin) -> Self {
             Self {
-                environment_plugin_grant_id: Some(value.environment_plugin_grant_id.into()),
+                installation_id: Some(value.installation_id.into()),
+                installation_name: value.installation_name,
+                environment_plugin_grant_id: value.environment_plugin_grant_id.map(Into::into),
                 priority: value.priority.0,
                 parameters: value.parameters.into_iter().collect(),
 
-                plugin_registration_id: Some(value.plugin_registration_id.into()),
+                plugin_registration_id: value.plugin_registration_id.map(Into::into),
                 plugin_name: value.plugin_name,
                 plugin_version: value.plugin_version,
 
@@ -427,17 +390,22 @@ mod protobuf {
             value: golem_api_grpc::proto::golem::component::PluginInstallation,
         ) -> Result<Self, Self::Error> {
             Ok(Self {
+                installation_id: value
+                    .installation_id
+                    .ok_or("Missing installation_id")?
+                    .try_into()?,
+                installation_name: value.installation_name,
                 environment_plugin_grant_id: value
                     .environment_plugin_grant_id
-                    .ok_or("Missing environment_plugin_grant_id")?
-                    .try_into()?,
+                    .map(|v| v.try_into())
+                    .transpose()?,
                 priority: PluginPriority(value.priority),
                 parameters: value.parameters.into_iter().collect(),
 
                 plugin_registration_id: value
                     .plugin_registration_id
-                    .ok_or("Missing plugin_registration_id")?
-                    .try_into()?,
+                    .map(|v| v.try_into())
+                    .transpose()?,
                 plugin_name: value.plugin_name,
                 plugin_version: value.plugin_version,
 

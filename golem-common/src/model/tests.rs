@@ -1039,6 +1039,40 @@ fn timestamp_conversion() {
     assert_eq!(ts2, ts);
 }
 
+#[test]
+fn decode_rejects_a_timestamp_outside_the_calendar() {
+    use crate::serialization::{DecodeError, decode, serialize};
+
+    [i64::MAX as u64, i64::MIN as u64]
+        .into_iter()
+        .for_each(|millis| {
+            let bytes = serialize(&millis).unwrap();
+            assert!(matches!(
+                decode::<Timestamp>(&bytes),
+                Err(DecodeError::InvalidData(_))
+            ));
+        });
+
+    let bytes = serialize(&1_234u64).unwrap();
+    assert_eq!(decode::<Timestamp>(&bytes).unwrap().to_millis(), 1_234);
+}
+
+#[test]
+fn a_timestamp_before_the_epoch_round_trips() {
+    use crate::serialization::{decode, serialize};
+
+    [-1i64, -1_000].into_iter().for_each(|millis| {
+        let before = Timestamp(
+            iso8601_timestamp::Timestamp::UNIX_EPOCH
+                .checked_add(iso8601_timestamp::Duration::milliseconds(millis))
+                .unwrap(),
+        );
+        let bytes = serialize(&before).unwrap();
+        assert_eq!(bytes, serialize(&(millis as u64)).unwrap(), "{millis}");
+        assert_eq!(decode::<Timestamp>(&bytes).unwrap(), before, "{millis}");
+    });
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, BinaryCodec)]
 #[desert(evolution())]
 struct ExampleWithAccountId {
@@ -1569,6 +1603,7 @@ fn worker_filter_combination() {
 fn worker_filter_matches() {
     let component_id = ComponentId::new();
     let worker_metadata = AgentMetadata {
+        standalone_tool: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
         component_id,
         agent_type_name: Some(AgentTypeName("Worker".to_string())),
@@ -1781,6 +1816,7 @@ fn worker_filter_matches() {
 fn sandbox_metadata(never_live: bool, status: AgentStatus) -> AgentMetadata {
     let component_id = ComponentId(uuid!("15d70aa5-2e23-4ee3-b65c-4e1d702836a3"));
     AgentMetadata {
+        standalone_tool: None,
         component_id,
         agent_type_name: None,
         canonical_key: None,
@@ -1885,6 +1921,7 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
         agent_id: AgentId::from_parts(1, 1),
         agent_type_name: None,
         canonical_key: None,
+        origin: crate::model::agent::AgentOrigin::Forked,
         constructor_parameters: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
         environment_id: EnvironmentId::new(),
@@ -1920,6 +1957,7 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
     let json = serde_json::to_value(&sandbox).unwrap();
     assert_eq!(json["status"], "Sandboxed");
     assert_eq!(json["underlyingStatus"], "Interrupted");
+    assert_eq!(json["origin"], "forked");
 
     let live = dto(AgentStatus::Idle, None);
     let proto = ProtoAgentMetadata::try_from(live.clone()).unwrap();
@@ -2097,7 +2135,31 @@ fn agent_status_record_agent_mode_is_not_serialized() {
             updated_millis: 1200,
             credit_millis: Some(900),
         },
-        settling_invocation: Some(invocation_id(11)),
+        running: {
+            let mut running = crate::model::RunningInvocations::default();
+            let request = |index| crate::model::InvocationRequestRef {
+                index: OplogIndex::from_u64(index),
+                accepted_at: crate::model::Timestamp::from(1_000),
+                operation: None,
+            };
+            running.start(
+                invocation_id(11),
+                request(3),
+                crate::model::Timestamp::from(1_100),
+            );
+            running.start(
+                invocation_id(12),
+                request(4),
+                crate::model::Timestamp::from(1_200),
+            );
+            running.end(&invocation_id(11), Some(result_at(5)));
+            running.record_change(
+                &invocation_id(12),
+                OplogIndex::from_u64(6),
+                crate::model::Timestamp::from(1_300),
+            );
+            running
+        },
         agent_mode: AgentMode::Ephemeral,
         ..AgentStatusRecord::default()
     };
@@ -2130,9 +2192,10 @@ fn agent_invocation_result_redacted_debug_hides_capability_material() {
                 SchemaValue::String("svc".to_string()),
                 SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                     config_key: None,
-                    version: 0,
-                    resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                    resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),
             ],
@@ -2328,7 +2391,7 @@ fn durable_stream_session_index_rejects_unloaded_external_payload() {
 }
 
 #[test]
-fn durable_stream_session_index_rejects_unsupported_inline_payload_version() {
+fn durable_stream_session_index_rejects_unknown_inline_payload_version() {
     use crate::model::oplog::{OplogEntry, OplogPayload};
 
     let entry = OplogEntry::StreamSession {
@@ -2336,15 +2399,18 @@ fn durable_stream_session_index_rejects_unsupported_inline_payload_version() {
         entity_parent_start_index: None,
         summary: None,
         record: OplogPayload::SerializedInline {
-            bytes: vec![0xff],
+            bytes: b"\xffprivate payload".to_vec(),
             cached: None,
         },
     };
 
     let error = DurableStreamSessionIndex::default()
-        .apply_oplog_entry(OplogIndex::from_u64(1), &entry)
+        .apply_oplog_entry(OplogIndex::from_u64(7), &entry)
         .unwrap_err();
-    assert!(error.contains("unsupported serialization version"));
+    assert_eq!(
+        error,
+        "failed to decode inline durable stream session record at oplog index 7: unknown serialization version: 255"
+    );
 }
 
 #[test]

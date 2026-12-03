@@ -616,9 +616,13 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
     executor
         .invoke_and_await_agent(&component, &source, "set", data_value!(42u64))
         .await?;
-    let snapshot =
-        crate::hot_update::wait_for_snapshot_after(&executor, &source_id, OplogIndex::INITIAL)
-            .await?;
+    let snapshot = executor
+        .wait_for_snapshot_after(
+            &source_id,
+            OplogIndex::INITIAL,
+            golem_test_framework::dsl::SETTLE_TIMEOUT,
+        )
+        .await?;
     let cut = tip(&executor, &source_id).await?;
     assert!(snapshot <= cut);
     let target = executor
@@ -718,7 +722,7 @@ impl golem_worker_executor::services::quota::QuotaService for ThrottlingQuotaSer
         resource_name: golem_common::model::quota::ResourceName,
         expected_use: u64,
         previous_credit: i64,
-        previous_credit_at: Option<chrono::DateTime<chrono::Utc>>,
+        previous_credit_at: Option<jiff::Timestamp>,
     ) -> golem_worker_executor::services::quota::LeaseInterest {
         golem_worker_executor::services::quota::QuotaService::acquire(
             &golem_worker_executor::services::quota::UnlimitedQuotaService,
@@ -770,7 +774,7 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
     async fn insert(
         &self,
         id: golem_common::model::ScheduleId,
-        due: chrono::DateTime<chrono::Utc>,
+        due: jiff::Timestamp,
         shard: golem_common::model::ShardId,
         action: &[u8],
     ) -> Result<(), golem_worker_executor::storage::scheduler::SchedulerStorageError> {
@@ -791,7 +795,7 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
 
     async fn claim_due(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         assignment: &golem_common::model::ShardAssignment,
         limit: u32,
         ttl: Duration,
@@ -804,7 +808,7 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
 
     async fn count_due(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         assignment: &golem_common::model::ShardAssignment,
     ) -> Result<u64, golem_worker_executor::storage::scheduler::SchedulerStorageError> {
         self.inner.count_due(now, assignment).await
@@ -814,8 +818,8 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
         &self,
         id: &golem_common::model::ScheduleId,
         owner: uuid::Uuid,
-        until: chrono::DateTime<chrono::Utc>,
-        now: chrono::DateTime<chrono::Utc>,
+        until: jiff::Timestamp,
+        now: jiff::Timestamp,
     ) -> Result<bool, golem_worker_executor::storage::scheduler::SchedulerStorageError> {
         self.inner.extend_lease(id, owner, until, now).await
     }
@@ -824,9 +828,39 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
         &self,
         id: &golem_common::model::ScheduleId,
         owner: uuid::Uuid,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<bool, golem_worker_executor::storage::scheduler::SchedulerStorageError> {
         self.inner.ack(id, owner, now).await
+    }
+
+    async fn get_action(
+        &self,
+        id: &golem_common::model::ScheduleId,
+    ) -> Result<Option<Vec<u8>>, golem_worker_executor::storage::scheduler::SchedulerStorageError>
+    {
+        self.inner.get_action(id).await
+    }
+
+    async fn replace_action(
+        &self,
+        id: &golem_common::model::ScheduleId,
+        expected_action: &[u8],
+        action: &[u8],
+        due: jiff::Timestamp,
+    ) -> Result<bool, golem_worker_executor::storage::scheduler::SchedulerStorageError> {
+        self.inner
+            .replace_action(id, expected_action, action, due)
+            .await
+    }
+
+    async fn reschedule(
+        &self,
+        id: &golem_common::model::ScheduleId,
+        owner: uuid::Uuid,
+        due: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<bool, golem_worker_executor::storage::scheduler::SchedulerStorageError> {
+        self.inner.reschedule(id, owner, due, now).await
     }
 }
 

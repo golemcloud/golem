@@ -186,6 +186,9 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::InvalidRequest(err) => {
                     format!("Invalid Request: {}", err.details)
                 }
+                worker_execution_error::Error::NotAnAgent(err) => {
+                    format!("Not An Agent: Agent ID = {:?}", err.agent_id)
+                }
                 worker_execution_error::Error::AgentAlreadyExists(err) => {
                     format!("Worker Already Exists: Worker ID = {:?}", err.agent_id)
                 }
@@ -311,6 +314,10 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::NeverLiveEffectRefused(err) => {
                     format!("Never-Live Effect Refused: Boundary = {}", err.boundary)
                 }
+                worker_execution_error::Error::OplogExpired(err) => format!(
+                    "Oplog Expired: Worker ID = {:?}, Retained Start = {}",
+                    err.agent_id, err.retained_start
+                ),
                 worker_execution_error::Error::StaleCursor(err) => format!(
                     "Stale Oplog Cursor: Worker ID = {:?}, Next Index = {}, Reason = {:?}",
                     err.agent_id, err.next_oplog_index, err.reason

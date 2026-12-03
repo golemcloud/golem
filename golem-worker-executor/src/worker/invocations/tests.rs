@@ -19,7 +19,7 @@ use super::{
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
     InvocationRequestRef, InvocationResultPosition, OplogIndex, PendingInvocationRef,
-    RunningInvocation, Timestamp,
+    RunningInvocations, Timestamp,
 };
 use std::collections::HashMap;
 use test_r::test;
@@ -48,17 +48,19 @@ fn result(terminal: u64, end: InvocationEnd) -> InvocationResultPosition {
     }
 }
 
-fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocation {
-    RunningInvocation {
+fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocations {
+    let mut running = RunningInvocations::default();
+    running.start(
         key,
-        request: InvocationRequestRef {
+        InvocationRequestRef {
             index: index(started),
             accepted_at: Timestamp::from(1),
             operation: method("m"),
         },
-        last_change: index(last_change),
-        last_change_at: Timestamp::from(last_change * 10),
-    }
+        Timestamp::from(1),
+    );
+    running.record_change(&key, index(last_change), Timestamp::from(last_change * 10));
+    running
 }
 
 fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvocationRef {
@@ -77,10 +79,113 @@ fn states(
     results: HashMap<InvocationId, InvocationResultPosition>,
     now: u64,
 ) -> Vec<(InvocationId, InvocationState, OplogIndex)> {
-    merge_invocations(status, results, Timestamp::from(now))
+    merge_invocations(status, results, Timestamp::from(now), None)
         .into_iter()
         .map(|entry| (entry.key, entry.state, entry.last_change))
         .collect()
+}
+
+#[test]
+fn a_terminal_standalone_startup_failure_ends_only_its_unanswered_invocation() {
+    let invocation = key(1);
+    let other = key(2);
+    for not_before in [None, Some(1_000)] {
+        let mut status = AgentStatusRecord {
+            status: AgentStatus::Failed,
+            last_error_kind: Some(golem_common::model::oplog::OplogErrorKind::Recovery),
+            terminal_failure_at: Some(Timestamp::from(70)),
+            terminal_failure_index: Some(index(7)),
+            oplog_idx: index(8),
+            pending_invocations: vec![
+                pending(invocation, 2, not_before),
+                pending(other, 3, not_before),
+            ],
+            ..AgentStatusRecord::default()
+        };
+        let pending_state = if not_before.is_some() {
+            InvocationState::Scheduled
+        } else {
+            InvocationState::Pending
+        };
+        for owner in [None, Some(invocation)] {
+            let entries = merge_invocations(&status, HashMap::new(), Timestamp::from(80), owner);
+            let entry = entries
+                .iter()
+                .find(|entry| entry.key == invocation)
+                .unwrap();
+            assert_eq!(
+                entry.state,
+                if owner.is_some() {
+                    InvocationState::Failed
+                } else {
+                    pending_state
+                }
+            );
+            assert_eq!(entry.accepted_at, Some(Timestamp::from(20)));
+            if owner.is_some() {
+                assert_eq!(entry.changed_at, Timestamp::from(70));
+                assert_eq!(entry.last_change, index(7));
+            }
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|entry| entry.key == other)
+                    .unwrap()
+                    .state,
+                pending_state
+            );
+        }
+        for (end, expected) in [
+            (InvocationEnd::Completed, InvocationState::Completed),
+            (InvocationEnd::Cancelled, InvocationState::Cancelled),
+        ] {
+            let entries = merge_invocations(
+                &status,
+                HashMap::from([(invocation, result(4, end))]),
+                Timestamp::from(80),
+                Some(invocation),
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|entry| entry.key == invocation)
+                    .unwrap()
+                    .state,
+                expected
+            );
+        }
+        status.status = AgentStatus::Retrying;
+        let entries = merge_invocations(
+            &status,
+            HashMap::new(),
+            Timestamp::from(80),
+            Some(invocation),
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.key == invocation)
+                .unwrap()
+                .state,
+            pending_state
+        );
+        status.status = AgentStatus::Failed;
+        status.running = running(invocation, 4, 5);
+        for (owner, expected) in [
+            (None, InvocationState::Running),
+            (Some(invocation), InvocationState::Failed),
+        ] {
+            let entries = merge_invocations(&status, HashMap::new(), Timestamp::from(80), owner);
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|entry| entry.key == invocation)
+                    .unwrap()
+                    .state,
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -88,7 +193,7 @@ fn the_running_invocation_after_a_retry_marker_is_retrying_and_listed_once() {
     let retried = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Retrying,
-        running: Some(running(retried, 2, 3)),
+        running: running(retried, 2, 3),
         ..AgentStatusRecord::default()
     };
 
@@ -107,7 +212,7 @@ fn a_running_invocation_that_recovered_from_a_retry_is_running_again() {
     let recovered = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Running,
-        running: Some(running(recovered, 2, 3)),
+        running: running(recovered, 2, 3),
         ..AgentStatusRecord::default()
     };
 
@@ -164,7 +269,7 @@ fn a_rejection_of_the_running_invocation_ends_it() {
     let rejected = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Idle,
-        running: Some(running(rejected, 2, 2)),
+        running: running(rejected, 2, 2),
         ..AgentStatusRecord::default()
     };
 
@@ -245,7 +350,7 @@ fn invocations_are_ordered_by_their_last_change_then_by_id() {
     let status = AgentStatusRecord {
         status: AgentStatus::Suspended,
         // Started before `cancelled` was withdrawn, but suspended after it.
-        running: Some(running(waiting, 2, 9)),
+        running: running(waiting, 2, 9),
         pending_invocations: vec![pending(low, 7, None)],
         ..AgentStatusRecord::default()
     };
@@ -294,6 +399,7 @@ fn listed(
 ) -> InvocationListEntry {
     InvocationListEntry {
         key: key(key_value),
+        request_index: None,
         operation,
         state,
         accepted_at: Some(Timestamp::from(1)),

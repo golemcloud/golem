@@ -34,7 +34,72 @@ impl IndexedProducerStream {
     }
 }
 
+/// The error of a record of the oplog of `producer` that references the local stream
+/// `local_id`, which the index does not know. A record at or after the retained start can
+/// reference a registration below it, which the fold of the index does not see: that registration
+/// is expired. Any other unknown registration makes the history corrupt.
+pub(super) fn unknown_local_stream(
+    producer: &AgentId,
+    retention: crate::services::oplog::retention::OplogRetention,
+    local_id: LocalStreamId,
+) -> StreamStoreError {
+    retention
+        .check_agent_from(producer, local_id.0)
+        .err()
+        .map_or_else(
+            || {
+                StreamStoreError::CorruptHistory(
+                    "producer record references an unknown local stream registration".into(),
+                )
+            },
+            StreamStoreError::Unreadable,
+        )
+}
+
 impl ProducerStreamIndex {
+    /// An empty index of the oplog of `producer` whose retention is `retention`.
+    pub(super) fn retained_by(
+        producer: AgentId,
+        retention: crate::services::oplog::retention::OplogRetention,
+    ) -> Self {
+        Self {
+            fork_lineage: Default::default(),
+            applied_fork_cuts: Default::default(),
+            loaded_metadata: Default::default(),
+            registrations: Default::default(),
+            local_stream_ids: Default::default(),
+            entity_parent_start_indices: Default::default(),
+            coordinates: Default::default(),
+            streams: Default::default(),
+            stream_sessions: Default::default(),
+            stream_roles: Default::default(),
+            session_stream_mappings: Default::default(),
+            session_stream_counts: Default::default(),
+            session_count: Default::default(),
+            session_pages: Default::default(),
+            session_consumer_streams: Default::default(),
+            session_entity_parent_start_indices: Default::default(),
+            open_session_streams: Default::default(),
+            invocation_results: Default::default(),
+            finished_sessions: Default::default(),
+            attachments: Default::default(),
+            active_attachments_by_session_stream: Default::default(),
+            active_attachment_count: Default::default(),
+            attachment_pages: Default::default(),
+            attachment_positions: Default::default(),
+            batch_positions: Default::default(),
+            complete_for_deletion: Default::default(),
+            cascade_outbox: Default::default(),
+            consumer_journals: Default::default(),
+            external_producer_heads: Default::default(),
+            external_producer_offsets: Default::default(),
+            open_streams: Default::default(),
+            deleting: Default::default(),
+            consumer_deleting: Default::default(),
+            retained: (producer, retention),
+        }
+    }
+
     pub(super) fn apply_external_producer_state(
         &mut self,
         record: &StreamExternalProducerStateRecord,
@@ -87,9 +152,8 @@ impl ProducerStreamIndex {
             .get(&local_id)
             .copied()
             .ok_or_else(|| {
-                StreamStoreError::CorruptHistory(
-                    "producer record references an unknown local stream registration".into(),
-                )
+                let (producer, retention) = &self.retained;
+                unknown_local_stream(producer, *retention, local_id)
             })
     }
 
@@ -196,7 +260,7 @@ impl ProducerStreamIndex {
         owner: &AgentId,
         owner_fingerprint: AgentFingerprint,
     ) {
-        if let StreamSessionRecord::InvocationResult(record) = record {
+        if let StreamSessionRecord::RemoteResult(record) = record {
             let session_key =
                 record
                     .session_key
@@ -234,7 +298,7 @@ impl ProducerStreamIndex {
         self.apply_consumer_journal_record(record, owner_environment_id, owner, owner_fingerprint)?;
         let bindings: &[StreamBindingRecord] = match record {
             StreamSessionRecord::Mapping(record) => std::slice::from_ref(&record.mapping),
-            StreamSessionRecord::InvocationResult(record) => &record.stream_mappings,
+            StreamSessionRecord::RemoteResult(record) => &record.stream_mappings,
             StreamSessionRecord::Prepared(record) => &record.stream_mappings,
             _ => return Ok(()),
         };
@@ -243,9 +307,20 @@ impl ProducerStreamIndex {
             .expect("binding records have a session");
         if matches!(
             record,
-            StreamSessionRecord::Prepared(_) | StreamSessionRecord::InvocationResult(_)
+            StreamSessionRecord::Prepared(_) | StreamSessionRecord::RemoteResult(_)
         ) && bindings.len() > MAX_NEW_STREAM_HANDLES_PER_VALUE
         {
+            return Err(StreamStoreError::ValueStreamLimit);
+        }
+        self.apply_returned_bindings(session_key, bindings)
+    }
+
+    pub(super) fn apply_returned_bindings(
+        &mut self,
+        session_key: &StreamSessionKey,
+        bindings: &[StreamBindingRecord],
+    ) -> Result<(), StreamStoreError> {
+        if bindings.len() > MAX_NEW_STREAM_HANDLES_PER_VALUE {
             return Err(StreamStoreError::ValueStreamLimit);
         }
         let existing_mappings = self.session_stream_mappings.get(session_key);

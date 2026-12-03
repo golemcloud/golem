@@ -1,17 +1,23 @@
 use super::*;
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
+use golem_common::model::oplog::OplogEntry;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
-use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
-use golem_worker_executor::worker::Worker;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
 use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio_util::task::AbortOnDropHandle;
 
 #[path = "nonmatching.rs"]
 mod nonmatching;
+
+const METHOD: &str = "tcp_collect_p3";
+const CHUNK_FUNCTION: &str = "sockets::types::tcp-socket::receive-chunk";
 
 #[test]
 #[ignore = "requires the privileged managed XFS test runner"]
@@ -54,56 +60,27 @@ async fn pending_managed_xfs_storage(
         available_ephemeral_storage_byte_seconds: 1,
         available_ephemeral_storage_byte_nanoseconds_remainder: 0,
     };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = ResourceUsageMeteringConfig {
-        compute: false,
-        memory: false,
-        filesystem: true,
-    };
-    let shutdown = CancellationToken::new();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            config.filesystem_storage.mode = filesystem.clone().unwrap();
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Storage)
+        .managed_filesystem()
+        .policy(policy.clone())
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
+    let QuotaHarness {
+        context,
+        registry,
+        limits,
+        executor,
+        ..
+    } = &quota;
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .seed_agent(
+            &component,
             agent_key!("Networking", "managed-xfs-storage-seed"),
         )
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while seed.eviction_class().await.is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed permit release")?;
+    wait_evictable(&seed, "seed permit release").await?;
     let durable = mode == AgentMode::Durable;
     let name = if durable {
         agent_key!("Networking", "managed-xfs-storage")
@@ -111,38 +88,14 @@ async fn pending_managed_xfs_storage(
         agent_key!("EphemeralNetworking", "managed-xfs-storage")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "tcp_collect_p3",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "tcp_collect_p3",
-        ),
-    )
-    .await?;
-    let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
+        .await?;
+    let worker = &target.worker;
+    let owned = &target.owned;
+    let (flushed, mut flushes) = unbounded_channel();
     let usage_source: Arc<dyn ResourceUsageFlusher> = Arc::new(ObservedUsageFlusher {
-        owner: Arc::downgrade(&worker),
+        owner: Arc::downgrade(worker),
         send: flushed,
     });
     worker
@@ -152,65 +105,55 @@ async fn pending_managed_xfs_storage(
         .subscribe_capacity_updates_for_test(context.account_id)
         .await?;
     capacity_updates.borrow_and_update();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "tcp_collect_p3",
-                    data_value!(port),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(port))
                 .await
         }
     }));
-    let (mut socket, _) =
-        tokio::time::timeout(Duration::from_secs(30), listener.accept()).await??;
-    let chunk = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            executor.commit_oplog(&id).await?;
-            let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            if let Some(entry) = entries.iter().find(|e| matches!(&e.entry, PublicOplogEntry::Start(start) if start.function_name == "sockets::types::tcp-socket::receive-chunk")) {
-                return Ok::<_, anyhow::Error>(entry.oplog_index);
-            }
-            tokio::task::yield_now().await;
-        }
-    }).await.context("open receive chunk")??;
+    let (mut socket, _) = within(SETTLE_TIMEOUT, "the TCP connection", listener.accept()).await??;
+    let chunk = spin_until(GATE_TIMEOUT, "open receive chunk", move || async move {
+        let entries = executor.committed_oplog(owned).await?;
+        Ok(match entries.starts_of(CHUNK_FUNCTION).first() {
+            Some(entry) => Ok(entry.oplog_index),
+            None => Err("no receive chunk yet".to_string()),
+        })
+    })
+    .await?;
     let initial_revision = registry.current_limits().monthly_policy_revision;
-    tokio::time::timeout(Duration::from_secs(35), flushes.recv())
-        .await?
-        .context("usage dependency was not flushed")?;
-    let oplog = worker.all().oplog_service();
-    let read_stored = async || {
-        let last = oplog.get_last_index(&owned, mode).await?;
-        oplog
-            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64())
-            .await
-    };
-    let prefix = read_stored().await?;
-    let prefix_last = *prefix
-        .last_key_value()
-        .context("committed invocation prefix is empty")?
-        .0;
+    within(
+        STORAGE_FLUSH_TIMEOUT,
+        "the usage dependency flush",
+        flushes.recv(),
+    )
+    .await?
+    .context("usage dependency was not flushed")?;
+    let prefix = target.stored_oplog().await?;
+    ensure!(!prefix.is_empty(), "committed invocation prefix is empty");
     let mut raw = worker.raw_interrupt_for_test();
     let account = limits.initialize_account(context.account_id).await?;
     assert!(!account.monthly_capacity_is_exhausted_for_test(mode));
     assert!(!invocation.is_finished());
-    allocate_storage(&owned).await?;
+    allocate_storage(owned).await?;
     assert!(
         !invocation.is_finished(),
         "the invocation has not completed before storage allocation"
     );
     // No policy/rate update triggers exhaustion. Allow the periodic meter to run.
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(40), raw.recv()).await??,
+        within(
+            STORAGE_MONITOR_TIMEOUT,
+            "the storage quota stop",
+            raw.recv()
+        )
+        .await??,
         InterruptKind::Suspend(_)
     ));
     assert!(!capacity_updates.has_changed()?);
@@ -223,18 +166,10 @@ async fn pending_managed_xfs_storage(
     assert!(!account.monthly_capacity_is_exhausted_for_test(other));
     let mut byte = [0];
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), socket.read(&mut byte))
-            .await
-            .context("socket close")??,
+        within(GATE_TIMEOUT, "socket close", socket.read(&mut byte)).await??,
         0
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while worker.is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("physical window release")?;
+    target.wait_unloaded("physical window release").await?;
     worker.join_accepted_stops_for_test().await?;
     worker.retained_cleanup_for_test().await?;
     limits.run_batch_for_test().await;
@@ -265,96 +200,63 @@ async fn pending_managed_xfs_storage(
             0
         );
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(ACCRUAL_SETTLE).await;
     limits.run_batch_for_test().await;
-    assert_storage_deleted(&owned)?;
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
-    let stopped_raw = read_stored().await?;
-    assert_eq!(
-        stopped_raw.range(..=prefix_last).collect::<Vec<_>>(),
-        prefix.iter().collect::<Vec<_>>()
-    );
+    assert_storage_deleted(owned)?;
+    let history = target.raw_history().await?;
+    let stopped_raw = target.stored_oplog().await?;
+    ensure_stored_prefix(
+        &stopped_raw,
+        &prefix,
+        "the stop must keep the committed invocation prefix",
+    )?;
     assert!(
         !stopped_raw
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
-    let errors: Vec<_> = entries
-        .values()
-        .filter_map(|e| match e {
-            OplogEntry::Error { error, .. } => Some(error),
-            _ => None,
-        })
-        .collect();
+    let errors = history.errors();
     if durable {
         assert!(errors.is_empty(), "{errors:?}");
-        assert!(
-            entries
-                .values()
-                .any(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-        );
-        let suspended = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        assert!(history.suspends() > 0);
+        let suspended = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         assert_eq!(
             count_agent_invocation_pair_since(&suspended, OplogIndex::INITIAL),
             (2, 1)
         );
-        assert!(
-            suspended.iter().all(
-                |e| !matches!(&e.entry, PublicOplogEntry::End(end) if end.start_index == chunk)
-            )
-        );
-        assert!(suspended.iter().all(
-            |e| !matches!(&e.entry, PublicOplogEntry::Cancelled(end) if end.start_index == chunk)
-        ));
+        assert_eq!(suspended.call(chunk).terminal_count(), 0);
         let mut grant = policy;
         grant.available_durable_storage_byte_seconds = u64::MAX;
-        registry.set_policy(grant);
-        applied_refresh(&limits, &registry, context.account_id)
-            .await?
-            .await?;
-        executor.resume(&owned, false).await?;
-        let result = tokio::time::timeout(Duration::from_secs(30), invocation)
+        quota.grant_and_resume(grant, owned).await?;
+        let result = within(SETTLE_TIMEOUT, "the resumed invocation", invocation)
             .await???
             .into_typed::<Result<String, String>>()?;
         assert_eq!(result, Err("ErrorCode::ConnectionBroken".to_string()));
-        let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let recovered_raw = read_stored().await?;
-        let stopped_last = *stopped_raw.last_key_value().unwrap().0;
-        assert_eq!(
-            recovered_raw.range(..=stopped_last).collect::<Vec<_>>(),
-            stopped_raw.iter().collect::<Vec<_>>()
-        );
+        let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        let recovered_raw = target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &recovered_raw,
+            &stopped_raw,
+            "the recovery must keep the stopped oplog",
+        )?;
         assert_eq!(
             count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL),
             (2, 2)
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(QUIET_WINDOW, listener.accept())
                 .await
                 .is_err()
         );
     } else {
+        assert_eq!(history.suspends(), 0);
+        ensure_ephemeral_stop_error(Resource::Storage, &errors)?;
         assert!(
-            !entries
-                .values()
-                .any(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-        );
-        assert!(
-            matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)] if reason.reason == "monthly ephemeral storage exhausted"),
-            "{errors:?}"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), invocation)
+            within(GATE_TIMEOUT, "the failed invocation", invocation)
                 .await??
                 .is_err()
         );
     }
-    shutdown.cancel();
+    quota.shutdown();
     Ok(())
 }

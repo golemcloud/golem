@@ -22,10 +22,11 @@ pub type TypeId = String
 
 ///|
 /// A schema type node: a structural body plus its metadata envelope.
+#derive(Debug, Eq)
 pub(all) struct SchemaType {
   body : SchemaTypeBody
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaType with Debug::{to_repr}
@@ -36,6 +37,7 @@ pub extend SchemaType with Eq::{equal, not_equal}
 ///|
 /// The structural body of a recursive schema type. Recursive positions hold
 /// nested `SchemaType`s directly (the flat carrier holds indices instead).
+#derive(Debug, Eq)
 pub(all) enum SchemaTypeBody {
   /// Reference to a named definition in the enclosing `SchemaGraph`.
   Ref(TypeId)
@@ -53,6 +55,7 @@ pub(all) enum SchemaTypeBody {
   F64(@types.NumericRestrictions?)
   Char
   String
+  Json
   // Structural composites
   Record(Array[NamedFieldType])
   Variant(Array[VariantCaseType])
@@ -83,7 +86,7 @@ pub(all) enum SchemaTypeBody {
   // WASI P3 asynchronous values
   Future(SchemaType?)
   Stream(SchemaType?)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaTypeBody with Debug::{to_repr}
@@ -92,11 +95,12 @@ pub extend SchemaTypeBody with Debug::{to_repr}
 pub extend SchemaTypeBody with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct NamedFieldType {
   name : String
   body : SchemaType
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend NamedFieldType with Debug::{to_repr}
@@ -105,11 +109,12 @@ pub extend NamedFieldType with Debug::{to_repr}
 pub extend NamedFieldType with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct VariantCaseType {
   name : String
   payload : SchemaType?
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend VariantCaseType with Debug::{to_repr}
@@ -118,13 +123,14 @@ pub extend VariantCaseType with Debug::{to_repr}
 pub extend VariantCaseType with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct UnionBranch {
   /// Logical branch name (carried in `union` values).
   tag : String
   body : SchemaType
   discriminator : @types.DiscriminatorRule
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UnionBranch with Debug::{to_repr}
@@ -133,11 +139,12 @@ pub extend UnionBranch with Debug::{to_repr}
 pub extend UnionBranch with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct SecretSpec {
   /// Revealed payload type carried by this secret handle.
   inner : SchemaType
   category : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SecretSpec with Debug::{to_repr}
@@ -152,12 +159,13 @@ pub extend SecretSpec with Eq::{equal, not_equal}
 ///|
 /// A named type definition inside a `SchemaGraph`. `id` is the stable
 /// identifier `Ref` bodies point at; `name` is display-only.
+#derive(Debug, Eq)
 pub(all) struct SchemaTypeDef {
   id : TypeId
   /// Optional human-readable qualified name (display only).
   name : String?
   body : SchemaType
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaTypeDef with Debug::{to_repr}
@@ -171,10 +179,11 @@ pub extend SchemaTypeDef with Eq::{equal, not_equal}
 /// `id`. Definition order is the first-seen / commit order produced by the
 /// recursive walk (it mirrors the Rust `golem-schema` `Vec<SchemaTypeDef>`);
 /// it is deterministic and is NOT sorted.
+#derive(Debug, Eq)
 pub(all) struct SchemaGraph {
   defs : Array[SchemaTypeDef]
   root : SchemaType
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaGraph with Debug::{to_repr}
@@ -189,6 +198,7 @@ pub extend SchemaGraph with Eq::{equal, not_equal}
 ///|
 /// A recursive schema value. Always conceptually paired with a `SchemaGraph`
 /// (see `TypedSchemaValue`).
+#derive(Debug, Eq)
 pub(all) enum SchemaValue {
   // Primitives
   Bool(Bool)
@@ -204,6 +214,7 @@ pub(all) enum SchemaValue {
   F64(Double)
   Char(Char)
   String(String)
+  Json(String)
   // Structural composites
   Record(Array[SchemaValue])
   // case index, optional payload
@@ -240,7 +251,7 @@ pub(all) enum SchemaValue {
   Stream(GuestSchemaValueStreamHandle)
   // owned `permission-card` resource carried as an opaque, affine handle
   PermissionCard(@card.GuestPermissionCardHandle)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaValue with Debug::{to_repr}
@@ -249,10 +260,11 @@ pub extend SchemaValue with Debug::{to_repr}
 pub extend SchemaValue with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct SchemaMapEntry {
   key : SchemaValue
   value : SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaMapEntry with Debug::{to_repr}
@@ -267,10 +279,11 @@ pub extend SchemaMapEntry with Eq::{equal, not_equal}
 ///|
 /// A typed value: a self-contained schema graph paired with a value built
 /// against that schema.
+#derive(Debug, Eq)
 pub(all) struct TypedSchemaValue {
   graph : SchemaGraph
   value : SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend TypedSchemaValue with Debug::{to_repr}

@@ -52,7 +52,7 @@ fn test_card(card_id: CardId) -> Card {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -156,7 +156,6 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             function_name: HostFunctionName::MonotonicClockNow,
             invocation_id: None,
             observational_owner: None,
-            driver: Some(golem_common::base_model::OplogIndex::from_u64(4)),
             request: None,
             durable_function_type: DurableFunctionType::ReadLocal,
             span_started: Some(Box::new(started.clone())),
@@ -203,7 +202,6 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             function_name: HostFunctionName::MonotonicClockNow.to_string(),
             invocation_id: None,
             observational_owner: None,
-            driver: Some(golem_common::base_model::OplogIndex::from_u64(4)),
             request: None,
             durable_function_type: DurableFunctionType::ReadLocal.into(),
             span_started: Some(public_started),
@@ -231,7 +229,6 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
     let oplog::PublicOplogEntry::Start(start) = &encoded[0] else {
         panic!("expected start")
     };
-    assert_eq!(start.driver, Some(4));
     let projected_start = start.span_started.as_ref().unwrap();
     assert_eq!(projected_start.trace_id, origin_trace_id.to_string());
     assert_eq!(
@@ -894,6 +891,7 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         let entry = OplogEntry::Create {
             timestamp: Timestamp::from(1_700_000_123_456),
             parameters: Box::new(CreateParameters {
+                standalone_tool: None,
                 component_id: ComponentId::new(),
                 agent_type_name: None,
                 canonical_key: None,
@@ -1262,7 +1260,6 @@ fn failed_update_divergence_requests_drop_their_owned_handles() {
             parent_start_index: None,
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             carries_request: true,
             request: Some(request),
         })
@@ -1374,6 +1371,7 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
     let entry = OplogEntry::Create {
         timestamp: Timestamp::from(1_000),
         parameters: Box::new(CreateParameters {
+            standalone_tool: None,
             component_id: ComponentId::new(),
             agent_type_name: None,
             canonical_key: None,

@@ -18,7 +18,13 @@
 
 use crate::Tracing;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::{poll_until, within};
+use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
+
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentMode, AgentTypeName, InvocationFreshnessDisposition,
@@ -38,14 +44,13 @@ use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
-};
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, callers, start_with_overrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{Arc, Mutex};
@@ -66,48 +71,47 @@ const CLIENT: &str = "scheduled-ephemeral-owner";
 /// original, and records which of these duplicates the scheduler acknowledged.
 #[derive(Debug)]
 struct DuplicateWakes {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
-    delay: chrono::Duration,
+    delay: jiff::SignedDuration,
     duplicates: Arc<Mutex<Vec<ScheduleId>>>,
     acknowledged: Arc<Mutex<Vec<ScheduleId>>>,
 }
 
 impl DuplicateWakes {
     fn overrides(
-        delay: chrono::Duration,
+        delay: jiff::SignedDuration,
         acknowledged: Arc<Mutex<Vec<ScheduleId>>>,
     ) -> TestExecutorOverrides {
-        let duplicates = Arc::new(Mutex::new(Vec::new()));
         TestExecutorOverrides {
-            wrap_scheduler_storage: Some(Arc::new(move |inner| {
+            wrap_scheduler_storage: Some(
                 Arc::new(DuplicateWakes {
-                    inner,
                     delay,
-                    duplicates: duplicates.clone(),
-                    acknowledged: acknowledged.clone(),
+                    duplicates: Arc::new(Mutex::new(Vec::new())),
+                    acknowledged,
                 })
-            })),
+                .wrap_scheduler_storage(),
+            ),
             ..Default::default()
         }
     }
 }
 
 #[async_trait]
-impl SchedulerStorage for DuplicateWakes {
+impl SchedulerStorageDecorator for DuplicateWakes {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
-        due: DateTime<Utc>,
+        due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
-        self.inner.insert(id, due, shard, action).await?;
+        inner.insert(id, due, shard, action).await?;
         if matches!(
             deserialize::<ScheduledAction>(action).unwrap(),
             ScheduledAction::WakeInvocation { .. }
         ) {
             let duplicate = ScheduleId::fresh();
-            self.inner
+            inner
                 .insert(duplicate, due + self.delay, shard, action)
                 .await?;
             self.duplicates.lock().unwrap().push(duplicate);
@@ -115,45 +119,14 @@ impl SchedulerStorage for DuplicateWakes {
         Ok(())
     }
 
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: DateTime<Utc>,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: DateTime<Utc>,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        until: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-
     async fn ack(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: uuid::Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        let acknowledged = self.inner.ack(id, owner, now).await?;
+        let acknowledged = inner.ack(id, owner, now).await?;
         if acknowledged && self.duplicates.lock().unwrap().contains(id) {
             self.acknowledged.lock().unwrap().push(*id);
         }
@@ -164,22 +137,22 @@ impl SchedulerStorage for DuplicateWakes {
 /// Holds every scheduler claim until released, and observes acknowledgement of the invocation wake.
 #[derive(Debug)]
 pub(crate) struct PausedScheduler {
-    pub(crate) inner: Arc<dyn SchedulerStorage + Send + Sync>,
     pub(crate) release: tokio_util::sync::CancellationToken,
     pub(crate) invocation_wake: Mutex<Option<ScheduleId>>,
     pub(crate) acknowledged: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl SchedulerStorage for PausedScheduler {
+impl SchedulerStorageDecorator for PausedScheduler {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
-        due: DateTime<Utc>,
+        due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
-        self.inner.insert(id, due, shard, action).await?;
+        inner.insert(id, due, shard, action).await?;
         if matches!(
             deserialize::<ScheduledAction>(action).unwrap(),
             ScheduledAction::WakeInvocation { .. }
@@ -189,46 +162,26 @@ impl SchedulerStorage for PausedScheduler {
         Ok(())
     }
 
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
+        inner: &InnerSchedulerStorage,
+        now: jiff::Timestamp,
         assignment: &ShardAssignment,
         limit: u32,
         ttl: Duration,
     ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
         self.release.cancelled().await;
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: DateTime<Utc>,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: uuid::Uuid,
-        until: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
+        inner.claim_due(now, assignment, limit, ttl).await
     }
 
     async fn ack(
         &self,
+        inner: &InnerSchedulerStorage,
         id: &ScheduleId,
         owner: uuid::Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        let acknowledged = self.inner.ack(id, owner, now).await?;
+        let acknowledged = inner.ack(id, owner, now).await?;
         if acknowledged && self.invocation_wake.lock().unwrap().as_ref() == Some(id) {
             self.acknowledged.notify_one();
         }
@@ -253,6 +206,21 @@ pub(crate) struct HoldFirstSchedule {
 
 #[async_trait]
 impl Rpc for HoldFirstSchedule {
+    async fn invocation_handle(
+        &self,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
     async fn create_and_initialize(
         &self,
         target: ResolvedTarget,
@@ -283,29 +251,16 @@ impl Rpc for HoldFirstSchedule {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: golem_common::model::AgentFingerprint,
         request_key: golem_common::model::InvocationRequestKey,
         invocation: AgentInvocation,
-        scheduled_at: DateTime<Utc>,
+        scheduled_at: jiff::Timestamp,
         self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         let first = {
             let mut schedules = self.schedules.lock().unwrap();
             schedules.push((
@@ -451,7 +406,7 @@ async fn schedule(
     component: &ComponentDto,
     target_name: &str,
     hold_ms: u64,
-    due: DateTime<Utc>,
+    due: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     executor
         .invoke_and_await_agent(
@@ -461,8 +416,8 @@ async fn schedule(
             data_value!(
                 target_name.to_string(),
                 hold_ms,
-                due.timestamp() as u64,
-                due.timestamp_subsec_nanos()
+                due.as_second() as u64,
+                due.subsec_nanosecond() as u32
             ),
         )
         .await?;
@@ -492,15 +447,20 @@ async fn wait_for_effects(
     target_name: &str,
     expected: (u64, u64),
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            if effects(executor, component, target_name).await? == expected {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await?
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        format!("the effects {expected:?} on {target_name}"),
+        || async {
+            let effects = effects(executor, component, target_name).await?;
+            Ok(if effects == expected {
+                Ok(())
+            } else {
+                Err(format!("{effects:?}"))
+            })
+        },
+    )
+    .await
 }
 
 /// The ephemeral agents of the component; every test schedules exactly one.
@@ -548,7 +508,6 @@ fn scheduled_key(oplog: &[PublicOplogEntryWithIndex]) -> Option<golem_common::mo
 struct Shape {
     restarts: usize,
     scheduled_starts: usize,
-    starts: usize,
     cancellations: usize,
 }
 
@@ -565,15 +524,14 @@ fn shape(oplog: &[PublicOplogEntryWithIndex]) -> Shape {
                     PublicAgentInvocation::AgentMethodInvocation(method)
                         if Some(&method.invocation_id) == key.as_ref()))
         }),
-        starts: count(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         cancellations: count(&|entry| {
             matches!(entry, PublicOplogEntry::CancelPendingInvocation(_))
         }),
     }
 }
 
-async fn sleep_until(instant: DateTime<Utc>) {
-    if let Ok(remaining) = (instant - Utc::now()).to_std() {
+async fn sleep_until(instant: jiff::Timestamp) {
+    if let Ok(remaining) = (instant - jiff::Timestamp::now()).try_into() {
         tokio::time::sleep(remaining).await;
     }
 }
@@ -581,13 +539,19 @@ async fn sleep_until(instant: DateTime<Utc>) {
 async fn wait_for_acknowledged_duplicate(
     acknowledged: &Arc<Mutex<Vec<ScheduleId>>>,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while acknowledged.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
+    poll_until(
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        "the acknowledgement of the duplicate wake",
+        || async {
+            Ok(if acknowledged.lock().unwrap().is_empty() {
+                Err("no wake is acknowledged".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await
-    .map_err(|_| anyhow::anyhow!("the duplicate wake was never acknowledged"))
 }
 
 /// A file read on a target that cannot start now must be answered, not parked until a start.
@@ -595,15 +559,12 @@ async fn assert_inspection_is_answered(
     executor: &TestWorkerExecutor,
     target: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let read = tokio::time::timeout(
+    let _read = within(
         Duration::from_secs(3),
+        "the answer to a file read on a target that cannot start, which must not wait for a start",
         executor.get_file_contents(target, "/missing"),
     )
-    .await;
-    assert!(
-        read.is_ok(),
-        "inspecting a target that cannot start must not wait for a start"
-    );
+    .await?;
     Ok(())
 }
 
@@ -621,14 +582,15 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let acknowledged = Arc::new(Mutex::new(Vec::new()));
-    let overrides = DuplicateWakes::overrides(chrono::Duration::zero(), acknowledged.clone());
+    let overrides = DuplicateWakes::overrides(jiff::SignedDuration::ZERO, acknowledged.clone());
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
     let name = "runs-once";
-    let due = DateTime::from_timestamp_millis(Utc::now().timestamp_millis() + 12_000).unwrap();
+    let due = jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() + 12_000)
+        .unwrap();
     schedule(&executor, &component, name, 0, due).await?;
 
     let target = ephemeral_target(&executor, &component).await?;
@@ -637,19 +599,22 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
         scheduled_key(&before).is_some(),
         "the schedule must commit in the target oplog"
     );
-    let before = shape(&before);
-    assert_eq!((before.restarts, before.starts), (0, 0));
+    assert_eq!(shape(&before).restarts, 0);
+    OplogRules::of(&before)
+        .invocation_starts(Count::exactly(0))
+        .check();
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_inspection_is_answered(&executor, &target).await?;
-    assert!(Utc::now() < due, "the restart must precede the deadline");
+    assert!(
+        jiff::Timestamp::now() < due,
+        "the restart must precede the deadline"
+    );
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
 
     wait_for_effects(&executor, &component, name, (1, 1)).await?;
     assert!(
-        Utc::now() >= due,
+        jiff::Timestamp::now() >= due,
         "the target must not run before its deadline"
     );
     wait_for_acknowledged_duplicate(&acknowledged).await?;
@@ -660,7 +625,7 @@ async fn scheduled_ephemeral_target_runs_once_at_its_deadline_across_a_restart(
     Ok(())
 }
 
-/// Token cancellation across an executor restart withdraws the scheduled work and the
+/// Handle cancellation across an executor restart withdraws the scheduled work and the
 /// constructor reservation of the never-started target. An inspection of the withdrawn target is
 /// answered, and the due wake runs nothing.
 #[test]
@@ -698,12 +663,10 @@ async fn cancelled_scheduled_ephemeral_target_case(
         .store()
         .await?;
     let name = "cancelled";
-    let due = Utc::now() + chrono::Duration::seconds(20);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(20);
     schedule(&executor, &component, name, 0, due).await?;
     let target = ephemeral_target(&executor, &component).await?;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     if public_cancel {
         let key = scheduled_key(&executor.get_oplog(&target, OplogIndex::INITIAL).await?)
             .expect("the schedule must commit in the target oplog");
@@ -719,15 +682,13 @@ async fn cancelled_scheduled_ephemeral_target_case(
             .await?;
     }
     assert!(
-        Utc::now() < due,
+        jiff::Timestamp::now() < due,
         "the cancellation must precede the deadline"
     );
     executor.resume(&target, false).await?;
     assert_inspection_is_answered(&executor, &target).await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let error = executor.resume(&target, false).await.unwrap_err();
     assert!(
         error
@@ -737,14 +698,18 @@ async fn cancelled_scheduled_ephemeral_target_case(
     );
     assert_inspection_is_answered(&executor, &target).await?;
 
-    sleep_until(due + chrono::Duration::seconds(5)).await;
+    sleep_until(due + jiff::SignedDuration::from_secs(5)).await;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
-    let oplog = shape(&executor.get_oplog(&target, OplogIndex::INITIAL).await?);
+    let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    let oplog = shape(&entries);
     assert_eq!(
-        (oplog.restarts, oplog.starts, oplog.cancellations),
-        (0, 0, 2),
+        (oplog.restarts, oplog.cancellations),
+        (0, 2),
         "the cancellation must withdraw both the method and the constructor reservation"
     );
+    OplogRules::of(&entries)
+        .invocation_starts(Count::exactly(0))
+        .check();
     Ok(())
 }
 
@@ -765,29 +730,25 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let owner = executor
+    executor
         .start_agent(
             &component.id,
             agent_key!("ScheduledInvocationClient", CLIENT),
         )
         .await?;
     let name = "cancellation-behind-start";
-    let due = Utc::now() + chrono::Duration::seconds(4);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(4);
     schedule(&executor, &component, name, 0, due).await?;
     let target = ephemeral_target(&executor, &component).await?;
     let key = scheduled_key(&executor.get_oplog(&target, OplogIndex::INITIAL).await?)
         .expect("the schedule must commit in the target oplog");
-    let receipt = ScheduleId::for_invocation(
-        executor.get_worker_metadata(&target).await?.fingerprint,
-        &key,
-    );
     let mut restart = executor
         .gate_after_next_append(&target.agent_id, |entry| {
             matches!(entry, OplogEntry::Restart { .. })
         })
         .await;
 
-    tokio::time::timeout(Duration::from_secs(30), restart.entered()).await?;
+    within(SETTLE_TIMEOUT, "the restart gate", restart.entered()).await?;
     let worker = executor
         .active_agent(&OwnedAgentId::new(
             component.environment_id,
@@ -796,19 +757,12 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
         .await
         .expect("the starting target must be active")
         .primary();
-    // The client that scheduled the call, as the target recorded it.
-    let canceller = callers::agent_in(
-        owner.agent_id,
-        golem_common::model::agent::AgentTypeName("ScheduledInvocationClient".to_string()),
-        executor.get_worker_metadata(&owner).await?.fingerprint,
-        component.environment_id,
-    )
-    .immediate;
-    let mut cancellation = Box::pin(worker.cancel_scheduled_invocation(key, receipt, &canceller));
+    let mut cancellation = Box::pin(worker.cancel_invocation(key));
     assert!(futures::poll!(&mut cancellation).is_pending());
     drop(restart);
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(30), cancellation).await??,
+    assert_ne!(
+        within(SETTLE_TIMEOUT, "the cancellation", cancellation).await??,
+        golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn,
         "a cancellation behind the begun start must cancel nothing"
     );
 
@@ -822,8 +776,8 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
 }
 
 /// The scheduling call commits on the target, but its response is lost and the caller restarts.
-/// The repair finds the target the first attempt created, schedules the same key again and gets
-/// the original receipt: one target, one scheduled invocation, one execution.
+/// The repair finds the target the first attempt created and schedules the same key again: one
+/// target, one scheduled invocation, one execution.
 #[test]
 #[timeout("3m")]
 async fn ambiguous_ephemeral_schedule_retry_reuses_the_created_target(
@@ -885,8 +839,8 @@ async fn lost_schedule_response_case(
     let client = agent_key!("ScheduledInvocationClient", CLIENT);
     executor.start_agent(&component.id, client.clone()).await?;
     let name = "lost-schedule-response";
-    let due = Utc::now() + chrono::Duration::seconds(15);
-    let input = data_value!(name.to_string(), 0u64, due.timestamp() as u64, 0u32);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(15);
+    let input = data_value!(name.to_string(), 0u64, due.as_second() as u64, 0u32);
     let key = IdempotencyKey::fresh();
     let invocation = {
         let executor = executor.clone();
@@ -906,20 +860,20 @@ async fn lost_schedule_response_case(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), held.notified()).await?;
+    within(SETTLE_TIMEOUT, "the held signal", held.notified()).await?;
     let created = ephemeral_target(&executor, &component).await?;
     if !commit {
         // Starting the target now would run its constructor and use it up before the schedule.
         assert_inspection_is_answered(&executor, &created).await?;
     }
-    let pending_before_loss = shape(&executor.get_oplog(&created, OplogIndex::INITIAL).await?);
+    let pending_before_loss_entries = executor.get_oplog(&created, OplogIndex::INITIAL).await?;
+    let pending_before_loss = shape(&pending_before_loss_entries);
     invocation.abort();
     let _ = invocation.await;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    let executor = executor.restart(Teardown::Drop).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &client,
@@ -929,10 +883,10 @@ async fn lost_schedule_response_case(
         ),
     )
     .await??;
-    assert_eq!(
-        (pending_before_loss.restarts, pending_before_loss.starts),
-        (0, 0)
-    );
+    assert_eq!(pending_before_loss.restarts, 0);
+    OplogRules::of(&pending_before_loss_entries)
+        .invocation_starts(Count::exactly(0))
+        .check();
 
     let schedules = schedules.lock().unwrap().clone();
     assert_eq!(schedules.len(), 2, "{schedules:?}");
@@ -951,7 +905,10 @@ async fn lost_schedule_response_case(
     );
     let target = ephemeral_target(&executor, &component).await?;
     assert_eq!(target.agent_id, schedules[0].0);
-    assert!(Utc::now() < due, "the repair must precede the deadline");
+    assert!(
+        jiff::Timestamp::now() < due,
+        "the repair must precede the deadline"
+    );
     assert_eq!(
         effects(&executor, &component, name).await?,
         (0, 0),
@@ -986,24 +943,23 @@ async fn scheduled_ephemeral_target_lost_after_it_began_never_runs(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let acknowledged = Arc::new(Mutex::new(Vec::new()));
-    let overrides = DuplicateWakes::overrides(chrono::Duration::seconds(10), acknowledged.clone());
+    let overrides =
+        DuplicateWakes::overrides(jiff::SignedDuration::from_secs(10), acknowledged.clone());
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
     let name = "lost-after-begin";
-    let due = Utc::now() + chrono::Duration::seconds(4);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(4);
     schedule(&executor, &component, name, 0, due).await?;
     let target = ephemeral_target(&executor, &component).await?;
     let mut started = executor
         .gate_next_invocation_started_append(&target.agent_id)
         .await;
-    tokio::time::timeout(Duration::from_secs(30), started.entered()).await?;
+    within(SETTLE_TIMEOUT, "the started gate", started.entered()).await?;
     started.abort();
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     wait_for_acknowledged_duplicate(&acknowledged).await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
     let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
@@ -1011,12 +967,14 @@ async fn scheduled_ephemeral_target_lost_after_it_began_never_runs(
         scheduled_key(&oplog).is_some(),
         "the scheduled invocation must still be pending"
     );
-    let oplog = shape(&oplog);
     assert_eq!(
-        (oplog.restarts, oplog.starts),
-        (1, 0),
+        shape(&oplog).restarts,
+        1,
         "the begun marker must be committed before guest code runs"
     );
+    OplogRules::of(&oplog)
+        .invocation_starts(Count::exactly(0))
+        .check();
     Ok(())
 }
 
@@ -1034,18 +992,14 @@ async fn deleted_scheduled_ephemeral_target_is_not_recreated_by_its_wake(
     let _release_on_drop = release.clone().drop_guard();
     let acknowledged = Arc::new(tokio::sync::Notify::new());
     let overrides = TestExecutorOverrides {
-        wrap_scheduler_storage: Some(Arc::new({
-            let release = release.clone();
-            let acknowledged = acknowledged.clone();
-            move |inner| {
-                Arc::new(PausedScheduler {
-                    inner,
-                    release: release.clone(),
-                    invocation_wake: Mutex::new(None),
-                    acknowledged: acknowledged.clone(),
-                })
-            }
-        })),
+        wrap_scheduler_storage: Some(
+            Arc::new(PausedScheduler {
+                release: release.clone(),
+                invocation_wake: Mutex::new(None),
+                acknowledged: acknowledged.clone(),
+            })
+            .wrap_scheduler_storage(),
+        ),
         ..Default::default()
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -1054,19 +1008,24 @@ async fn deleted_scheduled_ephemeral_target_is_not_recreated_by_its_wake(
         .store()
         .await?;
     let name = "deleted";
-    let due = Utc::now();
+    let due = jiff::Timestamp::now();
     schedule(&executor, &component, name, 0, due).await?;
     let target = ephemeral_target(&executor, &component).await?;
     let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
     assert!(scheduled_key(&oplog).is_some());
-    let oplog = shape(&oplog);
-    assert_eq!((oplog.restarts, oplog.starts), (0, 0));
+    assert_eq!(shape(&oplog).restarts, 0);
+    OplogRules::of(&oplog)
+        .invocation_starts(Count::exactly(0))
+        .check();
     executor.delete_worker(&target).await?;
 
     release.cancel();
-    tokio::time::timeout(Duration::from_secs(60), acknowledged.notified())
-        .await
-        .map_err(|_| anyhow::anyhow!("the invocation wake was never acknowledged"))?;
+    within(
+        Duration::from_secs(60),
+        "the acknowledgement of the invocation wake",
+        acknowledged.notified(),
+    )
+    .await?;
     assert_eq!(effects(&executor, &component, name).await?, (0, 0));
     assert_eq!(executor.get_worker_metadata_opt(&target).await?, None);
     Ok(())

@@ -82,6 +82,25 @@ import { Result } from '../host/result';
 import { PrincipalRef } from '../caller';
 import { AgentStream, agentStreamFromHandle, agentStreamToHandle } from './agentStream';
 import { Uuid } from '../uuid';
+import type { JsonValue } from './ref';
+import { assertJsonValue, parseJsonValue, stringifyJsonValue } from '../internal/schema-model/json';
+import {
+  ARTIFACT_CASE,
+  BINARY_INLINE_CASE,
+  BINARY_PART_CASE,
+  BINARY_URL_CASE,
+  DATA_PART_CASE,
+  PROGRESS_CASE,
+  standardMultimodalType,
+  taskUpdateType,
+  TEXT_PART_CASE,
+} from '../internal/schema-model/multimodalShape';
+import type {
+  Multimodal,
+  PartAnnotations,
+  StandardPart,
+  TaskUpdate,
+} from '../newTypes/multimodalAdvanced';
 
 /**
  * Hidden brand key carried by every marker schema. The value is a
@@ -353,6 +372,27 @@ function uuidMarker(): MarkerSchema<Uuid, 'rich'> {
     fromValue: (sv) => (sv as { tag: 'uuid'; value: Uuid }).value,
   });
   return marker(validate, descriptor);
+}
+
+function jsonMarker(): MarkerSchema<JsonValue, 'rich'> {
+  const validate: Validator<JsonValue> = (value) => {
+    try {
+      assertJsonValue(value);
+      return ok(value);
+    } catch (error) {
+      return fail(String(error));
+    }
+  };
+  return marker(validate, () => ({
+    graph: { defs: new Map(), root: t.json() },
+    toValue: (value) => {
+      return v.json(stringifyJsonValue(value));
+    },
+    fromValue: (value) => {
+      if (value.tag !== 'json') throw new TypeError('Expected a JSON schema value');
+      return parseJsonValue(value.value);
+    },
+  }));
 }
 
 function isDatetime(value: unknown): value is Datetime {
@@ -1084,6 +1124,239 @@ function multimodalMarker(
 }
 
 // ============================================================
+// Rich nodes: the standard multimodal value and the task update
+// ============================================================
+
+const PART_KINDS = ['text', 'binary', 'data'] as const;
+
+function standardPartIssue(part: unknown): string | undefined {
+  if (part === null || typeof part !== 'object') return 'a part must be an object';
+  const p = part as Record<string, unknown>;
+  switch (p.tag) {
+    case 'text':
+      if (typeof p.text !== 'string') return 'a text part needs a string `text`';
+      break;
+    case 'binary': {
+      const c = p.content as { tag?: unknown; val?: unknown } | undefined;
+      const valid =
+        (c?.tag === 'inline' && c.val instanceof Uint8Array) ||
+        (c?.tag === 'url' && typeof c.val === 'string');
+      if (!valid)
+        return 'a binary part needs `content` of { tag: "inline", val: Uint8Array } or { tag: "url", val: string }';
+      break;
+    }
+    case 'data':
+      try {
+        assertJsonValue(p.data);
+      } catch (error) {
+        return `a data part needs JSON \`data\`: ${String(error)}`;
+      }
+      break;
+    default:
+      return `a part tag must be one of ${PART_KINDS.join(', ')}`;
+  }
+  if (p.mediaType !== undefined && typeof p.mediaType !== 'string')
+    return '`mediaType` must be a string';
+  if (p.filename !== undefined && typeof p.filename !== 'string')
+    return '`filename` must be a string';
+  if (p.metadata !== undefined) {
+    if (p.metadata === null || typeof p.metadata !== 'object' || Array.isArray(p.metadata))
+      return '`metadata` must be an object';
+    try {
+      for (const value of Object.values(p.metadata)) assertJsonValue(value);
+    } catch (error) {
+      return `\`metadata\` values must be JSON: ${String(error)}`;
+    }
+  }
+  return undefined;
+}
+
+function standardMultimodalIssue(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return 'Expected an array of standard multimodal parts';
+  for (const part of value) {
+    const issue = standardPartIssue(part);
+    if (issue !== undefined) return `Invalid standard multimodal part: ${issue}`;
+  }
+  return undefined;
+}
+
+function optionalString(value: string | undefined): SchemaValue {
+  return v.option(value === undefined ? undefined : v.string(value));
+}
+
+function standardPartToValue(part: StandardPart): SchemaValue {
+  const annotations = [
+    optionalString(part.mediaType),
+    optionalString(part.filename),
+    v.option(
+      part.metadata === undefined
+        ? undefined
+        : v.map(
+            Object.entries(part.metadata).map(([key, value]) => ({
+              key: v.string(key),
+              value: v.json(stringifyJsonValue(value)),
+            })),
+          ),
+    ),
+  ];
+  switch (part.tag) {
+    case 'text':
+      return v.variant(TEXT_PART_CASE, v.record([v.string(part.text), ...annotations]));
+    case 'binary': {
+      const content =
+        part.content.tag === 'inline'
+          ? v.variant(BINARY_INLINE_CASE, v.binary(part.content.val))
+          : v.variant(BINARY_URL_CASE, v.url(part.content.val));
+      return v.variant(BINARY_PART_CASE, v.record([content, ...annotations]));
+    }
+    case 'data':
+      return v.variant(
+        DATA_PART_CASE,
+        v.record([v.json(stringifyJsonValue(part.data)), ...annotations]),
+      );
+  }
+}
+
+function standardPartFromValue(sv: SchemaValue): StandardPart {
+  const variant = sv as Extract<SchemaValue, { tag: 'variant' }>;
+  const [first, mediaType, filename, metadata] = (
+    variant.payload as Extract<SchemaValue, { tag: 'record' }>
+  ).fields as [
+    SchemaValue,
+    Extract<SchemaValue, { tag: 'option' }>,
+    Extract<SchemaValue, { tag: 'option' }>,
+    Extract<SchemaValue, { tag: 'option' }>,
+  ];
+  const annotations: PartAnnotations = {};
+  if (mediaType.value !== undefined)
+    annotations.mediaType = (mediaType.value as Extract<SchemaValue, { tag: 'string' }>).value;
+  if (filename.value !== undefined)
+    annotations.filename = (filename.value as Extract<SchemaValue, { tag: 'string' }>).value;
+  if (metadata.value !== undefined) {
+    const entries = (metadata.value as Extract<SchemaValue, { tag: 'map' }>).entries;
+    const record: Record<string, JsonValue> = {};
+    for (const entry of entries) {
+      const key = (entry.key as Extract<SchemaValue, { tag: 'string' }>).value;
+      // A plain assignment of `__proto__` would replace the prototype instead of adding a key.
+      Object.defineProperty(record, key, {
+        value: parseJsonValue((entry.value as Extract<SchemaValue, { tag: 'json' }>).value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    annotations.metadata = record;
+  }
+  switch (variant.caseIndex) {
+    case TEXT_PART_CASE:
+      return {
+        tag: 'text',
+        text: (first as Extract<SchemaValue, { tag: 'string' }>).value,
+        ...annotations,
+      };
+    case BINARY_PART_CASE: {
+      const content = first as Extract<SchemaValue, { tag: 'variant' }>;
+      return {
+        tag: 'binary',
+        content:
+          content.caseIndex === BINARY_INLINE_CASE
+            ? {
+                tag: 'inline',
+                val: (content.payload as Extract<SchemaValue, { tag: 'binary' }>).bytes,
+              }
+            : { tag: 'url', val: (content.payload as Extract<SchemaValue, { tag: 'url' }>).value },
+        ...annotations,
+      };
+    }
+    case DATA_PART_CASE:
+      return {
+        tag: 'data',
+        data: parseJsonValue((first as Extract<SchemaValue, { tag: 'json' }>).value),
+        ...annotations,
+      };
+    default:
+      throw new Error(`standard multimodal: unknown part case ${variant.caseIndex}`);
+  }
+}
+
+function standardMultimodalToValue(value: Multimodal): SchemaValue {
+  return v.list(value.map(standardPartToValue));
+}
+
+function standardMultimodalFromValue(sv: SchemaValue): Multimodal {
+  return (sv as Extract<SchemaValue, { tag: 'list' }>).elements.map(standardPartFromValue);
+}
+
+function standardMultimodalMarker(): MarkerSchema<Multimodal, 'multimodal'> {
+  const validate: Validator<Multimodal> = (value) => {
+    const issue = standardMultimodalIssue(value);
+    return issue === undefined ? ok(value as Multimodal) : fail(issue);
+  };
+  const descriptor: MarkerDescriptor = () => ({
+    graph: { defs: new Map(), root: standardMultimodalType() },
+    toValue: (value) => standardMultimodalToValue(value as Multimodal),
+    fromValue: standardMultimodalFromValue,
+  });
+  return marker<Multimodal, 'multimodal'>(validate, descriptor);
+}
+
+function taskUpdateMarker(): MarkerSchema<TaskUpdate, 'rich'> {
+  const validate: Validator<TaskUpdate> = (value) => {
+    if (value === null || typeof value !== 'object') return fail('Expected a task update');
+    const u = value as Record<string, unknown>;
+    if (u.tag === 'artifact') {
+      if (typeof u.id !== 'string') return fail('An artifact update needs a string `id`');
+      if (typeof u.append !== 'boolean' || typeof u.last !== 'boolean')
+        return fail('An artifact update needs boolean `append` and `last`');
+    } else if (u.tag !== 'progress') {
+      return fail('A task update tag must be `progress` or `artifact`');
+    }
+    const issue = standardMultimodalIssue(u.parts);
+    return issue === undefined ? ok(value as TaskUpdate) : fail(issue);
+  };
+  const descriptor: MarkerDescriptor = () => ({
+    graph: { defs: new Map(), root: taskUpdateType() },
+    toValue: (value) => {
+      const update = value as TaskUpdate;
+      return update.tag === 'progress'
+        ? v.variant(PROGRESS_CASE, standardMultimodalToValue(update.parts))
+        : v.variant(
+            ARTIFACT_CASE,
+            v.record([
+              v.string(update.id),
+              standardMultimodalToValue(update.parts),
+              v.bool(update.append),
+              v.bool(update.last),
+            ]),
+          );
+    },
+    fromValue: (sv) => {
+      const variant = sv as Extract<SchemaValue, { tag: 'variant' }>;
+      if (variant.caseIndex === PROGRESS_CASE)
+        return { tag: 'progress', parts: standardMultimodalFromValue(variant.payload!) };
+      const [id, parts, append, last] = (variant.payload as Extract<SchemaValue, { tag: 'record' }>)
+        .fields;
+      return {
+        tag: 'artifact',
+        id: (id as Extract<SchemaValue, { tag: 'string' }>).value,
+        parts: standardMultimodalFromValue(parts),
+        append: (append as Extract<SchemaValue, { tag: 'bool' }>).value,
+        last: (last as Extract<SchemaValue, { tag: 'bool' }>).value,
+      };
+    },
+  });
+  return marker<TaskUpdate, 'rich'>(validate, descriptor);
+}
+
+function multimodal(): MarkerSchema<Multimodal, 'multimodal'>;
+function multimodal(cases: MultimodalCase[]): MarkerSchema<MultimodalElement[], 'multimodal'>;
+function multimodal(
+  cases?: MultimodalCase[],
+): MarkerSchema<Multimodal, 'multimodal'> | MarkerSchema<MultimodalElement[], 'multimodal'> {
+  return cases === undefined ? standardMultimodalMarker() : multimodalMarker(cases);
+}
+
+// ============================================================
 // Option (WIT `option<inner>`)
 // ============================================================
 
@@ -1268,6 +1541,7 @@ export const s = {
   // Scalars Standard Schema can't pin.
   char: () => charMarker(),
   uuid: () => uuidMarker(),
+  json: () => jsonMarker(),
   datetime: () => datetimeMarker(),
   duration: () => durationMarker(),
   url: () => urlMarker(),
@@ -1298,8 +1572,10 @@ export const s = {
   // A principal's identity carried as data (the named record `principal-ref`).
   principalRef: () => principalRefMarker(),
 
-  // Rich nodes.
-  multimodal: (cases: MultimodalCase[]) => multimodalMarker(cases),
+  // Rich nodes. `s.multimodal()` is the standard value that A2A, MCP and the
+  // other protocols share; `s.multimodal(cases)` is a custom multimodal.
+  multimodal,
+  taskUpdate: () => taskUpdateMarker(),
   unstructuredText: (opts?: UnstructuredTextOpts) => unstructuredTextMarker(opts),
   unstructuredBinary: (opts?: UnstructuredBinaryOpts) => unstructuredBinaryMarker(opts),
 

@@ -1,4 +1,41 @@
 ///|
+test "JSON fingerprint is distinct and shape roles need their shape" {
+  let graph = empty_graph()
+  let json = schema_type(Json)
+  assert_true(
+    schema_fingerprint_v1(graph, Some(json)) !=
+    schema_fingerprint_v1(graph, Some(schema_type(String))),
+  )
+  let digests : Array[String] = []
+  for role in [@types.Other("standard-multimodal"), @types.Other("task-update")] {
+    let root : SchemaType = {
+      body: Json,
+      metadata: { ..empty_metadata(), role: Some(role), },
+    }
+    let digest = schema_fingerprint_v1({ defs: [], root, }, Some(root)).to_hex()
+    assert_true(!digests.contains(digest))
+    digests.push(digest)
+  }
+  for role in [@types.StandardMultimodal, @types.TaskUpdate] {
+    let root : SchemaType = {
+      body: Json,
+      metadata: { ..empty_metadata(), role: Some(role), },
+    }
+    try schema_fingerprint_v1({ defs: [], root, }, Some(root)) catch {
+      InvalidSchema(_) => ()
+      error => fail(repr(error))
+    } noraise {
+      _ => fail("a shape role without its shape was accepted")
+    }
+  }
+  for root in [standard_multimodal_type(), task_update_type()] {
+    let digest = schema_fingerprint_v1({ defs: [], root, }, Some(root)).to_hex()
+    assert_true(!digests.contains(digest))
+    digests.push(digest)
+  }
+}
+
+///|
 fn empty_graph() -> SchemaGraph {
   { defs: [], root: schema_type(String), }
 }
@@ -160,4 +197,17 @@ test "set restrictions normalize and reject duplicates" {
   } noraise {
     _ => fail("expected duplicate set value error")
   }
+}
+
+///|
+test "the standard shapes have the host's fingerprints" {
+  let graph = empty_graph()
+  assert_eq(
+    schema_fingerprint_v1(graph, Some(standard_multimodal_type())).to_hex(),
+    "e63dbcc5c55aeff221d4ae7bc0717963151a79145504ba92ee596ff927ce78a6",
+  )
+  assert_eq(
+    schema_fingerprint_v1(graph, Some(task_update_type())).to_hex(),
+    "24fe117264a0814aa8442754cffabf5c5002e91641fb483b4fa88e2d500c1e00",
+  )
 }

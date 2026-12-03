@@ -57,7 +57,7 @@ extern "wasm" fn set_tool_client_result_node(
 ///|
 fn tool_client_reply_secret() -> Unit {
   let node = Array::make(32, b'\x00')
-  node[0] = b'\x20'
+  node[0] = b'\x21'
   node[8] = b'\x2a'
   set_tool_client_result_node(
     tool_client_bytes_pointer(Bytes::from_array(node)),
@@ -87,7 +87,8 @@ fn start_output_invocation(
 }
 
 ///|
-priv suberror UnknownCollectedFailure derive(Debug)
+#derive(Debug)
+priv suberror UnknownCollectedFailure
 
 ///|
 test "collection maps unknown channel errors without hiding sibling outcomes" {

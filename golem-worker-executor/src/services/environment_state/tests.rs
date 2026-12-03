@@ -8,11 +8,10 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{
     AgentFileContentHash, AgentTypeName, RegisteredAgentType, ResolvedAgentType,
 };
-use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
-};
+use golem_common::model::agent_secret::{AgentSecretId, CanonicalAgentSecretPath};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{
     AgentFilePath, AgentFilePermissions, ComponentId, ComponentName, ComponentRevision,
     InitialAgentFile,
@@ -387,7 +386,7 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
         environment_name: EnvironmentName::try_from("test").unwrap(),
         component_size: 0,
         metadata: ComponentMetadata::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         wasm_hash: Default::default(),
         package_metadata: None,
         object_store_key: String::new(),
@@ -1372,8 +1371,61 @@ type ExactKey = (EnvironmentId, DeploymentRevision);
 type LiveKey = (EnvironmentId, ComponentId, ComponentRevision);
 type DeploymentResponse = Result<Option<ToolDeploymentState>, RegistryServiceError>;
 
+#[test]
+async fn environment_owner_lookup_is_uncached_and_never_falls_back() {
+    let registry = Arc::new(MockRegistryService::default());
+    let service = registry.service();
+    let id = EnvironmentId::new();
+    let foreign = EnvironmentId::new();
+    let owner = |environment: &str| EnvironmentOwnerPattern::Environment {
+        account: "owner@example.com".into(),
+        application: "app".try_into().unwrap(),
+        environment: environment.try_into().unwrap(),
+    };
+    registry.owners.lock().unwrap().insert(id, owner("old"));
+    registry
+        .owners
+        .lock()
+        .unwrap()
+        .insert(foreign, owner("foreign"));
+    assert_eq!(
+        service.get_environment_owner(id).await.unwrap(),
+        Some(owner("old"))
+    );
+    registry.owners.lock().unwrap().insert(id, owner("new"));
+    assert_eq!(
+        service.get_environment_owner(id).await.unwrap(),
+        Some(owner("new"))
+    );
+    assert_eq!(
+        service.get_environment_owner(foreign).await.unwrap(),
+        Some(owner("foreign"))
+    );
+    registry.owners.lock().unwrap().remove(&id);
+    assert_eq!(service.get_environment_owner(id).await.unwrap(), None);
+    registry
+        .owner_errors
+        .lock()
+        .unwrap()
+        .push_back(RegistryServiceError::InternalServerError(
+            "temporary outage".into(),
+        ));
+    assert!(service.get_environment_owner(foreign).await.is_err());
+    assert_eq!(
+        service.get_environment_owner(foreign).await.unwrap(),
+        Some(owner("foreign"))
+    );
+    assert_eq!(
+        *registry.owner_calls.lock().unwrap(),
+        vec![id, id, foreign, id, foreign, foreign]
+    );
+}
+
 #[derive(Default)]
 struct MockRegistryService {
+    owners: std::sync::Mutex<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    owner_errors: std::sync::Mutex<VecDeque<RegistryServiceError>>,
+    owner_calls: std::sync::Mutex<Vec<EnvironmentId>>,
     exact: std::sync::Mutex<HashMap<ExactKey, VecDeque<DeploymentResponse>>>,
     live: std::sync::Mutex<HashMap<LiveKey, Option<ToolDeploymentState>>>,
     exact_calls: std::sync::Mutex<Vec<ExactKey>>,
@@ -1403,6 +1455,22 @@ impl MockRegistryService {
 
 #[async_trait::async_trait]
 impl RegistryService for MockRegistryService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        self.owner_calls.lock().unwrap().push(environment_id);
+        if let Some(error) = self.owner_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.owners
+            .lock()
+            .unwrap()
+            .get(&environment_id)
+            .cloned()
+            .ok_or_else(|| RegistryServiceError::NotFound("environment unavailable".into()))
+    }
+
     async fn resolve_mcp_import(
         &self,
         _: &golem_common::model::mcp_import::McpImportSource,
@@ -1582,9 +1650,11 @@ impl RegistryService for MockRegistryService {
     async fn get_agent_secret_revision(
         &self,
         _: EnvironmentId,
+        _: golem_common::model::agent_secret::AgentSecretOwner,
         _: AgentSecretId,
         _: CanonicalAgentSecretPath,
-        _: AgentSecretRevision,
+        _: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        _: golem_common::model::agent_secret::AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, RegistryServiceError> {
         unimplemented!()
     }

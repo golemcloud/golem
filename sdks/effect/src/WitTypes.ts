@@ -22,6 +22,9 @@ import {
 } from "./internal/schema-model/permissionCardHandle.js"
 import { GuestSecretHandle, isGuestSecretHandle } from "./internal/schema-model/secretHandle.js"
 import type { StreamError } from "./internal/schema-model/errors.js"
+import type { JsonValue } from "./SchemaRef.js"
+import { assertJsonValue } from "./internal/schema-model/json.js"
+import { isStandardMultimodal, isTaskUpdate } from "./internal/schema-model/multimodalShape.js"
 
 /**
  * Annotation key used by the codec to override the default WIT primitive
@@ -339,6 +342,9 @@ export type WitSchemaNode =
   | { readonly tag: "path"; readonly spec: PathSpec }
   | { readonly tag: "url"; readonly restrictions: UrlRestrictions }
   | { readonly tag: "uuid" }
+  | { readonly tag: "json" }
+  | { readonly tag: "standard-multimodal" }
+  | { readonly tag: "task-update" }
   | { readonly tag: "datetime" }
   | { readonly tag: "duration" }
   | { readonly tag: "quantity"; readonly spec: QuantitySpec }
@@ -406,6 +412,41 @@ export const Url = (restrictions: UrlRestrictions = {}): Schema.String & WitSche
   Schema.String.pipe(
     Schema.annotate({ [witSchemaNodeAnnotationKey]: { tag: "url", restrictions } }),
   )
+
+/**
+ * The standard multimodal value: text, binary and JSON data parts. It is the
+ * value that A2A, MCP and the other Golem protocols share, and the only input
+ * an A2A handler accepts.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const StandardMultimodal = native(isStandardMultimodal, {
+  tag: "standard-multimodal",
+}).pipe(metadata({ role: { tag: "standard-multimodal" } }))
+
+/**
+ * A progress or artifact update that an A2A handler streams.
+ *
+ * @since 2.0.0
+ * @category schemas
+ */
+export const TaskUpdate = native(isTaskUpdate, { tag: "task-update" }).pipe(
+  metadata({ role: { tag: "task-update" } }),
+)
+
+/** Native JSON with at most 127 nested arrays or objects. @since 2.0.0 @category schemas */
+export const Json = native(
+  (value): value is JsonValue => {
+    try {
+      assertJsonValue(value)
+      return true
+    } catch {
+      return false
+    }
+  },
+  { tag: "json" },
+)
 
 const isDatetime = (u: unknown): u is DatetimeValue =>
   typeof u === "object" &&

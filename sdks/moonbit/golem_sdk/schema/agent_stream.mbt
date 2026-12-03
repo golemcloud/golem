@@ -45,12 +45,13 @@ pub struct AgentStreamWriter[T] {
 
 ///|
 /// Result of transferring one or more values to an agent stream.
+#derive(Debug, Eq)
 pub(all) enum AgentStreamWriteOutcome {
   /// The transport accepted every value in the write.
   Accepted
   /// The readable endpoint was dropped before every value was accepted.
   PeerDropped
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentStreamWriteOutcome with Debug::{to_repr}
@@ -61,6 +62,7 @@ pub extend AgentStreamWriteOutcome with Eq::{equal, not_equal}
 ///|
 /// Failures specific to consuming a typed agent stream. Canonical operation
 /// cancellation is propagated unchanged rather than wrapped in this error.
+#derive(Debug, Eq)
 pub suberror AgentStreamReadError {
   /// The affine readable endpoint was already transferred or dropped.
   Ownership(String)
@@ -72,7 +74,7 @@ pub suberror AgentStreamReadError {
   ItemDecode(FromSchemaError)
   /// Direct wire decoding rejected the declared item shape or ownership.
   DirectDecode(WireError)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentStreamReadError with Debug::{to_repr}
@@ -82,6 +84,7 @@ pub extend AgentStreamReadError with Eq::{equal, not_equal}
 
 ///|
 /// Terminal producer failures are raised once, after all accepted items.
+#derive(Debug, Eq)
 pub suberror StreamError {
   Failed(@model.TypedSchemaValue)
   Trapped(String)
@@ -89,7 +92,7 @@ pub suberror StreamError {
   Abandoned
   Interrupted(String)
   ResourceExhausted(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend StreamError with Debug::{to_repr}

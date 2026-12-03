@@ -136,6 +136,7 @@ async fn push_shards(
             }],
             revision,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -225,6 +226,7 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
             shard_ids: vec![ShardId { value: 0 }],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();

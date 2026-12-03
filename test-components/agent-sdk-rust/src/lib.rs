@@ -1,3 +1,4 @@
+mod a2a_handler;
 mod background_work;
 mod capabilities;
 mod config;
@@ -6,8 +7,10 @@ mod http;
 mod invocation_context_probe;
 mod large_oplog_entries;
 mod method_failure;
+mod non_serial;
 mod phantom_http;
 pub mod quota_rpc;
 mod readonly;
 mod rich_types;
 mod snapshot_load;
+mod snapshot_save;

@@ -45,9 +45,22 @@ message WorkerExecutionError {
     AgentKeyCollision agent_key_collision = 33;
     InvocationCancelled invocation_cancelled = 34;
     CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
-    AgentNeverLive agent_never_live = 36;
-    NeverLiveEffectRefused never_live_effect_refused = 37;
+    NotAnAgent not_an_agent = 36;
+    OplogExpired oplog_expired = 37;
+    AgentNeverLive agent_never_live = 38;
+    NeverLiveEffectRefused never_live_effect_refused = 39;
   }
+}
+
+message NotAnAgent {
+  AgentId agent_id = 1;
+}
+
+// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
+// entry before that start.
+message OplogExpired {
+  AgentId agent_id = 1;
+  uint64 retained_start = 2;
 }
 
 // The agent is a never-live sandbox fork: it refuses new work and reads that need a running

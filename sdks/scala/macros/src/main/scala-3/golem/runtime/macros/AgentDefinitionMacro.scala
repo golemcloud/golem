@@ -128,7 +128,7 @@ object AgentDefinitionMacro {
       None,
       input(identity)
     )
-    val methods = sym.methodMembers.collect {
+    val methods = sym.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef =>
         val handler  = HttpDeclarationMacro.has(method, "httpHandler")
         val provider = HttpDeclarationMacro.has(method, "openApiProvider")
@@ -212,7 +212,8 @@ object AgentDefinitionMacro {
       constructor,
       mount,
       configTypes.flatMap(tpe => config(tpe, Nil)),
-      snapshotting
+      snapshotting,
+      if (router) None else extractA2a(sym)
     )
     mount.filter(_.agentIdBinding.isEmpty).foreach { m =>
       HttpValidation
@@ -286,7 +287,7 @@ object AgentDefinitionMacro {
       }
     }
 
-    val methods = typeSymbol.methodMembers.collect {
+    val methods = typeSymbol.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef =>
         val handler  = HttpDeclarationMacro.has(method, "httpHandler")
         val provider = HttpDeclarationMacro.has(method, "openApiProvider")
@@ -340,6 +341,7 @@ object AgentDefinitionMacro {
     }
 
     val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
+    val a2aExpr  = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
     '{
       HttpAgentValidation.checked(
         AgentMetadata(
@@ -359,7 +361,8 @@ object AgentDefinitionMacro {
           constructor = $idSchema,
           httpMount = $httpMountExpr,
           config = $configExpr,
-          snapshotting = $snapshottingExpr
+          snapshotting = $snapshottingExpr,
+          a2a = $a2aExpr
         )
       )
     }
@@ -850,6 +853,82 @@ object AgentDefinitionMacro {
           else None
         }
     }.flatten.map(value => if (trim) value.trim else value).filter(_.nonEmpty)
+  }
+
+  /**
+   * Extract `a2a = A2a(...)` from @agentDefinition. Each argument of `A2a` and
+   * `A2aSkill` must be a literal; omitted arguments take their defaults.
+   */
+  private def extractA2a(using Quotes)(symbol: quotes.reflect.Symbol): Option[golem.runtime.A2aDetails] = {
+    import quotes.reflect.*
+    def strip(term: Term): Term = term match {
+      case Inlined(_, Nil, inner) => strip(inner)
+      case Typed(inner, _)        => strip(inner)
+      case NamedArg(_, inner)     => strip(inner)
+      case other                  => other
+    }
+    def isDefault(term: Term): Boolean = term.symbol.name.contains("default$")
+    // A constructor call with literal arguments, by parameter name.
+    def construct(term: Term, className: String): Map[String, Term] = strip(term) match {
+      case Block(stats, expr) =>
+        val bound = stats.collect { case v: ValDef if v.rhs.nonEmpty => v.symbol -> v.rhs.get }.toMap
+        construct(expr, className).map { case (name, value) =>
+          name -> (strip(value) match {
+            case ref: Ident if bound.contains(ref.symbol) => strip(bound(ref.symbol))
+            case other                                    => other
+          })
+        }.filterNot { case (_, value) => isDefault(value) }
+      case call @ Apply(Select(New(tpt), _), args) if tpt.tpe.dealias.typeSymbol.fullName == className =>
+        val names = call.symbol.paramSymss.flatten.filter(_.isTerm).map(_.name)
+        names.zip(args).collect { case (name, arg) if !isDefault(strip(arg)) => name -> strip(arg) }.toMap
+      case other =>
+        report.errorAndAbort(
+          s"@agentDefinition a2a requires a literal ${className.split('.').last}(...): ${other.show}"
+        )
+    }
+    def string(args: Map[String, Term], name: String, what: String): Option[String] = args.get(name).map {
+      case Literal(StringConstant(value)) => value
+      case other                          => report.errorAndAbort(s"$what $name must be a string literal: ${other.show}")
+    }
+    def elements(term: Term): List[Term] = strip(term) match {
+      case Apply(inner @ Apply(_, _), _)                                             => elements(inner)
+      case Apply(_, List(Typed(Repeated(values, _), _)))                             => values.map(strip)
+      case Apply(TypeApply(function, _), Nil) if function.symbol.name == "apply"     => Nil
+      case TypeApply(function, _) if function.symbol.fullName == "scala.Array.empty" => Nil
+      case Repeated(values, _)                                                       => values.map(strip)
+      case other                                                                     => report.errorAndAbort(s"@agentDefinition a2a requires literal Array(...) arguments: ${other.show}")
+    }
+    def strings(args: Map[String, Term], name: String, what: String): List[String] =
+      args.get(name).toList.flatMap(elements).map {
+        case Literal(StringConstant(value)) => value
+        case other                          => report.errorAndAbort(s"$what $name must hold string literals: ${other.show}")
+      }
+    symbol.annotations.collectFirst {
+      case Apply(Select(New(tpt), _), args)
+          if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
+        args.collectFirst { case NamedArg("a2a", value) => value }.orElse(args.lift(13)).map(strip).filterNot {
+          case Literal(NullConstant()) => true
+          case value                   => isDefault(value)
+        }
+    }.flatten.map { term =>
+      val a2a     = construct(term, "golem.runtime.annotations.A2a")
+      val handler = string(a2a, "handler", "A2a").map(_.trim).filter(_.nonEmpty).getOrElse {
+        report.errorAndAbort("@agentDefinition a2a requires a nonempty handler")
+      }
+      val skills = a2a.get("skills").toList.flatMap(elements).map { skillTerm =>
+        val skill                  = construct(skillTerm, "golem.runtime.annotations.A2aSkill")
+        def required(name: String) =
+          string(skill, name, "A2aSkill").getOrElse(report.errorAndAbort(s"A2aSkill requires $name"))
+        golem.runtime.A2aSkillDetails(
+          required("id"),
+          required("name"),
+          string(skill, "description", "A2aSkill").filter(_.nonEmpty),
+          strings(skill, "tags", "A2aSkill"),
+          strings(skill, "examples", "A2aSkill")
+        )
+      }
+      golem.runtime.A2aDetails(handler, strings(a2a, "accepts", "A2a"), strings(a2a, "produces", "A2a"), skills)
+    }
   }
 
   /**

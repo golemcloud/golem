@@ -37,7 +37,7 @@ use golem_common::schema::{
 };
 use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
 use golem_schema::schema::fingerprint::schema_fingerprint_v1;
-use golem_schema::schema::validation::validate_value;
+use golem_schema::schema::validation::{ValueError, validate_value};
 use prost::Message;
 
 /// Domain result of creating or replay-attaching a stream session.
@@ -480,7 +480,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let deadline = i64::try_from(deadline_millis)
             .ok()
-            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .and_then(|v| jiff::Timestamp::from_millisecond(v).ok())
             .ok_or_else(|| WorkerExecutorError::invalid_request("stream expiry is out of range"))?;
         self.deps
             .scheduler_service()
@@ -809,7 +809,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         else {
             return Ok(None);
         };
-        self.clone().wait_method_session_ready(session_key).await?;
+        // A fork target's session holds no preparation of its own: its content is the prepared
+        // session of the fork source's invocation.
+        let content_key = self.stream_session_content_key(&session_key).await?;
+        self.clone().wait_method_session_ready(content_key).await?;
         let producer = self.durable_stream_producer().await?;
         let Some(slot) = producer
             .with_metadata_activity(self.resolve_stream_slot(
@@ -956,11 +959,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if expected_method.is_some_and(|expected| expected != method_name) {
                 return Ok(None);
             }
-            if let LookupResult::Complete(Err(error)) =
-                self.try_lookup_invocation_result(session_key).await?
-            {
-                return Err(error);
-            }
+            let cancelled = match self.try_lookup_invocation_result(session_key).await? {
+                LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => true,
+                LookupResult::Complete(Err(error)) => return Err(error),
+                _ => false,
+            };
             return Ok(Some(Slot {
                 session: StreamRegistrationInvocation::Local(*session_key).qualify(
                     self.owned_agent_id.environment_id,
@@ -973,7 +976,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 writable: false,
                 bytes: false,
                 source: SlotSource::Pending {
-                    finished: status.expired,
+                    finished: status.expired || status.cancellation_requested || cancelled,
                 },
                 queued: true,
             }));
@@ -1073,23 +1076,28 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )?,
             )
         } else if let Some(result_index) = content_status.invocation_result {
-            let StreamSessionRecord::InvocationResult(result) =
-                self.read_stream_session_record(result_index).await?
-            else {
-                return Err(WorkerExecutorError::runtime(
-                    "session result locator is invalid",
-                ));
-            };
+            let result = self
+                .durable_stream_producer()
+                .await?
+                .read_invocation_result_value(
+                    result_index,
+                    content_status.session_key.unwrap_or(*session_key),
+                )
+                .await
+                .map_err(|error| {
+                    crate::durable_host::durable_stream::SessionError::from(error)
+                        .into_worker_executor_error(WorkerExecutorError::runtime)
+                })?;
             if schema.is_stream {
                 let mappings = self
                     .durable_stream_producer()
                     .await?
-                    .materialize_bindings(&result.stream_mappings)
+                    .materialize_bindings(&result.stream_bindings)
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
                 SlotSource::Stream(
                     schema.extract_handle(
-                        &result.result,
+                        &result.value,
                         &mappings
                             .into_iter()
                             .map(|mapping| mapping.handle)
@@ -1098,7 +1106,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             } else {
                 SlotSource::Value {
-                    encoded: result.result,
+                    encoded: result.value,
                     offset: StreamOffset::new(result_index, 0),
                 }
             }
@@ -1330,9 +1338,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         };
         if matches!(request.admission, StreamSlotReadAdmission::WaitReady) {
-            self.clone()
-                .wait_method_session_ready(binding.invocation_key)
+            let content_key = self
+                .stream_session_content_key(&binding.invocation_key)
                 .await?;
+            self.clone().wait_method_session_ready(content_key).await?;
         }
         let Some(mut slot) = producer
             .with_metadata_activity(self.resolve_stream_slot_by_key(
@@ -1599,11 +1608,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     })?,
                 )
                 .await?;
+            // The method may count as started before its session is prepared, as on an ephemeral
+            // target whose execution began; its streams then stay open for it.
+            if self.cancel_invocation(session_key).await? == super::CancelInvocationOutcome::Running
+            {
+                return Err(WorkerExecutorError::CannotCancelRunningInvocation);
+            }
             streams
                 .cancel_session_streams()
                 .await
                 .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-            self.cancel_invocation(session_key).await?;
             return Ok(ExportStreamControlResult::Applied);
         };
         if !matches!(&prepared.attempt.invocation.target,
@@ -1822,8 +1836,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     let SlotSource::Stream(handle) = slot.source else {
                         return Err(WorkerExecutorError::runtime("input slot has no stream").into());
                     };
+                    let invalid_item = |errors: Vec<ValueError>| {
+                        WorkerExecutorError::invalid_request(format!(
+                            "invalid stream item: {}",
+                            errors
+                                .iter()
+                                .map(ValueError::diagnostic)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))
+                    };
                     match &payload {
-                        Some(StreamItemsPayload::PackedU8(_)) if slot.bytes => {}
+                        Some(StreamItemsPayload::PackedU8(bytes)) if slot.bytes => {
+                            let mut validated = [false; 256];
+                            for byte in bytes {
+                                if !std::mem::replace(&mut validated[*byte as usize], true) {
+                                    validate_value(
+                                        &slot.graph,
+                                        &slot.graph.root,
+                                        &SchemaValue::U8(*byte),
+                                    )
+                                    .map_err(invalid_item)?;
+                                }
+                            }
+                        }
                         Some(StreamItemsPayload::Values(values)) if !slot.bytes => {
                             for encoded in values {
                                 let proto =
@@ -1833,13 +1869,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 let value: SchemaValue = proto
                                     .try_into()
                                     .map_err(WorkerExecutorError::invalid_request)?;
-                                validate_value(&slot.graph, &slot.graph.root, &value).map_err(
-                                    |errors| {
-                                        WorkerExecutorError::invalid_request(format!(
-                                            "invalid stream item: {errors:?}"
-                                        ))
-                                    },
-                                )?;
+                                validate_value(&slot.graph, &slot.graph.root, &value)
+                                    .map_err(invalid_item)?;
                             }
                         }
                         None => {}

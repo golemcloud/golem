@@ -11,10 +11,46 @@ use golem_common::model::quota::{
 use golem_common::model::retry_policy::{RetryPolicyId, RetryPolicyRevision};
 use golem_common::schema::agent::{InputSchema, NamedField, OutputSchema};
 use golem_common::schema::schema_type::SchemaType;
-use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaTypeDef, SchemaValue, TypeId};
+use golem_common::schema::{SchemaGraph, SchemaTypeDef, SchemaValue, TypeId};
 use golem_schema::Empty;
 use test_r::test;
 use uuid::Uuid;
+
+#[test]
+fn deploy_preview_shows_processor_replacement_under_the_same_name() {
+    let provision = |version: &str, grant_id: Uuid| diff::AgentTypeProvisionConfig {
+        plugins_by_installation_name: BTreeMap::from([(
+            "audit".into(),
+            diff::PluginInstallation {
+                installation_name: "audit".into(),
+                name: "processor".into(),
+                version: version.into(),
+                grant_id: Some(grant_id),
+                priority: 0,
+                parameters: BTreeMap::new(),
+            },
+        )]),
+        env: BTreeMap::new(),
+        config: BTreeMap::new(),
+        files_by_path: BTreeMap::new(),
+        initial_permissions: Default::default(),
+    };
+    for (version, grant_id) in [
+        ("v1", Uuid::nil()),
+        ("v2", Uuid::nil()),
+        ("v2", Uuid::from_u128(1)),
+    ] {
+        let preview = serde_json::to_value(display_plugins(
+            MaskingConfig::hide_secrets(),
+            &provision(version, grant_id),
+        ))
+        .unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({"audit": {"name": "processor", "version": version, "grantId": grant_id, "priority": 0}})
+        );
+    }
+}
 
 #[test]
 fn deploy_display_preserves_agent_id_binding_and_create_route() {
@@ -247,7 +283,8 @@ fn secret_dto(
         ),
         revision: serde_json::from_value(serde_json::json!(0)).unwrap(),
         secret_type,
-        secret_value: value.map(|value| ExternalSchemaValue::try_from(value).unwrap()),
+        has_value: value.is_some(),
+        destinations: Vec::new(),
     }
 }
 
@@ -430,7 +467,7 @@ fn environment_setup_sends_secret_defaults_only_when_needed() {
             secret_dto(
                 &["compatible"],
                 string_schema.clone(),
-                Some(SchemaValue::String("env".to_string())),
+                Some(SchemaValue::String(String::new())),
             ),
             secret_dto(
                 &["incompatible"],

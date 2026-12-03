@@ -136,9 +136,9 @@ val counter: CounterAgentRemote = CounterAgentClient.upsert("shard-id")
 // overrides are optional named parameters, and `env` is added to the manifest environment.
 val created: Future[CounterAgentRemote] = CounterAgentClient.create("shard-id", env = Map("MODE" -> "test"))
 
-// The existing agent with the given ID. Never creates the agent; an unknown ID fails with
-// `AgentRpcError.NotFound`.
-def byId(id: AgentId): Future[CounterAgentRemote] = CounterAgentClient.getById(id)
+// The existing agent with the given ID. Never creates the agent; an unknown ID throws
+// `AgentRpcException` with `AgentRpcError.NotFound`.
+def byId(id: AgentId): CounterAgentRemote = CounterAgentClient.getById(id)
 
 // The host-assigned ID of the agent behind a client.
 val id: Future[AgentId] = counter.agentId()
@@ -255,6 +255,23 @@ trait MyAgent {
 ...
 }
 ```
+
+### Caller identity
+
+A constructor or method reads who is calling from a `golem.InvocationContext` parameter. The SDK supplies
+it; it is not part of the input schema, and callers do not pass it.
+
+```scala
+import golem.{InvocationContext, Principal}
+
+override def whoAmI(context: InvocationContext): Future[String] =
+  Future.successful(context.caller.original match {
+    case user: Principal.User => user.subject
+    case other                => other.kind.toString
+  })
+```
+
+`context.caller.original` is the principal that started the call chain (for example the signed-in user), and `context.caller.immediate` is the principal that made this call. A `Principal` or `Caller` is a live value: it cannot appear in a method, constructor or tool signature or inside a value type, and the build fails with a message that points to `ctx.caller`. To keep an identity as data, store `context.caller.original.ref` (an `Option[PrincipalRef]`), a `PrincipalRef`: an issuer and a subject that grant nothing by themselves. Compare it with `isSameAs`. `PrincipalRef.parse` reads the text form `("<issuer>","<subject>")`.
 
 ## Running on Golem
 

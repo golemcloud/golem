@@ -15,14 +15,22 @@
 //! `golem:network/dns` record lookups against an in-test DNS server that counts the queries it
 //! answers, so a replayed lookup is checked at the server.
 
-use super::socket_policy::{CountingPeer, assert_denied, networking_component, socket_operation};
+use super::socket_policy::{CountingPeer, NetworkingAgent, assert_denied, networking_component};
 use super::*;
-use golem_test_framework::dsl::WorkerLogEventStream;
+use golem_common::model::RetryConfig;
+use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::{IdempotencyKey, PromiseId};
+use golem_test_framework::dsl::{GATE_TIMEOUT, WorkerLogEventStream, within};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::TestExecutorOverrides;
 use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, AAAA, CAA, CNAME, MX, NAPTR, SOA, SRV, TXT};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use test_r::{test, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 /// A UDP DNS server for the `test.` zone. Every answer has a TTL of 300 seconds.
 ///
@@ -35,10 +43,10 @@ use test_r::{test, timeout};
 ///
 /// Every other name does not exist.
 struct DnsPeer {
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     queries: Arc<Mutex<HashMap<(String, RecordType), usize>>>,
     healed: Arc<AtomicBool>,
-    _task: tokio_util::task::AbortOnDropHandle<()>,
+    _task: AbortOnDropHandle<()>,
 }
 
 fn test_name(name: &str) -> Name {
@@ -52,7 +60,7 @@ fn answer(name: &str, record_type: RecordType, healed: bool) -> Result<Vec<Recor
         ("db.test", RecordType::A) => RData::A(A::new(127, 0, 0, 1)),
         ("db.test", RecordType::MX) => RData::MX(MX::new(10, test_name("mail.db.test."))),
         ("db.test", RecordType::TXT) => {
-            RData::TXT(TXT::new(vec!["v=spf1 ".to_string(), "-all".to_string()]))
+            RData::TXT(TXT::try_new([b"v=spf1 ".as_slice(), b"-all"].into_iter()).unwrap())
         }
         ("v6.test", RecordType::AAAA) => RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 1)),
         ("alias.test", RecordType::CNAME) => RData::CNAME(CNAME(test_name("db.test."))),
@@ -143,7 +151,7 @@ impl DnsPeer {
             address,
             queries,
             healed,
-            _task: tokio_util::task::AbortOnDropHandle::new(task),
+            _task: AbortOnDropHandle::new(task),
         })
     }
 
@@ -157,56 +165,44 @@ impl DnsPeer {
     }
 }
 
-/// An executor with the scope-card service of `authority` that resolves `golem:network/dns`
-/// lookups with `dns`, with `retry` as its retry configuration when given.
+/// The interval at which the crash test polls the oplog for the `CompletionDelivered` of the
+/// lookup.
+const DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long the retry test waits for the failed queries that show the lookup was retried.
+const RETRY_QUERIES_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the retry test reads the query count of the DNS server.
+const QUERY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// An executor with the scope-card service that resolves `golem:network/dns` lookups with `dns`,
+/// with `retry` as its retry configuration when given, and with agent sockets when
+/// `agent_sockets` is set.
 async fn start_dns_executor(
     deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    authority: &Arc<ScopeCardAuthority>,
+    last_unique_id: &LastUniqueId,
     dns: &DnsPeer,
-    retry: Option<golem_common::model::RetryConfig>,
+    retry: Option<RetryConfig>,
     agent_sockets: bool,
-) -> anyhow::Result<TestWorkerExecutor> {
-    let card_authority = authority.clone();
+) -> anyhow::Result<ScopeCardTest> {
     let dns_address = dns.address;
-    let overrides = TestExecutorOverrides {
-        create_card_service: Some(Arc::new(move || {
-            Arc::new(ScopeCardService {
-                authority: card_authority.clone(),
-            })
-        })),
-        configure: Some(Arc::new(move |config| {
-            config.agent_sockets.dns_servers = vec![dns_address];
-            if let Some(retry) = &retry {
-                config.retry = retry.clone();
-            }
-        })),
-        ..TestExecutorOverrides::default()
-    };
-    let overrides = if agent_sockets {
-        overrides.with_agent_sockets()
-    } else {
-        overrides
-    };
-    start_with_overrides(deps, context, overrides).await
-}
-
-async fn dns_resolve(
-    executor: &TestWorkerExecutor,
-    component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
-    name: &str,
-    record_type: &str,
-) -> anyhow::Result<Result<Vec<String>, String>> {
-    executor
-        .invoke_and_await_agent(
-            component,
-            agent,
-            "dns_resolve",
-            data_value!(name, record_type),
-        )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()
+    ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), move |overrides| {
+        let overrides = TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.agent_sockets.dns_servers = vec![dns_address];
+                if let Some(retry) = &retry {
+                    config.retry = retry.clone();
+                }
+            })),
+            ..overrides
+        };
+        if agent_sockets {
+            overrides.with_agent_sockets()
+        } else {
+            overrides
+        }
+    })
+    .await
 }
 
 #[test]
@@ -218,10 +214,12 @@ async fn dns_record_lookups_replay_without_queries_and_link_a_answers(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let executor = start_dns_executor(deps, &context, &authority, &dns, None, true).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, None, true).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let peer_address = peer.address.to_string();
     let component = networking_component(
@@ -232,63 +230,47 @@ async fn dns_record_lookups_replay_without_queries_and_link_a_answers(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-records");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     // Without a lookup, the hostname grant does not reach the address.
-    let before = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let before = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_denied(&before, "connect before the A lookup");
 
     // An MX answer links nothing.
-    let mx = dns_resolve(&executor, &component, &agent, "db.test", "mx").await?;
+    let mx = networking.dns_resolve("db.test", "mx").await?;
     assert_eq!(mx, Ok(vec!["300 10 mail.db.test".to_string()]));
-    let after_mx = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let after_mx = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_denied(&after_mx, "connect after the MX lookup");
 
-    let a = dns_resolve(&executor, &component, &agent, "db.test", "a").await?;
+    let a = networking.dns_resolve("db.test", "a").await?;
     assert_eq!(a, Ok(vec!["300 127.0.0.1".to_string()]));
-    let txt = dns_resolve(&executor, &component, &agent, "db.test", "txt").await?;
+    let txt = networking.dns_resolve("db.test", "txt").await?;
     assert_eq!(txt, Ok(vec!["300 v=spf1 -all".to_string()]));
-    let missing = dns_resolve(&executor, &component, &agent, "missing.test", "a").await?;
-    assert!(
-        missing
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "namenotfound")),
-        "NXDOMAIN must fail with name-not-found, got {missing:?}"
+    let missing = networking.dns_resolve("missing.test", "a").await?;
+    assert_guest_error(
+        &missing,
+        |error| normalized_error_contains(error, "namenotfound"),
+        "NXDOMAIN must fail with name-not-found",
     );
-    let ungranted = dns_resolve(&executor, &component, &agent, "other.test", "a").await?;
-    assert!(
-        ungranted
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-        "a lookup without a grant must fail with access-denied, got {ungranted:?}"
+    let ungranted = networking.dns_resolve("other.test", "a").await?;
+    assert_guest_error(
+        &ungranted,
+        |error| normalized_error_contains(error, "accessdenied"),
+        "a lookup without a grant must fail with access-denied",
     );
     for api in ["p2", "p3"] {
-        let linked = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            api,
-            "tcp-connect",
-            &peer_address,
-        )
-        .await?;
+        let linked = networking
+            .socket_operation(api, "tcp-connect", &peer_address)
+            .await?;
         assert_eq!(
             linked,
             Ok("connected".to_string()),
@@ -307,15 +289,9 @@ async fn dns_record_lookups_replay_without_queries_and_link_a_answers(
     // Replay returns every recorded answer, the negative ones too, without a query, and the A
     // answer links again.
     executor.simulated_crash(&worker).await?;
-    let after_crash = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let after_crash = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_eq!(
         after_crash,
         Ok("connected".to_string()),
@@ -338,10 +314,12 @@ async fn a_discarded_a_answer_links_nothing_live_or_on_replay(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let executor = start_dns_executor(deps, &context, &authority, &dns, None, true).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, None, true).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let peer_address = peer.address.to_string();
     let component = networking_component(
@@ -352,119 +330,76 @@ async fn a_discarded_a_answer_links_nothing_live_or_on_replay(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-discarded");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let cancel_value = executor
-        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow::anyhow!("expected a promise"))?;
-    let cancel = PromiseId::from_value(&cancel_value)?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
+    let cancel = executor
+        .invoke_and_await_typed::<PromiseId>(&component, &agent, "create_promise", data_value!())
+        .await?;
 
     // The lookup's End is recorded, but its completion stays unpublished until the guest has
     // dropped the lookup, so the guest discards an answer that the host call returned.
     let mut end = executor.gate_next_call_end(&worker.agent_id, true).await;
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
     let key = IdempotencyKey::fresh();
-    let params = || {
-        crate::raw_params(vec![
-            SchemaValue::String("db.test".to_string()),
-            cancel_value.clone(),
-        ])
-    };
+    let params = || data_value!("db.test", cancel);
     executor
         .invoke_agent_with_key(&component, &agent, &key, "dns_discard_a", params())
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), end.entered()).await?;
+    within(GATE_TIMEOUT, "the End gate of the lookup", end.entered()).await?;
     let lookup_start = end.start_index();
     executor
         .complete_promise(&context.default_environment_id, &cancel, vec![1])
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = output.message().await? {
-            if golem_test_framework::dsl::stdout_event_matching(&event, "dns lookup discarded\n") {
-                return Ok::<_, anyhow::Error>(());
-            }
-        }
-        Err(anyhow::anyhow!(
-            "guest output ended before the lookup was discarded"
-        ))
-    })
-    .await??;
+    output
+        .wait_for_stdout("dns lookup discarded\n", GATE_TIMEOUT)
+        .await?;
     drop(end);
     let pending = executor
-        .invoke_and_await_agent_with_key(&component, &agent, &key, "dns_discard_a", params())
-        .await?
-        .into_typed::<bool>()?;
+        .invoke_and_await_typed_with_key::<bool>(
+            &component,
+            &agent,
+            &key,
+            "dns_discard_a",
+            params(),
+        )
+        .await?;
     assert!(pending, "the guest must not have read the answer");
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let marks = |matches: fn(&PublicOplogEntry, OplogIndex) -> bool| {
-        oplog
-            .iter()
-            .filter(|entry| matches(&entry.entry, lookup_start))
-            .count()
-    };
-    assert_eq!(
-        marks(|entry, start| matches!(entry, PublicOplogEntry::End(e) if e.start_index == start)),
-        1
-    );
-    assert_eq!(
-        marks(
-            |entry, start| matches!(entry, PublicOplogEntry::CompletionDiscarded(e) if e.start_index == start)
-        ),
-        1
-    );
-    assert_eq!(
-        marks(
-            |entry, start| matches!(entry, PublicOplogEntry::CompletionDelivered(e) if e.start_index == start)
-        ),
-        0
-    );
+    let lookup = oplog.call(lookup_start);
+    assert_eq!(lookup.ends.len(), 1);
+    assert_eq!(lookup.discards.len(), 1);
+    assert_eq!(lookup.deliveries.len(), 0);
     assert_eq!(
         dns.queries(),
         HashMap::from([(("db.test".to_string(), RecordType::A), 1)])
     );
 
     for api in ["p2", "p3"] {
-        let connect = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            api,
-            "tcp-connect",
-            &peer_address,
-        )
-        .await?;
+        let connect = networking
+            .socket_operation(api, "tcp-connect", &peer_address)
+            .await?;
         assert_denied(
             &connect,
             &format!("{api} connect after the discarded lookup"),
         );
     }
     executor.simulated_crash(&worker).await?;
-    let replayed = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let replayed = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_denied(&replayed, "connect after replaying the discarded lookup");
 
     // The same answer, once the guest reads it, links the address.
-    let a = dns_resolve(&executor, &component, &agent, "db.test", "a").await?;
+    let a = networking.dns_resolve("db.test", "a").await?;
     assert_eq!(a, Ok(vec!["300 127.0.0.1".to_string()]));
-    let linked = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let linked = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_eq!(linked, Ok("connected".to_string()));
     assert_eq!(peer.accepted(), 1);
     executor.check_oplog_is_queryable(&worker).await?;
@@ -483,10 +418,12 @@ async fn a_crash_between_a_delivered_answer_and_the_connect_keeps_the_link(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let executor = start_dns_executor(deps, &context, &authority, &dns, None, true).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, None, true).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let peer_address = peer.address.to_string();
     let component = networking_component(
@@ -497,14 +434,10 @@ async fn a_crash_between_a_delivered_answer_and_the_connect_keeps_the_link(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-crash-before-connect");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let proceed_value = executor
-        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow::anyhow!("expected a promise"))?;
-    let proceed = PromiseId::from_value(&proceed_value)?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let proceed = executor
+        .invoke_and_await_typed::<PromiseId>(&component, &agent, "create_promise", data_value!())
+        .await?;
 
     let delivered = async || -> anyhow::Result<usize> {
         Ok(executor
@@ -518,34 +451,19 @@ async fn a_crash_between_a_delivered_answer_and_the_connect_keeps_the_link(
 
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
     let key = IdempotencyKey::fresh();
-    let params = || {
-        crate::raw_params(vec![
-            SchemaValue::String("db.test".to_string()),
-            proceed_value.clone(),
-            SchemaValue::String(peer_address.clone()),
-        ])
-    };
+    let params = || data_value!("db.test", proceed, peer_address);
     executor
         .invoke_agent_with_key(&component, &agent, &key, "dns_then_connect_p3", params())
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = output.message().await? {
-            if golem_test_framework::dsl::stdout_event_matching(&event, "dns answer received: 1\n")
-            {
-                return Ok::<_, anyhow::Error>(());
-            }
-        }
-        Err(anyhow::anyhow!(
-            "guest output ended before the answer was received"
-        ))
-    })
-    .await??;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    output
+        .wait_for_stdout("dns answer received: 1\n", GATE_TIMEOUT)
+        .await?;
+    within(GATE_TIMEOUT, "the delivery of the DNS answer", async {
         loop {
             if delivered().await? > delivered_before {
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(DELIVERY_POLL_INTERVAL).await;
         }
     })
     .await??;
@@ -555,9 +473,14 @@ async fn a_crash_between_a_delivered_answer_and_the_connect_keeps_the_link(
         .complete_promise(&component.environment_id, &proceed, vec![1])
         .await?;
     let connected = executor
-        .invoke_and_await_agent_with_key(&component, &agent, &key, "dns_then_connect_p3", params())
-        .await?
-        .into_typed::<Result<String, String>>()?;
+        .invoke_and_await_typed_with_key::<Result<String, String>>(
+            &component,
+            &agent,
+            &key,
+            "dns_then_connect_p3",
+            params(),
+        )
+        .await?;
     assert_eq!(connected, Ok("connected".to_string()));
     assert_eq!(peer.accepted(), 1);
     assert_eq!(
@@ -579,25 +502,23 @@ async fn a_revert_keeps_the_link_of_an_external_a_answer(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let card_authority = authority.clone();
     let dns_address = dns.address;
-    let overrides = TestExecutorOverrides {
-        create_card_service: Some(Arc::new(move || {
-            Arc::new(ScopeCardService {
-                authority: card_authority.clone(),
-            })
-        })),
-        configure: Some(Arc::new(move |config| {
-            config.agent_sockets.dns_servers = vec![dns_address];
-            config.oplog.max_payload_size = 1;
-        })),
-        ..TestExecutorOverrides::default()
-    }
-    .with_agent_sockets();
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.agent_sockets.dns_servers = vec![dns_address];
+                config.oplog.max_payload_size = 1;
+            })),
+            ..overrides
+        }
+        .with_agent_sockets()
+    })
+    .await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let peer_address = peer.address.to_string();
     let component = networking_component(
@@ -608,19 +529,22 @@ async fn a_revert_keeps_the_link_of_an_external_a_answer(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-revert-external");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
-    let a = dns_resolve(&executor, &component, &agent, "db.test", "a").await?;
+    let a = networking.dns_resolve("db.test", "a").await?;
     assert_eq!(a, Ok(vec!["300 127.0.0.1".to_string()]));
     let kept = executor
         .get_oplog(&worker, OplogIndex::INITIAL)
         .await?
-        .last()
-        .map(|entry| entry.oplog_index)
+        .last_index_of(|_| true)
         .expect("the agent has an oplog");
     // A TXT answer after the cut links nothing, and the revert drops it.
-    let txt = dns_resolve(&executor, &component, &agent, "db.test", "txt").await?;
+    let txt = networking.dns_resolve("db.test", "txt").await?;
     assert!(txt.is_ok(), "the TXT lookup, got {txt:?}");
 
     executor
@@ -631,15 +555,9 @@ async fn a_revert_keeps_the_link_of_an_external_a_answer(
             }),
         )
         .await?;
-    let connected = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let connected = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_eq!(connected, Ok("connected".to_string()));
     assert_eq!(peer.accepted(), 1);
     executor.check_oplog_is_queryable(&worker).await?;
@@ -658,10 +576,12 @@ async fn aaaa_and_alias_answers_link_the_queried_name_and_record_types_convert(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let executor = start_dns_executor(deps, &context, &authority, &dns, None, true).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, None, true).await?;
     let ipv4_peer = CountingPeer::start("127.0.0.1:0").await?;
     let ipv6_peer = CountingPeer::start("[::1]:0").await?;
     let ipv4_address = ipv4_peer.address.to_string();
@@ -679,62 +599,51 @@ async fn aaaa_and_alias_answers_link_the_queried_name_and_record_types_convert(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-record-types");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let (executor_ref, component_ref, agent_ref) = (&executor, &component, &agent);
-    let connect = |address: String| async move {
-        socket_operation(
-            executor_ref,
-            component_ref,
-            agent_ref,
-            "p3",
-            "tcp-connect",
-            &address,
-        )
-        .await
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
+    let connect = async |address: &str| {
+        networking
+            .socket_operation("p3", "tcp-connect", address)
+            .await
     };
 
     assert_denied(
-        &connect(ipv6_address.clone()).await?,
+        &connect(&ipv6_address).await?,
         "connect before the AAAA lookup",
     );
     assert_denied(
-        &connect(ipv4_address.clone()).await?,
+        &connect(&ipv4_address).await?,
         "connect before the alias lookup",
     );
 
-    let no_data = dns_resolve(&executor, &component, &agent, "v6.test", "a").await?;
-    assert!(
-        no_data
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "nodata")),
-        "an existing name without A records must fail with no-data, got {no_data:?}"
+    let no_data = networking.dns_resolve("v6.test", "a").await?;
+    assert_guest_error(
+        &no_data,
+        |error| normalized_error_contains(error, "nodata"),
+        "an existing name without A records must fail with no-data",
     );
-    let aaaa = dns_resolve(&executor, &component, &agent, "v6.test", "aaaa").await?;
+    let aaaa = networking.dns_resolve("v6.test", "aaaa").await?;
     assert_eq!(aaaa, Ok(vec!["300 ::1".to_string()]));
-    assert_eq!(
-        connect(ipv6_address.clone()).await?,
-        Ok("connected".to_string())
-    );
+    assert_eq!(connect(&ipv6_address).await?, Ok("connected".to_string()));
     assert_denied(
-        &connect(ipv4_address.clone()).await?,
+        &connect(&ipv4_address).await?,
         "connect to 127.0.0.1 after the AAAA lookup of v6.test",
     );
 
     // The CNAME record that leads from the alias to `db.test` is not part of the A answer.
-    let alias = dns_resolve(&executor, &component, &agent, "alias.test", "a").await?;
+    let alias = networking.dns_resolve("alias.test", "a").await?;
     assert_eq!(alias, Ok(vec!["300 127.0.0.1".to_string()]));
-    assert_eq!(
-        connect(ipv4_address.clone()).await?,
-        Ok("connected".to_string())
-    );
-    let cname = dns_resolve(&executor, &component, &agent, "alias.test", "cname").await?;
+    assert_eq!(connect(&ipv4_address).await?, Ok("connected".to_string()));
+    let cname = networking.dns_resolve("alias.test", "cname").await?;
     assert_eq!(cname, Ok(vec!["300 db.test".to_string()]));
 
     let mut converted = Vec::new();
     for record_type in ["srv", "caa", "soa", "naptr"] {
-        converted
-            .push(dns_resolve(&executor, &component, &agent, "records.test", record_type).await?);
+        converted.push(networking.dns_resolve("records.test", record_type).await?);
     }
     assert_eq!(
         converted,
@@ -764,14 +673,8 @@ async fn aaaa_and_alias_answers_link_the_queried_name_and_record_types_convert(
 
     // Replay links both answers again without a query.
     executor.simulated_crash(&worker).await?;
-    assert_eq!(
-        connect(ipv6_address.clone()).await?,
-        Ok("connected".to_string())
-    );
-    assert_eq!(
-        connect(ipv4_address.clone()).await?,
-        Ok("connected".to_string())
-    );
+    assert_eq!(connect(&ipv6_address).await?, Ok("connected".to_string()));
+    assert_eq!(connect(&ipv4_address).await?, Ok("connected".to_string()));
     assert_eq!(dns.queries(), expected_queries);
     assert_eq!((ipv4_peer.accepted(), ipv6_peer.accepted()), (2, 2));
     executor.check_oplog_is_queryable(&worker).await?;
@@ -789,17 +692,19 @@ async fn a_server_failure_retries_until_the_server_answers(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let retry = golem_common::model::RetryConfig {
+    let retry = RetryConfig {
         max_attempts: 1000,
         min_delay: Duration::from_millis(20),
         max_delay: Duration::from_millis(20),
         multiplier: 1.0,
         max_jitter_factor: None,
     };
-    let executor = start_dns_executor(deps, &context, &authority, &dns, Some(retry), true).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, Some(retry), true).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let component = networking_component(
         &executor,
@@ -809,8 +714,12 @@ async fn a_server_failure_retries_until_the_server_answers(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-retry");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
     let retries = || async {
         let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         Ok::<_, anyhow::Error>(
@@ -829,13 +738,17 @@ async fn a_server_failure_retries_until_the_server_answers(
             .copied()
             .unwrap_or(0)
     };
-    let lookup = dns_resolve(&executor, &component, &agent, "flaky.test", "a");
+    let lookup = networking.dns_resolve("flaky.test", "a");
     let heal = async {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while flaky_queries() < 10 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        within(
+            RETRY_QUERIES_TIMEOUT,
+            "ten failed queries of flaky.test",
+            async {
+                while flaky_queries() < 10 {
+                    tokio::time::sleep(QUERY_POLL_INTERVAL).await;
+                }
+            },
+        )
         .await?;
         dns.heal();
         Ok::<_, anyhow::Error>(())
@@ -848,15 +761,9 @@ async fn a_server_failure_retries_until_the_server_answers(
     assert!(recorded_retries > 0, "the oplog must record the retries");
 
     executor.simulated_crash(&worker).await?;
-    let connect = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer.address.to_string(),
-    )
-    .await?;
+    let connect = networking
+        .socket_operation("p3", "tcp-connect", &peer.address.to_string())
+        .await?;
     assert_eq!(
         connect,
         Ok("connected".to_string()),
@@ -882,10 +789,12 @@ async fn lookups_fail_without_a_query_when_agent_sockets_are_disabled(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
     let dns = DnsPeer::start().await?;
-    let executor = start_dns_executor(deps, &context, &authority, &dns, None, false).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = start_dns_executor(deps, last_unique_id, &dns, None, false).await?;
     let component = networking_component(
         &executor,
         &context,
@@ -894,15 +803,18 @@ async fn lookups_fail_without_a_query_when_agent_sockets_are_disabled(
     )
     .await?;
     let agent = agent_key!("Networking", "dns-disabled");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
-    let lookup = dns_resolve(&executor, &component, &agent, "db.test", "a").await?;
-    assert!(
-        lookup
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "permanentresolverfailure")),
-        "a lookup with agent sockets disabled must fail with permanent-resolver-failure, got {lookup:?}"
+    let lookup = networking.dns_resolve("db.test", "a").await?;
+    assert_guest_error(
+        &lookup,
+        |error| normalized_error_contains(error, "permanentresolverfailure"),
+        "a lookup with agent sockets disabled must fail with permanent-resolver-failure",
     );
     assert_eq!(dns.queries(), HashMap::new());
     executor.check_oplog_is_queryable(&worker).await?;

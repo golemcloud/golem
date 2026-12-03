@@ -15,9 +15,11 @@
 use async_trait::async_trait;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
+use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
@@ -61,9 +63,11 @@ impl EnvironmentStateService for DisabledEnvironmentStateService {
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: AgentSecretOwner,
         _agent_secret_id: AgentSecretId,
         _path: CanonicalAgentSecretPath,
-        _revision: AgentSecretRevision,
+        _selector: AgentSecretRevisionSelector,
+        _mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
         Ok(None)
     }
@@ -104,9 +108,11 @@ impl EnvironmentStateService for ConfiguredRetryPoliciesEnvironmentStateService 
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: AgentSecretOwner,
         _agent_secret_id: AgentSecretId,
         _path: CanonicalAgentSecretPath,
-        _revision: AgentSecretRevision,
+        _selector: AgentSecretRevisionSelector,
+        _mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
         Ok(None)
     }
@@ -126,12 +132,18 @@ struct TestToolDeployment {
 
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
+    environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    environment_owner_calls: AtomicUsize,
+    environment_owner_failures: AtomicUsize,
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
+    agent_secret_history:
+        RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
     tool_deployments:
         RwLock<HashMap<(EnvironmentId, ComponentId, ComponentRevision), TestToolDeployment>>,
     agent_secret_revision_calls: AtomicUsize,
     accessible_tools_calls: AtomicUsize,
     accessible_tool_calls: AtomicUsize,
+    agent_secret_revision_lookups: RwLock<Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)>>,
     tool_activation_lookups: RwLock<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
     tool_deployment_calls: AtomicUsize,
     tool_deployment_lookups: RwLock<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
@@ -158,7 +170,37 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
+        self.environment_owners.write().unwrap().insert(id, owner);
+    }
+
+    pub fn remove_environment_owner(&self, id: EnvironmentId) {
+        self.environment_owners.write().unwrap().remove(&id);
+    }
+
+    pub fn fail_next_environment_owner_lookups(&self, count: usize) {
+        self.environment_owner_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    pub fn environment_owner_calls(&self) -> usize {
+        self.environment_owner_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_agent_secret(&self, secret: AgentSecret) {
+        self.agent_secret_history.write().unwrap().insert(
+            (secret.environment_id, secret.id, secret.revision),
+            secret.clone(),
+        );
+        self.environment_owners
+            .write()
+            .unwrap()
+            .entry(secret.environment_id)
+            .or_insert_with(|| EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            });
         self.agent_secrets
             .write()
             .unwrap()
@@ -169,6 +211,12 @@ impl TestEnvironmentStateService {
 
     pub fn agent_secret_revision_calls(&self) -> usize {
         self.agent_secret_revision_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn agent_secret_revision_lookups(
+        &self,
+    ) -> Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)> {
+        self.agent_secret_revision_lookups.read().unwrap().clone()
     }
 
     pub fn set_tool_deployment(
@@ -199,6 +247,27 @@ impl TestEnvironmentStateService {
                 deployments.remove(&key);
             }
         }
+    }
+
+    /// Publishes `deployment` as the tool deployment of `component`: its environment, ID and
+    /// revision.
+    pub fn deploy_tools(&self, component: &ComponentDto, deployment: ToolDeploymentState) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            Some(deployment),
+        );
+    }
+
+    /// Removes the tool deployment of `component`.
+    pub fn remove_tools(&self, component: &ComponentDto) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            None,
+        );
     }
 
     pub fn accessible_tools_calls(&self) -> usize {
@@ -301,6 +370,30 @@ impl TestEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for TestEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        self.environment_owner_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .environment_owner_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(WorkerExecutorError::runtime(
+                "environment owner lookup outage",
+            ));
+        }
+        Ok(self
+            .environment_owners
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
     async fn get_mcp_runtime_credential(
         &self,
         source: &McpImportSource,
@@ -360,20 +453,36 @@ impl EnvironmentStateService for TestEnvironmentStateService {
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
+        owner: AgentSecretOwner,
         agent_secret_id: AgentSecretId,
         path: CanonicalAgentSecretPath,
-        revision: AgentSecretRevision,
+        selector: AgentSecretRevisionSelector,
+        mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
         self.agent_secret_revision_calls
             .fetch_add(1, Ordering::SeqCst);
-        Ok(self
-            .agent_secrets
-            .read()
+        self.agent_secret_revision_lookups
+            .write()
             .unwrap()
-            .get(&environment_id)
-            .and_then(|secrets| secrets.get(&path))
-            .filter(|secret| secret.id == agent_secret_id && secret.revision == revision)
-            .cloned())
+            .push((selector, mode));
+        let secret = match selector {
+            AgentSecretRevisionSelector::Current => self
+                .agent_secrets
+                .read()
+                .unwrap()
+                .get(&environment_id)
+                .and_then(|secrets| secrets.get(&path))
+                .cloned(),
+            AgentSecretRevisionSelector::Fixed(revision) => self
+                .agent_secret_history
+                .read()
+                .unwrap()
+                .get(&(environment_id, agent_secret_id, revision))
+                .cloned(),
+        };
+        Ok(secret.filter(|secret| {
+            secret.id == agent_secret_id && secret.owner == owner && secret.path == path
+        }))
     }
 
     async fn get_retry_policies(

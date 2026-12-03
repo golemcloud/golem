@@ -3,7 +3,7 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Spread the multi-component applications across chunks to balance compilation cost.
-rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap")
+rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
 effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
 scala_test_apps=("tool-streaming-scala" "fault-matrix-scala")
@@ -78,7 +78,7 @@ print_groups_json() {
   for ((i=1; i<=GO_CHUNKS; i++)); do
     printf ',{"name":"go-%d","needs-node":false,"needs-go":true}' "$i"
   done
-  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":false}]\n'
+  printf ',{"name":"benchmarks","needs-node":true,"needs-effect":true,"needs-moonbit":true,"needs-scala":true,"needs-go":true}]\n'
 }
 
 clean_only=false
@@ -294,14 +294,14 @@ build_retention_fixtures() {
   if [ "$clean_only" = true ] || [ "$check_only" = true ]; then
     return 0
   fi
-  # Named, unstripped components for the reflection retention test in golem-size-analysis.
+  # Named, unstripped components for the retention test in golem-size-analysis.
   echo "Building retention fixtures..."
   local manifest="${SCRIPT_DIR}/size-analysis/fixtures/Cargo.toml"
   cargo build --locked --manifest-path "$manifest" --target wasm32-wasip2 --release \
-    -p retention-empty -p retention-non-reflective -p retention-reflection
+    -p retention-canonical-floor -p retention-empty -p retention-non-reflective -p retention-reflection
   local release_dir
   release_dir="$(resolve_target_dir "${SCRIPT_DIR}/size-analysis/fixtures")/wasm32-wasip2/release"
-  for fixture in retention_empty retention_non_reflective retention_reflection; do
+  for fixture in retention_canonical_floor retention_empty retention_non_reflective retention_reflection; do
     cp "${release_dir}/${fixture}.wasm" "${SCRIPT_DIR}/${fixture}.wasm"
   done
 }
@@ -369,6 +369,21 @@ build_node_apps() {
       clean_current_app
     fi
 
+    if [ "$subdir" = "benchmarks" ]; then
+      for sdk in scala moonbit go; do
+        manifest="benchmark-agent-$sdk/golem.yaml"
+        if should_clean; then
+          "$GOLEM_CLI" -A "$manifest" clean --yes
+        fi
+        if [ "$check_only" = true ]; then
+          "$GOLEM_CLI" -A "$manifest" build --step check --yes
+        elif [ "$clean_only" = false ]; then
+          "$GOLEM_CLI" -A "$manifest" --preset release build --yes --skip-check
+          "$GOLEM_CLI" -A "$manifest" --preset release exec copy
+        fi
+      done
+    fi
+
     if [ "$check_only" = true ]; then
       echo "Checking $subdir..."
       "$GOLEM_CLI" build --step check --yes
@@ -430,6 +445,9 @@ build_sdk_apps() {
           ;;
         agent-sdk-moonbit)
           test -s ../golem_it_agent_sdk_moonbit.wasm
+          "$GOLEM_CLI" --preset release-gc build --yes --skip-check
+          "$GOLEM_CLI" --preset release-gc exec copy
+          test -s ../golem_it_agent_sdk_moonbit_gc.wasm
           ;;
         fault-matrix-moonbit)
           test -s ../golem_it_fault_matrix_moonbit.wasm

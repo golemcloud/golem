@@ -134,13 +134,7 @@ impl From<&ToolProvisionConfig> for ToolProvision {
             plugins: provision
                 .plugins
                 .iter()
-                .map(|plugin| PluginInstallation {
-                    priority: plugin.priority.0,
-                    name: plugin.plugin_name.clone(),
-                    version: plugin.plugin_version.clone(),
-                    grant_id: plugin.environment_plugin_grant_id.0,
-                    parameters: plugin.parameters.clone(),
-                })
+                .map(|plugin| plugin.to_diff())
                 .collect(),
             files: provision.files.clone(),
         }

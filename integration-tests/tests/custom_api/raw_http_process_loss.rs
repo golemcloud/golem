@@ -1,22 +1,32 @@
-use crate::http_test_context::{HttpTestContext, make_test_context};
-use golem_common::base_model::ScanCursor;
-use golem_common::base_model::agent::{AgentMode, AgentTypeName};
-use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
-use golem_common::model::{AgentFilter, FilterComparator};
+use crate::http_test_context::{BodySender, HttpTestContext, streaming_body};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::{AgentId, OwnedAgentId};
 use golem_test_framework::components::worker_service::WorkerService;
 use golem_test_framework::components::worker_service::restartable::RestartableWorkerService;
 use golem_test_framework::config::{
     EnvBasedTestDependencies, WorkerExecutorClusterControl, WorkerExecutorClusterControlStub,
 };
 use golem_test_framework::dsl::TestDsl;
-use reqwest::{Body, Method, Response, StatusCode};
+use reqwest::{Method, Response, StatusCode};
+use std::future::Future;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, test_dep, timeout};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 inherit_test_dep!(WorkerExecutorClusterControlStub);
+
+/// The bound for opening a streaming echo and for receiving its first echoed chunk.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an open response may take to abort after the executors are killed.
+const EXECUTOR_LOSS_ABORT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an open response may take to abort after its serving process is killed.
+const SERVING_LOSS_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a service with a short request body idle timeout may take to send a response head.
+const SHORT_BODY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the service may take to count the explicit cancellations of ended sessions.
+const CANCELLATION_COUNT_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct RawHttpProcessLossContext {
     http: HttpTestContext,
@@ -26,60 +36,80 @@ struct RawHttpProcessLossContext {
 async fn raw_http_process_loss_context(
     deps: &EnvBasedTestDependencies,
 ) -> RawHttpProcessLossContext {
-    let http = make_test_context(
-        deps,
-        vec![(
-            AgentTypeName("RawHttpRouter".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )],
-        "golem_it_agent_rpc_rust_release",
-        "golem-it:agent-rpc-rust",
-    )
-    .await
-    .unwrap();
+    let http =
+        HttpTestContext::builder("golem_it_agent_rpc_rust_release", "golem-it:agent-rpc-rust")
+            .agents(["RawHttpRouter"])
+            .build(deps)
+            .await
+            .unwrap();
 
     RawHttpProcessLossContext { http }
+}
+
+/// An echo request whose first chunk has come back. The request body stays open while `body`
+/// is alive.
+struct StreamingEcho {
+    body: BodySender,
+    response: Response,
 }
 
 async fn open_streaming_echo(
     context: &RawHttpProcessLossContext,
     base_url: reqwest::Url,
-) -> anyhow::Result<(mpsc::Sender<Result<Vec<u8>, std::io::Error>>, Response)> {
-    let (tx, rx) = mpsc::channel(2);
+) -> anyhow::Result<StreamingEcho> {
+    let (tx, body) = streaming_body(2);
     tx.send(Ok(b"first-chunk".to_vec())).await?;
     let mut response = tokio::time::timeout(
-        Duration::from_secs(10),
+        STREAM_TIMEOUT,
         context
             .http
             .client
             .request(Method::POST, base_url.join("/raw/echo")?)
-            .body(Body::wrap_stream(ReceiverStream::new(rx)))
+            .body(body)
             .send(),
     )
     .await??;
     anyhow::ensure!(response.status() == StatusCode::OK);
-    let echoed = tokio::time::timeout(Duration::from_secs(10), response.chunk()).await??;
+    let echoed = tokio::time::timeout(STREAM_TIMEOUT, response.chunk()).await??;
     anyhow::ensure!(echoed.as_deref() == Some(b"first-chunk".as_slice()));
-    Ok((tx, response))
+    Ok(StreamingEcho { body: tx, response })
 }
 
 async fn agent_count(context: &RawHttpProcessLossContext) -> anyhow::Result<usize> {
-    let (_, agents) = context
+    let agents = context
         .http
-        .user
-        .get_workers_metadata(
-            &context.http.env_id,
-            &AgentTypeName("RawHttpRouter".to_string()),
-            Some(AgentFilter::new_mode(
-                FilterComparator::Equal,
-                AgentMode::Ephemeral,
-            )),
-            ScanCursor::default(),
-            100,
-            true,
-        )
+        .ephemeral_agents("RawHttpRouter", 100, true)
         .await?;
     Ok(agents.len())
+}
+
+/// Kills every worker executor, runs `body`, and restarts the executors whatever `body`
+/// returned.
+async fn with_executors_down<T>(
+    cluster: &WorkerExecutorClusterControlStub,
+    body: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    cluster
+        .kill_all_and_wait(60_000)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let result = body.await;
+    cluster.restart_all().await;
+    result
+}
+
+/// A separate worker service whose request body idle timeout is 2 seconds.
+async fn short_body_timeout_service(
+    context: &RawHttpProcessLossContext,
+) -> anyhow::Result<RestartableWorkerService> {
+    RestartableWorkerService::start_with_env_vars(
+        &context.http.user.deps,
+        vec![(
+            "GOLEM_ADVANCED__WORKER_SERVICE__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
+            "2s".into(),
+        )],
+    )
+    .await
 }
 
 #[test]
@@ -88,23 +118,19 @@ async fn lifecycle_executor_loss_after_head(
     context: &RawHttpProcessLossContext,
     cluster: &WorkerExecutorClusterControlStub,
 ) -> anyhow::Result<()> {
-    let (_request_body, mut response) =
-        open_streaming_echo(context, context.http.base_url.clone()).await?;
+    let StreamingEcho {
+        body: _request_body,
+        mut response,
+    } = open_streaming_echo(context, context.http.base_url.clone()).await?;
     let before = agent_count(context).await?;
     anyhow::ensure!(before > 0, "active ephemeral was absent from enumeration");
 
-    cluster
-        .kill_all_and_wait(60_000)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let result = async {
-        let terminal = tokio::time::timeout(Duration::from_secs(15), response.chunk()).await;
+    let (terminal, before) = with_executors_down(cluster, async {
+        let terminal = tokio::time::timeout(EXECUTOR_LOSS_ABORT_TIMEOUT, response.chunk()).await;
         Ok::<_, anyhow::Error>((terminal, before))
-    }
-    .await;
-    cluster.restart_all().await;
+    })
+    .await?;
 
-    let (terminal, before) = result?;
     let terminal =
         terminal.map_err(|_| anyhow::anyhow!("response did not abort after executor loss"))?;
     anyhow::ensure!(
@@ -123,31 +149,16 @@ async fn lifecycle_executor_loss_after_head(
 async fn request_body_idle_timeout_is_catchable_without_interrupting_the_owner(
     context: &RawHttpProcessLossContext,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-    use golem_common::model::{AgentId, OwnedAgentId};
-
-    let service = RestartableWorkerService::start_with_env_vars(
-        &context.http.user.deps,
-        vec![(
-            "GOLEM__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
-            "2s".into(),
-        )],
-    )
-    .await?;
+    let service = short_body_timeout_service(context).await?;
     let url = reqwest::Url::parse(&format!(
         "http://127.0.0.1:{}/raw/catch-input",
         service.custom_request_port()
     ))?;
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
+    let (tx, body) = streaming_body(2);
     tx.send(Ok(b"before-timeout".to_vec())).await?;
     let response = tokio::time::timeout(
-        Duration::from_secs(20),
-        context
-            .http
-            .client
-            .post(url)
-            .body(Body::wrap_stream(ReceiverStream::new(rx)))
-            .send(),
+        SHORT_BODY_RESPONSE_TIMEOUT,
+        context.http.client.post(url).body(body).send(),
     )
     .await??;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -186,28 +197,16 @@ async fn request_body_idle_timeout_is_catchable_without_interrupting_the_owner(
 async fn steady_request_body_preserves_bytes_over_many_idle_intervals(
     context: &RawHttpProcessLossContext,
 ) -> anyhow::Result<()> {
-    let service = RestartableWorkerService::start_with_env_vars(
-        &context.http.user.deps,
-        vec![(
-            "GOLEM__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
-            "2s".into(),
-        )],
-    )
-    .await?;
+    let service = short_body_timeout_service(context).await?;
     let url = reqwest::Url::parse(&format!(
         "http://127.0.0.1:{}/raw/echo",
         service.custom_request_port()
     ))?;
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let (tx, body) = streaming_body(1);
     tx.send(Ok(b"first".to_vec())).await?;
     let mut response = tokio::time::timeout(
-        Duration::from_secs(20),
-        context
-            .http
-            .client
-            .post(url)
-            .body(Body::wrap_stream(ReceiverStream::new(rx)))
-            .send(),
+        SHORT_BODY_RESPONSE_TIMEOUT,
+        context.http.client.post(url).body(body).send(),
     )
     .await??;
     assert_eq!(response.status(), StatusCode::OK);
@@ -231,7 +230,7 @@ async fn explicit_cancellations(metrics_port: u16) -> anyhow::Result<u64> {
         .await?;
     Ok(metrics
         .lines()
-        .find_map(|line| line.strip_prefix("http_session_explicit_cancellations_total "))
+        .find_map(|line| line.strip_prefix("golem_http_session_explicit_cancellations_total "))
         .map(|value| value.trim().parse::<f64>())
         .transpose()?
         .unwrap_or_default() as u64)
@@ -243,22 +242,8 @@ async fn unread_incomplete_body_does_not_wait_for_acceptance_through_an_outage(
     context: &RawHttpProcessLossContext,
     cluster: &WorkerExecutorClusterControlStub,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let service = RestartableWorkerService::start_with_env_vars(
-        &context.http.user.deps,
-        vec![(
-            "GOLEM__HTTP_SESSION__REQUEST_BODY_IDLE_TIMEOUT".into(),
-            "2s".into(),
-        )],
-    )
-    .await?;
-    cluster
-        .kill_all_and_wait(60_000)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let result = async {
+    let service = short_body_timeout_service(context).await?;
+    with_executors_down(cluster, async {
         let request = format!(
             "POST /raw/echo HTTP/1.1\r\nHost: {}\r\nContent-Length: 100\r\n\r\nx",
             context.http.host_header.to_str()?
@@ -273,7 +258,7 @@ async fn unread_incomplete_body_does_not_wait_for_acceptance_through_an_outage(
         drop(disconnected);
 
         let mut head = Vec::new();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(SHORT_BODY_RESPONSE_TIMEOUT, async {
             let mut buffer = [0u8; 1024];
             while !head.windows(4).any(|window| window == b"\r\n\r\n") {
                 let read = connected.read(&mut buffer).await?;
@@ -291,7 +276,7 @@ async fn unread_incomplete_body_does_not_wait_for_acceptance_through_an_outage(
         );
 
         // The disconnected client sees no response, so the ended sessions are counted instead.
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(CANCELLATION_COUNT_TIMEOUT, async {
             while explicit_cancellations(service.http_port()).await? < 2 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -300,10 +285,8 @@ async fn unread_incomplete_body_does_not_wait_for_acceptance_through_an_outage(
         .await
         .map_err(|_| anyhow::anyhow!("a disconnected request kept its session"))??;
         Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    cluster.restart_all().await;
-    result
+    })
+    .await
 }
 
 #[test]
@@ -315,12 +298,15 @@ async fn lifecycle_serving_process_loss(context: &RawHttpProcessLossContext) -> 
         "http://127.0.0.1:{}",
         service.custom_request_port()
     ))?;
-    let (_request_body, mut response) = open_streaming_echo(context, base_url).await?;
+    let StreamingEcho {
+        body: _request_body,
+        mut response,
+    } = open_streaming_echo(context, base_url).await?;
     let before = agent_count(context).await?;
     anyhow::ensure!(before > 0, "active ephemeral was absent from enumeration");
 
     service.kill().await;
-    let terminal = tokio::time::timeout(Duration::from_secs(10), response.chunk()).await;
+    let terminal = tokio::time::timeout(SERVING_LOSS_ABORT_TIMEOUT, response.chunk()).await;
     service.restart().await;
 
     let terminal = terminal

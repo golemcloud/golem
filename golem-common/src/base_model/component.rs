@@ -48,6 +48,11 @@ newtype_uuid!(
     golem_api_grpc::proto::golem::component::ComponentId
 );
 
+newtype_uuid!(
+    PluginInstallationId,
+    golem_api_grpc::proto::golem::component::PluginInstallationId
+);
+
 declare_revision!(ComponentRevision);
 
 declare_transparent_newtypes! {
@@ -123,8 +128,17 @@ declare_structs! {
         pub source: String,
         pub package_digest: String,
         pub layer_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub tool_guest_names: BTreeMap<ToolName, ToolName>,
     }
+}
 
+crate::declare_datetime_struct! {
+    crate::base_model::component::ComponentDto,
+    [],
+    [],
+    [],
     pub struct ComponentDto {
         pub id: ComponentId,
         pub revision: ComponentRevision,
@@ -135,11 +149,13 @@ declare_structs! {
         pub account_id: AccountId,
         pub component_size: u64,
         pub metadata: ComponentMetadataDto,
-        pub created_at: chrono::DateTime<chrono::Utc>,
+        pub created_at: jiff::Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
         pub wasm_hash: diff::Hash,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub package_metadata: Option<ComponentPackageMetadata>,
     }
+}
+declare_structs! {
 
     pub struct ComponentCreation {
         pub component_name: ComponentName,
@@ -337,34 +353,58 @@ declare_structs! {
     }
 
     pub struct PluginInstallation {
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
+        pub source: PluginInstallationSource,
         /// Plugins will be applied in order of increasing priority
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,
     }
 
-    pub struct PluginInstallationUpdate {
-        /// EnvironmentPluginGrantId to identify the plugin to update
+    /// An oplog processor that an environment plugin grant makes available.
+    pub struct PluginGrantSource {
         pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+    }
+
+    /// An oplog processor that is a component of the environment, for example one that an
+    /// installed package unpacked into the application. The registry pins the component's
+    /// revision that the environment has staged when it writes the installation.
+    pub struct PluginComponentSource {
+        pub component_name: ComponentName,
+    }
+
+    pub struct PluginInstallationUpdate {
+        pub installation_name: String,
         pub new_priority: Option<PluginPriority>,
         pub new_parameters: Option<BTreeMap<String, String>>,
+        /// Re-pins an installation from a component to the revision of its processor component
+        /// that the environment has staged now. The re-pinned installation is a new
+        /// installation: it gets a new installation ID and the updating account as its installer,
+        /// and agents that run the earlier revision of the component keep the earlier one.
+        #[serde(default)]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub refresh_component: bool,
     }
 
     pub struct PluginUninstallation {
-        /// EnvironmentPluginGrantId to identify the plugin to update
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
     }
 
     #[derive(Eq)]
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct InstalledPlugin {
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_id: PluginInstallationId,
+        pub installation_name: String,
+        /// The grant that made the plugin available. Absent for an installation from a component.
+        pub environment_plugin_grant_id: Option<EnvironmentPluginGrantId>,
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,
 
-        pub plugin_registration_id: PluginRegistrationId,
+        /// The registered plugin. Absent for an installation from a component.
+        pub plugin_registration_id: Option<PluginRegistrationId>,
+        /// The registered plugin's name, or the name of the processor component.
         pub plugin_name: String,
+        /// The registered plugin's version, or the hex hash of the processor component revision.
         pub plugin_version: String,
 
         // oplog processor only
@@ -384,6 +424,27 @@ declare_structs! {
         pub path: AgentFilePath,
         pub permissions: AgentFilePermissions,
         pub size: u64,
+    }
+
+}
+
+impl InstalledPlugin {
+    /// Whether both installations install the same processor: the same grant, or the same
+    /// revision of the same processor component. An installation ID names one processor
+    /// worker per environment, so it never spans two revisions of a processor component.
+    pub fn has_same_source(&self, other: &Self) -> bool {
+        match (
+            &self.environment_plugin_grant_id,
+            &other.environment_plugin_grant_id,
+        ) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => {
+                self.oplog_processor_component_id == other.oplog_processor_component_id
+                    && self.oplog_processor_component_revision
+                        == other.oplog_processor_component_revision
+            }
+            _ => false,
+        }
     }
 }
 
@@ -423,7 +484,7 @@ impl AgentTypeInitialPermissions {
             lower_negative: self.lower_bound.negative.clone(),
             upper_positive: self.upper_bound.positive.clone(),
             upper_negative: self.upper_bound.negative.clone(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
         }
@@ -431,6 +492,11 @@ impl AgentTypeInitialPermissions {
 }
 
 declare_unions! {
+    pub enum PluginInstallationSource {
+        Grant(PluginGrantSource),
+        Component(PluginComponentSource),
+    }
+
     pub enum PluginInstallationAction {
         Install(PluginInstallation),
         Uninstall(PluginUninstallation),

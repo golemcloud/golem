@@ -16,12 +16,13 @@
 
 use super::{TestContext, cmd, flag};
 use crate::{Tracing, workspace_path};
-use golem_cli::command_table::{COMMAND_TABLE, CommandClass, CommandRow};
+use golem_cli::command_table::{COMMAND_TABLE, CommandRow};
 use golem_cli::config::{AuthenticationConfig, Config, Profile, ProfileDeletion, ProfileName};
 use golem_cli::{fs, versions};
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
 use golem_common::model::environment::{EnvironmentName, EnvironmentUpdate};
 use indoc::{formatdoc, indoc};
+use itertools::Itertools;
 use rmcp::model::{CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, Tool};
 use rmcp::service::{PeerRequestOptions, RequestHandle, RunningService};
 use rmcp::transport::TokioChildProcess;
@@ -115,11 +116,17 @@ async fn invoke(ctx: &TestContext, environment: &str, agent: &str) {
     assert!(outputs.success_or_dump());
 }
 
+/// How long a CLI command or a tool call of these tests may take. It ends a stalled command well
+/// before the test times out, so the failure shows the tail of the server log.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// The JSON documents that the CLI prints for `args` with `--format json`.
 async fn cli_json(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
     let mut command = args.to_vec();
     command.extend([flag::FORMAT, "json"]);
-    let outputs = ctx.cli(command).await;
+    let outputs = tokio::time::timeout(COMMAND_TIMEOUT, ctx.cli(command.clone()))
+        .await
+        .unwrap_or_else(|_| panic!("golem-cli {} did not end", command.join(" ")));
     assert!(outputs.success_or_dump());
     outputs.stdout_json()
 }
@@ -157,10 +164,13 @@ pub(super) async fn call(
     let Value::Object(arguments) = arguments else {
         panic!("tool arguments must be an object");
     };
-    client
-        .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments))
-        .await
-        .unwrap()
+    tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the {tool} tool call did not end"))
+    .unwrap()
 }
 
 /// Sends a tool call that the test can cancel.
@@ -324,7 +334,7 @@ async fn mcp_serve_offers_one_tool_per_management_command() {
         let annotations = tool.annotations.as_ref().unwrap();
         assert_eq!(
             annotations.read_only_hint,
-            Some(row.class == CommandClass::ManagementRead),
+            Some(row.reads_only()),
             "{}",
             tool.name
         );
@@ -347,7 +357,14 @@ async fn mcp_serve_offers_one_tool_per_management_command() {
         ),
         (
             "agent_oplog",
-            &["agent_id", "cursor", "from", "omit_payloads", "query"],
+            &[
+                "agent_id",
+                "cursor",
+                "from",
+                "omit_payloads",
+                "query",
+                "show_claims",
+            ],
         ),
         (
             "agent_invoke",
@@ -448,16 +465,22 @@ async fn mcp_serve_reads_return_the_cli_json() {
         .iter()
         .map(|(path, ..)| *path)
         .collect::<BTreeSet<_>>();
-    for row in COMMAND_TABLE
+    // The read tools are exactly the commands with a parity case, so that the
+    // read-only annotations, which come from the same table, have an
+    // expectation of their own.
+    let read_tools = COMMAND_TABLE
         .iter()
-        .filter(|row| row.class == CommandClass::ManagementRead && !row.interactive)
-    {
-        assert!(
-            covered.contains(row.path.join(" ").as_str()),
-            "no parity case for `{}`",
-            row.path.join(" ")
-        );
-    }
+        .filter(|row| row.reads_only() && !row.interactive)
+        .map(|row| row.path.join(" "))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        read_tools,
+        covered
+            .iter()
+            .map(|path| path.to_string())
+            .collect::<BTreeSet<_>>(),
+        "the read tools differ from the commands with a parity case"
+    );
 
     for (path, arguments, cli) in reads {
         let tool = path.replace(' ', "_");
@@ -1289,7 +1312,10 @@ async fn mcp_serve_reads_the_oplog_and_the_agent_list_page_by_page() {
         "",
         &[
             ("GOLEM_HTTP_BATCH_SIZE", "2"),
-            ("GOLEM__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__ENTRIES", "1"),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__ENTRIES",
+                "1",
+            ),
         ],
     )
     .await;
@@ -1368,6 +1394,201 @@ async fn mcp_serve_reads_the_oplog_and_the_agent_list_page_by_page() {
     client.cancel().await.unwrap();
 }
 
+/// The agent types that the page tests create agents of, three agents each.
+const PAGE_TYPES: [&str; 4] = [
+    "Counter",
+    "FailingCounter",
+    "InstantiationGrowthCounter",
+    "ScheduleCounter",
+];
+
+/// A local server whose pages make one page call each, with three agents of each of
+/// [`PAGE_TYPES`]. With `primary_only`, the executor keeps its oplogs in its primary storage
+/// layer only, so a scan of a type ends in one call. Otherwise it keeps its default storage
+/// layers, has no scan time and scans one key per storage batch, so each call stops after one
+/// key, inside a type or between its storage layers.
+async fn one_call_pages_context(primary_only: bool) -> TestContext {
+    let mut env = vec![(
+        "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__AGENT_PAGE_CALLS",
+        "1",
+    )];
+    if primary_only {
+        env.extend([
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__INDEXED_STORAGE_LAYERS",
+                "1",
+            ),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__BLOB_STORAGE_LAYERS",
+                "0",
+            ),
+        ]);
+    } else {
+        env.extend([
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__TIME",
+                "0s",
+            ),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__AGENT_SCAN_BATCH_SIZE",
+                "1",
+            ),
+        ]);
+    }
+    let ctx = counters_context_with(&["local"], "", &env).await;
+    for agent_type in PAGE_TYPES {
+        for n in 1..=3 {
+            let key = format!(r#"{agent_type}("page-{n}")"#);
+            let outputs = ctx
+                .cli([flag::YES, "-E", "local", cmd::AGENT, cmd::UPSERT, &key])
+                .await;
+            assert!(outputs.success_or_dump());
+        }
+    }
+    ctx
+}
+
+/// Every page of `agent list --page` with `args`, read by following the cursors.
+async fn agent_list_pages(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
+    let mut pages = Vec::new();
+    let mut cursor = None::<String>;
+    loop {
+        let mut command = vec![cmd::AGENT, cmd::LIST, "--page"];
+        command.extend(args);
+        if let Some(cursor) = &cursor {
+            command.extend(["--scan-cursor", cursor.as_str()]);
+        }
+        let page = cli_json(ctx, &command).await.remove(0);
+        cursor = page["cursor"].as_str().map(str::to_string);
+        pages.push(page);
+        if cursor.is_none() {
+            return pages;
+        }
+        assert!(pages.len() < 100, "the pages do not end");
+    }
+}
+
+/// The `(agent type, agent ID)` of each agent of `page`, which must have a component name.
+fn page_agents(page: &Value) -> Vec<(String, String)> {
+    page["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| {
+            assert_eq!(agent["componentName"], "it:agent-counters", "{agent}");
+            (
+                agent["agentType"].as_str().unwrap().to_string(),
+                agent["agentId"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The IDs of every agent that `agent list` with `args` lists, sorted.
+async fn all_agent_ids(ctx: &TestContext, args: &[&str]) -> Vec<String> {
+    let mut command = vec![cmd::AGENT, cmd::LIST];
+    command.extend(args);
+    let listed = cli_json(ctx, &command).await;
+    let mut ids = listed[0]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["agentId"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn one_agent_list_page_scans_only_the_agent_types_of_its_page_calls() {
+    let mut ctx = one_call_pages_context(true).await;
+    let router = ctx.env_mut()["GOLEM_BUILTIN_LOCAL_URL"].clone();
+    let proxy = super::oplog_export::RecordingProxy::start(router).await;
+    ctx.add_env_var("GOLEM_BUILTIN_LOCAL_URL", proxy.url.clone());
+
+    // No agent matches, so only the page call limit cuts the pages: one agent type each.
+    let pages = agent_list_pages(&ctx, &["--filter", "key == none"]).await;
+    for page in &pages {
+        assert!(page_agents(page).is_empty(), "{page}");
+    }
+    let first = golem_cli::model::agent::AgentListCursor::decode(
+        pages[0]["cursor"]
+            .as_str()
+            .expect("the first page reads one agent type"),
+    )
+    .unwrap();
+    let later = first.scans().collect::<Vec<_>>();
+    for (component, agent_type) in &later {
+        assert_eq!(
+            first
+                .resume_at(
+                    *component,
+                    &golem_common::model::agent::AgentTypeName(agent_type.to_string())
+                )
+                .map(|cursor| cursor.to_string()),
+            Some(String::new()),
+            "{agent_type} does not start at its beginning"
+        );
+    }
+    assert_eq!(pages.len(), later.len() + 1, "{pages:?}");
+
+    // Without a filter, each page holds the agents of one agent type, in type order. Its one page
+    // call also gives the recorded component of its agents: no page makes a listing call per agent.
+    proxy.take();
+    let pages = agent_list_pages(&ctx, &[]).await;
+    let listing_calls = proxy
+        .take()
+        .into_iter()
+        .filter(|request| request.starts_with("POST ") && request.contains("/agents/find"))
+        .count();
+    assert_eq!(listing_calls, pages.len(), "{pages:?}");
+    let mut paged = Vec::new();
+    for page in &pages {
+        let agents = page_agents(page);
+        assert!(
+            agents.iter().map(|(agent_type, _)| agent_type).all_equal(),
+            "{page}"
+        );
+        paged.extend(agents);
+    }
+    let types = paged
+        .iter()
+        .map(|(agent_type, _)| agent_type.as_str())
+        .dedup()
+        .collect::<Vec<_>>();
+    assert_eq!(types, PAGE_TYPES.to_vec());
+    let mut ids = paged.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, all_agent_ids(&ctx, &[]).await);
+    assert_eq!(ids.len(), 12, "{ids:?}");
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn one_call_agent_list_pages_over_storage_layers_list_every_agent_once() {
+    let ctx = one_call_pages_context(false).await;
+    // A scan of a type examines the oplog keys of every agent in each storage layer, so one type
+    // keeps the number of one-key pages small.
+    let pages = agent_list_pages(&ctx, &["Counter"]).await;
+    let mut ids = pages
+        .iter()
+        .flat_map(page_agents)
+        .map(|(_, id)| id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, all_agent_ids(&ctx, &["Counter"]).await);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(
+        pages
+            .iter()
+            .filter(|page| !page_agents(page).is_empty())
+            .count()
+            > 1,
+        "no call stopped before the last agent of the type: {pages:?}"
+    );
+}
+
 /// The oplog indexes of `agent`, through the plain `agent_oplog` tool.
 async fn oplog_indexes(client: &RunningService<RoleClient, ()>, agent: &str) -> Vec<u64> {
     let pages = follow_pages(client, "agent_oplog", json!({"agent_id": agent}), "cursor").await;
@@ -1388,7 +1609,10 @@ async fn mcp_serve_exports_one_bounded_oplog_report() {
         "",
         &[
             ("GOLEM_HTTP_BATCH_SIZE", "2"),
-            ("GOLEM__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__ENTRIES", "10"),
+            (
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__SCAN_BUDGET__ENTRIES",
+                "10",
+            ),
         ],
     )
     .await;

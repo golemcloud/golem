@@ -502,6 +502,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::permission_share::PermissionShareUpdate",
             ),
             // login
+            ("OAuth2Login", "golem_common::model::login::OAuth2Login"),
             (
                 "OAuth2WebflowData",
                 "golem_common::model::login::OAuth2WebflowData",
@@ -611,6 +612,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::tool::SerializableToolError",
             ),
             // oplog
+            ("PublicCaller", "golem_common::model::caller::PublicCaller"),
             ("OplogCursor", "golem_common::model::oplog::OplogCursor"),
             ("OplogInclude", "golem_common::model::oplog::OplogInclude"),
             ("OplogScan", "golem_common::model::oplog::OplogScan"),
@@ -655,7 +657,13 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
             ("Empty", "golem_schema::Empty"),
             ("ErrorBody", "golem_common::model::error::ErrorBody"),
             ("ErrorsBody", "golem_common::model::error::ErrorsBody"),
+            (
+                "ForbiddenErrorBody",
+                "golem_common::model::error::ForbiddenErrorBody",
+            ),
             ("ScanCursor", "golem_common::model::ScanCursor"),
+            ("PageScanRequest", "golem_common::model::PageScanRequest"),
+            ("PageScanGrant", "golem_common::model::PageScanGrant"),
             ("UntypedJsonBody", "golem_common::model::UntypedJsonBody"),
             ("VersionInfo", "golem_common::model::VersionInfo"),
             ("AgentFilter", "golem_common::model::AgentFilter"),

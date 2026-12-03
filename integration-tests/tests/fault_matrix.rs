@@ -26,15 +26,14 @@ test_r::enable!();
 
 #[test_r::sequential]
 mod rows {
-    use crate::http_test_context::{HttpTestContext, make_test_context};
+    use crate::http_test_context::HttpTestContext;
     use anyhow::{Context, ensure};
     use golem_api_grpc::proto::golem::worker::{
-        ResumeOperation, invocation_response, invocation_session_completion,
-        invocation_session_result, stream_terminal,
+        ResumeOperation, ToolByteStreamRole, invocation_response, invocation_session_completion,
+        stream_terminal,
     };
     use golem_client::model::ComponentDto;
     use golem_common::base_model::agent::AgentTypeName;
-    use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
     use golem_common::base_model::type_id::TypeId;
     use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
     use golem_common::model::durable_stream::StreamSessionRecord;
@@ -43,7 +42,7 @@ mod rows {
     use golem_common::schema::{FromSchema, SchemaValue};
     use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
     use golem_common::{agent_key, data_value};
-    use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
+    use golem_schema::proto::golem::schema::SchemaValue as ProtoValue;
     use golem_test_framework::components::worker_service::WorkerService;
     use golem_test_framework::components::worker_service::relayed::RelayedWorkerService;
     use golem_test_framework::components::worker_service::restartable::RestartableWorkerService;
@@ -51,14 +50,15 @@ mod rows {
     use golem_test_framework::config::{
         DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
     };
-    use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+    use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, schema_value, within};
     use integration_tests::agents::{agent_type_id, keyed_agent_id};
+    use integration_tests::cluster::{self, wait_for_routing};
     use integration_tests::fault_matrix::{
-        Delivery, FIXTURE_AGENT_TYPE, FIXTURES, Fixture, InjectorEffect, Terminal,
+        Delivery, FIXTURE_AGENT_TYPE, FIXTURE_TOOL, FIXTURES, Fixture, InjectorEffect, Terminal,
         assert_fail_clean, assert_resumed,
     };
     use integration_tests::invocation_session::{
-        InvocationSession, OutputObservation, SessionCheckpoint, StreamId,
+        OutputObservation, ReattachingSession, SessionCheckpoint, StreamId,
     };
     use reqwest::StatusCode;
     use std::sync::Arc;
@@ -70,6 +70,20 @@ mod rows {
     const PHASE: Duration = Duration::from_secs(120);
     const COUNT: u32 = 12;
     const PAUSE_AFTER: u32 = 4;
+    /// How often a streaming RPC row reads the caller's oplog for the consumed prefix.
+    const CONSUME_POLL: Duration = Duration::from_millis(50);
+    /// How often the deploy row reads the agent's component revision.
+    const REVISION_POLL: Duration = Duration::from_millis(100);
+    /// The pause between two Durable Streams reads that did not reach the awaited state.
+    const DURABLE_READ_POLL: Duration = Duration::from_millis(50);
+    /// How long a long-poll runs before the relay drops it, so that it waits at the tail.
+    const LONG_POLL_SETTLE: Duration = Duration::from_millis(200);
+    /// The delay between two records of the Durable Streams producer.
+    const PRODUCER_DELAY_MS: u64 = 300;
+    /// The producer delay of the long-poll row, long enough that a long-poll waits at the tail.
+    const LONG_POLL_PRODUCER_DELAY_MS: u64 = 1_000;
+    /// How long a session whose connection the relay dropped has to fail.
+    const DROP_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(20);
 
     static RUN: AtomicU32 = AtomicU32::new(1);
 
@@ -113,44 +127,20 @@ mod rows {
             .collect()
     }
 
-    async fn wait_for_routing(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-        tokio::time::timeout(PHASE, async {
-            loop {
-                let table = deps.shard_manager().get_routing_table().await?;
-                let executors = deps.worker_executor_cluster().to_vec();
-                if table.all().len() == executors.len()
-                    && executors.iter().all(|executor| {
-                        table
-                            .all()
-                            .iter()
-                            .any(|pod| pod.port == executor.grpc_port())
-                    })
-                {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await?
-    }
-
     /// Executor kill and restart: every executor is killed, reaped and started again.
     async fn kill_executors(deps: &EnvBasedTestDependencies) -> anyhow::Result<Vec<Option<u32>>> {
         let before = executor_pids(deps);
-        let cluster = deps.worker_executor_cluster();
-        cluster
-            .kill_all_and_wait(tokio::time::Instant::now() + PHASE)
-            .await?;
-        ensure!(cluster.all_reaped(), "executor exit was not confirmed");
+        cluster::kill_executors(deps, PHASE).await?;
         Ok(before)
     }
 
+    /// Only the routing wait is bounded by `PHASE`; the restart itself is not.
     async fn restart_executors(
         deps: &EnvBasedTestDependencies,
         before: Vec<Option<u32>>,
     ) -> anyhow::Result<InjectorEffect> {
         deps.worker_executor_cluster().restart_all().await;
-        wait_for_routing(deps).await?;
+        wait_for_routing(deps, PHASE).await?;
         Ok(InjectorEffect::ExecutorRestarted {
             before,
             after: executor_pids(deps),
@@ -188,6 +178,7 @@ mod rows {
             .component(&environment.id, fixture.wasm)
             .name(fixture.component)
             .unique()
+            .with_tool_agent_binding(FIXTURE_TOOL, FIXTURE_AGENT_TYPE)?
             .store()
             .await?;
         let type_id = agent_type_id(
@@ -220,31 +211,17 @@ mod rows {
             .with_context(|| format!("{}: create_gate", row.sdk))
     }
 
+    /// The one durable stream that the method result references.
     fn root(report: &SessionCheckpoint) -> anyhow::Result<StreamId> {
-        let Some(invocation_session_result::Result::MethodResult(value)) = report
-            .result
-            .as_ref()
-            .and_then(|result| result.result.as_ref())
-        else {
-            anyhow::bail!("expected a method result, got {:?}", report.result);
-        };
-        let Some(schema_value::Value::StreamReference(reference)) = &value.value else {
-            anyhow::bail!("expected a stream reference: {value:?}");
-        };
-        let id = report
-            .mappings
-            .get(&reference.stream_id)
-            .and_then(|mapping| mapping.handle.as_ref())
-            .and_then(|handle| handle.stream_id)
-            .context("the result stream has no mapping")?;
-        Ok((id.high_bits, id.low_bits))
+        match report.result_streams()?[..] {
+            [id] => Ok(id),
+            ref ids => anyhow::bail!("expected one result stream, got {ids:?}"),
+        }
     }
 
     fn u32_value(value: ProtoValue) -> anyhow::Result<u32> {
-        match SchemaValue::try_from(value).map_err(anyhow::Error::msg)? {
-            SchemaValue::U32(value) => Ok(value),
-            other => anyhow::bail!("expected a u32 record, got {other:?}"),
-        }
+        let value = SchemaValue::try_from(value).map_err(anyhow::Error::msg)?;
+        u32::from_value(&value).map_err(|error| anyhow::anyhow!("expected a u32 record: {error}"))
     }
 
     fn delivery(output: &OutputObservation) -> anyhow::Result<Delivery> {
@@ -253,42 +230,59 @@ mod rows {
             .into_iter()
             .map(u32_value)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let terminal = match output
-            .terminal
-            .as_ref()
-            .and_then(|terminal| terminal.response.as_ref())
-        {
-            None => Terminal::Open,
-            Some(invocation_response::Response::StreamEnd(end)) => match end
-                .outcome
-                .as_ref()
-                .and_then(|outcome| outcome.terminal.as_ref())
-            {
-                Some(stream_terminal::Terminal::Finished(_)) => Terminal::End,
-                Some(stream_terminal::Terminal::Failed(error)) => {
-                    Terminal::Failed(format!("{:?}", error.error))
-                }
-                Some(stream_terminal::Terminal::ConsumerCancelled(cancelled)) => {
-                    Terminal::Cancelled(cancelled.details.clone().unwrap_or_default())
-                }
-                None => anyhow::bail!("output stream end has no outcome"),
-            },
-            Some(other) => anyhow::bail!("unexpected output terminal {other:?}"),
-        };
-        Ok(Delivery::new(records, terminal))
+        Ok(Delivery::new(records, terminal(output)?))
     }
 
-    fn records(value: SchemaValue) -> anyhow::Result<Vec<u32>> {
-        let SchemaValue::List { elements: values } = value else {
-            anyhow::bail!("expected a list of records, got {value:?}");
-        };
-        values
-            .into_iter()
-            .map(|value| match value {
-                SchemaValue::U32(value) => Ok(value),
-                other => anyhow::bail!("expected a u32 record, got {other:?}"),
-            })
-            .collect()
+    /// The records of a byte stream, each 4 big-endian bytes.
+    fn byte_delivery(output: &OutputObservation) -> anyhow::Result<Delivery> {
+        let bytes = output.bytes()?;
+        ensure!(
+            bytes.len() % 4 == 0,
+            "the stream ended inside a record: {} bytes",
+            bytes.len()
+        );
+        let records = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|record| u32::from_be_bytes(*record))
+            .collect();
+        Ok(Delivery::new(records, terminal(output)?))
+    }
+
+    fn terminal(output: &OutputObservation) -> anyhow::Result<Terminal> {
+        Ok(
+            match output
+                .terminal
+                .as_ref()
+                .and_then(|terminal| terminal.response.as_ref())
+            {
+                None => Terminal::Open,
+                Some(invocation_response::Response::StreamEnd(end)) => match end
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.terminal.as_ref())
+                {
+                    Some(stream_terminal::Terminal::Finished(_)) => Terminal::End,
+                    Some(stream_terminal::Terminal::Failed(error)) => {
+                        Terminal::Failed(format!("{:?}", error.error))
+                    }
+                    Some(stream_terminal::Terminal::ConsumerCancelled(cancelled)) => {
+                        Terminal::Cancelled(cancelled.details.clone().unwrap_or_default())
+                    }
+                    None => anyhow::bail!("output stream end has no outcome"),
+                },
+                Some(other) => anyhow::bail!("unexpected output terminal {other:?}"),
+            },
+        )
+    }
+
+    /// A `produce` session whose producer waits at `gate` after `PAUSE_AFTER` records of
+    /// `stream`.
+    struct GatedRun {
+        session: ReattachingSession,
+        gate: PromiseId,
+        stream: StreamId,
     }
 
     /// Starts `produce` over an invocation session and reads until the producer waits at its
@@ -298,9 +292,9 @@ mod rows {
         row: &Row,
         agent: &ParsedAgentKey,
         run: u32,
-    ) -> anyhow::Result<(InvocationSession, PromiseId, StreamId)> {
+    ) -> anyhow::Result<GatedRun> {
         let gate = gate(row, agent).await?;
-        let mut session = InvocationSession::start(
+        let mut session = ReattachingSession::start(
             deps,
             &row.component,
             agent,
@@ -318,7 +312,11 @@ mod rows {
                     .get(&id)
                     .is_some_and(|output| output.items.len() == PAUSE_AFTER as usize)
                 {
-                    return Ok((session, gate, id));
+                    return Ok(GatedRun {
+                        session,
+                        gate,
+                        stream: id,
+                    });
                 }
             }
             session.receive().await?;
@@ -326,6 +324,24 @@ mod rows {
     }
 
     // ---- Injector self-checks ------------------------------------------------------------
+
+    /// The ports of a worker service.
+    #[derive(Debug, PartialEq)]
+    struct Ports {
+        http: u16,
+        grpc: u16,
+        custom_request: u16,
+    }
+
+    impl Ports {
+        fn of(service: &RestartableWorkerService) -> Self {
+            Self {
+                http: service.http_port(),
+                grpc: service.gprc_port(),
+                custom_request: service.custom_request_port(),
+            }
+        }
+    }
 
     #[test]
     #[timeout("6 minutes")]
@@ -339,11 +355,7 @@ mod rows {
         let private = row(&view, fixture).await?;
         let shared = row(deps, fixture).await?;
         let agent = fresh_agent();
-        let ports = (
-            service.http_port(),
-            service.gprc_port(),
-            service.custom_request_port(),
-        );
+        let ports = Ports::of(&service);
         gate(&private, &agent).await?;
         let before = service
             .pid()
@@ -363,12 +375,7 @@ mod rows {
             .context("the restarted service is not running")?;
         InjectorEffect::WorkerServiceRestarted { before, after }.ensure_happened()?;
         ensure!(
-            ports
-                == (
-                    service.http_port(),
-                    service.gprc_port(),
-                    service.custom_request_port()
-                ),
+            ports == Ports::of(&service),
             "the restarted service moved to other ports"
         );
         // The client kept its address and reaches the new process.
@@ -388,15 +395,19 @@ mod rows {
         let row = row(&view, FIXTURES[0]).await?;
         let agent = fresh_agent();
         let run = next_run();
-        let (session, _gate, _) = start_gated(&view, &row, &agent, run).await?;
+        let GatedRun { mut session, .. } = start_gated(&view, &row, &agent, run).await?;
         let accepted = relayed.accepted_count();
         ensure!(accepted > 0, "the client did not connect through the relay");
         let resets = relayed.drop_connections().await;
         InjectorEffect::ClientDropped { resets }.ensure_happened()?;
         ensure!(relayed.reset_count() == resets);
         // The open session observes the drop as an error, not as a hang or a clean end.
-        let mut session = session;
-        let observed = tokio::time::timeout(Duration::from_secs(20), session.receive()).await;
+        let observed = within(
+            DROP_OBSERVATION_TIMEOUT,
+            "the dropped session to fail",
+            session.receive(),
+        )
+        .await;
         ensure!(
             matches!(observed, Ok(Err(_))),
             "the dropped session did not fail promptly: {observed:?}"
@@ -410,6 +421,122 @@ mod rows {
 
     // ---- No-fault runs of each fixture -----------------------------------------------------
 
+    /// Writes `COUNT` records through an open gate, on a fresh agent, and returns that agent.
+    async fn write_phase(
+        deps: &EnvBasedTestDependencies,
+        row: &Row,
+    ) -> anyhow::Result<ParsedAgentKey> {
+        let sdk = row.sdk;
+        let run = next_run();
+        let agent = fresh_agent();
+        let gate = gate(row, &agent).await?;
+        let report = ReattachingSession::start(
+            deps,
+            &row.component,
+            &agent,
+            "produce",
+            data_value!(run, COUNT, COUNT, gate),
+            PHASE,
+        )
+        .await?
+        .finish()
+        .await?;
+        let root_id = root(&report).with_context(|| format!("{sdk}: write"))?;
+        assert_resumed(run, COUNT, &delivery(&report.outputs[&root_id])?)
+            .with_context(|| format!("{sdk}: write"))?;
+        Ok(agent)
+    }
+
+    /// A producer that fails after `PAUSE_AFTER` records, on its own agent: an SDK that traps
+    /// on a failed stream leaves the agent failed.
+    async fn error_phase(deps: &EnvBasedTestDependencies, row: &Row) -> anyhow::Result<()> {
+        let sdk = row.sdk;
+        let run = next_run();
+        let report = ReattachingSession::start(
+            deps,
+            &row.component,
+            &fresh_agent(),
+            "produce_then_fail",
+            data_value!(run, PAUSE_AFTER),
+            PHASE,
+        )
+        .await?
+        .complete()
+        .await?;
+        // A producer failure may also fail the invocation, so the session can end without a
+        // method result and without an output terminal; the invocation failure is then the
+        // terminal.
+        let mut failed = match report.outputs.iter().collect::<Vec<_>>()[..] {
+            [(_, output)] => delivery(output)?,
+            [] => Delivery::new(Vec::new(), Terminal::Open),
+            _ => anyhow::bail!(
+                "{sdk}: error: expected one output, got {:?}",
+                report.outputs
+            ),
+        };
+        if let (Terminal::Open, Some(invocation_session_completion::Outcome::Failure(failure))) = (
+            &failed.terminal,
+            report.completion.as_ref().and_then(|c| c.outcome.as_ref()),
+        ) {
+            failed.terminal = Terminal::Failed(failure.message.clone());
+        }
+        let delivered = assert_fail_clean(run, &failed).with_context(|| format!("{sdk}: error"))?;
+        ensure!(
+            delivered <= PAUSE_AFTER as usize,
+            "{sdk}: error delivered more than the prefix: {failed:?}"
+        );
+        Ok(())
+    }
+
+    /// The consumer cancels the output while the producer waits at its gate, on `agent`.
+    async fn cancel_phase(
+        deps: &EnvBasedTestDependencies,
+        row: &Row,
+        agent: &ParsedAgentKey,
+    ) -> anyhow::Result<()> {
+        let sdk = row.sdk;
+        let run = next_run();
+        let GatedRun {
+            mut session,
+            gate,
+            stream,
+        } = start_gated(deps, row, agent, run).await?;
+        session.cancel_output(stream).await?;
+        row.open_gate(&gate).await?;
+        let report = session.complete().await?;
+        let cancelled = delivery(&report.outputs[&stream])?;
+        ensure!(
+            matches!(cancelled.terminal, Terminal::Cancelled(_)),
+            "{sdk}: a cancelled output ended with {:?}",
+            cancelled.terminal
+        );
+        assert_fail_clean(run, &cancelled).with_context(|| format!("{sdk}: cancel"))?;
+        Ok(())
+    }
+
+    /// `agent` reads a second fixture agent's stream to its end, and drops it after
+    /// `PAUSE_AFTER` records.
+    async fn read_and_drop_phase(row: &Row, agent: &ParsedAgentKey) -> anyhow::Result<()> {
+        let sdk = row.sdk;
+        for keep in [COUNT, PAUSE_AFTER] {
+            let run = next_run();
+            let target = uuid::Uuid::new_v4().to_string();
+            let read = row
+                .user
+                .invoke_and_await_agent(
+                    &row.component,
+                    agent,
+                    "pipe",
+                    data_value!(target, run, COUNT, keep),
+                )
+                .await?
+                .into_typed::<Vec<u32>>()?;
+            assert_resumed(run, keep, &Delivery::new(read, Terminal::End))
+                .with_context(|| format!("{sdk}: read and drop with keep {keep}"))?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[timeout("8 minutes")]
     async fn each_fixture_follows_the_contract_without_faults(
@@ -418,101 +545,10 @@ mod rows {
         let deps = &matrix.deps;
         for &fixture in FIXTURES {
             let row = row(deps, fixture).await?;
-            let sdk = fixture.sdk;
-
-            // write
-            let run = next_run();
-            let agent = fresh_agent();
-            let gate = gate(&row, &agent).await?;
-            let report = InvocationSession::start(
-                deps,
-                &row.component,
-                &agent,
-                "produce",
-                data_value!(run, COUNT, COUNT, gate),
-                PHASE,
-            )
-            .await?
-            .finish()
-            .await?;
-            let root_id = root(&report).with_context(|| format!("{sdk}: write"))?;
-            assert_resumed(run, COUNT, &delivery(&report.outputs[&root_id])?)
-                .with_context(|| format!("{sdk}: write"))?;
-
-            // error, on its own agent: an SDK that traps on a failed stream leaves the agent
-            // failed
-            let run = next_run();
-            let report = InvocationSession::start(
-                deps,
-                &row.component,
-                &fresh_agent(),
-                "produce_then_fail",
-                data_value!(run, PAUSE_AFTER),
-                PHASE,
-            )
-            .await?
-            .complete()
-            .await?;
-            // A producer failure may also fail the invocation, so the session can end without a
-            // method result and without an output terminal; the invocation failure is then the
-            // terminal.
-            let mut failed = match report.outputs.iter().collect::<Vec<_>>()[..] {
-                [(_, output)] => delivery(output)?,
-                [] => Delivery::new(Vec::new(), Terminal::Open),
-                _ => anyhow::bail!(
-                    "{sdk}: error: expected one output, got {:?}",
-                    report.outputs
-                ),
-            };
-            if let (
-                Terminal::Open,
-                Some(invocation_session_completion::Outcome::Failure(failure)),
-            ) = (
-                &failed.terminal,
-                report.completion.as_ref().and_then(|c| c.outcome.as_ref()),
-            ) {
-                failed.terminal = Terminal::Failed(failure.message.clone());
-            }
-            let delivered =
-                assert_fail_clean(run, &failed).with_context(|| format!("{sdk}: error"))?;
-            ensure!(
-                delivered <= PAUSE_AFTER as usize,
-                "{sdk}: error delivered more than the prefix: {failed:?}"
-            );
-
-            // cancel
-            let run = next_run();
-            let (mut session, gate, id) = start_gated(deps, &row, &agent, run).await?;
-            session.cancel_output(id).await?;
-            row.open_gate(&gate).await?;
-            let report = session.complete().await?;
-            let cancelled = delivery(&report.outputs[&id])?;
-            ensure!(
-                matches!(cancelled.terminal, Terminal::Cancelled(_)),
-                "{sdk}: a cancelled output ended with {:?}",
-                cancelled.terminal
-            );
-            assert_fail_clean(run, &cancelled).with_context(|| format!("{sdk}: cancel"))?;
-
-            // read, and drop, through a second fixture agent
-            for keep in [COUNT, PAUSE_AFTER] {
-                let run = next_run();
-                let target = uuid::Uuid::new_v4().to_string();
-                let read = records(
-                    row.user
-                        .invoke_and_await_agent(
-                            &row.component,
-                            &agent,
-                            "pipe",
-                            data_value!(target, run, COUNT, keep),
-                        )
-                        .await?
-                        .into_return_value()
-                        .context("pipe returned no value")?,
-                )?;
-                assert_resumed(run, keep, &Delivery::new(read, Terminal::End))
-                    .with_context(|| format!("{sdk}: read and drop with keep {keep}"))?;
-            }
+            let agent = write_phase(deps, &row).await?;
+            error_phase(deps, &row).await?;
+            cancel_phase(deps, &row, &agent).await?;
+            read_and_drop_phase(&row, &agent).await?;
         }
         Ok(())
     }
@@ -529,17 +565,17 @@ mod rows {
             let row = row(deps, fixture).await?;
             let agent = fresh_agent();
             let run = next_run();
-            let (session, gate, id) = start_gated(deps, &row, &agent, run).await?;
+            let gated = start_gated(deps, &row, &agent, run).await?;
             let before = kill_executors(deps).await?;
-            let checkpoint = session.disconnect();
+            let checkpoint = gated.session.disconnect();
             let effect = restart_executors(deps, before).await?;
             let (resumed, _) =
-                InvocationSession::reattach(deps, checkpoint, ResumeOperation::Takeover, PHASE)
+                ReattachingSession::reattach(deps, checkpoint, ResumeOperation::Takeover, PHASE)
                     .await?;
-            row.open_gate(&gate).await?;
+            row.open_gate(&gated.gate).await?;
             let report = resumed.finish().await?;
             effect.ensure_happened()?;
-            assert_resumed(run, COUNT, &delivery(&report.outputs[&id])?)
+            assert_resumed(run, COUNT, &delivery(&report.outputs[&gated.stream])?)
                 .with_context(|| format!("{}: executor kill", fixture.sdk))?;
         }
         Ok(())
@@ -557,18 +593,18 @@ mod rows {
             let row = row(&view, fixture).await?;
             let agent = fresh_agent();
             let run = next_run();
-            let (session, gate, id) = start_gated(&view, &row, &agent, run).await?;
+            let gated = start_gated(&view, &row, &agent, run).await?;
             let before = service.pid().context("the service is not running")?;
             service.restart().await;
             let after = service.pid().context("the service did not restart")?;
-            let checkpoint = session.disconnect();
+            let checkpoint = gated.session.disconnect();
             let (resumed, _) =
-                InvocationSession::reattach(&view, checkpoint, ResumeOperation::Resume, PHASE)
+                ReattachingSession::reattach(&view, checkpoint, ResumeOperation::Resume, PHASE)
                     .await?;
-            row.open_gate(&gate).await?;
+            row.open_gate(&gated.gate).await?;
             let report = resumed.finish().await?;
             InjectorEffect::WorkerServiceRestarted { before, after }.ensure_happened()?;
-            assert_resumed(run, COUNT, &delivery(&report.outputs[&id])?)
+            assert_resumed(run, COUNT, &delivery(&report.outputs[&gated.stream])?)
                 .with_context(|| format!("{}: worker-service restart", fixture.sdk))?;
         }
         Ok(())
@@ -586,15 +622,22 @@ mod rows {
             let row = row(&view, fixture).await?;
             let agent = fresh_agent();
             let run = next_run();
-            let (session, gate, id) = start_gated(&view, &row, &agent, run).await?;
-            let epoch_before = session.checkpoint().acceptance.as_ref().unwrap().epoch;
+            let gated = start_gated(&view, &row, &agent, run).await?;
+            let epoch_before = gated
+                .session
+                .checkpoint()
+                .acceptance
+                .as_ref()
+                .unwrap()
+                .epoch;
             // The reload: the client loses its connection, then attaches with its saved session.
             let resets = relayed.drop_connections().await;
-            let saved = session.disconnect();
+            let saved = gated.session.disconnect();
             let (resumed, _) =
-                InvocationSession::reattach(&view, saved, ResumeOperation::Takeover, PHASE).await?;
+                ReattachingSession::reattach(&view, saved, ResumeOperation::Takeover, PHASE)
+                    .await?;
             let epoch_after = resumed.checkpoint().acceptance.as_ref().unwrap().epoch;
-            row.open_gate(&gate).await?;
+            row.open_gate(&gated.gate).await?;
             let report = resumed.finish().await?;
             InjectorEffect::ClientDropped { resets }.ensure_happened()?;
             InjectorEffect::BrowserReloaded {
@@ -603,7 +646,7 @@ mod rows {
                 epoch_after,
             }
             .ensure_happened()?;
-            assert_resumed(run, COUNT, &delivery(&report.outputs[&id])?)
+            assert_resumed(run, COUNT, &delivery(&report.outputs[&gated.stream])?)
                 .with_context(|| format!("{}: modelled browser reload", fixture.sdk))?;
         }
         Ok(())
@@ -620,7 +663,11 @@ mod rows {
             let agent = fresh_agent();
             let agent_id = row.agent_id(&agent)?;
             let run = next_run();
-            let (mut session, gate, id) = start_gated(deps, &row, &agent, run).await?;
+            let GatedRun {
+                mut session,
+                gate,
+                stream,
+            } = start_gated(deps, &row, &agent, run).await?;
             ensure!(
                 gate.agent_id == agent_id.agent_id,
                 "{}: the gate names agent {}, not the keyed agent {}",
@@ -654,27 +701,96 @@ mod rows {
             );
             session.receive().await?;
             let report = session.finish().await?;
-            let after = tokio::time::timeout(PHASE, async {
-                loop {
+            let after = within(
+                PHASE,
+                "the updated revision",
+                poll_until(PHASE, REVISION_POLL, "the updated revision", || async {
                     let revision = row
                         .user
                         .get_worker_metadata(&agent_id)
                         .await?
                         .component_revision;
-                    if revision == updated.revision {
-                        return Ok::<_, anyhow::Error>(revision);
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
+                    Ok(if revision == updated.revision {
+                        Ok(revision)
+                    } else {
+                        Err(format!("revision {revision}"))
+                    })
+                }),
+            )
             .await??;
             InjectorEffect::Deployed {
                 before: before.get(),
                 after: after.get(),
             }
             .ensure_happened()?;
-            assert_resumed(run, COUNT, &delivery(&report.outputs[&id])?)
+            assert_resumed(run, COUNT, &delivery(&report.outputs[&stream])?)
                 .with_context(|| format!("{}: deploy mid-stream", fixture.sdk))?;
+        }
+        Ok(())
+    }
+
+    // ---- PR subset: tool command stdout ----------------------------------------------------
+
+    fn stdout(report: &SessionCheckpoint) -> anyhow::Result<StreamId> {
+        let id = report
+            .acceptance
+            .as_ref()
+            .context("the tool session was not accepted")?
+            .stream_mappings
+            .iter()
+            .find(|mapping| {
+                mapping.tool_byte_stream_role == Some(ToolByteStreamRole::Stdout as i32)
+            })
+            .and_then(|mapping| mapping.handle.as_ref())
+            .and_then(|handle| handle.stream_id)
+            .context("the tool session has no stdout")?;
+        Ok((id.high_bits, id.low_bits))
+    }
+
+    #[test]
+    #[timeout("8 minutes")]
+    async fn tool_command_stdout_survives_executor_kill(matrix: &Matrix) -> anyhow::Result<()> {
+        let deps = &matrix.deps;
+        for &fixture in FIXTURES {
+            let row = row(deps, fixture).await?;
+            let agent = fresh_agent();
+            let run = next_run();
+            let gate = gate(&row, &agent).await?;
+            let mut session = ReattachingSession::start_tool(
+                deps,
+                &row.component,
+                gate.agent_id,
+                gate.fingerprint,
+                FIXTURE_TOOL,
+                &["produce"],
+                vec![
+                    ("run", schema_value(&run)),
+                    ("count", schema_value(&COUNT)),
+                    ("pause_after", schema_value(&PAUSE_AFTER)),
+                    ("gate", schema_value(&gate)),
+                ],
+                PHASE,
+            )
+            .await?;
+            let id = stdout(session.checkpoint())?;
+            // The command waits at its gate after `PAUSE_AFTER` records of 4 bytes each.
+            while session.checkpoint().outputs.get(&id).map_or(0, |output| {
+                output.items.iter().map(|item| item.packed_u8.len()).sum()
+            }) < 4 * PAUSE_AFTER as usize
+            {
+                session.receive().await?;
+            }
+            let before = kill_executors(deps).await?;
+            let checkpoint = session.disconnect();
+            let effect = restart_executors(deps, before).await?;
+            let (resumed, _) =
+                ReattachingSession::reattach(deps, checkpoint, ResumeOperation::Takeover, PHASE)
+                    .await?;
+            row.open_gate(&gate).await?;
+            let report = resumed.finish().await?;
+            effect.ensure_happened()?;
+            assert_resumed(run, COUNT, &byte_delivery(&report.outputs[&id])?)
+                .with_context(|| format!("{}: tool stdout executor kill", fixture.sdk))?;
         }
         Ok(())
     }
@@ -701,13 +817,14 @@ mod rows {
         caller: &OwnedAgentId,
         call: &JoinHandle<T>,
     ) -> anyhow::Result<()> {
-        tokio::time::timeout(PHASE, async {
-            loop {
+        within(
+            PHASE,
+            "the consumed prefix",
+            poll_until(PHASE, CONSUME_POLL, "the consumed prefix", || async {
                 ensure!(!call.is_finished(), "read_remote finished before the fault");
                 // The caller has no oplog until the spawned call creates it.
                 if user.get_worker_metadata_opt(caller).await?.is_none() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
+                    return Ok(Err("the caller does not exist yet".to_string()));
                 }
                 let history = user.get_oplog(caller, OplogIndex::INITIAL).await?;
                 let mut consumed = 0;
@@ -733,12 +850,13 @@ mod rows {
                     consumed <= PAUSE_AFTER as usize,
                     "the caller read {consumed} records past a closed gate"
                 );
-                if consumed == PAUSE_AFTER as usize {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+                Ok(if consumed == PAUSE_AFTER as usize {
+                    Ok(())
+                } else {
+                    Err(format!("consumed {consumed} records"))
+                })
+            }),
+        )
         .await?
     }
 
@@ -787,10 +905,10 @@ mod rows {
                 .await
                 .with_context(|| format!("{}: RPC prefix before the kill", fixture.sdk))?;
             let pids = executor_pids(deps);
-            let cluster = deps.worker_executor_cluster();
-            cluster.stop(callee_index).await;
-            cluster.start(callee_index).await;
-            wait_for_routing(deps).await?;
+            let executors = deps.worker_executor_cluster();
+            executors.stop(callee_index).await;
+            executors.start(callee_index).await;
+            wait_for_routing(deps, PHASE).await?;
             let after = executor_pids(deps);
             InjectorEffect::ExecutorRestarted {
                 before: vec![pids[callee_index]],
@@ -802,11 +920,7 @@ mod rows {
                 "the caller's executor restarted too"
             );
             row.open_gate(&gate).await?;
-            let read = records(
-                call.await??
-                    .into_return_value()
-                    .context("read_remote returned no value")?,
-            )?;
+            let read = call.await??.into_typed::<Vec<u32>>()?;
             assert_resumed(run, COUNT, &Delivery::new(read, Terminal::End))
                 .with_context(|| format!("{}: callee executor kill", fixture.sdk))?;
         }
@@ -916,11 +1030,11 @@ mod rows {
             context: &HttpTestContext,
             done: impl Fn(&Self) -> bool,
         ) -> anyhow::Result<()> {
-            tokio::time::timeout(PHASE, async {
+            within(PHASE, "the Durable Streams read", async {
                 while !done(self) {
                     self.read(context, false).await?;
                     if !done(self) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(DURABLE_READ_POLL).await;
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -944,16 +1058,10 @@ mod rows {
         deps: &EnvBasedTestDependencies,
         fixture: Fixture,
     ) -> anyhow::Result<HttpTestContext> {
-        make_test_context(
-            deps,
-            vec![(
-                AgentTypeName(FIXTURE_AGENT_TYPE.to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            )],
-            fixture.wasm,
-            fixture.component,
-        )
-        .await
+        HttpTestContext::builder(fixture.wasm, fixture.component)
+            .agents([FIXTURE_AGENT_TYPE])
+            .build(deps)
+            .await
     }
 
     fn durable_fixtures() -> impl Iterator<Item = Fixture> {
@@ -970,7 +1078,7 @@ mod rows {
         for fixture in durable_fixtures() {
             let context = durable_context(deps, fixture).await?;
             let run = next_run();
-            let mut read = open_durable_stream(&context, run, 300).await?;
+            let mut read = open_durable_stream(&context, run, PRODUCER_DELAY_MS).await?;
             read.read_until(&context, |read| read.records.len() >= PAUSE_AFTER as usize)
                 .await?;
             ensure!(!read.closed, "the stream closed before the fault");
@@ -995,7 +1103,7 @@ mod rows {
         for fixture in durable_fixtures() {
             let context = durable_context(&view, fixture).await?;
             let run = next_run();
-            let mut read = open_durable_stream(&context, run, 300).await?;
+            let mut read = open_durable_stream(&context, run, PRODUCER_DELAY_MS).await?;
             read.read_until(&context, |read| read.records.len() >= PAUSE_AFTER as usize)
                 .await?;
             ensure!(!read.closed, "the stream closed before the fault");
@@ -1021,7 +1129,7 @@ mod rows {
         for fixture in durable_fixtures() {
             let context = durable_context(&view, fixture).await?;
             let run = next_run();
-            let mut read = open_durable_stream(&context, run, 1_000).await?;
+            let mut read = open_durable_stream(&context, run, LONG_POLL_PRODUCER_DELAY_MS).await?;
             read.read_until(&context, |read| read.records.len() >= PAUSE_AFTER as usize)
                 .await?;
             ensure!(!read.closed, "the stream closed before the fault");
@@ -1035,7 +1143,7 @@ mod rows {
                 );
                 let url = read.url(&context, true)?;
                 let pending = tokio::spawn(context.client.get(url).send());
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(LONG_POLL_SETTLE).await;
                 if pending.is_finished() {
                     read.apply(DurablePage::receive(pending.await??).await?)?;
                     continue;
@@ -1055,7 +1163,7 @@ mod rows {
             };
             InjectorEffect::ClientDropped { resets }.ensure_happened()?;
             // Reconnect with the saved offset and long-poll to the end.
-            tokio::time::timeout(PHASE, async {
+            within(PHASE, "the long-poll read to the end", async {
                 while !read.closed {
                     read.read(&context, true).await?;
                 }

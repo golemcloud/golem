@@ -13,13 +13,16 @@
 // limitations under the License.
 
 use crate::Tracing;
+use golem_common::model::AgentStatus;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -72,10 +75,28 @@ async fn set_retry_policy_is_persisted_to_oplog(
     assert!(has_it);
 
     let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-    let has_set = oplog
+    let (set_index, set) = oplog
         .iter()
-        .any(|e| matches!(&e.entry, PublicOplogEntry::SetRetryPolicy(_)));
-    assert!(has_set, "Expected SetRetryPolicy oplog entry");
+        .find_map(|e| match &e.entry {
+            PublicOplogEntry::SetRetryPolicy(set) => Some((e.oplog_index, set)),
+            _ => None,
+        })
+        .expect("Expected SetRetryPolicy oplog entry");
+    // The change names the guest call that made it, under the invocation that called
+    // `set_simple_count_retry_policy`.
+    let calling_invocation = oplog
+        .iter()
+        .filter(|e| {
+            e.oplog_index < set_index
+                && matches!(&e.entry, PublicOplogEntry::AgentInvocationStarted(_))
+        })
+        .map(|e| e.oplog_index)
+        .next_back();
+    assert_eq!(
+        set.invocation_id.map(|id| id.anchor),
+        calling_invocation,
+        "SetRetryPolicy must record the invocation id of its guest call"
+    );
 
     let result = executor
         .invoke_and_await_agent(
@@ -231,23 +252,11 @@ async fn retry_policy_survives_restart(
             data_value!(),
         )
         .await?;
-    let names = result.into_return_value().unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            let name_strings: Vec<&str> = items
-                .iter()
-                .filter_map(|v| match v {
-                    SchemaValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                name_strings.contains(&"persistent"),
-                "Expected 'persistent' in policy names, got {name_strings:?}"
-            );
-        }
-        other => panic!("Expected List return value, got {other:?}"),
-    }
+    let names = result.into_typed::<Vec<String>>()?;
+    assert!(
+        names.iter().any(|name| name == "persistent"),
+        "Expected 'persistent' in policy names, got {names:?}"
+    );
 
     executor.check_oplog_is_queryable(&agent_id).await?;
 
@@ -331,31 +340,19 @@ async fn list_retry_policy_names_returns_all(
             data_value!(),
         )
         .await?;
-    let names = result.into_return_value().unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            let name_strings: Vec<&str> = items
-                .iter()
-                .filter_map(|v| match v {
-                    SchemaValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                name_strings.contains(&"zebra"),
-                "Expected 'zebra' in {name_strings:?}"
-            );
-            assert!(
-                name_strings.contains(&"alpha"),
-                "Expected 'alpha' in {name_strings:?}"
-            );
-            assert!(
-                name_strings.contains(&"middle"),
-                "Expected 'middle' in {name_strings:?}"
-            );
-        }
-        other => panic!("Expected List return value, got {other:?}"),
-    }
+    let names = result.into_typed::<Vec<String>>()?;
+    assert!(
+        names.iter().any(|name| name == "zebra"),
+        "Expected 'zebra' in {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "alpha"),
+        "Expected 'alpha' in {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "middle"),
+        "Expected 'middle' in {names:?}"
+    );
 
     executor.check_oplog_is_queryable(&agent_id).await?;
 
@@ -437,10 +434,6 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentStatus;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let effects = Arc::new(AtomicUsize::new(0));
     let observed = effects.clone();
     let router = axum::Router::new().route(
@@ -453,9 +446,8 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let authority = format!("localhost:{}", listener.local_addr()?.port());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let server = LocalHttpServer::serve(router).await?;
+    let authority = format!("localhost:{}", server.port());
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -511,7 +503,7 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
         assert!(
             oplog
                 .iter()
-                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
         );
         assert_eq!(
             effects.load(Ordering::SeqCst),
@@ -530,6 +522,6 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
         );
         executor.check_oplog_is_queryable(&worker_id).await?;
     }
-    server.abort();
+    drop(server);
     Ok(())
 }

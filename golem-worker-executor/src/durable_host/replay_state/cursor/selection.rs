@@ -13,13 +13,18 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         OplogEntry::ToolAttachmentRead { observation, .. } => match observation.observation {
             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                 parent_start_index,
+                ..
             } => parent_start_index,
             golem_common::model::durable_stream::StreamConsumerObservation::Host => None,
         },
         OplogEntry::End { start_index, .. }
         | OplogEntry::Cancelled { start_index, .. }
         | OplogEntry::CompletionDiscarded { start_index, .. }
-        | OplogEntry::CompletionDelivered { start_index, .. } => Some(*start_index),
+        | OplogEntry::CompletionDelivered { start_index, .. }
+        | OplogEntry::FilesystemOrderingPoint {
+            anchor: start_index,
+            ..
+        } => Some(*start_index),
         OplogEntry::HostStreamFrame {
             parent_start_index, ..
         }
@@ -38,12 +43,12 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::RolledBackRemoteTransaction { begin_index, .. } => Some(*begin_index),
         OplogEntry::Create { .. }
         | OplogEntry::AgentInvocationStarted { .. }
+        | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
         | OplogEntry::AgentInvocationSettled { .. }
         | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::Suspend { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }
@@ -67,6 +72,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -110,14 +116,15 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Start { .. }
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
+        | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::AgentInvocationStarted { .. }
+        | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
         | OplogEntry::AgentInvocationSettled { .. }
         | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }
@@ -143,6 +150,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -404,6 +412,15 @@ impl CursorTx<'_> {
             // returned, every replayed call is one the live run made before the export returned,
             // and its `Start` precedes the terminal.
             None if self.st.returned_open_invocation_terminal_at_head() => {
+                Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
+            }
+            // Another invocation that overlaps the claiming one can still consume the head.
+            None if self.head_waits_for_another_invocation(
+                claim
+                    .expected_invocation_id()
+                    .and_then(|id| self.st.owners.invocation_of_anchor(id.anchor)),
+            ) =>
+            {
                 Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
             }
             None => {
@@ -927,12 +944,12 @@ impl CursorTx<'_> {
             }
             let end = region.end.min(replay_target);
             let mut next = region.start;
-            while next <= end {
-                let available = u64::from(end) - u64::from(next) + 1;
+            let retention = self.cursor.oplog.retention();
+            while let Some(chunk) = retention.chunk(next, end, CHUNK_SIZE) {
                 let entries = self
                     .cursor
                     .oplog
-                    .read_exact(next, CHUNK_SIZE.min(available))
+                    .read_exact(chunk.start, chunk.count)
                     .await?;
                 let last_read = *entries.last_key_value().unwrap().0;
                 for (index, entry) in entries {

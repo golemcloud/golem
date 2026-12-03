@@ -35,8 +35,14 @@ pub(super) const STATUS_CORE_FIELD: &str = "core";
 pub(super) const STATUS_MEMBERSHIP_FIELD: &str = "membership";
 /// Hash field holding `(skipped_regions, deleted_regions)`. Written only when the regions change.
 pub(super) const STATUS_REGIONS_FIELD: &str = "regions";
-/// Hash field holding `(failed_updates, successful_updates)`. Written only when they change.
+/// Hash field holding `(failed_updates, successful_updates, component_revision_switches)`. Written
+/// only when they change.
 pub(super) const STATUS_UPDATES_FIELD: &str = "updates";
+type StatusUpdates = (
+    Vec<FailedUpdateRecord>,
+    Vec<SuccessfulUpdateRecord>,
+    Vec<(OplogIndex, ComponentRevision)>,
+);
 /// Hash field holding the hostname links of the agent's address lookups. Written only when they
 /// change.
 pub(super) const STATUS_RESOLVED_NAMES_FIELD: &str = "resolved-names";
@@ -68,6 +74,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         resolved_names: std::mem::take(&mut status.resolved_names),
         failed_updates: std::mem::take(&mut status.failed_updates),
         successful_updates: std::mem::take(&mut status.successful_updates),
+        component_revision_switches: std::mem::take(&mut status.component_revision_switches),
         skipped_regions: std::mem::replace(&mut status.skipped_regions, DeletedRegions::new()),
         deleted_regions: std::mem::replace(&mut status.deleted_regions, DeletedRegions::new()),
     }
@@ -77,6 +84,8 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
         status: status.status,
         last_error_kind: status.last_error_kind,
+        terminal_failure_at: status.terminal_failure_at,
+        terminal_failure_index: status.terminal_failure_index,
         skipped_regions: DeletedRegions::new(),
         overridden_retry_config: status.overridden_retry_config.clone(),
         pending_invocations: status.pending_invocations.clone(),
@@ -84,11 +93,13 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         pending_updates: status.pending_updates.clone(),
         failed_updates: Vec::new(),
         successful_updates: Vec::new(),
+        component_revision_switches: Vec::new(),
         invocation_results: InvocationResultMembership::new(0, 1, 1),
         received_card_transfers: ReceivedCardTransferIndex::default(),
         source_card_transfers: SourceCardTransferIndex::default(),
         entity_replay_progress: EntityReplayProgress::default(),
         resolved_names: Default::default(),
+        secret_stand_ins: status.secret_stand_ins.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
         pending_durable_stream_cancellations: status.pending_durable_stream_cancellations.clone(),
         has_durable_stream_history: status.has_durable_stream_history,
@@ -96,13 +107,12 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         never_live: status.never_live,
         running: status.running.clone(),
         withdrawn_again: status.withdrawn_again,
-        settling_invocation: status.settling_invocation,
-        settling_result: status.settling_result.clone(),
         component_revision: status.component_revision,
         component_size: status.component_size,
         total_linear_memory_size: status.total_linear_memory_size,
         owned_resources: status.owned_resources.clone(),
         oplog_idx: status.oplog_idx,
+        state_oplog_idx: status.state_oplog_idx,
         active_plugins: status.active_plugins.clone(),
         oplog_processor_checkpoints: status.oplog_processor_checkpoints.clone(),
         revoked_cards: status.revoked_cards.clone(),
@@ -248,13 +258,18 @@ pub(super) fn compute_status_field_writes(
         Some(previous) => {
             previous.failed_updates != parts.failed_updates
                 || previous.successful_updates != parts.successful_updates
+                || previous.component_revision_switches != parts.component_revision_switches
         }
         None => true,
     };
     if updates_changed {
         sets.push((
             STATUS_UPDATES_FIELD.to_string(),
-            serialize(&(&parts.failed_updates, &parts.successful_updates))?,
+            serialize(&(
+                &parts.failed_updates,
+                &parts.successful_updates,
+                &parts.component_revision_switches,
+            ))?,
         ));
     }
 
@@ -367,7 +382,7 @@ pub(super) fn reassemble_cached_status(
     let mut core: Option<AgentStatusRecord> = None;
     let mut invocation_results: Option<InvocationResultMembership> = None;
     let mut regions: Option<(DeletedRegions, DeletedRegions)> = None;
-    let mut updates: Option<(Vec<FailedUpdateRecord>, Vec<SuccessfulUpdateRecord>)> = None;
+    let mut updates: Option<StatusUpdates> = None;
     let mut received_card_transfers = ReceivedCardTransferIndex::default();
     let mut source_card_transfers = SourceCardTransferIndex::default();
     let mut entity_replay_progress = EntityReplayProgress::default();
@@ -377,37 +392,34 @@ pub(super) fn reassemble_cached_status(
 
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
-            core = Some(deserialize::<AgentStatusRecord>(&bytes).ok()?);
+            core = Some(decode::<AgentStatusRecord>(&bytes).ok()?);
         } else if name == STATUS_MEMBERSHIP_FIELD {
-            invocation_results = Some(deserialize::<InvocationResultMembership>(&bytes).ok()?);
+            invocation_results = Some(decode::<InvocationResultMembership>(&bytes).ok()?);
         } else if name == STATUS_REGIONS_FIELD {
-            regions = Some(deserialize::<(DeletedRegions, DeletedRegions)>(&bytes).ok()?);
+            regions = Some(decode::<(DeletedRegions, DeletedRegions)>(&bytes).ok()?);
         } else if name == STATUS_UPDATES_FIELD {
-            updates = Some(
-                deserialize::<(Vec<FailedUpdateRecord>, Vec<SuccessfulUpdateRecord>)>(&bytes)
-                    .ok()?,
-            );
+            updates = Some(decode::<StatusUpdates>(&bytes).ok()?);
         } else if name == STATUS_RESOLVED_NAMES_FIELD {
-            resolved_name_links = Some(deserialize(&bytes).ok()?);
+            resolved_name_links = Some(decode(&bytes).ok()?);
         } else if name == STATUS_FOLLOWED_LOOKUPS_FIELD {
-            followed_lookups = Some(deserialize(&bytes).ok()?);
+            followed_lookups = Some(decode(&bytes).ok()?);
         } else if name == STATUS_ENTITY_REPLAY_CONTINUATION_FIELD {
-            has_entity_replay_progress = deserialize::<bool>(&bytes).ok()?;
+            has_entity_replay_progress = decode::<bool>(&bytes).ok()?;
         } else if let Some(index) = name.strip_prefix(STATUS_ENTITY_REPLAY_BOUNDARY_PREFIX) {
             let index = OplogIndex::from_u64(index.parse().ok()?);
             entity_replay_progress
                 .completed
-                .insert(index, deserialize::<EntityReplayBoundary>(&bytes).ok()?);
+                .insert(index, decode::<EntityReplayBoundary>(&bytes).ok()?);
         } else if let Some(index) = name.strip_prefix(STATUS_ENTITY_REPLAY_OPEN_PREFIX) {
             let index = OplogIndex::from_u64(index.parse().ok()?);
             entity_replay_progress
                 .open
-                .insert(index, deserialize::<OpenEntityReplayScope>(&bytes).ok()?);
+                .insert(index, decode::<OpenEntityReplayScope>(&bytes).ok()?);
         } else if let Some(index) = name.strip_prefix(STATUS_ENTITY_REPLAY_ROUTE_PREFIX) {
             let index = OplogIndex::from_u64(index.parse().ok()?);
             entity_replay_progress
                 .routes
-                .insert(index, deserialize::<OplogIndex>(&bytes).ok()?);
+                .insert(index, decode::<OplogIndex>(&bytes).ok()?);
         } else if let Some(pair) = name.strip_prefix(STATUS_ENTITY_REPLAY_MEMBER_PREFIX) {
             let (entity, start) = pair.split_once(':')?;
             entity_replay_progress.route_members.insert(
@@ -415,7 +427,7 @@ pub(super) fn reassemble_cached_status(
                     OplogIndex::from_u64(entity.parse().ok()?),
                     OplogIndex::from_u64(start.parse().ok()?),
                 ),
-                deserialize::<()>(&bytes).ok()?,
+                decode::<()>(&bytes).ok()?,
             );
         } else if let Some(pair) = name.strip_prefix(STATUS_ENTITY_REPLAY_CHILD_PREFIX) {
             let (parent, child) = pair.split_once(':')?;
@@ -424,15 +436,15 @@ pub(super) fn reassemble_cached_status(
                     OplogIndex::from_u64(parent.parse().ok()?),
                     OplogIndex::from_u64(child.parse().ok()?),
                 ),
-                deserialize::<()>(&bytes).ok()?,
+                decode::<()>(&bytes).ok()?,
             );
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_RECEIVED_CARD_TRANSFER_PREFIX) {
             let transfer_id = uuid::Uuid::parse_str(transfer_id).ok()?;
-            let state = deserialize::<ReceivedCardTransferState>(&bytes).ok()?;
+            let state = decode::<ReceivedCardTransferState>(&bytes).ok()?;
             received_card_transfers.insert(transfer_id, state);
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_SOURCE_CARD_TRANSFER_PREFIX) {
             let transfer_id = uuid::Uuid::parse_str(transfer_id).ok()?;
-            let state = deserialize::<SourceCardTransferState>(&bytes).ok()?;
+            let state = decode::<SourceCardTransferState>(&bytes).ok()?;
             source_card_transfers.insert(transfer_id, state);
         }
         // Unknown fields are ignored.
@@ -452,9 +464,10 @@ pub(super) fn reassemble_cached_status(
         status.skipped_regions = skipped_regions;
         status.deleted_regions = deleted_regions;
     }
-    if let Some((failed_updates, successful_updates)) = updates {
+    if let Some((failed_updates, successful_updates, component_revision_switches)) = updates {
         status.failed_updates = failed_updates;
         status.successful_updates = successful_updates;
+        status.component_revision_switches = component_revision_switches;
     }
     status.received_card_transfers = received_card_transfers;
     status.source_card_transfers = source_card_transfers;
@@ -688,6 +701,7 @@ impl DefaultWorkerService {
         reassembled.deleted_regions = parts.deleted_regions;
         reassembled.failed_updates = parts.failed_updates;
         reassembled.successful_updates = parts.successful_updates;
+        reassembled.component_revision_switches = parts.component_revision_switches;
         reassembled.received_card_transfers = parts.received_card_transfers;
         reassembled.source_card_transfers = parts.source_card_transfers;
         reassembled.entity_replay_progress = parts.entity_replay_progress;

@@ -30,7 +30,7 @@ use golem_api_grpc::proto::golem::worker::invocation_session_result;
 use golem_api_grpc::proto::golem::worker::{
     InvocationAccepted, InvocationContext, InvocationFailure, InvocationFailureKind,
     InvocationRejected, InvocationRejectionReason, InvocationRequest, InvocationResponse,
-    InvocationSessionResult, InvocationStart, LogEvent, ScheduledInvocationCancellation,
+    InvocationSessionResult, InvocationStart, LogEvent,
 };
 use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
@@ -67,7 +67,7 @@ use golem_common::model::oplog::{
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentStatus, FilterComparator, IdempotencyKey,
-    InvocationRequestKey, PromiseId, ScanCursor,
+    IdempotencyScope, InvocationRequestKey, PageScanGrant, PageScanRequest, PromiseId, ScanCursor,
 };
 use golem_common::model::{
     AgentInvocationOutput, AgentInvocationResult, BackgroundFailure, InvocationStatus,
@@ -182,6 +182,27 @@ async fn decode_file_read_response(
         head,
         body: Box::pin(body),
     })
+}
+
+/// One call of an agent listing: the cursor of the next call, the listed agents, and, for a call
+/// of a listing page, what the executor granted it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundAgents<T> {
+    pub cursor: Option<ScanCursor>,
+    pub agents: Vec<T>,
+    pub page_scan: Option<PageScanGrant>,
+}
+
+/// A call of a listing page with no keys or no time to spend cannot make progress.
+fn validate_page_scan(page_scan: Option<PageScanRequest>) -> Result<(), WorkerExecutorError> {
+    match page_scan {
+        Some(page_scan) if page_scan.keys == 0 || page_scan.millis == 0 => {
+            Err(WorkerExecutorError::invalid_request(
+                "The keys and the millis of a page scan must be at least 1",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_agent_enumeration_count(count: u64) -> Result<(), WorkerExecutorError> {
@@ -436,10 +457,9 @@ fn remember_acceptance(
 ) -> Result<(), String> {
     let identity = AcceptedInvocation {
         id: golem_common::model::OwnedInvocationId::new(
-            identity
-                .agent_id
-                .ok_or("acceptance has no agent ID")?
-                .try_into()?,
+            golem_common::model::AgentId::try_from(
+                identity.agent_id.ok_or("acceptance has no agent ID")?,
+            )?,
             identity
                 .idempotency_key
                 .ok_or("acceptance has no invocation ID")?
@@ -548,6 +568,9 @@ where
 pub struct ExistingAgent {
     pub metadata: AgentMetadataDto,
     pub component_id: ComponentId,
+    /// The index of the latest oplog entry other than an invocation settlement.
+    pub state_oplog_index: OplogIndex,
+    pub retained_start: Option<OplogIndex>,
 }
 
 impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAgent {
@@ -560,15 +583,51 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
             .component_id
             .ok_or("Missing component_id in agent metadata")?
             .try_into()?;
+        let state_oplog_index = OplogIndex::from_u64(metadata.state_oplog_idx);
         Ok(Self {
             metadata: metadata.try_into()?,
             component_id,
+            state_oplog_index,
+            retained_start: None,
         })
+    }
+}
+
+/// What an invocation read takes from the request entry of the invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationCallerRead {
+    /// No caller; the request entry is not read.
+    Skip,
+    /// The caller without claims.
+    Hidden,
+    /// The caller with claims, only when the request entry is still the one at `request_index`,
+    /// which the worker service authorized.
+    Shown { request_index: u64 },
+}
+
+impl InvocationCallerRead {
+    fn claims(self) -> ClaimVisibility {
+        match self {
+            Self::Shown { .. } => ClaimVisibility::Shown,
+            Self::Skip | Self::Hidden => ClaimVisibility::Hidden,
+        }
+    }
+
+    fn expected_request_index(self) -> Option<u64> {
+        match self {
+            Self::Shown { request_index } => Some(request_index),
+            Self::Skip | Self::Hidden => None,
+        }
     }
 }
 
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
+    async fn invocation_handle(
+        &self,
+        request: workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<workerexecutor::v1::InvocationHandleSuccess>;
+
     async fn prepare(
         &self,
         target: &RoutedTarget,
@@ -637,9 +696,14 @@ pub trait WorkerClient: Send + Sync {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent>;
 
+    /// Lists the agents of a type. With `page_scan`, the call is a call of a listing page: it
+    /// takes no fast path, the routing makes one attempt, and the executor scans within the page
+    /// share and time that it grants.
+    #[allow(clippy::too_many_arguments)]
     async fn find_metadata(
         &self,
         type_id: TypeId,
@@ -647,9 +711,10 @@ pub trait WorkerClient: Send + Sync {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<ExistingAgent>)>;
+    ) -> WorkerResult<FoundAgents<ExistingAgent>>;
 
     async fn resume(
         &self,
@@ -681,7 +746,7 @@ pub trait WorkerClient: Send + Sync {
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         range: Option<OplogRangeRead>,
@@ -797,18 +862,18 @@ pub trait WorkerClient: Send + Sync {
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-        scheduled: Option<ScheduledInvocationCancellation>,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
 
-    /// `None` when the agent has no invocation with this ID.
+    /// No summary when the agent has no invocation with this ID.
     async fn get_invocation(
         &self,
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>>;
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess>;
 
     /// Lists one page. The agent, environment and caller of `request` are filled in here.
     async fn list_invocations(
@@ -822,6 +887,7 @@ pub trait WorkerClient: Send + Sync {
     async fn lookup_invocations(
         &self,
         agent_id: &AgentId,
+        scope: &IdempotencyScope,
         idempotency_key: &IdempotencyKey,
         operation: Option<String>,
         environment_id: EnvironmentId,
@@ -846,6 +912,7 @@ pub trait WorkerClient: Send + Sync {
         caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput>;
 
     async fn invoke_agent_session(
@@ -1054,6 +1121,7 @@ impl WorkerExecutorWorkerClient {
         Ok(result.into_iter().flatten().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn find_metadata_internal(
         &self,
         type_id: TypeId,
@@ -1061,12 +1129,15 @@ impl WorkerExecutorWorkerClient {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<ExistingAgent>)> {
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
         let result = self
             .call_worker_executor(
-                RandomExecutor,
+                RandomExecutor {
+                    replayable: page_scan.is_none(),
+                },
                 "get_workers_metadata",
                 move |worker_executor_client| {
                     Box::pin(worker_executor_client.get_workers_metadata(
@@ -1078,6 +1149,7 @@ impl WorkerExecutorWorkerClient {
                             precise,
                             environment_id: Some(environment_id.into()),
                             auth_ctx: Some(auth_ctx.clone().into()),
+                            page_scan: page_scan.map(Into::into),
                         },
                     ))
                 },
@@ -1088,6 +1160,7 @@ impl WorkerExecutorWorkerClient {
                                 workerexecutor::v1::GetWorkersMetadataSuccessResponse {
                                     workers,
                                     cursor,
+                                    page_scan,
                                 },
                             )),
                     } => {
@@ -1100,7 +1173,11 @@ impl WorkerExecutorWorkerClient {
                                     "Unexpected worker metadata in response: {err}"
                                 ))
                             })?;
-                        Ok((cursor.map(|c| c.into()), workers))
+                        Ok(FoundAgents {
+                            cursor: cursor.map(|c| c.into()),
+                            agents: workers,
+                            page_scan: page_scan.map(Into::into),
+                        })
                     }
                     workerexecutor::v1::GetWorkersMetadataResponse {
                         result:
@@ -1141,6 +1218,46 @@ impl HasWorkerExecutorClients for WorkerExecutorWorkerClient {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl WorkerClient for WorkerExecutorWorkerClient {
+    async fn invocation_handle(
+        &self,
+        request: workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<workerexecutor::v1::InvocationHandleSuccess> {
+        use crate::service::worker::{AgentCall, ResponseMapResult};
+        let agent_id = request
+            .agent_id
+            .ok_or_else(|| WorkerExecutorError::invalid_request("agent_id not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        self.call_worker_executor(
+            AgentCall {
+                agent_id,
+                replayable: false,
+            },
+            "invocation_handle",
+            move |client| Box::pin(client.invocation_handle(request.clone())),
+            |response: tonic::Response<workerexecutor::v1::InvocationHandleResponse>| match response
+                .into_inner()
+                .result
+            {
+                Some(workerexecutor::v1::invocation_handle_response::Result::Success(success)) => {
+                    Ok(success)
+                }
+                Some(workerexecutor::v1::invocation_handle_response::Result::Failure(error)) => {
+                    // A routing failure may follow target acquisition. Do not resolve a new
+                    // incarnation transparently after an observer has pinned its owner.
+                    Err(ResponseMapResult::Other(WorkerServiceError::GolemError(
+                        error
+                            .try_into()
+                            .unwrap_or_else(WorkerExecutorError::unknown),
+                    )))
+                }
+                None => Err("Empty invocation handle response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
     async fn prepare(
         &self,
         target: &RoutedTarget,
@@ -1468,6 +1585,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         let agent_id = *agent_id;
@@ -1480,7 +1598,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     workerexecutor::v1::GetAgentMetadataRequest {
                         agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId::from(agent_id)),
                         environment_id: Some(environment_id.into()),
-                        auth_ctx: Some(auth_ctx.clone().into())
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        include_retained_start,
                     }
                 ))
             },
@@ -1489,14 +1608,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Success(metadata)),
+                        retained_start,
                     } => {
-                        metadata
+                        let mut existing: ExistingAgent = metadata
                             .try_into()
-                            .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))
+                            .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
+                        existing.retained_start = retained_start.map(OplogIndex::from_u64);
+                        Ok(existing)
                     }
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Failure(err)),
+                        ..
                     } => {
                         Err(err.into())
                     }
@@ -1518,12 +1641,16 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<ExistingAgent>)> {
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
         validate_agent_enumeration_count(count)?;
+        validate_page_scan(page_scan)?;
 
-        if let Some(running_filter) = running_metadata_fast_path_filter(&filter, &cursor) {
+        if let Some(running_filter) =
+            running_metadata_fast_path_filter(&filter, &cursor, page_scan.is_some())
+        {
             let result = self
                 .find_running_metadata_internal(
                     type_id,
@@ -1535,7 +1662,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             // The fast path returns no cursor, so it is only complete when every match fits in
             // one page.
             if result.len() <= count as usize {
-                return Ok((None, result));
+                return Ok(FoundAgents {
+                    cursor: None,
+                    agents: result,
+                    page_scan: None,
+                });
             }
         }
         self.find_metadata_internal(
@@ -1544,6 +1675,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             cursor,
             count,
             precise,
+            page_scan,
             environment_id,
             auth_ctx,
         )
@@ -1634,7 +1766,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         range: Option<OplogRangeRead>,
@@ -1655,7 +1787,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             move |worker_executor_client| {
                 let request = workerexecutor::v1::GetOplogRequest {
                     agent_id: Some(agent_id.into()),
-                    from_oplog_index: from_oplog_index.into(),
+                    from_oplog_index: from_oplog_index.map(Into::into),
                     cursor: cursor.clone().map(|c| c.into()),
                     count,
                     environment_id: Some(environment_id.into()),
@@ -2250,7 +2382,6 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-        scheduled: Option<ScheduledInvocationCancellation>,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
         let agent_id = *agent_id;
@@ -2267,7 +2398,6 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     expected_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     caller: Some(Caller::anonymous().into()),
-                    scheduled: scheduled.clone(),
                 }))
             },
             |response| match response.into_inner() {
@@ -2290,8 +2420,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>> {
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess> {
         let agent_id = *agent_id;
         let invocation_id = *invocation_id;
         self.call_worker_executor(
@@ -2304,12 +2435,15 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         invocation_id: Some(invocation_id.0.into()),
+                        claims: caller.claims().to_protobuf(),
+                        expected_request_index: caller.expected_request_index(),
+                        include_caller: caller != InvocationCallerRead::Skip,
                     },
                 ))
             },
             |response| match response.into_inner().result {
                 Some(workerexecutor::v1::get_invocation_response::Result::Success(success)) => {
-                    Ok(success.invocation)
+                    Ok(success)
                 }
                 Some(workerexecutor::v1::get_invocation_response::Result::Failure(err)) => {
                     Err(err.into())
@@ -2357,6 +2491,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn lookup_invocations(
         &self,
         agent_id: &AgentId,
+        scope: &IdempotencyScope,
         idempotency_key: &IdempotencyKey,
         operation: Option<String>,
         environment_id: EnvironmentId,
@@ -2368,6 +2503,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             auth_ctx: Some(auth_ctx.into()),
             idempotency_key: Some(idempotency_key.clone().into()),
             operation,
+            scope: Some(scope.clone().into()),
         };
         self.call_worker_executor(
             *agent_id,
@@ -2567,6 +2703,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput> {
         let agent_id = target.agent_id;
         let target = target.clone();
@@ -2594,6 +2731,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     let freshness_disposition =
                         freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
                     let mut start = InvocationStart {
+                        requires_own_record,
                         target: None,
                         constructor: None,
                         component_id: None,
@@ -2785,7 +2923,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             |outcome| match outcome {
                 OneShotInvocationSessionResult::Success(output) => Ok(*output),
                 OneShotInvocationSessionResult::Rejected(rejected) => {
-                    Err(decode_invocation_rejection(rejected).into())
+                    // A routing miss is retried on the shard's owner, as in `invoke_agent`.
+                    match routing_miss_error(&rejected) {
+                        Some(error) => Err(error.into()),
+                        None => Err(decode_invocation_rejection(rejected).into()),
+                    }
                 }
                 OneShotInvocationSessionResult::Failure(failure) => {
                     Err(decode_invocation_failure(failure).into())
@@ -3245,7 +3387,13 @@ fn is_filter_with_running_status(filter: &AgentFilter) -> bool {
 fn running_metadata_fast_path_filter(
     filter: &Option<AgentFilter>,
     cursor: &ScanCursor,
+    page_call: bool,
 ) -> Option<AgentFilter> {
+    // The fast path asks every executor for all of its active agents, so a call of a listing
+    // page, which scans within a page share, does not take it.
+    if page_call {
+        return None;
+    }
     let filter = filter.as_ref()?;
     if !cursor.is_finished() || !is_filter_with_running_status(filter) {
         return None;
@@ -3279,21 +3427,33 @@ mod running_metadata_fast_path_tests {
     #[test]
     fn running_filter_uses_fast_path_only_without_a_cursor() {
         assert!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default()).is_some()
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false)
+                .is_some()
         );
         assert!(
             running_metadata_fast_path_filter(
                 &Some(running()),
-                &ScanCursor::new("malformed".to_string())
+                &ScanCursor::new("malformed".to_string()),
+                false
             )
             .is_none()
+        );
+    }
+
+    /// The fast path asks every executor for all of its active agents with no scan budget, so a
+    /// call of a listing page never takes it.
+    #[test]
+    fn a_page_call_does_not_take_the_fast_path() {
+        assert!(
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), true)
+                .is_none()
         );
     }
 
     #[test]
     fn fast_path_lists_durable_agents_unless_the_filter_mentions_a_mode() {
         assert_eq!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default()),
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false),
             Some(AgentFilter::new_and(vec![
                 running(),
                 mode(AgentMode::Durable)
@@ -3304,7 +3464,11 @@ mod running_metadata_fast_path_tests {
             AgentFilter::new_or(vec![mode(AgentMode::Ephemeral), mode(AgentMode::Durable)]),
         ]);
         assert_eq!(
-            running_metadata_fast_path_filter(&Some(ephemeral.clone()), &ScanCursor::default()),
+            running_metadata_fast_path_filter(
+                &Some(ephemeral.clone()),
+                &ScanCursor::default(),
+                false
+            ),
             Some(ephemeral)
         );
     }
@@ -3495,7 +3659,7 @@ mod one_shot_session_tests {
                 if let Some(receipt) = receipt.get() {
                     assert_eq!(receipt.environment_id, environment);
                     assert_eq!(
-                        *receipt.id.agent_id(),
+                        *receipt.id.agent_id().unwrap(),
                         golem_common::model::AgentId::from_parts(7, 1)
                     );
                     assert_eq!(
@@ -3933,6 +4097,16 @@ mod rejection_mapping_tests {
     }
 
     #[test]
+    fn a_page_call_needs_keys_and_time() {
+        use golem_common::model::PageScanRequest;
+        assert!(super::validate_page_scan(None).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest::FIRST)).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 1, millis: 1 })).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 0, millis: 1 })).is_err());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 1, millis: 0 })).is_err());
+    }
+
+    #[test]
     fn agent_enumeration_count_bounds_are_validated() {
         assert!(validate_agent_enumeration_count(1).is_ok());
         assert!(validate_agent_enumeration_count(i64::MAX as u64).is_ok());
@@ -4010,14 +4184,29 @@ mod rejection_mapping_tests {
         ));
     }
 
+    /// A shard manager whose routing table, or failure to read it, changes only when a test sets
+    /// it, and which counts how often it is asked for it.
     #[derive(Clone)]
-    struct StaticShardManager(RoutingTable);
+    struct StaticShardManager(
+        Arc<std::sync::Mutex<Result<RoutingTable, ShardManagerError>>>,
+        Arc<AtomicUsize>,
+    );
+
+    impl StaticShardManager {
+        fn new(routing_table: RoutingTable) -> Self {
+            Self(
+                Arc::new(std::sync::Mutex::new(Ok(routing_table))),
+                Arc::default(),
+            )
+        }
+    }
 
     #[async_trait::async_trait]
     #[golem_async_trait::region_simple]
     impl ShardManager for StaticShardManager {
         async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
-            Ok(self.0.clone())
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.lock().unwrap().clone()
         }
 
         async fn register(
@@ -4089,6 +4278,8 @@ mod rejection_mapping_tests {
     /// Rejects every invocation as `NotFound`, after first rejecting `routing_misses` of them as
     /// having reached an executor that does not own the agent's shard. With `accept` it accepts
     /// instead of rejecting as `NotFound`, and keeps the session open until its request stream ends.
+    /// Every `get_workers_metadata` call counts in `calls`, and fails with `listing_failure` or
+    /// finds no agents.
     #[derive(Clone, Default)]
     struct RejectingExecutor {
         routing_misses: Arc<AtomicUsize>,
@@ -4097,6 +4288,10 @@ mod rejection_mapping_tests {
         delete_requests: Arc<std::sync::Mutex<Vec<DeleteWorkerRequest>>>,
         delete_sharding_error: bool,
         cancel_requests: Arc<std::sync::Mutex<Vec<CancelInvocationRequest>>>,
+        handle_requests: Arc<std::sync::Mutex<Vec<InvocationHandleRequest>>>,
+        handle_responses: Arc<
+            std::sync::Mutex<std::collections::VecDeque<Result<InvocationHandleResponse, Status>>>,
+        >,
         accept: bool,
         calls: Arc<AtomicUsize>,
         one_shot_responses: Option<Arc<std::sync::Mutex<OneShotResponses>>>,
@@ -4114,6 +4309,7 @@ mod rejection_mapping_tests {
         /// With this set, `get_oplog_entry` counts the call in `calls`, waits for one permit of
         /// the semaphore, and returns a `Log` entry at the requested index.
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
+        listing_failure: Option<tonic::Code>,
     }
 
     macro_rules! unimplemented_unary {
@@ -4246,17 +4442,53 @@ mod rejection_mapping_tests {
             GetAgentMetadataResponse
         );
         unimplemented_unary!(lookup_agent, LookupAgentRequest, LookupAgentResponse);
+        async fn invocation_handle(
+            &self,
+            request: Request<InvocationHandleRequest>,
+        ) -> Result<Response<InvocationHandleResponse>, Status> {
+            self.handle_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            self.handle_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(Status::unimplemented("no scripted handle response")))
+                .map(Response::new)
+        }
         unimplemented_unary!(resume_worker, ResumeWorkerRequest, ResumeWorkerResponse);
         unimplemented_unary!(
             get_running_workers_metadata,
             GetRunningWorkersMetadataRequest,
             GetRunningWorkersMetadataResponse
         );
-        unimplemented_unary!(
-            get_workers_metadata,
-            GetWorkersMetadataRequest,
-            GetWorkersMetadataResponse
-        );
+        async fn get_workers_metadata(
+            &self,
+            request: Request<GetWorkersMetadataRequest>,
+        ) -> Result<Response<GetWorkersMetadataResponse>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(code) = self.listing_failure {
+                return Err(Status::new(code, "connection reset"));
+            }
+            let page_scan = request
+                .into_inner()
+                .page_scan
+                .map(|page_scan| PageScanGrant {
+                    calls: 1,
+                    keys: page_scan.keys,
+                    millis: page_scan.millis,
+                });
+            Ok(Response::new(GetWorkersMetadataResponse {
+                result: Some(get_workers_metadata_response::Result::Success(
+                    GetWorkersMetadataSuccessResponse {
+                        workers: vec![],
+                        cursor: None,
+                        page_scan,
+                    },
+                )),
+            }))
+        }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
         unimplemented_unary!(get_oplog, GetOplogRequest, GetOplogResponse);
         unimplemented_unary!(search_oplog, SearchOplogRequest, SearchOplogResponse);
@@ -4487,12 +4719,241 @@ mod rejection_mapping_tests {
         }
     }
 
+    fn routing_table_without_executors() -> RoutingTable {
+        GrpcRoutingTable {
+            number_of_shards: 1,
+            shard_assignments: vec![],
+        }
+        .try_into()
+        .unwrap()
+    }
+
+    /// A worker service client with no executor in its routing table, and the count of its
+    /// routing table reads.
+    fn client_without_executors() -> (WorkerExecutorWorkerClient, Arc<AtomicUsize>) {
+        let shard_manager = StaticShardManager::new(routing_table_without_executors());
+        let reads = shard_manager.1.clone();
+        (client_routed_by(shard_manager), reads)
+    }
+
+    /// One agent listing call of `client`, a page call when `page_scan` is set.
+    async fn find_agents(
+        client: &WorkerExecutorWorkerClient,
+        page_scan: Option<golem_common::model::PageScanRequest>,
+    ) -> Result<super::FoundAgents<super::ExistingAgent>, WorkerServiceError> {
+        client
+            .find_metadata(
+                golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
+                None,
+                golem_common::model::ScanCursor::default(),
+                10,
+                false,
+                page_scan,
+                EnvironmentId::new(),
+                AuthCtx::System,
+            )
+            .await
+    }
+
+    fn http_status(error: WorkerServiceError) -> poem::http::StatusCode {
+        use poem::IntoResponse;
+        crate::api::common::ApiEndpointError::from(error)
+            .into_response()
+            .status()
+    }
+
+    /// A page call that found no executor fails at once: the routing would retry it with no end,
+    /// and no grant reaches the page while it waits.
+    #[test]
+    async fn a_page_call_without_an_executor_fails_after_one_attempt() {
+        let (client, reads) = client_without_executors();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST)),
+        )
+        .await
+        .expect("a page call must not wait for an executor")
+        .expect_err("a page call without an executor must fail");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(&error, WorkerServiceError::Internal(message) if message.contains("NoActiveShards")),
+            "{error:?}"
+        );
+        assert_eq!(
+            http_status(error),
+            poem::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // A call that is not a page call still waits for an executor.
+        let (client, reads) = client_without_executors();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), find_agents(&client, None))
+                .await
+                .is_err()
+        );
+        assert!(reads.load(Ordering::SeqCst) > 1);
+    }
+
+    /// A page call whose connection failed after it was sent is neither replayed nor retried,
+    /// and keeps the cause of the failure.
+    #[test]
+    async fn a_page_call_that_failed_after_it_was_sent_is_not_sent_again() {
+        let executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::Unavailable),
+            ..RejectingExecutor::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the executor fails every listing call");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let WorkerServiceError::InternalCallError(
+            super::CallWorkerExecutorError::FailedToConnectToPod(status),
+        ) = &error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("connection reset"), "{status:?}");
+        assert_eq!(
+            http_status(error),
+            poem::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A page call that failed at a stale routing table, without an executor or at an executor that
+    /// failed, does not keep that routing table: the next page call of the same client reads a new
+    /// one and reaches the executor that the shard manager returns now.
+    #[test]
+    async fn the_page_call_after_a_stale_routing_table_reads_a_new_one() {
+        let listing_executor = RejectingExecutor::default();
+        let listing_calls = listing_executor.calls.clone();
+        let listing_table = serve(listing_executor, 32 * 1024 * 1024).await;
+        let failing_executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::Unavailable),
+            ..RejectingExecutor::default()
+        };
+        let failing_calls = failing_executor.calls.clone();
+        let failing_table = serve(failing_executor, 32 * 1024 * 1024).await;
+
+        for (stale_table, cause) in [
+            (routing_table_without_executors(), "no executor"),
+            (failing_table, "a failed executor"),
+        ] {
+            let shard_manager = StaticShardManager::new(stale_table);
+            let client = client_routed_by(shard_manager.clone());
+            let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .expect_err(cause);
+            assert_eq!(
+                http_status(error),
+                poem::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{cause}"
+            );
+
+            *shard_manager.0.lock().unwrap() = Ok(listing_table.clone());
+            let found = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .unwrap_or_else(|error| panic!("after {cause}: {error:?}"));
+            assert!(found.agents.is_empty(), "{cause}");
+            assert!(found.page_scan.is_some(), "{cause}");
+            assert_eq!(shard_manager.1.load(Ordering::SeqCst), 2, "{cause}");
+        }
+        assert_eq!(failing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(listing_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A page call that failed at its executor with a status that the routing does not retry
+    /// keeps the cached routing table: its executor is still in the routing table.
+    #[test]
+    async fn a_page_call_that_failed_for_another_reason_keeps_the_routing_table() {
+        let executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::InvalidArgument),
+            ..RejectingExecutor::default()
+        };
+        let calls = executor.calls.clone();
+        let shard_manager = StaticShardManager::new(serve(executor, 32 * 1024 * 1024).await);
+        let client = client_routed_by(shard_manager.clone());
+        for _ in 0..2 {
+            let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .expect_err("the executor fails every listing call");
+            let WorkerServiceError::InternalCallError(
+                super::CallWorkerExecutorError::FailedToConnectToPod(status),
+            ) = &error
+            else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(shard_manager.1.load(Ordering::SeqCst), 1);
+    }
+
+    /// A page call whose routing table read failed has no routing table to invalidate, so it does
+    /// not spend the one invalidation that the routing table service allows per
+    /// `invalidation_min_delay`: the next page call that finds a stale routing table invalidates it.
+    #[test]
+    async fn a_page_call_whose_routing_table_read_failed_keeps_the_next_invalidation() {
+        let executor = RejectingExecutor::default();
+        let calls = executor.calls.clone();
+        let listing_table = serve(executor, 32 * 1024 * 1024).await;
+        let shard_manager = StaticShardManager::new(routing_table_without_executors());
+        *shard_manager.0.lock().unwrap() = Err(ShardManagerError::InternalServerError(
+            "shard manager unavailable".to_string(),
+        ));
+        let client = client_routed_with(
+            shard_manager.clone(),
+            RoutingTableConfig {
+                invalidation_min_delay: Duration::from_secs(3600),
+            },
+        );
+
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the routing table read fails");
+        assert!(
+            matches!(
+                &error,
+                WorkerServiceError::InternalCallError(
+                    super::CallWorkerExecutorError::FailedToGetRoutingTable(_)
+                )
+            ),
+            "{error:?}"
+        );
+
+        *shard_manager.0.lock().unwrap() = Ok(routing_table_without_executors());
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the routing table has no executor");
+        assert!(
+            matches!(&error, WorkerServiceError::Internal(message) if message.contains("NoActiveShards")),
+            "{error:?}"
+        );
+
+        *shard_manager.0.lock().unwrap() = Ok(listing_table);
+        find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect("the page call reads the new routing table");
+        assert_eq!(shard_manager.1.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     /// A worker service client whose only executor is `executor`, and an agent to invoke through
     /// it.
     async fn client_against(
         executor: RejectingExecutor,
         max_decoding_message_size: usize,
     ) -> (WorkerExecutorWorkerClient, AgentId) {
+        let routing_table = serve(executor, max_decoding_message_size).await;
+        let client = client_routed_by(StaticShardManager::new(routing_table));
+        let agent_id = AgentId::from_parts(7, 1);
+        (client, agent_id)
+    }
+
+    /// Serves `executor`, and returns a routing table whose only executor it is.
+    async fn serve(executor: RejectingExecutor, max_decoding_message_size: usize) -> RoutingTable {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -4508,7 +4969,7 @@ mod rejection_mapping_tests {
                 .unwrap();
         });
 
-        let routing_table: RoutingTable = GrpcRoutingTable {
+        GrpcRoutingTable {
             number_of_shards: 1,
             shard_assignments: vec![RoutingTableEntry {
                 shard_id: Some(ShardId { value: 0 }),
@@ -4521,10 +4982,20 @@ mod rejection_mapping_tests {
             }],
         }
         .try_into()
-        .unwrap();
+        .unwrap()
+    }
+
+    fn client_routed_by(shard_manager: StaticShardManager) -> WorkerExecutorWorkerClient {
+        client_routed_with(shard_manager, RoutingTableConfig::default())
+    }
+
+    fn client_routed_with(
+        shard_manager: StaticShardManager,
+        routing_config: RoutingTableConfig,
+    ) -> WorkerExecutorWorkerClient {
         let routing = Arc::new(RoutingTableService::new(
-            RoutingTableConfig::default(),
-            Arc::new(StaticShardManager(routing_table)),
+            routing_config,
+            Arc::new(shard_manager),
         ));
         let clients = MultiTargetGrpcClient::new(
             "provisional-rejecting-executor",
@@ -4537,9 +5008,7 @@ mod rejection_mapping_tests {
             },
             GrpcClientConfig::default(),
         );
-        let client = WorkerExecutorWorkerClient::new(clients, RetryConfig::default(), routing, 1);
-        let agent_id = AgentId::from_parts(7, 1);
-        (client, agent_id)
+        WorkerExecutorWorkerClient::new(clients, RetryConfig::default(), routing, 1)
     }
 
     /// A target that creates the agent without a key at `agent_id`, of the agent type `missing`
@@ -4573,9 +5042,11 @@ mod rejection_mapping_tests {
                 methods: vec![],
                 dependencies: vec![],
                 mode: golem_common::model::agent::AgentMode::Durable,
+                serial: true,
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             }],
             BTreeMap::new(),
         );
@@ -4639,6 +5110,7 @@ mod rejection_mapping_tests {
                 Caller::anonymous().into(),
                 None,
                 None,
+                false,
             )
             .await
     }
@@ -4781,7 +5253,7 @@ mod rejection_mapping_tests {
                     else {
                         panic!("terminal error lost the accepted identity");
                     };
-                    assert_eq!(*accepted.id.agent_id(), owner);
+                    assert_eq!(accepted.id.agent_id(), Some(&owner));
                     assert_eq!(accepted.id.id(), invocation);
                     assert_eq!(accepted.environment_id, environment);
                     if outcome == 1 {
@@ -4811,6 +5283,89 @@ mod rejection_mapping_tests {
                 assert_eq!(*supplied_keys.lock().unwrap(), vec![Some("k1".into()); 4]);
             }
         }
+    }
+
+    async fn assert_handle_failure_is_not_replayed(routing_error: bool) {
+        use crate::service::worker::CallWorkerExecutorError;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation, invocation_handle_response,
+        };
+
+        let executor = RejectingExecutor::default();
+        let requests = executor.handle_requests.clone();
+        let responses = executor.handle_responses.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        for operation in [
+            InvocationHandleOperation::Status,
+            InvocationHandleOperation::Await,
+            InvocationHandleOperation::Cancel,
+        ] {
+            requests.lock().unwrap().clear();
+            let failure = if routing_error {
+                Ok(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Failure(
+                        WorkerExecutorError::ShardingNotReady.into(),
+                    )),
+                })
+            } else {
+                Err(Status::unavailable("handle response lost after dispatch"))
+            };
+            *responses.lock().unwrap() = [
+                failure,
+                Ok(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Success(
+                        Default::default(),
+                    )),
+                }),
+            ]
+            .into();
+            let request = InvocationHandleRequest {
+                agent_id: Some(agent_id.into()),
+                environment_id: Some(EnvironmentId::new().into()),
+                invocation_id: Some(uuid::Uuid::new_v4().into()),
+                caller: None,
+                auth_ctx: Some(AuthCtx::System.into()),
+                operation: operation as i32,
+            };
+            let error = client.invocation_handle(request.clone()).await.unwrap_err();
+            if routing_error {
+                assert!(
+                    matches!(
+                        error,
+                        WorkerServiceError::GolemError(WorkerExecutorError::ShardingNotReady)
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                let WorkerServiceError::InternalCallError(
+                    CallWorkerExecutorError::FailedToConnectToPod(status),
+                ) = error
+                else {
+                    panic!("expected original transport failure, got {error:?}");
+                };
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(
+                    status.message(),
+                    format!(
+                        "a call that cannot be replayed failed after it was sent ({}): handle response lost after dispatch",
+                        tonic::Code::Unavailable
+                    )
+                );
+            }
+            assert_eq!(*requests.lock().unwrap(), vec![request]);
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn invocation_handle_does_not_replay_target_routing_failure() {
+        assert_handle_failure_is_not_replayed(true).await;
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn invocation_handle_does_not_replay_ambiguous_transport_failure() {
+        assert_handle_failure_is_not_replayed(false).await;
     }
 
     #[test]
@@ -4882,7 +5437,6 @@ mod rejection_mapping_tests {
                 &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 EnvironmentId::new(),
                 AuthCtx::system(),
-                None,
                 Some(golem_common::model::AgentFingerprint(uuid::Uuid::new_v4())),
             )
             .await
@@ -5146,6 +5700,38 @@ mod rejection_mapping_tests {
             ),
             other => panic!("expected only the retried call's rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    async fn a_routing_miss_rejection_on_a_one_shot_session_is_retried_on_the_shard_owner() {
+        // Standalone tool invocations use the one-shot session. Right after a shard moves, the
+        // first executor turns it away, and the caller must get the shard owner's answer.
+        let executor = RejectingExecutor {
+            routing_misses: Arc::new(AtomicUsize::new(1)),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+
+        let error = client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+            .expect_err("the fake executor never accepts");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the routing miss must be retried, exactly once"
+        );
+        let public_error: AgentError = error.into();
+        assert!(
+            matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
+            "the retried call's answer must be the one surfaced, got {public_error:?}"
+        );
     }
 
     #[test]

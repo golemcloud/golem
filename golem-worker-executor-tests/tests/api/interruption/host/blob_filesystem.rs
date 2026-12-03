@@ -1,14 +1,15 @@
 use super::*;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
-use golem_worker_executor::services::{HasOplog, UsesAllDeps};
-use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{
-    BlobStoreExistsGate, FailingBlobStoreService, start_with_resource_limits_and_overrides,
-};
+use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
+use golem_worker_executor_test_utils::{BlobStoreExistsGate, FailingBlobStoreService};
 use test_r::test;
+
+use crate::api::interruption::support::{
+    QuotaHarness, QuotaSetup, QuotaTarget, Resource, ensure_ephemeral_stop_error,
+};
 
 macro_rules! case {
     ($name:ident, $mode:ident) => {
@@ -27,66 +28,40 @@ macro_rules! case {
 case!(durable_blob_provider_memory_quota, Durable);
 case!(ephemeral_blob_provider_memory_quota, Ephemeral);
 
+/// How long the stop may take to unload the worker while the blob provider is withheld.
+const PHYSICAL_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+
+const METHOD: &str = "container_exists";
+
 async fn pending_stop(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     fixture: &PrecompiledComponent,
     mode: AgentMode,
 ) -> anyhow::Result<()> {
-    let resource = support::Resource::Memory;
-    let policy = resource.policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let shutdown = CancellationToken::new();
-    let _shutdown = shutdown.clone().drop_guard();
-    let metering = resource.metering();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
     let blob = Arc::new(BlobStoreExistsGate::default());
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(move |config| {
-            config.resource_usage_metering = metering
-        })),
-        wrap_blob_store_service: Some(Arc::new({
-            let blob = blob.clone();
-            move |inner| {
-                Arc::new(FailingBlobStoreService::with_exists_gate(
-                    inner,
-                    blob.clone(),
-                ))
-            }
-        })),
-        ..Default::default()
-    };
-    let executor =
-        start_with_resource_limits_and_overrides(deps, &context, limits.clone(), overrides).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Memory)
+        .overrides(TestExecutorOverrides {
+            wrap_blob_store_service: Some(Arc::new({
+                let blob = blob.clone();
+                move |inner| {
+                    Arc::new(FailingBlobStoreService::with_exists_gate(
+                        inner,
+                        blob.clone(),
+                    ))
+                }
+            })),
+            ..Default::default()
+        })
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
+    let component = quota.store(fixture).await?;
+    let seed = quota
+        .idle_seed(
+            &component,
             agent_key!("BlobStore", "storage-observation-seed"),
         )
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
     let durable = mode == AgentMode::Durable;
     let name = if !durable {
         agent_key!("EphemeralStorageObservation", "pending-storage")
@@ -94,124 +69,130 @@ async fn pending_stop(
         agent_key!("BlobStore", "pending-storage")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "container_exists",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "container_exists",
-        ),
-    )
-    .await?;
-    let method = "container_exists";
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
+        .await?;
     let input = data_value!("withheld-container");
     let mut invocation = tokio::spawn({
-        let executor = executor.clone();
+        let executor = quota.executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
         let input = input.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(&component, &name, &key, method, input)
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, input)
                 .await
         }
     });
+    let QuotaHarness {
+        executor,
+        limits,
+        context,
+        policy,
+        ..
+    } = &quota;
+    let QuotaTarget { worker, owned, .. } = &target;
     let result = async {
-        tokio::time::timeout(Duration::from_secs(10), blob.pending.notified())
-            .await.context("blob provider first Poll::Pending")?;
-        executor.commit_oplog(&id).await?;
-        let before = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        within(
+            GATE_TIMEOUT,
+            "blob provider first Poll::Pending",
+            blob.pending.notified(),
+        )
+        .await?;
+        let before = executor.committed_oplog(owned).await?;
         let matches_boundary = |name: &str| name.ends_with("::container_exists");
-        let starts: Vec<_> = before.iter().filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if matches_boundary(&start.function_name) => Some(entry.oplog_index), _ => None }).collect();
+        let starts: Vec<_> = before
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start) if matches_boundary(&start.function_name) => {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            })
+            .collect();
         ensure!(starts.len() == 1, "expected one open boundary: {before:#?}");
         let start = starts[0];
-        ensure!(terminal_count(&before, start) == 0);
+        ensure!(before.call(start).terminal_count() == 0);
         ensure!(!invocation.is_finished());
         limits.initialize_account(context.account_id).await?;
         let mut raw = worker.raw_interrupt_for_test();
-        let mut exhausted = policy.clone(); exhausted.available_memory_gb_seconds = 0;
-        registry.set_policy(exhausted);
-        let refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-        let signal = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
+        let refresh = quota.exhaust().await?;
+        let signal = within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??;
         ensure!(matches!(signal, InterruptKind::Suspend(_)));
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while worker.is_loaded().await { tokio::task::yield_now().await; }
-        }).await.context("physical release while blob provider remains withheld")?;
+        spin_until(
+            PHYSICAL_RELEASE_TIMEOUT,
+            "physical release while blob provider remains withheld",
+            move || async move {
+                Ok(if worker.is_loaded().await {
+                    Err("still loaded".to_string())
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await?;
         worker.join_accepted_stops_for_test().await?;
         worker.retained_cleanup_for_test().await?;
         refresh.await?;
-        ensure!(blob.dropped.load(Ordering::SeqCst) == 1 && blob.attempts.load(Ordering::SeqCst) == 1);
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        ensure!(terminal_count(&stopped, start) == 0);
-        ensure!(!stopped.iter().any(|entry| matches!(entry.entry, PublicOplogEntry::Cancelled(_))));
-        let raw_entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
-        let errors: Vec<_> = raw_entries.values().filter_map(|entry| match entry { OplogEntry::Error { error, .. } => Some(error), _ => None }).collect();
+        ensure!(
+            blob.dropped.load(Ordering::SeqCst) == 1 && blob.attempts.load(Ordering::SeqCst) == 1
+        );
+        let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(stopped.call(start).terminal_count() == 0);
+        OplogRules::of(&stopped)
+            .count("Cancelled", Count::exactly(0), |entry| {
+                matches!(entry, PublicOplogEntry::Cancelled(_))
+            })
+            .ensure()?;
+        let history = target.raw_history().await?;
+        let errors = history.errors();
         if durable {
             ensure!(errors.is_empty(), "{errors:?}");
             ensure!(!invocation.is_finished());
             blob.release.add_permits(1);
-            registry.set_policy(policy.clone());
-            applied_refresh(&limits, &registry, context.account_id).await?.await?;
-            executor.resume(&owned, false).await?;
-            let output = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await.context("same-key continuation")???;
+            quota.grant_and_resume(policy.clone(), owned).await?;
+            let output = within(GATE_TIMEOUT, "same-key continuation", &mut invocation).await???;
             ensure!(!output.into_typed::<bool>()?);
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(terminal_count(&recovered, start) == 1);
-            let recovered_starts: Vec<_> = recovered.iter().filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(call) if matches_boundary(&call.function_name) => Some(entry.oplog_index),
-                _ => None,
-            }).collect();
+            let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+            ensure!(recovered.call(start).terminal_count() == 1);
+            let recovered_starts: Vec<_> = recovered
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(call) if matches_boundary(&call.function_name) => {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                })
+                .collect();
             ensure!(recovered_starts.first() == Some(&start));
             ensure!(recovered_starts.len() == 1);
-            let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, method, input.clone()).await?;
+            let cached = executor
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, input.clone())
+                .await?;
             ensure!(!cached.into_typed::<bool>()?);
             ensure!(blob.attempts.load(Ordering::SeqCst) == 2);
         } else {
-            ensure!(matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)] if reason.reason == "monthly memory exhausted"), "{errors:?}");
-            ensure!(tokio::time::timeout(Duration::from_secs(10), &mut invocation).await??.is_err());
+            ensure_ephemeral_stop_error(Resource::Memory, &errors)?;
+            ensure!(
+                within(
+                    GATE_TIMEOUT,
+                    "ephemeral invocation failure",
+                    &mut invocation
+                )
+                .await??
+                .is_err()
+            );
         }
         Ok::<_, anyhow::Error>(())
-    }.await;
+    }
+    .await;
     blob.release.add_permits(10);
     if result.is_err() && !invocation.is_finished() {
         invocation.abort();
-        let _ = invocation.await;
+        let _ = (&mut invocation).await;
     }
+    drop((target, seed));
+    drop(quota);
     result
-}
-
-fn terminal_count(
-    entries: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-    start: OplogIndex,
-) -> usize {
-    entries
-        .iter()
-        .filter(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-            _ => false,
-        })
-        .count()
 }

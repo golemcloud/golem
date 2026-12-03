@@ -13,34 +13,37 @@
 // limitations under the License.
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
 use golem_client::api::{
-    RegistryServiceClearAccountAdminResourceGrantError,
-    RegistryServiceClearAccountStorageOverrideError, RegistryServiceClient,
-    RegistryServiceGetAccountLimitsError, RegistryServiceSetAccountAdminResourceGrantError,
+    RegistryServiceClearAccountAdminResourceGrantError, RegistryServiceClient,
+    RegistryServiceClientLive, RegistryServiceSetAccountAdminResourceGrantError,
     RegistryServiceSetAccountMonthlyUsageModeError, RegistryServiceSetAccountStorageOverrideError,
 };
 use golem_common::model::account::{AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
-    AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
-    AdminResourceGrantEventType, AdminResourceGrantReason, BYTE_SECONDS_PER_GB_MONTH,
-    EFFECTIVELY_UNLIMITED_STORAGE_LIMIT, FiniteResourceLimit, MemoryLimit, MeteringStatus,
-    MonthlyComputeUnit, MonthlyLimitBehavior, MonthlyMemoryUnit, MonthlyStorageUnit,
-    MonthlyUsageMode, MonthlyUsageModeTransitionSource, PerAgentLimitUnit, ResourceLimitValue,
-    SetAdminResourceGrant, SetMemoryLimit, SetMonthlyUsageMode, SetStorageLimit, StorageLimit,
-    StorageResourceLimitValue,
+    AccountUsageMetrics, AccountUsagePeriod, AdminResourceGrantChangeValue,
+    AdminResourceGrantDimension, AdminResourceGrantEventType, AdminResourceGrantReason,
+    BYTE_SECONDS_PER_GB_MONTH, EFFECTIVELY_UNLIMITED_STORAGE_LIMIT, FiniteResourceLimit,
+    MemoryLimit, MeteringStatus, MonthlyComputeUnit, MonthlyLimitBehavior, MonthlyMemoryUnit,
+    MonthlyStorageUnit, MonthlyUsageMode, MonthlyUsageModeTransition,
+    MonthlyUsageModeTransitionSource, PerAgentLimitUnit, ResourceLimitValue, SetAdminResourceGrant,
+    SetMemoryLimit, SetMonthlyUsageMode, SetStorageLimit, StorageLimit, StorageResourceLimitValue,
 };
+use golem_common::model::api::error_code;
 use golem_common::model::auth::TokenCreation;
+use golem_common::model::plan::PlanId;
 use golem_service_base::clients::registry::{
-    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _, ResourceUsageMetering,
-    ResourceUsageUpdate,
+    RegistryService as _, ResourceUsageMetering, ResourceUsageUpdate,
 };
-use golem_service_base::grpc::client::GrpcClientConfig;
+use golem_service_base::repo::SqlDateTime;
 use golem_test_framework::components::rdb::DbInfo;
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::grpc_registry;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Database, Encode, Executor, IntoArguments, Pool, Type};
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test};
 
@@ -49,6 +52,37 @@ inherit_test_dep!(EnvBasedTestDependencies);
 const DEFAULT_MONTHLY_COMPUTE_GCU: u64 = 1_000_000_000_000;
 const DEFAULT_MONTHLY_MEMORY_GB_SECONDS: u64 = 1_000_000_000_000_000_000;
 const DEFAULT_MONTHLY_STORAGE_GB_MONTH: u64 = 6_000;
+/// How long the administrator's impersonation tokens stay valid.
+const IMPERSONATION_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+/// The monthly compute grant that the administrator sets in the grant test.
+const GRANTED_MONTHLY_COMPUTE_GCU: u64 = 2_000_000_000_000;
+
+/// A row of `account_usage_stats`: the numeric usage type of the registry and its value.
+struct SeededUsage {
+    usage_type: i32,
+    value: i64,
+}
+
+/// The usage that `insert_usage_for_period` writes: 1.5 GCU of fuel, 140 durable and 500
+/// ephemeral storage byte-seconds, and 14 GB-seconds of memory.
+const SEEDED_USAGE: [SeededUsage; 4] = [
+    SeededUsage {
+        usage_type: 2,
+        value: 1_500_000,
+    },
+    SeededUsage {
+        usage_type: 10,
+        value: 140,
+    },
+    SeededUsage {
+        usage_type: 11,
+        value: 500,
+    },
+    SeededUsage {
+        usage_type: 12,
+        value: 14,
+    },
+];
 
 fn previous_period(period: AccountUsagePeriod) -> AccountUsagePeriod {
     if period.month == 1 {
@@ -64,96 +98,213 @@ fn previous_period(period: AccountUsagePeriod) -> AccountUsagePeriod {
     }
 }
 
-fn registry_client(deps: &EnvBasedTestDependencies) -> GrpcRegistryService {
-    let registry_service = deps.registry_service();
-    GrpcRegistryService::new(&GrpcRegistryServiceConfig {
-        host: registry_service.grpc_host(),
-        port: registry_service.grpc_port(),
-        client_config: GrpcClientConfig::default(),
-        invalidation_event_subscriber: Default::default(),
-    })
+/// A usage update of the current period that adds nothing and reports `metering`; a base for
+/// struct-update syntax.
+fn usage_delta(metering: ResourceUsageMetering) -> ResourceUsageUpdate {
+    ResourceUsageUpdate {
+        period: AccountUsagePeriod::current(),
+        monthly_usage_mode_revision: 0,
+        monthly_policy_revision: 0,
+        memory_byte_nanoseconds_remainder: 0,
+        durable_storage_byte_nanoseconds_remainder: 0,
+        ephemeral_storage_byte_nanoseconds_remainder: 0,
+        fuel_delta: 0,
+        http_call_count_delta: 0,
+        rpc_call_count_delta: 0,
+        durable_storage_byte_seconds_delta: 0,
+        ephemeral_storage_byte_seconds_delta: 0,
+        memory_gb_seconds_delta: 0,
+        blob_storage_bytes_delta: 0,
+        metering,
+    }
+}
+
+/// Sends `update` for `account` to the registry, as an executor reports usage.
+async fn record_usage(
+    deps: &EnvBasedTestDependencies,
+    account: AccountId,
+    update: ResourceUsageUpdate,
+) -> anyhow::Result<()> {
+    grpc_registry(deps)
+        .batch_update_resource_usage(HashMap::from([(account, update)]))
+        .await?;
+    Ok(())
+}
+
+#[track_caller]
+fn assert_metering(usage: &AccountUsageMetrics, status: MeteringStatus) {
+    assert_eq!(usage.metering.compute, status);
+    assert_eq!(usage.metering.memory, status);
+    assert_eq!(usage.metering.durable_storage, status);
+    assert_eq!(usage.metering.ephemeral_storage, status);
+}
+
+async fn set_mode(
+    client: &RegistryServiceClientLive,
+    account: AccountId,
+    mode: MonthlyUsageMode,
+) -> Result<
+    MonthlyUsageModeTransition,
+    golem_client::Error<RegistryServiceSetAccountMonthlyUsageModeError>,
+> {
+    client
+        .set_account_monthly_usage_mode(&account.0, &SetMonthlyUsageMode { mode })
+        .await
+}
+
+/// A new user, the administrator, their registry clients, and the low-disk-space plan.
+struct LowDiskSpaceAccount {
+    plan: PlanId,
+    user: TestUserContext<EnvBasedTestDependencies>,
+    client: RegistryServiceClientLive,
+    admin: TestUserContext<EnvBasedTestDependencies>,
+    admin_client: RegistryServiceClientLive,
+}
+
+impl LowDiskSpaceAccount {
+    /// Creates the user; with `apply_plan`, the administrator also moves it to the plan.
+    async fn new(deps: &EnvBasedTestDependencies, apply_plan: bool) -> anyhow::Result<Self> {
+        let plan = deps
+            .registry_service()
+            .low_disk_space_plan()
+            .context("fixture requires the low-disk-space plan")?;
+        let user = deps.user().await?;
+        let client = user.registry_service_client().await;
+        let admin = deps.admin().await;
+        let admin_client = admin.registry_service_client().await;
+        let account = Self {
+            plan,
+            user,
+            client,
+            admin,
+            admin_client,
+        };
+        if apply_plan {
+            account.apply_plan().await?;
+        }
+        Ok(account)
+    }
+
+    /// The administrator moves the user to the low-disk-space plan.
+    async fn apply_plan(&self) -> anyhow::Result<()> {
+        self.admin_client
+            .set_account_plan(
+                &self.user.account_id.0,
+                &AccountSetPlan {
+                    current_revision: AccountRevision::INITIAL,
+                    plan: self.plan,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// A registry client of the administrator that impersonates the user.
+    async fn impersonate(
+        &self,
+        deps: &EnvBasedTestDependencies,
+    ) -> anyhow::Result<RegistryServiceClientLive> {
+        let impersonation = self
+            .admin_client
+            .create_impersonation_token(
+                &self.user.account_id.0,
+                &TokenCreation {
+                    expires_at: jiff::Timestamp::now() + IMPERSONATION_LIFETIME,
+                },
+            )
+            .await?;
+        Ok(deps.registry_service().client(&impersonation.secret).await)
+    }
+}
+
+/// Writes [`SEEDED_USAGE`] and an all-enabled metering state for `usage_key` into the registry
+/// tables, whose names start with `table_prefix`.
+async fn seed_usage<DB>(
+    pool: &Pool<DB>,
+    table_prefix: &str,
+    account_id: AccountId,
+    usage_key: &str,
+    updated_at: jiff::Timestamp,
+) -> anyhow::Result<()>
+where
+    DB: Database,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'q> uuid::Uuid: Encode<'q, DB> + Type<DB>,
+    for<'q> i32: Encode<'q, DB> + Type<DB>,
+    for<'q> i64: Encode<'q, DB> + Type<DB>,
+    for<'q> String: Encode<'q, DB> + Type<DB>,
+    for<'q> SqlDateTime: Encode<'q, DB> + Type<DB>,
+{
+    let stats_insert = format!(
+        "INSERT INTO {table_prefix}account_usage_stats \
+         (account_id, usage_type, usage_key, value, updated_at) \
+         VALUES ($1, $2, $3, $4, $5)"
+    );
+    for SeededUsage { usage_type, value } in SEEDED_USAGE {
+        sqlx::query(&stats_insert)
+            .bind(account_id.0)
+            .bind(usage_type)
+            .bind(usage_key.to_string())
+            .bind(value)
+            .bind(SqlDateTime::new(updated_at))
+            .execute(pool)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to seed usage type {usage_type} into {table_prefix}account_usage_stats"
+                )
+            })?;
+    }
+    sqlx::query(&format!(
+        "INSERT INTO {table_prefix}account_usage_metering_state \
+         (account_id, usage_key, compute_enabled, memory_enabled, \
+          filesystem_enabled, updated_at) \
+         VALUES ($1, $2, TRUE, TRUE, TRUE, $3)"
+    ))
+    .bind(account_id.0)
+    .bind(usage_key.to_string())
+    .bind(SqlDateTime::new(updated_at))
+    .execute(pool)
+    .await
+    .with_context(|| format!("failed to seed {table_prefix}account_usage_metering_state"))?;
+    Ok(())
 }
 
 async fn insert_usage_for_period(
     deps: &EnvBasedTestDependencies,
     account_id: AccountId,
     period: AccountUsagePeriod,
-) -> anyhow::Result<DateTime<Utc>> {
+) -> anyhow::Result<jiff::Timestamp> {
     let usage_key = period.to_string();
-    let updated_at = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
+    let updated_at = jiff::Timestamp::from_microsecond(jiff::Timestamp::now().as_microsecond())
         .expect("current timestamp is representable at database precision");
-    const VALUES: [(i32, i64); 4] = [(2, 1_500_000), (10, 140), (11, 500), (12, 14)];
     match deps.rdb().info() {
         DbInfo::Sqlite(root) => {
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(
                     SqliteConnectOptions::new()
-                        .filename(root.join("golem_registry.db"))
+                        .filename(root.join("registry.db"))
                         .journal_mode(SqliteJournalMode::Wal)
                         .foreign_keys(true),
                 )
                 .await?;
-            for (usage_type, value) in VALUES {
-                sqlx::query(
-                    "INSERT INTO account_usage_stats \
-                     (account_id, usage_type, usage_key, value, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5)",
-                )
-                .bind(account_id.0)
-                .bind(usage_type)
-                .bind(&usage_key)
-                .bind(value)
-                .bind(updated_at)
-                .execute(&pool)
-                .await
-                .with_context(|| format!("failed to seed SQLite usage type {usage_type}"))?;
-            }
-            sqlx::query(
-                "INSERT INTO account_usage_metering_state \
-                 (account_id, usage_key, compute_enabled, memory_enabled, \
-                  filesystem_enabled, updated_at) \
-                 VALUES ($1, $2, TRUE, TRUE, TRUE, $3)",
-            )
-            .bind(account_id.0)
-            .bind(&usage_key)
-            .bind(updated_at)
-            .execute(&pool)
-            .await
-            .context("failed to seed SQLite metering state")?;
+            seed_usage(&pool, "", account_id, &usage_key, updated_at).await?;
         }
         DbInfo::Postgres(postgres) => {
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect_with(postgres.to_connect_options())
                 .await?;
-            for (usage_type, value) in VALUES {
-                sqlx::query(
-                    "INSERT INTO golem_registry.account_usage_stats \
-                     (account_id, usage_type, usage_key, value, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5)",
-                )
-                .bind(account_id.0)
-                .bind(usage_type)
-                .bind(&usage_key)
-                .bind(value)
-                .bind(updated_at)
-                .execute(&pool)
-                .await
-                .with_context(|| format!("failed to seed PostgreSQL usage type {usage_type}"))?;
-            }
-            sqlx::query(
-                "INSERT INTO golem_registry.account_usage_metering_state \
-                 (account_id, usage_key, compute_enabled, memory_enabled, \
-                  filesystem_enabled, updated_at) \
-                 VALUES ($1, $2, TRUE, TRUE, TRUE, $3)",
+            seed_usage(
+                &pool,
+                "golem_registry_service.",
+                account_id,
+                &usage_key,
+                updated_at,
             )
-            .bind(account_id.0)
-            .bind(&usage_key)
-            .bind(updated_at)
-            .execute(&pool)
-            .await
-            .context("failed to seed PostgreSQL metering state")?;
+            .await?;
         }
         DbInfo::Mysql(_) => anyhow::bail!("registry service does not support MySQL"),
     }
@@ -167,43 +318,29 @@ async fn account_usage_reports_all_customer_dimensions(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let registry_service = deps.registry_service();
-    let registry_client = registry_client(deps);
+    let client = user.registry_service_client().await;
     let byte_seconds_per_gb_month = BYTE_SECONDS_PER_GB_MONTH as f64;
 
-    let updates_started_at = Utc::now();
+    let updates_started_at = jiff::Timestamp::now();
     for (fuel_delta, durable_storage_byte_seconds_delta, ephemeral_storage_byte_seconds_delta) in
         [(1_000_000, 133, 476), (500_000, 7, 24)]
     {
-        registry_client
-            .batch_update_resource_usage(HashMap::from([(
-                AccountId(user.account_id.0),
-                ResourceUsageUpdate {
-                    period: AccountUsagePeriod::current(),
-                    monthly_usage_mode_revision: 0,
-                    monthly_policy_revision: 0,
-                    memory_byte_nanoseconds_remainder: 0,
-                    durable_storage_byte_nanoseconds_remainder: 0,
-                    ephemeral_storage_byte_nanoseconds_remainder: 0,
-                    fuel_delta,
-                    http_call_count_delta: 0,
-                    rpc_call_count_delta: 0,
-                    durable_storage_byte_seconds_delta,
-                    ephemeral_storage_byte_seconds_delta,
-                    memory_gb_seconds_delta: 7,
-                    blob_storage_bytes_delta: 0,
-                    metering: ResourceUsageMetering::all_enabled(),
-                },
-            )]))
-            .await?;
-    }
-    let updates_finished_at = Utc::now();
-
-    let usage = registry_service
-        .client(&user.token)
-        .await
-        .get_account_usage(&user.account_id.0, None)
+        record_usage(
+            deps,
+            user.account_id,
+            ResourceUsageUpdate {
+                fuel_delta,
+                durable_storage_byte_seconds_delta,
+                ephemeral_storage_byte_seconds_delta,
+                memory_gb_seconds_delta: 7,
+                ..usage_delta(ResourceUsageMetering::all_enabled())
+            },
+        )
         .await?;
+    }
+    let updates_finished_at = jiff::Timestamp::now();
+
+    let usage = client.get_account_usage(&user.account_id.0, None).await?;
 
     assert_eq!(usage.account_id, user.account_id);
     assert_eq!(usage.usage.compute_gcu, 1.5);
@@ -216,24 +353,11 @@ async fn account_usage_reports_all_customer_dimensions(
         usage.usage.ephemeral_storage_gb_month,
         500.0 / byte_seconds_per_gb_month
     );
-    assert_eq!(usage.usage.metering.compute, MeteringStatus::Enabled);
-    assert_eq!(usage.usage.metering.memory, MeteringStatus::Enabled);
-    assert_eq!(
-        usage.usage.metering.durable_storage,
-        MeteringStatus::Enabled
-    );
-    assert_eq!(
-        usage.usage.metering.ephemeral_storage,
-        MeteringStatus::Enabled
-    );
+    assert_metering(&usage.usage, MeteringStatus::Enabled);
     assert!(usage.usage.as_of >= updates_started_at);
     assert!(usage.usage.as_of <= updates_finished_at);
 
-    let limits = registry_service
-        .client(&user.token)
-        .await
-        .get_account_limits(&user.account_id.0)
-        .await?;
+    let limits = client.get_account_limits(&user.account_id.0).await?;
     assert_eq!(limits.account_id, user.account_id);
     assert_eq!(limits.monthly_usage_mode, MonthlyUsageMode::HardLimit);
     assert!(limits.overage_allowed_by_plan);
@@ -331,9 +455,7 @@ async fn account_usage_reports_all_customer_dimensions(
     let historical_period = previous_period(usage.usage.period);
     let historical_as_of =
         insert_usage_for_period(deps, user.account_id, historical_period).await?;
-    let history = registry_service
-        .client(&user.token)
-        .await
+    let history = client
         .get_account_usage_history(&user.account_id.0, Some(6))
         .await?;
     assert_eq!(history.len(), 1);
@@ -349,16 +471,7 @@ async fn account_usage_reports_all_customer_dimensions(
         history[0].usage.ephemeral_storage_gb_month,
         500.0 / byte_seconds_per_gb_month
     );
-    assert_eq!(history[0].usage.metering.compute, MeteringStatus::Enabled);
-    assert_eq!(history[0].usage.metering.memory, MeteringStatus::Enabled);
-    assert_eq!(
-        history[0].usage.metering.durable_storage,
-        MeteringStatus::Enabled
-    );
-    assert_eq!(
-        history[0].usage.metering.ephemeral_storage,
-        MeteringStatus::Enabled
-    );
+    assert_metering(&history[0].usage, MeteringStatus::Enabled);
     assert_eq!(history[0].usage.as_of, historical_as_of);
 
     Ok(())
@@ -369,39 +482,26 @@ async fn account_usage_reports_all_customer_dimensions(
 async fn account_owner_explicitly_changes_monthly_usage_mode(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry = deps.registry_service();
-    let client = registry.client(&user.token).await;
-    registry_client(deps)
-        .batch_update_resource_usage(HashMap::from([(
-            AccountId(user.account_id.0),
-            ResourceUsageUpdate {
-                blob_storage_bytes_delta: 0,
-                period: AccountUsagePeriod::current(),
-                monthly_usage_mode_revision: 0,
-                monthly_policy_revision: 0,
-                memory_byte_nanoseconds_remainder: 0,
-                durable_storage_byte_nanoseconds_remainder: 0,
-                ephemeral_storage_byte_nanoseconds_remainder: 0,
-                fuel_delta: 0,
-                http_call_count_delta: 0,
-                rpc_call_count_delta: 0,
-                durable_storage_byte_seconds_delta: 0,
-                ephemeral_storage_byte_seconds_delta: 0,
-                memory_gb_seconds_delta: 0,
-                metering: ResourceUsageMetering::all_enabled(),
-            },
-        )]))
-        .await?;
+    let account = LowDiskSpaceAccount::new(deps, false).await?;
+    record_usage(
+        deps,
+        account.user.account_id,
+        usage_delta(ResourceUsageMetering::all_enabled()),
+    )
+    .await?;
 
-    let enabled = client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
-        .await?;
+    owner_toggles_overage(&account).await?;
+    administrator_may_only_force_hard_limit(deps, &account).await?;
+    plan_without_overage_forces_hard_limit(&account).await?;
+
+    Ok(())
+}
+
+/// The owner enables overage, cannot enable it twice, and disables it again.
+async fn owner_toggles_overage(account: &LowDiskSpaceAccount) -> anyhow::Result<()> {
+    let user = &account.user;
+    let client = &account.client;
+    let enabled = set_mode(client, user.account_id, MonthlyUsageMode::AllowOverage).await?;
     assert_eq!(enabled.actor_account_id, user.account_id);
     assert_eq!(enabled.source, MonthlyUsageModeTransitionSource::Owner);
     assert_eq!(enabled.previous_mode, MonthlyUsageMode::HardLimit);
@@ -428,13 +528,7 @@ async fn account_owner_explicitly_changes_monthly_usage_mode(
     );
     assert_eq!(limits.latest_owner_transition, Some(enabled.clone()));
 
-    let error = client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
+    let error = set_mode(client, user.account_id, MonthlyUsageMode::AllowOverage)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceSetAccountMonthlyUsageModeError::Error400(body)) =
@@ -442,92 +536,71 @@ async fn account_owner_explicitly_changes_monthly_usage_mode(
     else {
         panic!("expected unchanged-mode error, got {error:?}")
     };
-    assert_eq!(body.code, "MONTHLY_USAGE_MODE_UNCHANGED");
+    assert_eq!(body.code, error_code::MONTHLY_USAGE_MODE_UNCHANGED);
     assert_eq!(
         body.errors,
         vec!["Monthly usage mode is already allowOverage".to_string()]
     );
 
-    let disabled = client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::HardLimit,
-            },
-        )
-        .await?;
+    let disabled = set_mode(client, user.account_id, MonthlyUsageMode::HardLimit).await?;
     assert_eq!(disabled.previous_mode, MonthlyUsageMode::AllowOverage);
     assert_eq!(disabled.new_mode, MonthlyUsageMode::HardLimit);
+    Ok(())
+}
 
-    client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
-        .await?;
-    let admin = deps.admin().await;
-    let admin_client = admin.registry_service_client().await;
-    let impersonation = admin_client
-        .create_impersonation_token(
-            &user.account_id.0,
-            &TokenCreation {
-                expires_at: Utc::now() + chrono::Duration::minutes(5),
-            },
-        )
-        .await?;
-    let impersonated_client = registry.client(&impersonation.secret).await;
-    let forced = impersonated_client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::HardLimit,
-            },
-        )
-        .await?;
-    assert_eq!(forced.actor_account_id, admin.account_id);
+/// An impersonating administrator may force hardLimit but may not enable overage.
+async fn administrator_may_only_force_hard_limit(
+    deps: &EnvBasedTestDependencies,
+    account: &LowDiskSpaceAccount,
+) -> anyhow::Result<()> {
+    let user = &account.user;
+    set_mode(
+        &account.client,
+        user.account_id,
+        MonthlyUsageMode::AllowOverage,
+    )
+    .await?;
+    let impersonated_client = account.impersonate(deps).await?;
+    let forced = set_mode(
+        &impersonated_client,
+        user.account_id,
+        MonthlyUsageMode::HardLimit,
+    )
+    .await?;
+    assert_eq!(forced.actor_account_id, account.admin.account_id);
     assert_eq!(
         forced.source,
         MonthlyUsageModeTransitionSource::Administrator
     );
-    let error = impersonated_client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = set_mode(
+        &impersonated_client,
+        user.account_id,
+        MonthlyUsageMode::AllowOverage,
+    )
+    .await
+    .unwrap_err();
     let golem_client::Error::Item(RegistryServiceSetAccountMonthlyUsageModeError::Error403(body)) =
         error
     else {
         panic!("expected administrator-consent error, got {error:?}")
     };
-    assert_eq!(body.code, "MONTHLY_USAGE_MODE_CHANGE_NOT_ALLOWED");
+    assert_eq!(body.code, error_code::MONTHLY_USAGE_MODE_CHANGE_NOT_ALLOWED);
     assert_eq!(
         body.error,
         "Only an account owner may enable overage; administrators may only force hardLimit"
     );
+    Ok(())
+}
 
-    client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
-        .await?;
-    admin_client
-        .set_account_plan(
-            &user.account_id.0,
-            &AccountSetPlan {
-                current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_disk_space_plan(),
-            },
-        )
-        .await?;
+/// Moving an account with overage to a plan without overage forces hardLimit, keeps the owner's
+/// last transition, and rejects enabling overage again.
+async fn plan_without_overage_forces_hard_limit(
+    account: &LowDiskSpaceAccount,
+) -> anyhow::Result<()> {
+    let user = &account.user;
+    let client = &account.client;
+    set_mode(client, user.account_id, MonthlyUsageMode::AllowOverage).await?;
+    account.apply_plan().await?;
     let downgraded = client.get_account_limits(&user.account_id.0).await?;
     assert_eq!(downgraded.monthly_usage_mode, MonthlyUsageMode::HardLimit);
     assert!(!downgraded.overage_allowed_by_plan);
@@ -535,13 +608,7 @@ async fn account_owner_explicitly_changes_monthly_usage_mode(
         downgraded.latest_owner_transition.unwrap().new_mode,
         MonthlyUsageMode::AllowOverage
     );
-    let error = client
-        .set_account_monthly_usage_mode(
-            &user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
+    let error = set_mode(client, user.account_id, MonthlyUsageMode::AllowOverage)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceSetAccountMonthlyUsageModeError::Error400(body)) =
@@ -549,12 +616,11 @@ async fn account_owner_explicitly_changes_monthly_usage_mode(
     else {
         panic!("expected ineligible-plan error, got {error:?}")
     };
-    assert_eq!(body.code, "MONTHLY_USAGE_MODE_NOT_ELIGIBLE");
+    assert_eq!(body.code, error_code::MONTHLY_USAGE_MODE_NOT_ELIGIBLE);
     assert_eq!(
         body.errors,
         vec!["The account's current plan does not permit paid overage".to_string()]
     );
-
     Ok(())
 }
 
@@ -564,124 +630,49 @@ async fn account_usage_history_is_authenticated_and_empty_for_new_account(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let request_started_at = Utc::now();
+    let client = user.registry_service_client().await;
+    let request_started_at = jiff::Timestamp::now();
 
-    let current = deps
-        .registry_service()
-        .client(&user.token)
-        .await
-        .get_account_usage(&user.account_id.0, None)
-        .await?;
-    let request_finished_at = Utc::now();
+    let current = client.get_account_usage(&user.account_id.0, None).await?;
+    let request_finished_at = jiff::Timestamp::now();
 
     assert_eq!(current.usage.compute_gcu, 0.0);
     assert_eq!(current.usage.memory_gb_seconds, 0);
     assert_eq!(current.usage.durable_storage_gb_month, 0.0);
     assert_eq!(current.usage.ephemeral_storage_gb_month, 0.0);
-    assert_eq!(current.usage.metering.compute, MeteringStatus::Unknown);
-    assert_eq!(current.usage.metering.memory, MeteringStatus::Unknown);
-    assert_eq!(
-        current.usage.metering.durable_storage,
-        MeteringStatus::Unknown
-    );
-    assert_eq!(
-        current.usage.metering.ephemeral_storage,
-        MeteringStatus::Unknown
-    );
+    assert_metering(&current.usage, MeteringStatus::Unknown);
     assert!(current.usage.as_of >= request_started_at);
     assert!(current.usage.as_of <= request_finished_at);
 
-    let registry_client = registry_client(deps);
-    registry_client
-        .batch_update_resource_usage(HashMap::from([(
-            AccountId(user.account_id.0),
-            ResourceUsageUpdate {
-                period: AccountUsagePeriod::current(),
-                monthly_usage_mode_revision: 0,
-                monthly_policy_revision: 0,
-                memory_byte_nanoseconds_remainder: 0,
-                durable_storage_byte_nanoseconds_remainder: 0,
-                ephemeral_storage_byte_nanoseconds_remainder: 0,
-                fuel_delta: 0,
-                http_call_count_delta: 0,
-                rpc_call_count_delta: 0,
-                durable_storage_byte_seconds_delta: 0,
-                ephemeral_storage_byte_seconds_delta: 0,
-                memory_gb_seconds_delta: 0,
-                blob_storage_bytes_delta: 0,
-                metering: ResourceUsageMetering::default(),
-            },
-        )]))
-        .await?;
+    record_usage(
+        deps,
+        user.account_id,
+        usage_delta(ResourceUsageMetering::default()),
+    )
+    .await?;
 
-    let disabled = deps
-        .registry_service()
-        .client(&user.token)
-        .await
-        .get_account_usage(&user.account_id.0, None)
-        .await?;
+    let disabled = client.get_account_usage(&user.account_id.0, None).await?;
     assert_eq!(disabled.usage.compute_gcu, 0.0);
     assert_eq!(disabled.usage.memory_gb_seconds, 0);
     assert_eq!(disabled.usage.durable_storage_gb_month, 0.0);
     assert_eq!(disabled.usage.ephemeral_storage_gb_month, 0.0);
-    assert_eq!(disabled.usage.metering.compute, MeteringStatus::Disabled);
-    assert_eq!(disabled.usage.metering.memory, MeteringStatus::Disabled);
-    assert_eq!(
-        disabled.usage.metering.durable_storage,
-        MeteringStatus::Disabled
-    );
-    assert_eq!(
-        disabled.usage.metering.ephemeral_storage,
-        MeteringStatus::Disabled
-    );
+    assert_metering(&disabled.usage, MeteringStatus::Disabled);
 
-    registry_client
-        .batch_update_resource_usage(HashMap::from([(
-            AccountId(user.account_id.0),
-            ResourceUsageUpdate {
-                period: AccountUsagePeriod::current(),
-                monthly_usage_mode_revision: 0,
-                monthly_policy_revision: 0,
-                memory_byte_nanoseconds_remainder: 0,
-                durable_storage_byte_nanoseconds_remainder: 0,
-                ephemeral_storage_byte_nanoseconds_remainder: 0,
-                fuel_delta: 0,
-                http_call_count_delta: 0,
-                rpc_call_count_delta: 0,
-                durable_storage_byte_seconds_delta: 0,
-                ephemeral_storage_byte_seconds_delta: 0,
-                memory_gb_seconds_delta: 0,
-                blob_storage_bytes_delta: 0,
-                metering: ResourceUsageMetering::all_enabled(),
-            },
-        )]))
-        .await?;
+    record_usage(
+        deps,
+        user.account_id,
+        usage_delta(ResourceUsageMetering::all_enabled()),
+    )
+    .await?;
 
-    let enabled = deps
-        .registry_service()
-        .client(&user.token)
-        .await
-        .get_account_usage(&user.account_id.0, None)
-        .await?;
+    let enabled = client.get_account_usage(&user.account_id.0, None).await?;
     assert_eq!(enabled.usage.compute_gcu, 0.0);
     assert_eq!(enabled.usage.memory_gb_seconds, 0);
     assert_eq!(enabled.usage.durable_storage_gb_month, 0.0);
     assert_eq!(enabled.usage.ephemeral_storage_gb_month, 0.0);
-    assert_eq!(enabled.usage.metering.compute, MeteringStatus::Enabled);
-    assert_eq!(enabled.usage.metering.memory, MeteringStatus::Enabled);
-    assert_eq!(
-        enabled.usage.metering.durable_storage,
-        MeteringStatus::Enabled
-    );
-    assert_eq!(
-        enabled.usage.metering.ephemeral_storage,
-        MeteringStatus::Enabled
-    );
+    assert_metering(&enabled.usage, MeteringStatus::Enabled);
 
-    let history = deps
-        .registry_service()
-        .client(&user.token)
-        .await
+    let history = client
         .get_account_usage_history(&user.account_id.0, Some(6))
         .await?;
 
@@ -698,48 +689,28 @@ async fn account_storage_override_endpoints_hide_foreign_accounts(
     let user = deps.user().await?;
     let foreign_user = deps.user().await?;
     assert_ne!(user.account_id, foreign_user.account_id);
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
-    let error = client
-        .get_account_limits(&foreign_user.account_id.0)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        golem_client::Error::Item(RegistryServiceGetAccountLimitsError::Error404(_))
-    ));
+    let result = client.get_account_limits(&foreign_user.account_id.0).await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
-    let error = client
-        .set_account_monthly_usage_mode(
-            &foreign_user.account_id.0,
-            &SetMonthlyUsageMode {
-                mode: MonthlyUsageMode::AllowOverage,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        golem_client::Error::Item(RegistryServiceSetAccountMonthlyUsageModeError::Error404(_))
-    ));
+    let result = set_mode(
+        &client,
+        foreign_user.account_id,
+        MonthlyUsageMode::AllowOverage,
+    )
+    .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
-    let error = client
+    let result = client
         .set_account_storage_override(&foreign_user.account_id.0, &SetStorageLimit { value: 1 })
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        golem_client::Error::Item(RegistryServiceSetAccountStorageOverrideError::Error404(_))
-    ));
+        .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
-    let error = client
+    let result = client
         .clear_account_storage_override(&foreign_user.account_id.0)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        golem_client::Error::Item(RegistryServiceClearAccountStorageOverrideError::Error404(_))
-    ));
+        .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     Ok(())
 }
@@ -749,20 +720,11 @@ async fn account_storage_override_endpoints_hide_foreign_accounts(
 async fn account_storage_override_endpoints_resolve_set_and_clear(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let admin = deps.admin().await;
-    let admin_client = admin.registry_service_client().await;
-    admin_client
-        .set_account_plan(
-            &user.account_id.0,
-            &AccountSetPlan {
-                current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_disk_space_plan(),
-            },
-        )
-        .await?;
+    let account = LowDiskSpaceAccount::new(deps, true).await?;
+    let user = &account.user;
+    let client = &account.client;
+    let admin_client = &account.admin_client;
 
-    let client = deps.registry_service().client(&user.token).await;
     let expected_default = StorageLimit {
         unit: PerAgentLimitUnit::Bytes,
         active_admin_grant: None,
@@ -846,7 +808,7 @@ async fn account_storage_override_endpoints_resolve_set_and_clear(
     else {
         panic!("expected account-owner-only error, got {error:?}")
     };
-    assert_eq!(body.code, "AUTH_FORBIDDEN");
+    assert_eq!(body.code, error_code::AUTH_FORBIDDEN);
     assert_eq!(
         body.error,
         "Only account owners may change per-agent resource limits"
@@ -877,19 +839,10 @@ async fn account_storage_override_endpoints_resolve_set_and_clear(
 async fn owner_override_mutations_return_active_admin_grants(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let admin = deps.admin().await;
-    let admin_client = admin.registry_service_client().await;
-    admin_client
-        .set_account_plan(
-            &user.account_id.0,
-            &AccountSetPlan {
-                current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_disk_space_plan(),
-            },
-        )
-        .await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let account = LowDiskSpaceAccount::new(deps, true).await?;
+    let user = &account.user;
+    let client = &account.client;
+    let admin_client = &account.admin_client;
     for (dimension, value) in [
         (
             AdminResourceGrantDimension::MaxMemoryPerAgent,
@@ -989,8 +942,9 @@ async fn owner_override_mutations_return_active_admin_grants(
 async fn account_storage_override_endpoints_validate_capability_and_plan_range(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let account = LowDiskSpaceAccount::new(deps, false).await?;
+    let user = &account.user;
+    let client = &account.client;
 
     let error = client
         .set_account_storage_override(&user.account_id.0, &SetStorageLimit { value: 1 })
@@ -1001,24 +955,13 @@ async fn account_storage_override_endpoints_validate_capability_and_plan_range(
     else {
         panic!("expected non-configurable plan error, got {error:?}")
     };
-    assert_eq!(body.code, "FEATURE_DISABLED");
+    assert_eq!(body.code, error_code::FEATURE_DISABLED);
     assert_eq!(
         body.errors,
         ["Maximum storage per agent is disabled because managed filesystem quotas are unavailable"]
     );
 
-    let admin = deps.admin().await;
-    admin
-        .registry_service_client()
-        .await
-        .set_account_plan(
-            &user.account_id.0,
-            &AccountSetPlan {
-                current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_disk_space_plan(),
-            },
-        )
-        .await?;
+    account.apply_plan().await?;
 
     let error = client
         .set_account_storage_override(&user.account_id.0, &SetStorageLimit { value: 21 })
@@ -1029,7 +972,7 @@ async fn account_storage_override_endpoints_validate_capability_and_plan_range(
     else {
         panic!("expected plan ceiling error, got {error:?}")
     };
-    assert_eq!(body.code, "LIMIT_EXCEEDED");
+    assert_eq!(body.code, error_code::LIMIT_EXCEEDED);
     assert_eq!(
         body.error,
         "Maximum storage per agent exceeds plan ceiling 20"
@@ -1044,7 +987,7 @@ async fn account_storage_override_endpoints_validate_capability_and_plan_range(
     else {
         panic!("expected plan default error, got {error:?}")
     };
-    assert_eq!(body.code, "LIMIT_EXCEEDED");
+    assert_eq!(body.code, error_code::LIMIT_EXCEEDED);
     assert_eq!(
         body.errors,
         ["Maximum storage per agent is below plan default 5"]
@@ -1058,38 +1001,37 @@ async fn account_storage_override_endpoints_validate_capability_and_plan_range(
 async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let user_client = deps.registry_service().client(&user.token).await;
-    registry_client(deps)
-        .batch_update_resource_usage(HashMap::from([(
-            user.account_id,
-            ResourceUsageUpdate {
-                blob_storage_bytes_delta: 0,
-                period: AccountUsagePeriod::current(),
-                monthly_usage_mode_revision: 0,
-                monthly_policy_revision: 0,
-                memory_byte_nanoseconds_remainder: 0,
-                durable_storage_byte_nanoseconds_remainder: 0,
-                ephemeral_storage_byte_nanoseconds_remainder: 0,
-                fuel_delta: 0,
-                http_call_count_delta: 0,
-                rpc_call_count_delta: 0,
-                durable_storage_byte_seconds_delta: 0,
-                ephemeral_storage_byte_seconds_delta: 0,
-                memory_gb_seconds_delta: 0,
-                metering: ResourceUsageMetering::all_enabled(),
-            },
-        )]))
-        .await?;
-    let dimension = AdminResourceGrantDimension::MonthlyComputeGcu;
+    let account = LowDiskSpaceAccount::new(deps, false).await?;
+    record_usage(
+        deps,
+        account.user.account_id,
+        usage_delta(ResourceUsageMetering::all_enabled()),
+    )
+    .await?;
     let request = SetAdminResourceGrant {
-        value: 2_000_000_000_000,
+        value: GRANTED_MONTHLY_COMPUTE_GCU,
         reason: AdminResourceGrantReason::Support,
         expires_at: None,
     };
 
-    let error = user_client
-        .set_account_admin_resource_grant(&user.account_id.0, &dimension, &request)
+    only_administrators_change_grants(deps, &account, &request).await?;
+    compute_grant_resolves_and_clears(&account, &request).await?;
+    invalid_grants_are_rejected(&account).await?;
+
+    Ok(())
+}
+
+/// Neither the owner nor an impersonating administrator may set a resource grant.
+async fn only_administrators_change_grants(
+    deps: &EnvBasedTestDependencies,
+    account: &LowDiskSpaceAccount,
+    request: &SetAdminResourceGrant,
+) -> anyhow::Result<()> {
+    let user = &account.user;
+    let dimension = AdminResourceGrantDimension::MonthlyComputeGcu;
+    let error = account
+        .client
+        .set_account_admin_resource_grant(&user.account_id.0, &dimension, request)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceSetAccountAdminResourceGrantError::Error403(body)) =
@@ -1097,22 +1039,12 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected admin-only error, got {error:?}")
     };
-    assert_eq!(body.code, "AUTH_FORBIDDEN");
+    assert_eq!(body.code, error_code::AUTH_FORBIDDEN);
     assert_eq!(body.error, "Only administrators may change resource grants");
 
-    let admin = deps.admin().await;
-    let admin_client = admin.registry_service_client().await;
-    let impersonation = admin_client
-        .create_impersonation_token(
-            &user.account_id.0,
-            &TokenCreation {
-                expires_at: Utc::now() + chrono::Duration::minutes(5),
-            },
-        )
-        .await?;
-    let impersonated_client = deps.registry_service().client(&impersonation.secret).await;
+    let impersonated_client = account.impersonate(deps).await?;
     let error = impersonated_client
-        .set_account_admin_resource_grant(&user.account_id.0, &dimension, &request)
+        .set_account_admin_resource_grant(&user.account_id.0, &dimension, request)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceSetAccountAdminResourceGrantError::Error403(body)) =
@@ -1120,10 +1052,22 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected admin-only error, got {error:?}")
     };
-    assert_eq!(body.code, "AUTH_FORBIDDEN");
+    assert_eq!(body.code, error_code::AUTH_FORBIDDEN);
+    Ok(())
+}
 
+/// The administrator's compute grant replaces the plan amount until it is cleared; a second clear
+/// finds no grant.
+async fn compute_grant_resolves_and_clears(
+    account: &LowDiskSpaceAccount,
+    request: &SetAdminResourceGrant,
+) -> anyhow::Result<()> {
+    let user = &account.user;
+    let user_client = &account.client;
+    let admin_client = &account.admin_client;
+    let dimension = AdminResourceGrantDimension::MonthlyComputeGcu;
     let granted = admin_client
-        .set_account_admin_resource_grant(&user.account_id.0, &dimension, &request)
+        .set_account_admin_resource_grant(&user.account_id.0, &dimension, request)
         .await?;
     assert_eq!(granted.account_id, user.account_id);
     assert_eq!(granted.dimension, dimension);
@@ -1132,12 +1076,12 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
         AdminResourceGrantEventType::OverrideGranted
     );
     assert_eq!(granted.reason, AdminResourceGrantReason::Support);
-    assert_eq!(granted.actor_account_id, admin.account_id);
+    assert_eq!(granted.actor_account_id, account.admin.account_id);
     assert_eq!(granted.old_value, DEFAULT_MONTHLY_COMPUTE_GCU);
     assert_eq!(
         granted.new_value,
         AdminResourceGrantChangeValue::Finite(FiniteResourceLimit {
-            value: 2_000_000_000_000
+            value: GRANTED_MONTHLY_COMPUTE_GCU
         })
     );
     assert_eq!(granted.expires_at, None);
@@ -1153,7 +1097,7 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     );
     assert_eq!(
         granted_limits.monthly.compute_gcu.resolved_monthly_amount,
-        Some(2_000_000_000_000)
+        Some(GRANTED_MONTHLY_COMPUTE_GCU)
     );
     let active_grant = granted_limits
         .monthly
@@ -1161,7 +1105,7 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
         .active_admin_grant
         .expect("compute grant must be exposed on its dimension");
     assert_eq!(active_grant.dimension, dimension);
-    assert_eq!(active_grant.value, 2_000_000_000_000);
+    assert_eq!(active_grant.value, GRANTED_MONTHLY_COMPUTE_GCU);
 
     let cleared = admin_client
         .clear_account_admin_resource_grant(&user.account_id.0, &dimension)
@@ -1170,8 +1114,8 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
         cleared.event_type,
         AdminResourceGrantEventType::OverrideCleared
     );
-    assert_eq!(cleared.actor_account_id, admin.account_id);
-    assert_eq!(cleared.old_value, 2_000_000_000_000);
+    assert_eq!(cleared.actor_account_id, account.admin.account_id);
+    assert_eq!(cleared.old_value, GRANTED_MONTHLY_COMPUTE_GCU);
     assert_eq!(
         cleared.new_value,
         AdminResourceGrantChangeValue::Finite(FiniteResourceLimit {
@@ -1210,16 +1154,23 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected missing-grant error, got {error:?}")
     };
-    assert_eq!(body.code, "RESOURCE_GRANT_NOT_FOUND");
+    assert_eq!(body.code, error_code::RESOURCE_GRANT_NOT_FOUND);
+    Ok(())
+}
 
+/// A promotional grant that already expired, a storage grant while storage limits are disabled,
+/// and a storage grant beyond the supported range are rejected.
+async fn invalid_grants_are_rejected(account: &LowDiskSpaceAccount) -> anyhow::Result<()> {
+    let user = &account.user;
+    let admin_client = &account.admin_client;
     let error = admin_client
         .set_account_admin_resource_grant(
             &user.account_id.0,
-            &dimension,
+            &AdminResourceGrantDimension::MonthlyComputeGcu,
             &SetAdminResourceGrant {
-                value: 2_000_000_000_000,
+                value: GRANTED_MONTHLY_COMPUTE_GCU,
                 reason: AdminResourceGrantReason::Promotional,
-                expires_at: Some(Utc::now() - chrono::Duration::seconds(1)),
+                expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)),
             },
         )
         .await
@@ -1229,7 +1180,7 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected promotional-expiry error, got {error:?}")
     };
-    assert_eq!(body.code, "RESOURCE_GRANT_INVALID");
+    assert_eq!(body.code, error_code::RESOURCE_GRANT_INVALID);
 
     let error = admin_client
         .set_account_admin_resource_grant(
@@ -1248,17 +1199,9 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected disabled-storage error, got {error:?}")
     };
-    assert_eq!(body.code, "FEATURE_DISABLED");
+    assert_eq!(body.code, error_code::FEATURE_DISABLED);
 
-    admin_client
-        .set_account_plan(
-            &user.account_id.0,
-            &AccountSetPlan {
-                current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_disk_space_plan(),
-            },
-        )
-        .await?;
+    account.apply_plan().await?;
     let error = admin_client
         .set_account_admin_resource_grant(
             &user.account_id.0,
@@ -1276,11 +1219,10 @@ async fn admin_resource_grant_endpoints_authorize_validate_and_resolve(
     else {
         panic!("expected finite-storage validation error, got {error:?}")
     };
-    assert_eq!(body.code, "RESOURCE_GRANT_INVALID");
+    assert_eq!(body.code, error_code::RESOURCE_GRANT_INVALID);
     assert_eq!(
         body.errors,
         ["The grant value exceeds the supported internal range"]
     );
-
     Ok(())
 }

@@ -123,7 +123,13 @@ async fn wait_for_snapshot_after_last_invocation(
         .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .map(|entry| entry.oplog_index)
         .ok_or_else(|| anyhow!("no invocation of {source_id} finished"))?;
-    crate::hot_update::wait_for_snapshot_after(executor, source_id, finished).await
+    executor
+        .wait_for_snapshot_after(
+            source_id,
+            finished,
+            golem_test_framework::dsl::SETTLE_TIMEOUT,
+        )
+        .await
 }
 
 /// How many invocations the RPC peer `HookEffect("rpc-peer", port)` received; zero when the

@@ -1,3 +1,4 @@
+use super::admission::{AdmissionPolicy, Occupancy};
 use super::{
     CommandOutcome, ConcurrentAgentPermitState, InvocationLoop, MonthlyResourceAdmission,
     OwnerFailureWinner, PeriodicFailure, PeriodicSnapshotAction, PermitAcquisition,
@@ -12,6 +13,7 @@ use super::{
     spawn_module_owned_unload, successful_agent_invocation_outcome,
     unload_resident_agent_ownership, wait_for_resident_wakeup, with_end,
 };
+use crate::durable_host::replay_state::InvocationOverlap;
 use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::sandbox::ScriptedSandboxFilesystem;
@@ -27,6 +29,13 @@ use crate::services::resource_limits::{
 };
 use golem_common::model::InvocationId;
 use uuid::Uuid;
+
+fn serial_policy() -> AdmissionPolicy {
+    AdmissionPolicy::new(
+        std::num::NonZeroUsize::new(32).unwrap(),
+        InvocationOverlap::Serial,
+    )
+}
 
 #[test]
 fn unavailable_monthly_policy_is_not_quota_suspension_or_ephemeral_resource_exhaustion() {
@@ -51,10 +60,11 @@ use crate::worker::{
 };
 use crate::workerctx::default::Context;
 use golem_common::model::AgentInvocationKind;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, OwnerKind};
 use golem_common::model::oplog::AgentError;
 use golem_common::model::{OplogIndex, Timestamp};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -354,147 +364,8 @@ fn a_periodic_record_that_did_not_reach_the_oplog_skips_stops_or_retries() {
 }
 
 #[test]
-fn filesystem_turns_allow_pending_invocations_and_updates_to_progress() {
-    use super::{
-        AgentStatusRecord, CanonicalFilePath, FileByteSelection, PendingInvocationRef,
-        QueuedWorkerInvocation, SelectedWork,
-    };
-    use golem_common::model::component::ComponentRevision;
-    use golem_common::model::{PendingUpdateKind, PendingUpdateRef};
-
-    for update in [false, true] {
-        let pending = PendingInvocationRef {
-            timestamp: Timestamp::now_utc(),
-            not_before: None,
-            oplog_index: OplogIndex::from_u64(4),
-            idempotency_key: Some(InvocationId(Uuid::from_u128(1))),
-            manual_update_target_revision: None,
-            operation: None,
-        };
-        let mut status = AgentStatusRecord {
-            pending_invocations: vec![pending],
-            ..Default::default()
-        };
-        if update {
-            status.pending_updates.push_back(PendingUpdateRef {
-                timestamp: Timestamp::now_utc(),
-                oplog_index: OplogIndex::from_u64(5),
-                admission_index: OplogIndex::from_u64(5),
-                target_revision: ComponentRevision::INITIAL,
-                kind: PendingUpdateKind::Automatic,
-            });
-        }
-        let status = Arc::new(status);
-        let mut queue = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut turn_used = false;
-        for turn in 0..20 {
-            // Keep the resident queue nonempty, including while ordinary work is selected.
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            receivers.push(receiver);
-            queue.push_back(QueuedWorkerInvocation::ReadFile {
-                path: CanonicalFilePath::from_abs_str("/file").unwrap(),
-                selection: FileByteSelection::Full,
-                sender,
-            });
-            let selected = SelectedWork::next(
-                &mut queue,
-                status.clone(),
-                None,
-                &mut turn_used,
-                Timestamp::now_utc(),
-            );
-            if turn % 2 == 0 {
-                assert!(matches!(
-                    selected,
-                    SelectedWork::Resident(QueuedWorkerInvocation::ReadFile { .. })
-                ));
-            } else if update {
-                assert!(matches!(selected, SelectedWork::ApplyPendingUpdate));
-            } else {
-                assert!(
-                    matches!(selected, SelectedWork::Durable(pending) if pending.oplog_index == OplogIndex::from_u64(4))
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn filesystem_turns_preserve_initialization_and_control_priority() {
-    use super::{
-        AgentStatusRecord, CanonicalFilePath, PendingInvocationRef, QueuedWorkerInvocation,
-        SelectedWork,
-    };
-    let constructor = InvocationId(Uuid::from_u128(2));
-    let status = Arc::new(AgentStatusRecord {
-        pending_invocations: vec![PendingInvocationRef {
-            timestamp: Timestamp::now_utc(),
-            not_before: None,
-            oplog_index: OplogIndex::from_u64(2),
-            idempotency_key: Some(constructor),
-            manual_update_target_revision: None,
-            operation: None,
-        }],
-        ..Default::default()
-    });
-    let (sender, _receiver) = futures::channel::oneshot::channel();
-    let mut queue = VecDeque::from([QueuedWorkerInvocation::GetFileSystemNode {
-        path: CanonicalFilePath::from_abs_str("/").unwrap(),
-        sender,
-    }]);
-    let mut turn_used = false;
-    assert!(matches!(
-        SelectedWork::next(
-            &mut queue,
-            status.clone(),
-            Some(&constructor),
-            &mut turn_used,
-            Timestamp::now_utc()
-        ),
-        SelectedWork::Durable(_)
-    ));
-    assert_eq!(queue.len(), 1);
-    // Once initialized, listings also consume the filesystem turn.
-    assert!(matches!(
-        SelectedWork::next(
-            &mut queue,
-            status.clone(),
-            None,
-            &mut turn_used,
-            Timestamp::now_utc()
-        ),
-        SelectedWork::Resident(_)
-    ));
-    assert!(turn_used);
-    queue.push_front(QueuedWorkerInvocation::SaveSnapshot);
-    assert!(matches!(
-        SelectedWork::next(
-            &mut queue,
-            status,
-            None,
-            &mut turn_used,
-            Timestamp::now_utc()
-        ),
-        SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
-    ));
-    assert!(turn_used);
-    assert!(matches!(
-        SelectedWork::next(
-            &mut queue,
-            Arc::new(AgentStatusRecord::default()),
-            None,
-            &mut turn_used,
-            Timestamp::now_utc()
-        ),
-        SelectedWork::Idle(_)
-    ));
-    assert!(!turn_used);
-}
-
-#[test]
 fn future_invocations_do_not_block_ready_work_or_idle() {
-    use super::{AgentStatusRecord, PendingInvocationRef, SelectedWork};
+    use super::{AgentStatusRecord, PendingInvocationRef, ResidentQueue, SelectedWork};
     let deadline = Timestamp::from(2000);
     let future = PendingInvocationRef {
         timestamp: Timestamp::from(1000),
@@ -510,14 +381,13 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         idempotency_key: Some(InvocationId(Uuid::from_u128(4))),
         ..future.clone()
     };
-    let mut queue = VecDeque::new();
-    let mut turn_used = false;
+    let mut queue = ResidentQueue::default();
     let status = Arc::new(AgentStatusRecord {
         pending_invocations: vec![future.clone(), ready.clone()],
         ..Default::default()
     });
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, Timestamp::from(1999)),
+        SelectedWork::next(&mut queue, status, &serial_policy(), Occupancy::Idle, false, Timestamp::from(1999)),
         SelectedWork::Durable(pending) if pending == ready
     ));
     let status = Arc::new(AgentStatusRecord {
@@ -528,15 +398,116 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         SelectedWork::next(
             &mut queue,
             status.clone(),
-            None,
-            &mut turn_used,
+            &serial_policy(),
+            Occupancy::Idle,
+            false,
             Timestamp::from(1999)
         ),
         SelectedWork::Idle(_)
     ));
     assert!(matches!(
-        SelectedWork::next(&mut queue, status, None, &mut turn_used, deadline),
+        SelectedWork::next(&mut queue, status, &serial_policy(), Occupancy::Idle, false, deadline),
         SelectedWork::Durable(pending) if pending == future
+    ));
+}
+
+/// During a busy period, a request that only reads the Store runs beside the invocations, while
+/// a guest snapshot waits; a pending update stops admission so the busy period ends, and due
+/// snapshot points that pass meanwhile queue one snapshot.
+#[test]
+fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
+    use super::{
+        AgentStatusRecord, PendingInvocationRef, QueuedWorkerInvocation, ResidentQueue,
+        SelectedWork,
+    };
+    use golem_common::model::agent::{PendingUpdateKind, PendingUpdateRef};
+    use golem_common::model::component::ComponentRevision;
+
+    let overlapping = AdmissionPolicy::new(
+        std::num::NonZeroUsize::new(32).unwrap(),
+        InvocationOverlap::Overlapping,
+    );
+    let running = Occupancy::Running(std::num::NonZeroUsize::new(1).unwrap());
+    let call = PendingInvocationRef {
+        timestamp: Timestamp::from(1000),
+        not_before: None,
+        oplog_index: OplogIndex::from_u64(3),
+        idempotency_key: Some(InvocationId(Uuid::from_u128(3))),
+        manual_update_target_revision: None,
+        operation: None,
+    };
+    let mut queue = ResidentQueue::default();
+    queue.push_snapshot_front();
+    queue.push_snapshot_front();
+    let (sender, _receiver) = futures::channel::oneshot::channel();
+    queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
+
+    let without_update = Arc::new(AgentStatusRecord {
+        pending_invocations: vec![call.clone()],
+        ..Default::default()
+    });
+    assert!(matches!(
+        SelectedWork::next(
+            &mut queue,
+            without_update.clone(),
+            &overlapping,
+            running,
+            true,
+            Timestamp::from(2000)
+        ),
+        SelectedWork::Resident(QueuedWorkerInvocation::GetWalletCards { .. })
+    ));
+    assert!(matches!(
+        SelectedWork::next(&mut queue, without_update, &overlapping, running, true, Timestamp::from(2000)),
+        SelectedWork::Durable(pending) if pending == call
+    ));
+
+    let with_update = Arc::new(AgentStatusRecord {
+        pending_invocations: vec![call],
+        pending_updates: vec![PendingUpdateRef {
+            timestamp: Timestamp::from(900),
+            oplog_index: OplogIndex::from_u64(5),
+            admission_index: OplogIndex::from_u64(5),
+            target_revision: ComponentRevision::new(2).unwrap(),
+            kind: PendingUpdateKind::Automatic,
+        }]
+        .into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        SelectedWork::next(
+            &mut queue,
+            with_update.clone(),
+            &overlapping,
+            running,
+            true,
+            Timestamp::from(2000)
+        ),
+        SelectedWork::Idle(_)
+    ));
+
+    // After the busy period, the one queued snapshot runs before the update.
+    assert!(matches!(
+        SelectedWork::next(
+            &mut queue,
+            with_update.clone(),
+            &overlapping,
+            Occupancy::Idle,
+            false,
+            Timestamp::from(2000)
+        ),
+        SelectedWork::Resident(QueuedWorkerInvocation::SaveSnapshot)
+    ));
+    assert!(matches!(
+        SelectedWork::next(
+            &mut queue,
+            with_update,
+            &overlapping,
+            Occupancy::Idle,
+            false,
+            Timestamp::from(2000)
+        ),
+        SelectedWork::ApplyPendingUpdate
     ));
 }
 
@@ -1678,14 +1649,14 @@ async fn resident_unload_retains_accepted_operations_until_settlement() {
         operations
             .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Restart))
             .await;
-        operations.drain_owner_failure_lanes().await;
+        operations.remove_owner_failure_operations();
         // Ordinary lifecycle fencing creates no failure-cleanup task to join.
         operations.join_owner_failure_cleanup().await.unwrap();
         assert!(operations.begin_generation().is_err());
 
         let clock = crate::services::resource_usage_metering::TestClock::new_at(
             Instant::now(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         let (filesystem, control, window, _generation_handle, node) =
             billing_metered_resident_with_open_node_for_unload_test(Some(clock.clone())).await;
@@ -2461,6 +2432,32 @@ fn periodic_snapshot_invocation_error_triggers_immediate_recovery() {
     assert_eq!(
         periodic_snapshot_failure_outcome(&result),
         Some(CommandOutcome::BreakInnerLoop(RetryDecision::Immediate))
+    );
+}
+
+#[test]
+fn periodic_snapshot_decline_continues_without_snapshot_data() {
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Err("transaction open".into()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Err(CommandOutcome::Continue)
+    );
+}
+
+#[test]
+fn periodic_snapshot_success_preserves_snapshot_data() {
+    let snapshot = golem_common::model::oplog::RawSnapshotData {
+        data: vec![3, 7, 11],
+        mime_type: "application/octet-stream".into(),
+    };
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Ok(snapshot.clone()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Ok(snapshot)
     );
 }
 

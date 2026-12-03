@@ -41,6 +41,7 @@
 //! `build-concurrent-runtime-events-component` cargo-make task.
 
 use std::sync::{Arc, Mutex};
+use tokio::sync::{oneshot, watch};
 
 use test_r::test;
 use wasmtime::component::{Accessor, Component, Linker};
@@ -409,4 +410,125 @@ async fn end_is_recorded_before_guest_observes_completion() {
             count
         );
     }
+}
+
+// ------------------------------------------------------------------------- //
+// Exports that overlap across event-loop runs
+// ------------------------------------------------------------------------- //
+
+/// The executor runs an agent's overlapping invocations in one Store as a sequence of
+/// event-loop runs: it leaves the event loop to record a result or start the next invocation,
+/// and enters it again. This pins down what that needs from the runtime: an export started from
+/// a spawned task keeps running after the event-loop run that started it returns, a second
+/// export of the same instance starts in a later run while the first waits, and both return in a
+/// third run, in the order their host calls complete.
+#[test]
+async fn exports_started_in_separate_event_loop_runs_overlap_and_finish_later() {
+    let engine = engine();
+    let component = fixture_component(&engine);
+
+    let (started_tx, mut started_rx) = watch::channel(Vec::<u32>::new());
+    let (release_tx, release_rx) = watch::channel(Vec::<u32>::new());
+    let next_call = Arc::new(Mutex::new(0u32));
+
+    let mut linker = Linker::<()>::new(&engine);
+    let mut host = linker.instance("golem:cmtest/host").expect("host instance");
+    {
+        let started_tx = started_tx.clone();
+        let release_rx = release_rx.clone();
+        let next_call = next_call.clone();
+        host.func_wrap_concurrent("call", move |_accessor: &Accessor<()>, (_id,): (u32,)| {
+            // Each export calls `call(0)`, so the host numbers the calls in the order they start.
+            let call = {
+                let mut next = next_call.lock().unwrap();
+                let call = *next;
+                *next += 1;
+                call
+            };
+            let started_tx = started_tx.clone();
+            let mut release_rx = release_rx.clone();
+            Box::pin(async move {
+                started_tx.send_modify(|started| started.push(call));
+                release_rx
+                    .wait_for(|released| released.contains(&call))
+                    .await
+                    .expect("the test keeps the release channel open");
+                Ok((call + 1000,))
+            })
+        })
+        .expect("register golem:cmtest/host#call");
+    }
+    host.func_wrap(
+        "observed",
+        |_store: StoreContextMut<()>, (_id, _value): (u32, u32)| Ok(()),
+    )
+    .expect("register golem:cmtest/host#observed");
+
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(u64::MAX).expect("set test fuel");
+    store.set_epoch_deadline(u64::MAX);
+    let instance = linker
+        .instantiate_async(&mut store, &component)
+        .await
+        .expect("instantiate fixture");
+    let observe = instance
+        .get_typed_func::<(u32,), (Vec<u32>,)>(&mut store, "observe-completions")
+        .expect("`observe-completions` export");
+
+    // Starts one export from a spawned task and returns once its host call started, leaving the
+    // export waiting in the Store.
+    async fn start_export(
+        store: &mut Store<()>,
+        observe: wasmtime::component::TypedFunc<(u32,), (Vec<u32>,)>,
+        started_rx: &mut watch::Receiver<Vec<u32>>,
+        call: u32,
+    ) -> oneshot::Receiver<Vec<u32>> {
+        let (result_tx, result_rx) = oneshot::channel();
+        store
+            .run_concurrent(async |accessor| {
+                accessor
+                    .spawn(async move |accessor: &Accessor<()>| {
+                        let (values,) = observe.call_concurrent(accessor, (1,)).await?;
+                        let _ = result_tx.send(values);
+                        Ok(())
+                    })
+                    .expect("spawn the export task");
+                started_rx
+                    .wait_for(|started| started.contains(&call))
+                    .await
+                    .expect("the host keeps the started channel open");
+            })
+            .await
+            .expect("event-loop run that starts an export");
+        result_rx
+    }
+
+    let mut first = start_export(&mut store, observe, &mut started_rx, 0).await;
+    assert!(
+        first.try_recv().is_err(),
+        "the first export still waits for its host call after its event-loop run returned"
+    );
+    let mut second = start_export(&mut store, observe, &mut started_rx, 1).await;
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
+
+    // The second export's host call completes first.
+    release_tx.send_modify(|released| released.push(1));
+    let second_result = store
+        .run_concurrent(async |_accessor| (&mut second).await)
+        .await
+        .expect("event-loop run that finishes the second export")
+        .expect("the second export returns");
+    assert_eq!(second_result, vec![0]);
+    assert!(
+        first.try_recv().is_err(),
+        "the first export still waits while the second one returned"
+    );
+
+    release_tx.send_modify(|released| released.push(0));
+    let first_result = store
+        .run_concurrent(async |_accessor| (&mut first).await)
+        .await
+        .expect("event-loop run that finishes the first export")
+        .expect("the first export returns");
+    assert_eq!(first_result, vec![0]);
 }

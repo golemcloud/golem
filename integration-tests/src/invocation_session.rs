@@ -20,21 +20,25 @@ use futures::{StreamExt, stream::BoxStream};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::{
-    AgentInvocationMode, DurableStreamHandle, DurableStreamMapping, InvocationAccepted,
+    DurableStreamHandle, DurableStreamMapping, ExternalToolInvocation, InvocationAccepted,
     InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationSessionCompletion,
-    InvocationSessionResult, InvocationStart, OutputStreamItem, ResumeAttach, ResumeOperation,
+    InvocationSessionResult, OutputStreamItem, ResumeAttach, ResumeOperation,
     StreamConsumerCancelled, StreamCursor, StreamDirection, StreamEnd, StreamMappingRole,
     StreamTerminal, StreamTerminalAuthor, invocation_request, invocation_response,
-    invocation_session_completion, stream_terminal,
+    invocation_session_completion, invocation_session_result, stream_terminal,
 };
 use golem_client::model::ComponentDto;
-use golem_common::model::IdempotencyKey;
-use golem_common::model::agent::{AgentKey, AgentTarget, ParsedAgentKey};
-use golem_common::schema::TypedSchemaValue;
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
+use golem_common::model::tool::ToolName;
+use golem_common::model::{AgentFingerprint, AgentId};
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_schema::proto::golem::common::Uuid;
-use golem_schema::proto::golem::schema::SchemaValue as ProtoValue;
+use golem_schema::proto::golem::schema::{SchemaValue as ProtoValue, schema_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::config::TestDependencies;
+use golem_test_framework::dsl::invocation_session::{
+    InvocationStartBuilder, id_target, key_target,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -78,6 +82,19 @@ impl OutputObservation {
         );
         self.cursor = Some(offset.to_vec());
         Ok(())
+    }
+
+    /// The bytes of a byte stream, such as tool stdout, in delivery order.
+    pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for item in &self.items {
+            ensure!(
+                item.value.is_none(),
+                "expected packed bytes, received a typed value"
+            );
+            bytes.extend_from_slice(&item.packed_u8);
+        }
+        Ok(bytes)
     }
 
     pub fn values(&self) -> anyhow::Result<Vec<ProtoValue>> {
@@ -131,6 +148,41 @@ impl SessionCheckpoint {
                 last_observed_offset: output.cursor.clone(),
             })
             .collect()
+    }
+
+    /// The durable stream that the stream reference `value` names, through the session's
+    /// stream mappings.
+    pub fn stream_id_of(&self, value: &ProtoValue) -> anyhow::Result<StreamId> {
+        let Some(schema_value::Value::StreamReference(reference)) = &value.value else {
+            bail!("expected a stream reference: {value:?}");
+        };
+        let id = self
+            .mappings
+            .get(&reference.stream_id)
+            .and_then(|mapping| mapping.handle.as_ref())
+            .and_then(|handle| handle.stream_id)
+            .context("the stream reference has no mapping")?;
+        Ok(stream_id(id))
+    }
+
+    /// The durable streams of the method result: one for each element of a tuple result, or
+    /// the one stream of any other result.
+    pub fn result_streams(&self) -> anyhow::Result<Vec<StreamId>> {
+        let Some(invocation_session_result::Result::MethodResult(value)) = self
+            .result
+            .as_ref()
+            .and_then(|result| result.result.as_ref())
+        else {
+            bail!("expected a method result, got {:?}", self.result);
+        };
+        match &value.value {
+            Some(schema_value::Value::TupleValue(tuple)) => tuple
+                .elements
+                .iter()
+                .map(|value| self.stream_id_of(value))
+                .collect(),
+            _ => Ok(vec![self.stream_id_of(value)?]),
+        }
     }
 
     pub fn item_count(&self) -> usize {
@@ -317,7 +369,7 @@ impl SessionCheckpoint {
     }
 }
 
-pub struct InvocationSession {
+pub struct ReattachingSession {
     // Retain the request half until disconnect or completion, without sending cancellation.
     requests: mpsc::Sender<InvocationRequest>,
     responses: BoxStream<'static, anyhow::Result<InvocationResponse>>,
@@ -326,7 +378,7 @@ pub struct InvocationSession {
     checkpoint: SessionCheckpoint,
 }
 
-impl InvocationSession {
+impl ReattachingSession {
     /// Connect before the request timer starts; all remaining work shares one absolute deadline.
     pub async fn start(
         deps: &impl TestDependencies,
@@ -336,28 +388,92 @@ impl InvocationSession {
         input: TypedSchemaValue,
         timeout: Duration,
     ) -> anyhow::Result<Self> {
-        let key = AgentKey::new(agent.agent_type.clone(), agent.parameters.clone())
-            .map_err(|err| anyhow!("Invalid agent key {agent}: {err}"))?;
-        let (_, value) = input.into_parts();
+        let start = InvocationStartBuilder::new(component, method, AuthCtx::System)
+            .target(key_target(agent)?)
+            .with_component_id()
+            .input(input)?
+            .allow_streams()
+            .fresh_attempt()
+            .build()?;
         let request = InvocationRequest {
-            request: Some(invocation_request::Request::Start(InvocationStart {
-                target: Some(
-                    AgentTarget::Key(key)
-                        .try_into()
-                        .map_err(anyhow::Error::msg)?,
-                ),
-                component_id: Some(component.id.into()),
-                method_name: Some(method.to_string()),
-                input: Some(value.try_into().map_err(anyhow::Error::msg)?),
-                idempotency_key: Some(IdempotencyKey::fresh().into()),
-                auth_ctx: Some(AuthCtx::System.into()),
-                environment_id: Some(component.environment_id.into()),
-                mode: AgentInvocationMode::Await as i32,
-                allow_streams: true,
-                attempt_id: Some(uuid::Uuid::new_v4().into()),
-                caller: Some(golem_common::model::caller::Caller::anonymous().into()),
-                ..Default::default()
-            })),
+            request: Some(invocation_request::Request::Start(start)),
+        };
+        Self::connect(deps, request, SessionCheckpoint::default(), timeout).await
+    }
+
+    /// Starts the command `command_path` of the tool `tool_name` on the existing agent `agent` of
+    /// `component`, with its stdout as the only stream. The executor names the owner of an
+    /// external tool invocation by its ID and requires the fingerprint of its incarnation.
+    /// `input` gives the command's canonical input fields by name; a name matches a field
+    /// regardless of case and of `-` and `_`, so one call fits the naming of every SDK.
+    pub async fn start_tool(
+        deps: &impl TestDependencies,
+        component: &ComponentDto,
+        agent: AgentId,
+        fingerprint: AgentFingerprint,
+        tool_name: &str,
+        command_path: &[&str],
+        input: Vec<(&str, SchemaValue)>,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        let tool = &component
+            .metadata
+            .tools
+            .get(&ToolName::try_from(tool_name).map_err(anyhow::Error::msg)?)
+            .with_context(|| format!("the component declares no tool {tool_name}"))?
+            .declaration
+            .definition;
+        let command_path = command_path
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let command = tool
+            .command_index_by_path(&command_path)
+            .with_context(|| format!("tool {tool_name} has no command {command_path:?}"))?;
+        let model = tool
+            .canonical_input_model(command)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        let normalize = |name: &str| name.replace(['-', '_'], "").to_lowercase();
+        let mut input = input
+            .into_iter()
+            .map(|(name, value)| (normalize(name), value))
+            .collect::<BTreeMap<_, _>>();
+        let fields = model
+            .fields
+            .iter()
+            .map(|field| {
+                input
+                    .remove(&normalize(&field.name))
+                    .with_context(|| format!("no input for field {}", field.name))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure!(
+            input.is_empty(),
+            "the command has no fields {:?}",
+            input.keys()
+        );
+        let input = TypedSchemaValue::new(model.record_schema, SchemaValue::Record { fields });
+        let tool = ExternalToolInvocation {
+            tool_name: tool_name.to_string(),
+            command_path,
+            input: Some(input.try_into().map_err(anyhow::Error::msg)?),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            fresh_owner: false,
+            expected_deployment_revision: None,
+        };
+        let start = InvocationStartBuilder::for_tool(component, tool, AuthCtx::System)
+            .target(id_target(&OwnedAgentId::new(
+                component.environment_id,
+                &agent,
+            )))
+            .expect_fingerprint(fingerprint.0)
+            .allow_streams()
+            .fresh_attempt()
+            .build()?;
+        let request = InvocationRequest {
+            request: Some(invocation_request::Request::Start(start)),
         };
         Self::connect(deps, request, SessionCheckpoint::default(), timeout).await
     }

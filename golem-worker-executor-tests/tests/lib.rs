@@ -14,13 +14,14 @@
 
 #![recursion_limit = "256"]
 
+use crate::persistent_storage::PersistentStorage;
 use golem_common::tracing::{TracingConfig, init_tracing_returning_provider};
 use golem_worker_executor_test_utils::{
     LastUniqueId, LastUniqueIdOwner, PrecompiledComponent, WorkerExecutorTestDependencies,
     test_component,
 };
 use std::fmt::Debug;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use test_r::{sequential_suite, tag_suite, test_dep};
 
 pub mod active_agents;
@@ -37,6 +38,7 @@ pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
 pub mod custom_durability_scala;
+mod custom_durability_support;
 pub mod durability;
 pub mod durability_effect;
 pub mod effect_permissions;
@@ -62,16 +64,19 @@ pub mod keyvalue;
 pub mod mcp_stdout;
 pub mod namespace_routed_key_value_storage;
 pub mod never_live;
+pub mod non_serial;
 pub mod observability;
 pub mod oplog_archive_schedule;
 pub mod oplog_blob_archive;
 pub mod oplog_metrics;
 pub mod oplog_processor;
+pub mod oplog_retained_start;
 pub mod oplog_sweep;
 pub mod oplog_unreadable;
 pub mod owner_tool_isolation;
 mod panic_watch;
 pub mod permission_cards_scala;
+mod persistent_storage;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
@@ -95,11 +100,29 @@ pub mod tool_discovery;
 pub mod tool_runtime_bypass;
 pub mod tool_streaming;
 pub mod transactions;
+mod unreadable_call_paths;
 pub mod wasi;
 pub mod websocket;
 pub mod worker_initialization;
 
 test_r::enable!();
+
+#[test_dep(scope = Shared, tagged_as = "durable_sqlite")]
+fn durable_sqlite() -> Arc<PersistentStorage> {
+    Arc::new(persistent_storage::PersistentStorage::Sqlite)
+}
+
+#[test_dep(scope = Shared, tagged_as = "durable_postgres")]
+async fn durable_postgres() -> Arc<PersistentStorage> {
+    let postgres = golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb::new(
+        &uuid::Uuid::new_v4().to_string(),
+        false,
+    )
+    .await;
+    Arc::new(persistent_storage::PersistentStorage::Postgres(Box::new(
+        postgres,
+    )))
+}
 
 /// Build the schema-native invocation input carrier from already-encoded
 /// parameter [`SchemaValue`](golem_common::schema::SchemaValue)s.
@@ -497,6 +520,12 @@ test_component!(
     "it:agent-update"
 );
 test_component!(
+    snapshot_decline,
+    "snapshot_decline",
+    "snapshot_decline_release",
+    "snapshot:decline"
+);
+test_component!(
     agent_update_v2,
     "agent_update_v2",
     "it_agent_update_v2_release",
@@ -554,5 +583,11 @@ test_component!(
     agent_sdk_moonbit,
     "agent_sdk_moonbit",
     "golem_it_agent_sdk_moonbit",
+    "golem-it:agent-sdk-moonbit"
+);
+test_component!(
+    agent_sdk_moonbit_gc,
+    "agent_sdk_moonbit_gc",
+    "golem_it_agent_sdk_moonbit_gc",
     "golem-it:agent-sdk-moonbit"
 );

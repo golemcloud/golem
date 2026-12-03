@@ -205,10 +205,10 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             ))
             .await
             {
-                Ok((agent, window, recovery_decision)) => CreateInstanceResult::Created {
+                Ok((agent, window, prepared_instance)) => CreateInstanceResult::Created {
                     agent: Box::new(agent),
                     window,
-                    recovery_decision,
+                    prepared_instance,
                 },
                 // Instance creation was interrupted by a recoverable condition. The worker exists
                 // and its metadata and `Create` oplog entry are already persisted, so the caller

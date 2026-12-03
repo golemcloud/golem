@@ -22,6 +22,13 @@ import {
   type TextReferenceValue,
 } from "./Unstructured.js"
 import { toWitCodec, type UnsupportedSchemaError, type WitCodec } from "./WitCodec.js"
+import { StandardMultimodal as WitStandardMultimodal } from "./WitTypes.js"
+import type { JsonValue } from "./SchemaRef.js"
+import type {
+  Part as InternalPart,
+  PartAnnotations as InternalPartAnnotations,
+  StandardMultimodal as InternalStandardMultimodal,
+} from "./internal/schema-model/multimodalShape.js"
 
 const MULTIMODAL_ROLE: Role = { tag: "multimodal" }
 
@@ -307,3 +314,99 @@ export const multimodalTextImageCustom = <S extends Schema.Top>(
     } & Record<string, S>
   >
 }
+
+// ---------- The standard multimodal value ----------
+
+/**
+ * Optional fields every standard part carries.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export type PartAnnotations = InternalPartAnnotations
+
+/**
+ * One part of the standard multimodal value: `text`, `binary` (inline bytes or
+ * a URL reference) or `data` (JSON).
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export type Part = InternalPart
+
+/**
+ * The standard multimodal value, a list of {@link Part}s.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export type StandardMultimodal = InternalStandardMultimodal
+
+/**
+ * The schema of the standard multimodal value. It is the value that A2A, MCP
+ * and the other Golem protocols share, and the only input an A2A handler
+ * accepts.
+ *
+ * **Example**
+ *
+ * ```ts
+ * method({ input: { message: Multimodal.standard() }, success: Multimodal.standard() })
+ * ```
+ *
+ * @since 2.0.0
+ * @category constructors
+ */
+export const standard = (): typeof WitStandardMultimodal => WitStandardMultimodal
+
+/**
+ * A text part.
+ *
+ * @since 2.0.0
+ * @category constructors
+ */
+export const text = (value: string, annotations?: PartAnnotations): Part => ({
+  _tag: "text",
+  text: value,
+  ...annotations,
+})
+
+/**
+ * An inline binary part with its media type.
+ *
+ * @since 2.0.0
+ * @category constructors
+ */
+export const binary = (
+  bytes: Uint8Array,
+  mediaType: string,
+  annotations?: PartAnnotations,
+): Part => ({
+  _tag: "binary",
+  content: { _tag: "inline", bytes },
+  mediaType,
+  ...annotations,
+})
+
+/**
+ * A binary part that references its content by URL.
+ *
+ * @since 2.0.0
+ * @category constructors
+ */
+export const url = (value: string, annotations?: PartAnnotations): Part => ({
+  _tag: "binary",
+  content: { _tag: "url", url: value },
+  ...annotations,
+})
+
+/**
+ * A JSON data part.
+ *
+ * @since 2.0.0
+ * @category constructors
+ */
+export const data = (value: JsonValue, annotations?: PartAnnotations): Part => ({
+  _tag: "data",
+  data: value,
+  ...annotations,
+})

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::durable_host::replay_state::ReplayState;
+use crate::durable_host::replay_state::{InvocationOverlap, ReplayOverlap, ReplayState};
 use crate::worker::filesystem_snapshots::InitializerReplay;
 use crate::worker::instance::{InstanceCreationFailure, InstanceCreationStage};
 use crate::worker::*;
@@ -418,7 +418,7 @@ impl RunningWorker {
         (
             PreparedAgent<RunningAgentRuntime<Ctx>>,
             monthly_limits::ExecutionWindow,
-            Option<RetryDecision>,
+            crate::workerctx::PreparedInstance,
         ),
         CreateWorkerInstanceError,
     > {
@@ -738,6 +738,51 @@ impl RunningWorker {
         let skipped_regions = start_filesystem
             .replay()
             .skipped_regions(&worker_metadata.last_known_status.skipped_regions);
+        // A replay waits for the records of other open invocations only when the agent's
+        // invocations may overlap: its agent type is not serial. The flag can change in an
+        // update, so replay takes the mode of every revision an update in the history targets.
+        // An owner without an agent type is serial in every revision.
+        let successful_updates = &worker_metadata.last_known_status.successful_updates;
+        let overlap = match &parent.parsed_agent_id {
+            None => ReplayOverlap::new(
+                InvocationOverlap::Serial,
+                successful_updates
+                    .iter()
+                    .map(|update| (update.target_revision, InvocationOverlap::Serial))
+                    .collect(),
+            ),
+            Some(agent_id) => {
+                let overlap_in = |metadata: &golem_service_base::model::component::Component| {
+                    InvocationOverlap::of_agent_type(
+                        metadata
+                            .metadata
+                            .find_agent_type_by_name_ref(&agent_id.agent_type),
+                    )
+                };
+                let mut updates = BTreeMap::new();
+                for update in successful_updates {
+                    let revision = update.target_revision;
+                    if updates.contains_key(&revision) {
+                        continue;
+                    }
+                    let overlap = if revision == component_metadata_for_replay.revision {
+                        overlap_in(&component_metadata_for_replay)
+                    } else if revision == component_metadata.revision {
+                        overlap_in(&component_metadata)
+                    } else {
+                        overlap_in(
+                            &parent
+                                .component_service()
+                                .get_metadata(component_id, Some(revision))
+                                .await
+                                .map_err(start_outcome::component_startup_error)?,
+                        )
+                    };
+                    updates.insert(revision, overlap);
+                }
+                ReplayOverlap::new(overlap_in(&component_metadata_for_replay), updates)
+            }
+        };
 
         let filesystems = parent.active_agents().agent_filesystems();
         let initial_files = parent
@@ -950,6 +995,7 @@ impl RunningWorker {
                     baseline,
                     horizon,
                     parent.tasks.clone(),
+                    overlap,
                     &wallet_installation_guard,
                 )
                 .await?;
@@ -1185,8 +1231,8 @@ impl RunningWorker {
         }
         let prepare_result =
             Ctx::prepare_instance(&parent.owned_agent_id.agent_id, &instance, &mut store).await;
-        let decision = match prepare_result {
-            Ok(decision) => decision,
+        let prepared_instance = match prepare_result {
+            Ok(prepared_instance) => prepared_instance,
             Err(error) => {
                 drop(store);
                 return Err(
@@ -1201,7 +1247,7 @@ impl RunningWorker {
                     .map(|store| async_lock::Mutex::new(instance::PrimaryStore::new(store))),
             },
             reconstructing,
-            &decision,
+            &prepared_instance.retry_decision(),
         )
         .await
         {
@@ -1232,7 +1278,7 @@ impl RunningWorker {
                 .activate_resident_generation_handle(filesystem_generation.clone());
             filesystem_publication.commit(filesystem_generation);
         }
-        Ok((prepared, window, decision))
+        Ok((prepared, window, prepared_instance))
     }
 }
 

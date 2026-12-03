@@ -69,7 +69,7 @@ cargo test -p golem-rust --features export_golem_agentic  # Agent tests
 | `export_load_snapshot` | Snapshot loading support |
 | `export_save_snapshot` | Snapshot saving support |
 
-| `chrono` | Chrono type conversions |
+| `jiff` | Jiff civil type and signed duration conversions; `jiff::Timestamp` support is always enabled |
 | `uuid` | UUID type conversions (always enabled) |
 | `url` | URL type conversions |
 | `bytes` | Bytes type conversions |
@@ -103,10 +103,10 @@ feature from `golem-rust` if the type is backed by an optional dependency.
 ## Agent Definition Pattern
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, agentic::BaseAgent};
+use golem_rust::{agent_definition, agent_implementation};
 
 #[agent_definition]
-trait MyAgent: BaseAgent {
+trait MyAgent {
     fn new(init: String) -> Self;
     fn do_something(&self, input: String) -> String;
 }
@@ -124,6 +124,12 @@ Every implementation of an `#[agent_definition]` trait must be annotated with
 `#[agent_implementation]`, including test or mock implementations. If the
 attribute is forgotten, the compiler reports a missing hidden trait item named
 `agent_implementation_annotation`; add `#[agent_implementation]` to the impl.
+
+Agents are serial by default. A serial agent's implementation may take `&mut self`; the
+macro then implements `ExclusiveAgent`, which `ResolvedAgent::exclusive` adapts to
+`BaseAgent`. `#[agent_definition(serial = false)]` agents share one agent value across
+overlapping invocations, so their methods must take `&self` and keep changing state in
+`Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error.
 
 ## Integration with Main Repository
 

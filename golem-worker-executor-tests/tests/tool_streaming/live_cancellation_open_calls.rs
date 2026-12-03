@@ -1,0 +1,565 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Live cancellation of a Wasm tool body that holds an open call: the caller gets the cancelled
+//! result while the call is still in flight.
+
+use super::support::{
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, HeldWebSocketPeer, RESTART_CALL_TIMEOUT,
+    RustProviderFixture, assert_cancelled_open_call_history, assert_no_error_entries,
+    nearest_entity_body, start_held_websocket_peer, wait_for_promise_checkpoint_to_await,
+};
+use super::*;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
+use golem_worker_executor_test_utils::Teardown;
+use test_r::test;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
+
+/// The caller agent type that is not serial; its tool call bodies are tasks of its busy period.
+const CONCURRENT_CALLER_AGENT_TYPE: &str = "ConcurrentStreamingCaller";
+
+/// The host function whose request-body transmission stays open in the tool body.
+const BODY_TRANSMISSION_FN: &str = "http::types::request::body-transmission";
+
+/// The host function of the caller's WebSocket receive after the cancelled tool call.
+const CALLER_RECEIVE_FN: &str = "golem:websocket/client::receive-with-timeout";
+
+/// What `cancel_run_then_receive` returns when the caller cancelled the held body.
+const CANCELLED_RESULT: &str = "open-call-held:Err(ToolRpcError::Cancelled):None";
+
+/// How often the test reads the oplog while it waits for the open call.
+const OPEN_CALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The peer of [`start_held_http_peer`]. Dropping `_server` stops the peer.
+struct HeldHttpPeer {
+    port: u16,
+    /// The number of accepted connections.
+    requests: Arc<AtomicUsize>,
+    _server: AbortOnDropHandle<()>,
+}
+
+/// Accepts TCP connections, answers each request at once with the headers of a chunked `200`
+/// response, then reads everything the client sends and never sends a body or finishes.
+async fn start_held_http_peer() -> HeldHttpPeer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind held HTTP peer");
+    let port = listener.local_addr().expect("held HTTP address").port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    let peer = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut held = tokio::task::JoinSet::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.expect("accept a held request");
+            accepted.fetch_add(1, Ordering::SeqCst);
+            held.spawn(async move {
+                let mut buffer = [0u8; 4096];
+                if socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await;
+                }
+                while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+            });
+        }
+    }));
+    HeldHttpPeer {
+        port,
+        requests: connections,
+        _server: peer,
+    }
+}
+
+/// A call in flight under a tool body: the body's entity `Start` and the call's `Start`.
+#[derive(Debug, Clone, Copy)]
+struct OpenCall {
+    body: OplogIndex,
+    call: OplogIndex,
+}
+
+/// A caller agent whose tool body ran the provider `mode` through `cancel_run_then_receive` and
+/// was cancelled live once it waited at its `open-call-held` checkpoint, while its `open_call`
+/// was in flight.
+struct CancelledBody {
+    fixture: RustProviderFixture,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    result: String,
+    open_call: OpenCall,
+    http_peer: HeldHttpPeer,
+    _websocket_peer: HeldWebSocketPeer,
+}
+
+/// A caller agent whose tool body runs the provider `mode` through `cancel_run_then_receive`
+/// under `key` and waits at its `open-call-held` checkpoint `promise`, while its `open_call` is
+/// in flight. `invocation` is the test's task of the caller invocation.
+struct OpenBody {
+    fixture: RustProviderFixture,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    key: IdempotencyKey,
+    promise: PromiseId,
+    websocket_url: String,
+    invocation: JoinHandle<anyhow::Result<String>>,
+    open_call: OpenCall,
+    checkpoints: PromiseCheckpointServer,
+    http_peer: HeldHttpPeer,
+    websocket_peer: HeldWebSocketPeer,
+}
+
+async fn cancel_body_with_open_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    agent_type: &str,
+    mode: &str,
+    open_function: &str,
+) -> anyhow::Result<CancelledBody> {
+    let open = open_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        agent_type,
+        mode,
+        open_function,
+    )
+    .await?;
+    open.fixture
+        .executor
+        .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
+        .await?;
+    let result = within(
+        RESTART_CALL_TIMEOUT,
+        "the cancelled tool call to return its result",
+        open.invocation,
+    )
+    .await???;
+    drop(open.checkpoints);
+    Ok(CancelledBody {
+        fixture: open.fixture,
+        agent_id: open.agent_id,
+        worker_id: open.worker_id,
+        result,
+        open_call: open.open_call,
+        http_peer: open.http_peer,
+        _websocket_peer: open.websocket_peer,
+    })
+}
+
+async fn open_body_with_open_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    agent_type: &str,
+    mode: &str,
+    open_function: &str,
+) -> anyhow::Result<OpenBody> {
+    let websocket_peer = start_held_websocket_peer().await;
+    let http_peer = start_held_http_peer().await;
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default().with_agent_sockets(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment_bound_to(agent_type));
+    let executor = &fixture.executor;
+    let mut checkpoints = PromiseCheckpointServer::start().await?;
+    let agent_id = agent_key!(agent_type, mode);
+    let worker_id = executor
+        .start_agent_with(
+            &fixture.caller.id,
+            agent_id.clone(),
+            checkpoints
+                .agent_env("PROVIDER")
+                .into_iter()
+                .chain([
+                    (
+                        "WEBSOCKET_HOLD_PORT".to_string(),
+                        websocket_peer.port.to_string(),
+                    ),
+                    ("HTTP_HOLD_PORT".to_string(), http_peer.port.to_string()),
+                ])
+                .collect::<HashMap<_, _>>(),
+            Vec::new(),
+        )
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let websocket_url = format!("ws://127.0.0.1:{}/marker", websocket_peer.port);
+    let call_executor = executor.clone();
+    let call_component = fixture.caller.clone();
+    let call_agent = agent_id.clone();
+    let call_key = key.clone();
+    let call_mode = mode.to_string();
+    let call_url = websocket_url.clone();
+    let invocation = tokio::spawn(async move {
+        call_executor
+            .invoke_and_await_agent_with_key(
+                &call_component,
+                &call_agent,
+                &call_key,
+                "cancel_run_then_receive",
+                data_value!(call_mode, call_url),
+            )
+            .await?
+            .into_typed::<String>()
+    });
+
+    let checkpoint = checkpoints.reach("open-call-held").await?;
+    wait_for_promise_checkpoint_to_await(executor, &worker_id.agent_id, &checkpoint).await?;
+    let open_call =
+        await_open_call(executor, &worker_id, checkpoint.oplog_index, open_function).await?;
+    let promise = executor
+        .promise_id(&worker_id, checkpoint.oplog_index)
+        .await?;
+    Ok(OpenBody {
+        fixture,
+        agent_id,
+        worker_id,
+        key,
+        promise,
+        websocket_url,
+        invocation,
+        open_call,
+        checkpoints,
+        http_peer,
+        websocket_peer,
+    })
+}
+
+/// Waits until a `Start` of `open_function` without a terminal is recorded under the tool body
+/// that holds the checkpoint at `checkpoint`.
+async fn await_open_call(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    checkpoint: OplogIndex,
+    open_function: &str,
+) -> anyhow::Result<OpenCall> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        OPEN_CALL_POLL_INTERVAL,
+        format!("a {open_function} in flight under the tool body"),
+        || async move {
+            executor.commit_oplog(&worker_id.agent_id).await?;
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            let body = nearest_entity_body(&oplog, checkpoint)
+                .expect("the checkpoint runs in the tool body");
+            let open = oplog
+                .starts_of(open_function)
+                .into_iter()
+                .filter(|entry| {
+                    nearest_entity_body(&oplog, entry.oplog_index) == Some(body)
+                        && oplog.call(entry.oplog_index).terminal_count() == 0
+                })
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>();
+            match open.as_slice() {
+                [] => Ok(Err(format!("no open {open_function} yet"))),
+                [call] => Ok(Ok(OpenCall { body, call: *call })),
+                _ => anyhow::bail!("expected one {open_function} in flight: {open:?}"),
+            }
+        },
+    )
+    .await
+}
+
+/// A Wasm tool body sends a request to a peer that answers with headers and then holds the
+/// connection, keeps the request body open, and is cancelled by its caller after its first stdout
+/// chunk. The request-body transmission is still in flight: its result can arrive only when the
+/// body's Store unwinds, so the cancellation must not wait for it. The transmission's
+/// `LeaveIncompleteOnDrop` `Start` stays without a terminal under the body's `Cancelled`. Two
+/// restarts replay the settled history without sending the request again, and a fresh invocation
+/// runs live after each restart.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CALLER_AGENT_TYPE,
+    )
+    .await
+}
+
+/// The same cancellation on a caller that is not serial, where the tool call's body is a task of
+/// the caller's busy period.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmission_on_an_agent_that_is_not_serial(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CONCURRENT_CALLER_AGENT_TYPE,
+    )
+    .await
+}
+
+async fn open_request_body_transmission_is_cancelled(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
+    let cancelled = cancel_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        agent_type,
+        "open-transmit-wait",
+        BODY_TRANSMISSION_FN,
+    )
+    .await?;
+    assert_eq!(cancelled.result, CANCELLED_RESULT);
+    let live = assert_the_cancellation_did_not_wait_for_the_transmission(&cancelled).await?;
+    let cancelled = replay_the_cancelled_body_after_restarts(cancelled, live).await?;
+    cancelled
+        .fixture
+        .executor
+        .delete_worker(&cancelled.worker_id)
+        .await?;
+    Ok(())
+}
+
+/// The cancellation does not wait for the open transmission: the caller's receive follows the
+/// body's `Cancelled`, which follows the transmission's `Start`, and the request was sent once.
+/// Returns the live oplog.
+async fn assert_the_cancellation_did_not_wait_for_the_transmission(
+    cancelled: &CancelledBody,
+) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+    let OpenCall {
+        body,
+        call: open_call,
+    } = cancelled.open_call;
+    let live = cancelled
+        .fixture
+        .executor
+        .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_cancelled_open_call_history(&live, body, open_call);
+    let body_cancelled = live
+        .call(body)
+        .cancellations
+        .first()
+        .map(|entry| entry.oplog_index)
+        .expect("the body is cancelled");
+    let caller_receive = live
+        .starts_of(CALLER_RECEIVE_FN)
+        .first()
+        .map(|entry| entry.oplog_index)
+        .expect("the caller's receive is recorded");
+    assert!(
+        open_call < body_cancelled && body_cancelled < caller_receive,
+        "the caller's receive at {caller_receive} follows the body's Cancelled at \
+         {body_cancelled}, which follows the body's open transmission at {open_call}"
+    );
+    assert_eq!(cancelled.http_peer.requests.load(Ordering::SeqCst), 1);
+    Ok(live)
+}
+
+/// Two restarts replay the settled history `live` without sending the request again, and a
+/// fresh invocation runs live after each restart.
+async fn replay_the_cancelled_body_after_restarts(
+    mut cancelled: CancelledBody,
+    live: Vec<PublicOplogEntryWithIndex>,
+) -> anyhow::Result<CancelledBody> {
+    let OpenCall {
+        body,
+        call: open_call,
+    } = cancelled.open_call;
+    let mut history = live;
+    for restart in 1..=2 {
+        cancelled.fixture.executor = cancelled.fixture.executor.restart(Teardown::Drop).await?;
+        let executor = &cancelled.fixture.executor;
+        let probe: String = within(
+            RESTART_CALL_TIMEOUT,
+            format!("the fresh invocation to complete (restart {restart})"),
+            executor.invoke_and_await_agent(
+                &cancelled.fixture.caller,
+                &cancelled.agent_id,
+                "replay_probe",
+                data_value!(),
+            ),
+        )
+        .await??
+        .into_typed()?;
+        assert_eq!(probe, "replayed");
+        let oplog = executor
+            .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
+            .await?;
+        let fresh = history.len();
+        assert_eq!(
+            oplog[..fresh]
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>(),
+            history
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>(),
+            "the replay kept the recorded history (restart {restart})"
+        );
+        assert_no_error_entries(&oplog, &format!("the replay (restart {restart})"));
+        assert_cancelled_open_call_history(&oplog, body, open_call);
+        assert_eq!(
+            cancelled.http_peer.requests.load(Ordering::SeqCst),
+            1,
+            "replaying the cancelled body sent the held request again (restart {restart})"
+        );
+        history = oplog;
+    }
+    Ok(cancelled)
+}
+
+/// A Wasm tool body holds a nested tool call whose stdin stays open and is cancelled by its
+/// caller after its first stdout chunk. The caller gets the cancelled result, and the
+/// cancellation gives the nested call and the body one `Cancelled` each and leaves no `Start`
+/// without a terminal.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let cancelled = cancel_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CALLER_AGENT_TYPE,
+        "open-nested-invoke-wait",
+        ENTITY_INVOKE_FN,
+    )
+    .await?;
+    assert_eq!(cancelled.result, CANCELLED_RESULT);
+    let executor = &cancelled.fixture.executor;
+    let live = executor
+        .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
+        .await?;
+    for (name, start) in [
+        ("body", cancelled.open_call.body),
+        ("nested call", cancelled.open_call.call),
+    ] {
+        let found = live.call(start);
+        assert!(
+            found.ends.is_empty() && found.cancellations.len() == 1,
+            "the {name} at {start} has one terminal, a Cancelled: {found:?}"
+        );
+    }
+    OplogRules::of(&live)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1))
+        .check();
+    executor.delete_worker(&cancelled.worker_id).await?;
+    Ok(())
+}
+
+/// A Wasm tool body holds an open request-body transmission when the executor crashes. The
+/// replay publishes the body live at the transmission's incomplete `Start`, and the caller then
+/// cancels it after its first stdout chunk. The re-executed transmission's wait must end on the
+/// cancellation as a live one does: the original invocation gets the cancelled result, the
+/// `Start` stays without a terminal under the body's `Cancelled`, and the request is not sent
+/// again.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let open = open_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        CALLER_AGENT_TYPE,
+        "open-transmit-wait",
+        BODY_TRANSMISSION_FN,
+    )
+    .await?;
+    let executor = &open.fixture.executor;
+    within(
+        SETTLE_TIMEOUT,
+        "simulated_crash to return",
+        executor.simulated_crash(&open.worker_id),
+    )
+    .await??;
+    open.invocation.abort();
+    executor
+        .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
+        .await?;
+    let result: String = within(
+        RESTART_CALL_TIMEOUT,
+        "the original invocation to return its result after the crash",
+        executor.invoke_and_await_agent_with_key(
+            &open.fixture.caller,
+            &open.agent_id,
+            &open.key,
+            "cancel_run_then_receive",
+            data_value!("open-transmit-wait".to_string(), open.websocket_url.clone()),
+        ),
+    )
+    .await??
+    .into_typed()?;
+    drop(open.checkpoints);
+    assert_eq!(result, CANCELLED_RESULT);
+
+    let oplog = executor
+        .get_oplog(&open.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_no_error_entries(&oplog, "the replay");
+    assert_cancelled_open_call_history(&oplog, open.open_call.body, open.open_call.call);
+    assert_eq!(
+        open.http_peer.requests.load(Ordering::SeqCst),
+        1,
+        "the replayed body sent the held request again"
+    );
+    executor.delete_worker(&open.worker_id).await?;
+    Ok(())
+}

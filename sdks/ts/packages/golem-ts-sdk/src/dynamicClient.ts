@@ -3,10 +3,15 @@
 // Licensed under the Golem Source License v1.1
 
 import { getAgentTypeByAgentId, type Datetime } from 'golem:agent/host@2.0.0';
-import type { CancelableScheduledInvocationReceipt, InvocationMetadata } from './invocationId';
-import { getRemoteAgentById, RemoteCallError, type RemoteAgentHandle } from './bridge/agent';
+import type { InvocationMetadata } from './invocationId';
+import {
+  getRemoteAgentById,
+  RemoteCallError,
+  type Invocation,
+  type RemoteAgentHandle,
+} from './bridge/agent';
 import { type SchemaValue } from './internal/schema-model';
-import type { AgentId } from './agentId';
+import { AgentId } from './agentId';
 import type { ScopeCard } from './host/permissions';
 
 export interface DynamicInvocation<T> {
@@ -27,8 +32,16 @@ export interface DynamicAgentMethodSurface {
     signal?: AbortSignal,
     scopeCard?: ScopeCard,
   ): Promise<DynamicInvocation<SchemaValue>>;
-  triggerValue(input: SchemaValue): InvocationMetadata;
-  scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt;
+  /**
+   * Triggers the method without awaiting its result, and resolves to the invocation's handle
+   * once the target has durably accepted it. Never sends a scope card.
+   */
+  triggerValue(input: SchemaValue): Promise<Invocation<SchemaValue | undefined>>;
+  /**
+   * Schedules the method for `at`, and resolves to the invocation's handle once the target has
+   * durably accepted it. Never sends a scope card.
+   */
+  scheduleValue(at: Datetime, input: SchemaValue): Promise<Invocation<SchemaValue | undefined>>;
 }
 
 /** Invokes an existing durable agent with schema values and no typed client definition. */
@@ -40,11 +53,11 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
 
   /**
    * Connects to the existing agent with this ID; its type comes from the ID's type tag. Never
-   * creates the agent: an ID whose tag names no deployed agent type, or an unknown agent, rejects
-   * with a `not-found` {@link RemoteCallError}.
+   * creates the agent: an ID whose tag names no deployed agent type, or an unknown agent, throws
+   * a `not-found` {@link RemoteCallError}.
    */
-  static async getById(agentId: AgentId): Promise<DynamicAgentClient> {
-    const registered = getAgentTypeByAgentId(agentId);
+  static getById(agentId: AgentId): DynamicAgentClient {
+    const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
     if (registered === undefined) {
       throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
         tag: 'not-found',
@@ -53,7 +66,7 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
     }
     return new DynamicAgentClient(
       agentId,
-      await getRemoteAgentById(registered.agentType.typeName, agentId),
+      getRemoteAgentById(registered.agentType.typeName, agentId),
     );
   }
 
@@ -76,11 +89,11 @@ export class DynamicAgentMethod implements DynamicAgentMethodSurface {
     return this.remote.invokeAndAwaitWithMetadata(this.name, input, signal, scopeCard);
   }
 
-  triggerValue(input: SchemaValue): InvocationMetadata {
-    return this.remote.invokeWithMetadata(this.name, input);
+  triggerValue(input: SchemaValue): Promise<Invocation<SchemaValue | undefined>> {
+    return this.remote.trigger(this.name, input);
   }
 
-  scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt {
-    return this.remote.scheduleCancelableWithMetadata(at, this.name, input);
+  scheduleValue(at: Datetime, input: SchemaValue): Promise<Invocation<SchemaValue | undefined>> {
+    return this.remote.schedule(at, this.name, input);
   }
 }

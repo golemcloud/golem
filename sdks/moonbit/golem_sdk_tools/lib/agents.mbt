@@ -1,5 +1,6 @@
 ///|
 /// Represents a parsed parameter/return type from agent source code.
+#derive(Debug, Eq)
 pub(all) enum ParamType {
   Simple(String)
   Optional(ParamType)
@@ -8,7 +9,7 @@ pub(all) enum ParamType {
   Tuple(Array[ParamType])
   MultimodalType(ParamType)
   Parameterized(String, Array[ParamType])
-} derive(Debug, Eq)
+}
 
 ///|
 /// Encodes a qualified (cross-package) type name into the `Simple` string format.
@@ -39,13 +40,15 @@ pub fn decode_qualified(name : String) -> (String, String)? {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum HttpMethodMatcher {
   Concrete(String)
   Any
-} derive(Debug, Eq)
+}
 
 ///|
 /// HTTP endpoint information parsed from `#derive.endpoint` annotations on methods.
+#derive(Debug, Eq)
 pub(all) struct HttpEndpointInfo {
   http_method : HttpMethodMatcher
   path : String
@@ -54,30 +57,34 @@ pub(all) struct HttpEndpointInfo {
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
   mode : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum DurableStreamSlotSourceInfo {
   Input(String)
   Output(String)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamSlotInfo {
   source : DurableStreamSlotSourceInfo
   name : String?
   content_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
   max_concurrent_readers_per_stream : UInt32?
   max_append_requests_per_second_per_stream : UInt32?
-} derive(Debug, Eq)
+}
 
 ///|
 /// HTTP mount information parsed from `#derive.mount` annotations on agent structs.
+#derive(Debug, Eq)
 pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
@@ -91,30 +98,34 @@ pub(all) struct HttpMountInfo {
   filesystem_bindings : Array[HttpFileMapping]
   file_response_headers : Array[(String, String)]
   openapi_provider_method : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum AgentIdBindingInfo {
   Path(String)
   Query(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Cache policy parsed from a `#derive.read_only` annotation.
+#derive(Debug, Eq)
 pub(all) enum ReadOnlyCachePolicy {
   NoCache
   UntilWrite
   Ttl(UInt64)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Read-only configuration parsed from a `#derive.read_only` annotation.
+#derive(Debug, Eq)
 pub(all) struct ReadOnlyInfo {
   cache_policy : ReadOnlyCachePolicy
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parsed information about a public agent method.
+#derive(Debug)
 pub(all) struct MethodInfo {
   name : String
   description : String
@@ -123,26 +134,29 @@ pub(all) struct MethodInfo {
   return_type : ParamType?
   http_endpoint : HttpEndpointInfo?
   read_only : ReadOnlyInfo?
-} derive(Debug)
+}
 
 ///|
 /// Agent execution mode: durable (default) or ephemeral.
+#derive(Debug, Eq)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Debug, Eq)
+}
 
 ///|
 /// Snapshotting configuration parsed from `#derive.agent` attributes.
+#derive(Debug, Eq)
 pub(all) enum AgentSnapshotting {
   Disabled
   Default
   Periodic(UInt64)
   EveryNInvocation(UInt32)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Complete parsed information about an agent, including its constructor, methods, and mode.
+#derive(Debug)
 pub(all) struct AgentInfo {
   name : String
   description : String
@@ -159,13 +173,15 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
-} derive(Debug)
+  a2a : A2aInfo?
+}
 
 ///|
 /// Error raised when agent source parsing fails.
+#derive(Debug)
 pub suberror AgentParseError {
   AgentParseError(String)
-} derive(Debug)
+}
 
 ///|
 /// Converts a MoonBit syntax AST type to the SDK's `ParamType` representation.
@@ -1474,6 +1490,7 @@ pub fn parse_agents(
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
+  let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
     String,
     (Array[(String, ParamType)], String, String?),
@@ -1535,6 +1552,18 @@ pub fn parse_agents(
           agent_names[name] = desc
           agent_modes[name] = mode
           agent_snapshotting[name] = snapshotting
+          if router {
+            if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
+              raise AgentParseError(
+                "#derive.a2a cannot be used on an #derive.http_router",
+              )
+            }
+          } else {
+            match extract_a2a(type_decl.attrs) {
+              Some(a2a) => agent_a2a[name] = a2a
+              None => ()
+            }
+          }
           agent_methods[name] = []
           // Check for derive(ToJson) and derive(FromJson)
           let mut has_to_json = false
@@ -1553,6 +1582,21 @@ pub fn parse_agents(
                 } else if id == "ToJson" {
                   has_to_json = true
                 }
+            }
+          })
+          // `#derive(ToJson, @json.FromJson)` stays an attribute in the AST.
+          type_decl.attrs.each(fn(attr) {
+            if attr.parsed
+              is Some(Apply({ qual: None, name: "derive", }, props)) {
+              props.each(fn(prop) {
+                if prop is Expr(Ident({ name, .. })) {
+                  if name == "ToJson" {
+                    has_to_json = true
+                  } else if name == "FromJson" {
+                    has_from_json = true
+                  }
+                }
+              })
             }
           })
           agent_json_derives[name] = has_to_json && has_from_json
@@ -1708,8 +1752,8 @@ pub fn parse_agents(
                       Some(
                         Apply(
                           { qual: Some("derive"), name: "endpoint", },
-                          props
-                        )
+                          props,
+                        ),
                       ) =>
                         for prop in props {
                           match prop {
@@ -1726,8 +1770,8 @@ pub fn parse_agents(
                             qual: Some("derive"),
                             name: "endpoint_response_header",
                           },
-                          _
-                        )
+                          _,
+                        ),
                       ) =>
                         raise AgentParseError(
                           "Tool-only endpoint option on agent method '\{method_name}'",
@@ -1868,6 +1912,7 @@ pub fn parse_agents(
           .unwrap_or(None)
           .map(m => { ..m, openapi_provider_method: agent_providers.get(name), }),
           config_type,
+          a2a: agent_a2a.get(name),
         })
       }
       None => raise AgentParseError("Agent '\{name}' has no ::new constructor")
@@ -1875,6 +1920,7 @@ pub fn parse_agents(
   }
   // Validate multimodal nesting
   for agent in agents {
+    validate_a2a(agent)
     // Validate constructor params. A multimodal parameter may be mixed with
     // other parameters (matching the Rust/TS SDKs); only nesting is rejected.
     for param in agent.constructor_params {
@@ -1972,4 +2018,154 @@ pub fn parse_agents(
   )
   validate_http_routes(agents, value_types~)
   agents
+}
+
+///|
+/// A skill parsed from `skill(...)` inside `#derive.a2a(...)`.
+#derive(Debug, Eq)
+pub(all) struct A2aSkillInfo {
+  id : String
+  name : String
+  description : String?
+  tags : Array[String]
+  examples : Array[String]
+}
+
+///|
+/// The A2A handler declaration parsed from `#derive.a2a(...)` on an agent struct:
+///
+/// ```text
+/// #derive.a2a(
+///   handler="on_message",
+///   accepts("text/plain"),
+///   produces("text/plain"),
+///   skill(id="order-help", name="Order help", description="...", tags("orders"), examples("...")),
+/// )
+/// ```
+#derive(Debug, Eq)
+pub(all) struct A2aInfo {
+  handler : String
+  accepts : Array[String]
+  produces : Array[String]
+  skills : Array[A2aSkillInfo]
+}
+
+///|
+fn a2a_strings(
+  props : @list.List[@attribute.Prop],
+  what : String,
+) -> Array[String] raise AgentParseError {
+  let out : Array[String] = []
+  for prop in props.to_array() {
+    match prop {
+      Expr(String(s)) => out.push(s)
+      _ =>
+        raise AgentParseError(
+          "#derive.a2a \{what}(...) takes only string literals",
+        )
+    }
+  }
+  out
+}
+
+///|
+fn a2a_skill(
+  props : @list.List[@attribute.Prop],
+) -> A2aSkillInfo raise AgentParseError {
+  let mut id : String? = None
+  let mut name : String? = None
+  let mut description : String? = None
+  let tags : Array[String] = []
+  let examples : Array[String] = []
+  for prop in props.to_array() {
+    match prop {
+      Labeled("id", String(s)) => id = Some(s)
+      Labeled("name", String(s)) => name = Some(s)
+      Labeled("description", String(s)) => description = Some(s)
+      Expr(Apply({ qual: None, name: "tags", }, values)) =>
+        tags.append(a2a_strings(values, "tags"))
+      Expr(Apply({ qual: None, name: "examples", }, values)) =>
+        examples.append(a2a_strings(values, "examples"))
+      _ =>
+        raise AgentParseError(
+          "#derive.a2a skill(...) takes id=, name=, description=, tags(...) and examples(...)",
+        )
+    }
+  }
+  guard id is Some(id) && name is Some(name) else {
+    raise AgentParseError("#derive.a2a skill(...) requires id= and name=")
+  }
+  { id, name, description, tags, examples, }
+}
+
+///|
+/// Extracts the A2A handler declaration from a `#derive.a2a(...)` attribute.
+fn extract_a2a(
+  attrs : @list.List[@attribute.Attribute],
+) -> A2aInfo? raise AgentParseError {
+  let mut result : A2aInfo? = None
+  for attr in attrs.to_array() {
+    guard attr.raw == "#derive.a2a" || attr.raw.has_prefix("#derive.a2a(") else {
+      continue
+    }
+    guard attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "a2a", }, props)) else {
+      raise AgentParseError(
+        "#derive.a2a is malformed; write #derive.a2a(handler=\"method\", ...)",
+      )
+    }
+    if result is Some(_) {
+      raise AgentParseError("An agent can have only one #derive.a2a attribute")
+    }
+    let mut handler : String? = None
+    let accepts : Array[String] = []
+    let produces : Array[String] = []
+    let skills : Array[A2aSkillInfo] = []
+    for prop in props.to_array() {
+      match prop {
+        Labeled("handler", String(s)) | Expr(String(s)) => {
+          if handler is Some(_) {
+            raise AgentParseError("#derive.a2a takes one handler=")
+          }
+          handler = Some(s)
+        }
+        Expr(Apply({ qual: None, name: "accepts", }, values)) =>
+          accepts.append(a2a_strings(values, "accepts"))
+        Expr(Apply({ qual: None, name: "produces", }, values)) =>
+          produces.append(a2a_strings(values, "produces"))
+        Expr(Apply({ qual: None, name: "skill", }, values)) =>
+          skills.push(a2a_skill(values))
+        _ =>
+          raise AgentParseError(
+            "#derive.a2a takes handler=, accepts(...), produces(...) and skill(...)",
+          )
+      }
+    }
+    guard handler is Some(handler) && handler != "" else {
+      raise AgentParseError("#derive.a2a requires a nonempty handler=")
+    }
+    result = Some({ handler, accepts, produces, skills, })
+  }
+  result
+}
+
+///|
+/// Checks what the code generator sees of an A2A handler: the method exists and
+/// takes one `@multimodal.Standard` parameter. The host checks the rest of the
+/// handler's shape when the component is deployed.
+fn validate_a2a(agent : AgentInfo) -> Unit raise AgentParseError {
+  guard agent.a2a is Some(a2a) else { return }
+  guard agent.methods.iter().find_first(m => m.name == a2a.handler)
+    is Some(method) else {
+    raise AgentParseError(
+      "Agent '\{agent.name}' declares A2A handler '\{a2a.handler}', but it has no method with that name",
+    )
+  }
+  match visible_params(method.params) {
+    [(_, Simple("@multimodal.Standard"))] => ()
+    _ =>
+      raise AgentParseError(
+        "Agent '\{agent.name}' A2A handler '\{a2a.handler}' must take exactly one @multimodal.Standard parameter",
+      )
+  }
 }

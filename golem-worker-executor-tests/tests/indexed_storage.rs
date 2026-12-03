@@ -12,33 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::persistent_storage::fresh_postgres_database;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use golem_common::config::{DbPostgresConfig, RedisConfig};
-use golem_common::model::ShardEpoch;
-use golem_common::model::agent::AgentMode;
-use golem_common::redis::RedisPool;
+use futures::{StreamExt, TryStreamExt};
+use golem_common::config::DbSqliteConfig;
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::agent::{AgentMode, OwnerKind};
+use golem_common::model::component::ComponentId;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::{CreateRequest, CreateRequestKind, OplogEntry, OplogIndex};
+use golem_common::model::{
+    AgentFingerprint, AgentMetadata, AgentStatusRecord, OwnedAgentId, RetryConfig, ShardEpoch,
+    Timestamp,
+};
+use golem_common::serialization::{DecodeError, serialize};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::components::redis::Redis;
+use golem_test_framework::dsl::within;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
+use golem_worker_executor::services::oplog::{CommitLevel, OplogService, PrimaryOplogService};
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
-use golem_worker_executor::storage::indexed::redis::RedisIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
     IndexedStorageNamespace, ScanResume,
 };
-use golem_worker_executor_test_utils::WorkerExecutorTestDependencies;
+use golem_worker_executor_test_utils::{WorkerExecutorTestDependencies, callers};
 use pretty_assertions::assert_eq;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::{Debug, Formatter};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
-use url::Url;
 use uuid::Uuid;
+
+/// The epoch the owner of a key records, and the higher epoch of an executor that takes it over.
+const OWNER_EPOCH: ShardEpoch = ShardEpoch(7);
+const TAKEOVER_EPOCH: ShardEpoch = ShardEpoch(8);
+
+/// How long a test waits for an append to block on the epoch row lock, and how often it looks.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 type OpenIndexedStorage =
     Box<dyn Fn() -> BoxFuture<'static, Arc<dyn IndexedStorage + Send + Sync>> + Send + Sync>;
@@ -69,7 +92,7 @@ trait GetIndexedStorage: Debug {
 struct InMemoryIndexedStorageWrapper;
 
 impl Debug for InMemoryIndexedStorageWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "InMemoryIndexedStorageWrapper")
     }
 }
@@ -92,64 +115,6 @@ async fn in_memory_storage(
     Arc::new(InMemoryIndexedStorageWrapper)
 }
 
-struct RedisIndexedStorageWrapper {
-    redis: Arc<dyn Redis + Send + Sync>,
-}
-
-impl Debug for RedisIndexedStorageWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RedisIndexedStorageWrapper")
-    }
-}
-
-#[async_trait]
-impl GetIndexedStorage for RedisIndexedStorageWrapper {
-    async fn opener(&self) -> OpenIndexedStorage {
-        let prefix = Uuid::new_v4().to_string();
-        let redis = self.redis.clone();
-        Box::new(move || {
-            let wrapper = RedisIndexedStorageWrapper {
-                redis: redis.clone(),
-            };
-            let prefix = prefix.clone();
-            Box::pin(async move {
-                Arc::new(RedisIndexedStorage::new(wrapper.pool(&prefix).await))
-                    as Arc<dyn IndexedStorage + Send + Sync>
-            })
-        })
-    }
-}
-
-impl RedisIndexedStorageWrapper {
-    async fn pool(&self, key_prefix: &str) -> RedisPool {
-        RedisPool::configured(&RedisConfig {
-            host: self.redis.public_host(),
-            port: self.redis.public_port(),
-            database: 0,
-            tracing: false,
-            pool_size: 1,
-            retries: Default::default(),
-            key_prefix: key_prefix.to_string(),
-            username: None,
-            password: None,
-            tls: false,
-        })
-        .await
-        .unwrap()
-    }
-}
-
-#[test_dep(scope = Shared, tagged_as = "redis")]
-async fn redis_storage(
-    deps: &WorkerExecutorTestDependencies,
-) -> Arc<dyn GetIndexedStorage + Send + Sync> {
-    let redis = deps.redis.clone();
-    let redis_monitor = deps.redis_monitor.clone();
-    redis.assert_valid();
-    redis_monitor.assert_valid();
-    Arc::new(RedisIndexedStorageWrapper { redis })
-}
-
 struct SqliteIndexedStorageWrapper {
     tempdirs: Arc<Mutex<Vec<TempDir>>>,
 }
@@ -163,7 +128,7 @@ impl SqliteIndexedStorageWrapper {
 }
 
 impl Debug for SqliteIndexedStorageWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "SqliteIndexedStorageWrapper")
     }
 }
@@ -178,7 +143,7 @@ impl GetIndexedStorage for SqliteIndexedStorageWrapper {
             .to_string_lossy()
             .into_owned();
         self.tempdirs.lock().unwrap().push(tempdir);
-        let config = golem_common::config::DbSqliteConfig {
+        let config = DbSqliteConfig {
             database,
             max_connections: 10,
             foreign_keys: false,
@@ -255,35 +220,8 @@ impl PostgresIndexedStorageWrapper {
     /// A fresh database, and the config that reaches it. Separated from `get_indexed_storage` so a
     /// second storage can be opened onto the same database.
     async fn fresh_database(&self) -> IndexedStoragePostgresConfig {
-        let db_name = format!("idx_{}", Uuid::new_v4().simple());
-
-        let admin_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.postgres.public_connection_string())
-            .await
-            .expect("Cannot create postgres admin pool");
-
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\";"))
-            .execute(&admin_pool)
-            .await
-            .expect("Cannot create postgres test database");
-
-        let postgres = DbPostgresConfig {
-            host: "localhost".to_string(),
-            database: db_name,
-            username: "postgres".to_string(),
-            password: "postgres".to_string(),
-            port: Url::parse(&self.postgres.public_connection_string())
-                .expect("Invalid postgres connection string")
-                .port()
-                .expect("Postgres connection string missing port"),
-            max_connections: 10,
-            schema: None,
-            acquire_timeout: None,
-        };
-
         IndexedStoragePostgresConfig {
-            postgres,
+            postgres: fresh_postgres_database(&self.postgres, "idx").await,
             drop_prefix_delete_batch_size: 1024,
             max_concurrent_ops: None,
         }
@@ -370,19 +308,12 @@ fn ns2() -> IndexedStorageNamespaces {
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 
-define_matrix_dimension!(is: Arc<dyn GetIndexedStorage + Send + Sync> -> "in_memory", "redis", "sqlite", "multi_sqlite", "postgres");
+define_matrix_dimension!(is: Arc<dyn GetIndexedStorage + Send + Sync> -> "in_memory", "sqlite", "multi_sqlite", "postgres");
 define_matrix_dimension!(sql_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "sqlite", "postgres");
-define_matrix_dimension!(persistent_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "redis", "sqlite", "multi_sqlite", "postgres");
+define_matrix_dimension!(persistent_is: Arc<dyn GetIndexedStorage + Send + Sync> -> "sqlite", "multi_sqlite", "postgres");
 
-fn test_agent_metadata() -> golem_common::model::AgentMetadata {
-    use golem_common::model::account::{AccountEmail, AccountId};
-    use golem_common::model::agent::OwnerKind;
-    use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::invocation_context::InvocationContextStack;
-    use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
-    use golem_common::model::{AgentFingerprint, AgentMetadata, AgentStatusRecord, Timestamp};
-
-    let component_id = golem_common::model::component::ComponentId::new();
+fn test_agent_metadata() -> AgentMetadata {
+    let component_id = ComponentId::new();
     AgentMetadata {
         component_id,
         agent_type_name: None,
@@ -400,10 +331,11 @@ fn test_agent_metadata() -> golem_common::model::AgentMetadata {
         constructor_parameters: None,
         fingerprint: AgentFingerprint::new(),
         agent_mode: AgentMode::Durable,
+        standalone_tool: None,
         create_request: CreateRequest::new(
             CreateRequestKind::GetOrCreate,
             None,
-            golem_worker_executor_test_utils::callers::anonymous(),
+            callers::anonymous(),
             &InvocationContextStack::fresh_rounded(),
         ),
     }
@@ -411,11 +343,7 @@ fn test_agent_metadata() -> golem_common::model::AgentMetadata {
 
 async fn primary_oplog_service(
     storage: Arc<dyn IndexedStorage + Send + Sync>,
-) -> golem_worker_executor::services::oplog::PrimaryOplogService {
-    use golem_common::model::RetryConfig;
-    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
-    use golem_worker_executor::services::oplog::PrimaryOplogService;
-
+) -> PrimaryOplogService {
     PrimaryOplogService::new(
         storage,
         Arc::new(InMemoryBlobStorage::new()),
@@ -426,6 +354,54 @@ async fn primary_oplog_service(
         RetryConfig::default(),
     )
     .await
+}
+
+/// A pool of `max_connections` connections to the database of `config`, for SQL the storage API
+/// does not offer.
+async fn admin_pool(
+    config: &IndexedStoragePostgresConfig,
+    max_connections: u32,
+) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect_with(config.postgres.connect_options())
+        .await
+}
+
+/// Appends `value` at `id` of `key`, as `IndexedStorage::append` with fixed labels.
+async fn put(
+    is: &(dyn IndexedStorage + Send + Sync),
+    namespace: IndexedStorageNamespace,
+    key: &str,
+    id: u64,
+    value: Vec<u8>,
+    epoch: Option<ShardEpoch>,
+) -> Result<(), IndexedStorageError> {
+    is.append("svc", "api", "entity", namespace, key, id, value, epoch)
+        .await
+}
+
+/// Every key of `namespace` with `prefix`, read in pages of `count`.
+async fn scan_all(
+    is: &(dyn IndexedStorage + Send + Sync),
+    namespace: IndexedStorageMetaNamespace,
+    prefix: Option<&str>,
+    count: u64,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut resume = None;
+    loop {
+        let (next, chunk) = is
+            .with("svc", "api")
+            .scan_stable(namespace.clone(), prefix, resume, count)
+            .await
+            .unwrap();
+        keys.extend(chunk);
+        match next {
+            Some(next) => resume = Some(next),
+            None => return keys,
+        }
+    }
 }
 
 async fn read_records(
@@ -487,9 +463,6 @@ async fn publish_staged_records(
 async fn committed_oplog_records_survive_cold_reopen(
     #[dimension(persistent_is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
-    use golem_common::model::oplog::{OplogEntry, OplogIndex};
-    use golem_worker_executor::services::oplog::{CommitLevel, OplogService};
-
     let open = is.opener().await;
     let metadata = test_agent_metadata();
     let owned = metadata.owned_agent_id();
@@ -524,8 +497,8 @@ async fn committed_oplog_records_survive_cold_reopen(
 
     let storage = open().await;
     let expected = vec![
-        (1, golem_common::serialization::serialize(&first).unwrap()),
-        (2, golem_common::serialization::serialize(&second).unwrap()),
+        (1, serialize(&first).unwrap()),
+        (2, serialize(&second).unwrap()),
     ];
     assert_eq!(
         read_records(storage.as_ref(), &staged, &key).await,
@@ -591,7 +564,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             .unwrap()
     );
     storage
-        .set_key_epoch("test", "owner", visible.clone(), &target_key, ShardEpoch(7))
+        .set_key_epoch("test", "owner", visible.clone(), &target_key, OWNER_EPOCH)
         .await
         .unwrap();
     competitor
@@ -600,7 +573,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             "takeover",
             visible.clone(),
             &target_key,
-            ShardEpoch(8),
+            TAKEOVER_EPOCH,
         )
         .await
         .unwrap();
@@ -611,7 +584,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             &target_key,
             3,
             b"stale",
-            Some(ShardEpoch(7)),
+            Some(OWNER_EPOCH),
         )
         .await,
         7,
@@ -632,7 +605,7 @@ async fn committed_oplog_records_survive_cold_reopen(
             &target_key,
             3,
             b"stale",
-            Some(ShardEpoch(7)),
+            Some(OWNER_EPOCH),
         )
         .await,
         7,
@@ -644,7 +617,7 @@ async fn committed_oplog_records_survive_cold_reopen(
         &target_key,
         3,
         b"current",
-        Some(ShardEpoch(8)),
+        Some(TAKEOVER_EPOCH),
     )
     .await
     .unwrap();
@@ -1115,7 +1088,7 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
 ) {
     let storage = storage.get_indexed_storage().await;
     for count in [1024, 1025] {
-        for epoch in [None, Some(ShardEpoch(7))] {
+        for epoch in [None, Some(OWNER_EPOCH)] {
             let key = crate::fresh_owned_agent_id().storage_key();
             if let Some(epoch) = epoch {
                 storage
@@ -1123,19 +1096,16 @@ async fn postgres_append_many_rolls_back_across_statement_chunks(
                     .await
                     .unwrap();
             }
-            storage
-                .append(
-                    "svc",
-                    "api",
-                    "entity",
-                    ns.ns.clone(),
-                    &key,
-                    count,
-                    b"original".to_vec(),
-                    epoch,
-                )
-                .await
-                .unwrap();
+            put(
+                &*storage,
+                ns.ns.clone(),
+                &key,
+                count,
+                b"original".to_vec(),
+                epoch,
+            )
+            .await
+            .unwrap();
             let pairs: Arc<[(u64, Bytes)]> = (1..=count)
                 .map(|id| (id, Bytes::from_static(b"new")))
                 .collect::<Vec<_>>()
@@ -1167,34 +1137,27 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
     };
     let config = wrapper.fresh_database().await;
     let storage = Arc::new(PostgresIndexedStorage::configured(&config).await.unwrap());
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(3)
-        .connect_with(config.postgres.connect_options())
-        .await
-        .unwrap();
+    let pool = admin_pool(&config, 3).await.unwrap();
 
     for (key, actual) in [(KEY1, Some(8i64)), (KEY2, None), (KEY3, Some(-1))] {
         storage
-            .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+            .set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
             .await
             .unwrap();
         assert_fenced(
-            storage
-                .append(
-                    "svc",
-                    "api",
-                    "entity",
-                    ns.ns.clone(),
-                    key,
-                    1,
-                    vec![17],
-                    Some(ShardEpoch(u64::MAX)),
-                )
-                .await,
+            put(
+                &*storage,
+                ns.ns.clone(),
+                key,
+                1,
+                vec![17],
+                Some(ShardEpoch(u64::MAX)),
+            )
+            .await,
             u64::MAX,
             Some(7),
         );
-        let owned = golem_common::model::OwnedAgentId::from_storage_key(key).unwrap();
+        let owned = OwnedAgentId::from_storage_key(key).unwrap();
         let mut tx = pool.begin().await.unwrap();
         if let Some(epoch) = actual {
             sqlx::query("UPDATE indexed_key_epoch SET epoch = $1 WHERE namespace = 'durable-worker-oplog' AND env = $2 AND agent = $3")
@@ -1215,27 +1178,16 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
         let writer = storage.clone();
         let namespace = ns.ns.clone();
         let append = tokio::spawn(async move {
-            writer
-                .append(
-                    "svc",
-                    "api",
-                    "entity",
-                    namespace,
-                    key,
-                    1,
-                    vec![23],
-                    Some(ShardEpoch(7)),
-                )
-                .await
+            put(&*writer, namespace, key, 1, vec![23], Some(OWNER_EPOCH)).await
         });
         // Observe the actual row-lock wait before releasing the epoch change.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        within(LOCK_WAIT_TIMEOUT, "the append to wait for the epoch lock", async {
             loop {
                 let (blocked,): (bool,) = sqlx::query_as(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0)",
                 ).fetch_one(&pool).await.unwrap();
                 if blocked { break; }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(LOCK_POLL_INTERVAL).await;
             }
         }).await.expect("append did not wait for the epoch lock");
         tx.commit().await.unwrap();
@@ -1262,28 +1214,19 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
     ).execute(&pool).await.unwrap();
     let commit_error_key = crate::fresh_owned_agent_id().storage_key();
     storage
-        .set_key_epoch(
-            "svc",
-            "api",
-            ns.ns.clone(),
-            &commit_error_key,
-            ShardEpoch(7),
-        )
+        .set_key_epoch("svc", "api", ns.ns.clone(), &commit_error_key, OWNER_EPOCH)
         .await
         .unwrap();
     assert!(matches!(
-        storage
-            .append(
-                "svc",
-                "api",
-                "entity",
-                ns.ns.clone(),
-                &commit_error_key,
-                1,
-                vec![31],
-                Some(ShardEpoch(7))
-            )
-            .await,
+        put(
+            &*storage,
+            ns.ns.clone(),
+            &commit_error_key,
+            1,
+            vec![31],
+            Some(OWNER_EPOCH)
+        )
+        .await,
         Err(IndexedStorageError::Conflict(_))
     ));
     assert_eq!(
@@ -1293,6 +1236,128 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
             .unwrap(),
         0
     );
+}
+
+/// A PostgreSQL oplog entry whose stored bytes carry an unknown version byte, or no bytes at all,
+/// fails the strict primary read for good with the decode error of the entry, and the read leaves
+/// the stored row as it is. A backend that refuses the select for good fails the indexed read as
+/// `Other` and the primary read for good.
+#[test]
+#[test_r::timeout("90s")]
+async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
+-> anyhow::Result<()> {
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
+    };
+    let config = wrapper.fresh_database().await;
+    let storage = Arc::new(
+        PostgresIndexedStorage::configured(&config)
+            .await
+            .map_err(anyhow::Error::msg)?,
+    );
+    let pool = admin_pool(&config, 1).await?;
+    let id = OwnedAgentId::from_storage_key(KEY1).unwrap();
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: id.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let entry = OplogEntry::suspend().rounded();
+    storage
+        .append(
+            "test",
+            "seed",
+            "entry",
+            namespace.clone(),
+            KEY1,
+            1,
+            serialize(&entry).map_err(anyhow::Error::msg)?,
+            None,
+        )
+        .await?;
+    let primary = PrimaryOplogService::new(
+        storage.clone(),
+        Arc::new(InMemoryBlobStorage::new()),
+        100,
+        100,
+        1024,
+        32,
+        RetryConfig {
+            max_attempts: 2,
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        primary
+            .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .await?
+            .get(&OplogIndex::INITIAL),
+        Some(&entry)
+    );
+
+    futures::stream::iter([
+        (vec![255], DecodeError::UnknownVersion(255)),
+        (vec![], DecodeError::MissingVersion),
+    ])
+    .map(Ok::<_, anyhow::Error>)
+    .try_for_each(|(corrupt, decode_error)| {
+        let pool = &pool;
+        let primary = &primary;
+        let id = &id;
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move {
+            sqlx::query("UPDATE index_storage SET value = $1")
+                .bind(&corrupt)
+                .execute(pool)
+                .await?;
+            let error: WorkerExecutorError = primary
+                .read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .await
+                .unwrap_err()
+                .into();
+            assert!(
+                matches!(error, WorkerExecutorError::OplogFailed { .. }),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("failed to decode oplog entry 1: {decode_error}")),
+                "{message}"
+            );
+            assert_eq!(
+                storage
+                    .read("test", "unchanged", "entry", namespace, KEY1, 1, 1)
+                    .await?,
+                vec![(1, corrupt)]
+            );
+            Ok(())
+        }
+    })
+    .await?;
+
+    sqlx::query("DROP TABLE index_storage")
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        storage
+            .read("test", "refused", "entry", namespace, KEY1, 1, 1)
+            .await,
+        Err(IndexedStorageError::Other(_))
+    ));
+    let error: WorkerExecutorError = primary
+        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .await
+        .unwrap_err()
+        .into();
+    assert!(
+        matches!(error, WorkerExecutorError::OplogFailed { .. }),
+        "{error:?}"
+    );
+    pool.close().await;
+    Ok(())
 }
 
 #[test]
@@ -1309,7 +1374,7 @@ async fn exists_append(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
     let result2 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
@@ -1331,18 +1396,9 @@ async fn namespaces_are_separate(
     let key1 = KEY1;
     let value1 = "value1".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns1.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns1.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
     let result = is.exists("svc", "api", ns2.ns.clone(), key1).await.unwrap();
 
     assert_eq!(result, false);
@@ -1363,42 +1419,15 @@ async fn can_append_and_get(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        2,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        3,
-        value3.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 1, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 2, value2.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 3, value3.clone(), None)
+        .await
+        .unwrap();
 
     let result = is
         .read("svc", "api", "entity", ns.ns.clone(), key1, 1, 3)
@@ -1422,12 +1451,10 @@ async fn append_cannot_overwrite(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
-    let result1 = is
-        .append("svc", "api", "entity", ns.ns.clone(), key1, 1, value2, None)
-        .await;
+    let result1 = put(&*is, ns.ns.clone(), key1, 1, value2, None).await;
 
     assert!(result1.is_err());
 }
@@ -1446,30 +1473,12 @@ async fn append_can_skip(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        4,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        8,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 4, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 8, value2.clone(), None)
+        .await
+        .unwrap();
 
     let result = is
         .read("svc", "api", "entity", ns.ns.clone(), key1, 1, 10)
@@ -1494,11 +1503,11 @@ async fn length(
     let value2 = "value2".as_bytes().to_vec();
 
     let result1 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 4, value1, None)
+    put(&*is, ns.ns.clone(), key1, 4, value1, None)
         .await
         .unwrap();
     let result2 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 8, value2, None)
+    put(&*is, ns.ns.clone(), key1, 8, value2, None)
         .await
         .unwrap();
     let result3 = is.length("svc", "api", ns.ns.clone(), key1).await.unwrap();
@@ -1518,19 +1527,7 @@ async fn scan_empty(
 ) {
     let is = is.get_indexed_storage().await;
 
-    let mut result: Vec<String> = Vec::new();
-    let mut resume = None;
-    loop {
-        let (next, chunk) = is
-            .scan_stable("svc", "api", ns.meta.clone(), None, resume, 10)
-            .await
-            .unwrap();
-        result.extend(chunk);
-        if next.is_none() {
-            break;
-        }
-        resume = next;
-    }
+    let result = scan_all(&*is, ns.meta.clone(), None, 10).await;
 
     assert_eq!(result, Vec::<String>::new());
 }
@@ -1550,26 +1547,14 @@ async fn scan_with_no_pattern_single_paged(
     let value1 = "value1".as_bytes().to_vec();
     let value2 = "value2".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+    put(&*is, ns.ns.clone(), key2, 1, value2, None)
         .await
         .unwrap();
 
-    let mut result: Vec<String> = Vec::new();
-    let mut resume = None;
-    loop {
-        let (next, chunk) = is
-            .scan_stable("svc", "api", ns.meta.clone(), None, resume, 10)
-            .await
-            .unwrap();
-        result.extend(chunk);
-        if next.is_none() {
-            break;
-        }
-        resume = next;
-    }
+    let mut result = scan_all(&*is, ns.meta.clone(), None, 10).await;
 
     result.sort();
     assert!(result.contains(&key1.to_string()));
@@ -1593,54 +1578,18 @@ async fn scan_with_no_pattern_paginated(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        1,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        2,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns2.ns.clone(),
-        key2,
-        1,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns_other.clone(),
-        key3,
-        3,
-        value3.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 1, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 2, value2.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns2.ns.clone(), key2, 1, value2.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns_other.clone(), key3, 3, value3.clone(), None)
+        .await
+        .unwrap();
 
     let mut r1: Vec<String> = Vec::new();
     let mut resume = None;
@@ -1734,30 +1683,12 @@ async fn scan_stable_resumes_past_deleted_keys(
         .collect();
 
     for (swept, below, key) in &planted {
-        is.append(
-            "svc",
-            "api",
-            "entity",
-            swept.clone(),
-            key,
-            1,
-            b"v".to_vec(),
-            None,
-        )
-        .await
-        .unwrap();
-        is.append(
-            "svc",
-            "api",
-            "entity",
-            below.clone(),
-            key,
-            1,
-            b"v".to_vec(),
-            None,
-        )
-        .await
-        .unwrap();
+        put(&*is, swept.clone(), key, 1, b"v".to_vec(), None)
+            .await
+            .unwrap();
+        put(&*is, below.clone(), key, 1, b"v".to_vec(), None)
+            .await
+            .unwrap();
     }
 
     // Take a page, delete its keys here and in the layer below, and resume from the token.
@@ -1849,18 +1780,9 @@ async fn multi_sqlite_scan_stable_does_not_reopen_drained_files() {
         .collect();
 
     for (namespace, key) in &planted {
-        is.append(
-            "svc",
-            "api",
-            "entity",
-            namespace.clone(),
-            key,
-            1,
-            b"v".to_vec(),
-            None,
-        )
-        .await
-        .unwrap();
+        put(&is, namespace.clone(), key, 1, b"v".to_vec(), None)
+            .await
+            .unwrap();
     }
 
     let (pages, mut seen) = walk(&is, &meta).await;
@@ -1925,18 +1847,9 @@ async fn multi_sqlite_scan_stable_sees_files_created_after_a_walk() {
             agent_mode: AgentMode::Durable,
         };
         let key = format!("key-{name}");
-        is.append(
-            "svc",
-            "api",
-            "entity",
-            namespace,
-            &key,
-            1,
-            b"v".to_vec(),
-            None,
-        )
-        .await
-        .unwrap();
+        put(is, namespace, &key, 1, b"v".to_vec(), None)
+            .await
+            .unwrap();
         key
     }
 
@@ -1981,10 +1894,8 @@ async fn last_id_matches_last_without_the_value(
     );
 
     for id in [1u64, 7, 42] {
-        is.append(
-            "svc",
-            "api",
-            "entity",
+        put(
+            &*is,
             ns.ns.clone(),
             &key,
             id,
@@ -2026,29 +1937,17 @@ async fn scan_with_prefix_pattern_single_paged(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+    put(&*is, ns.ns.clone(), key2, 1, value2, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
+    put(&*is, ns.ns.clone(), key3, 1, value3, None)
         .await
         .unwrap();
 
-    let mut result: Vec<String> = Vec::new();
-    let mut resume = None;
-    loop {
-        let (next, chunk) = is
-            .scan_stable("svc", "api", ns.meta.clone(), Some(KEY_PREFIX), resume, 10)
-            .await
-            .unwrap();
-        result.extend(chunk);
-        if next.is_none() {
-            break;
-        }
-        resume = next;
-    }
+    let mut result = scan_all(&*is, ns.meta.clone(), Some(KEY_PREFIX), 10).await;
 
     result.sort();
     assert!(result.contains(&key1.to_string()));
@@ -2079,22 +1978,11 @@ async fn sql_scan_prefix_is_literal_bounded_and_deletion_safe(
         "\u{10ffff}tail",
     ];
     for key in keys {
-        storage
-            .append("svc", "api", "entity", ns.ns.clone(), key, 1, vec![1], None)
+        put(&*storage, ns.ns.clone(), key, 1, vec![1], None)
             .await
             .unwrap();
     }
-    storage
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            "aa",
-            2,
-            vec![2],
-            None,
-        )
+    put(&*storage, ns.ns.clone(), "aa", 2, vec![2], None)
         .await
         .unwrap();
 
@@ -2305,12 +2193,8 @@ async fn postgres_binary_key_migration_refuses_populated_storage() {
     };
     for seed in [None, Some("entry"), Some("presence"), Some("epoch")] {
         let config = wrapper.fresh_database().await;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(config.postgres.connect_options())
-            .await
-            .unwrap();
-        let mut old = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
+        let pool = admin_pool(&config, 1).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../golem-worker-executor/db/migration/indexed/postgres"
         )))
@@ -2400,23 +2284,23 @@ async fn postgres_rejects_noncanonical_keys_and_isolates_staged_epochs(
     let first = format!("{KEY1}#{}", Uuid::new_v4());
     let second = format!("{KEY1}#{}", Uuid::new_v4());
     storage
-        .set_key_epoch("svc", "api", staged.clone(), &first, ShardEpoch(7))
+        .set_key_epoch("svc", "api", staged.clone(), &first, OWNER_EPOCH)
         .await
         .unwrap();
     storage
         .set_key_epoch("svc", "api", staged.clone(), &second, ShardEpoch(11))
         .await
         .unwrap();
-    append_fenced(&storage, &staged, &first, &[1], Some(ShardEpoch(7)))
+    append_fenced(&storage, &staged, &first, &[1], Some(OWNER_EPOCH))
         .await
         .unwrap();
     assert_fenced(
-        append_fenced(&storage, &staged, &second, &[1], Some(ShardEpoch(7))).await,
+        append_fenced(&storage, &staged, &second, &[1], Some(OWNER_EPOCH)).await,
         7,
         Some(11),
     );
     storage
-        .delete_with_epoch("svc", "api", staged.clone(), &first, Some(ShardEpoch(7)))
+        .delete_with_epoch("svc", "api", staged.clone(), &first, Some(OWNER_EPOCH))
         .await
         .unwrap();
     append_fenced(&storage, &staged, &second, &[1], Some(ShardEpoch(11)))
@@ -2441,13 +2325,13 @@ async fn scan_with_prefix_pattern_paginated(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key2, 1, value2, None)
+    put(&*is, ns.ns.clone(), key2, 1, value2, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key3, 1, value3, None)
+    put(&*is, ns.ns.clone(), key3, 1, value3, None)
         .await
         .unwrap();
 
@@ -2506,7 +2390,7 @@ async fn exists_append_delete(
     let value1 = "value1".as_bytes().to_vec();
 
     let result1 = is.exists("svc", "api", ns.ns.clone(), key1).await.unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 1, value1, None)
+    put(&*is, ns.ns.clone(), key1, 1, value1, None)
         .await
         .unwrap();
     is.delete("svc", "api", ns.ns.clone(), key1).await.unwrap();
@@ -2529,18 +2413,9 @@ async fn delete_is_per_namespace(
     let key1 = KEY1;
     let value1 = "value1".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns1.ns.clone(),
-        key1,
-        1,
-        value1,
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns1.ns.clone(), key1, 1, value1, None)
+        .await
+        .unwrap();
     is.delete("svc", "api", ns2.ns.clone(), key1).await.unwrap();
     let result = is.exists("svc", "api", ns1.ns.clone(), key1).await.unwrap();
 
@@ -2582,30 +2457,12 @@ async fn first(
         .first("svc", "api", "entity", ns.ns.clone(), key1)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 5, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 7, value2.clone(), None)
+        .await
+        .unwrap();
     let result2 = is
         .first("svc", "api", "entity", ns.ns.clone(), key1)
         .await
@@ -2633,30 +2490,12 @@ async fn last(
         .last("svc", "api", "entity", ns.ns.clone(), key1)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 5, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 7, value2.clone(), None)
+        .await
+        .unwrap();
     let result2 = is
         .last("svc", "api", "entity", ns.ns.clone(), key1)
         .await
@@ -2684,30 +2523,12 @@ async fn closest_low(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 3)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 5, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 7, value2.clone(), None)
+        .await
+        .unwrap();
     let result2 = is
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 3)
         .await
@@ -2735,30 +2556,12 @@ async fn closest_match(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 5)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 5, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 7, value2.clone(), None)
+        .await
+        .unwrap();
     let result2 = is
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 5)
         .await
@@ -2786,30 +2589,12 @@ async fn closest_mid(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 6)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        5,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        7,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 5, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 7, value2.clone(), None)
+        .await
+        .unwrap();
     let result2 = is
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 6)
         .await
@@ -2837,10 +2622,10 @@ async fn closest_high(
         .closest("svc", "api", "entity", ns.ns.clone(), key1, 10)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 5, value1, None)
+    put(&*is, ns.ns.clone(), key1, 5, value1, None)
         .await
         .unwrap();
-    is.append("svc", "api", "entity", ns.ns.clone(), key1, 7, value2, None)
+    put(&*is, ns.ns.clone(), key1, 7, value2, None)
         .await
         .unwrap();
     let result2 = is
@@ -2867,42 +2652,15 @@ async fn drop_prefix_no_match(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        10,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        11,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        12,
-        value3.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 10, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 11, value2.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 12, value3.clone(), None)
+        .await
+        .unwrap();
 
     is.drop_prefix("svc", "api", ns.ns.clone(), key1, 5, None)
         .await
@@ -2930,42 +2688,15 @@ async fn drop_prefix_partial(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        10,
-        value1.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        11,
-        value2.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        12,
-        value3.clone(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 10, value1.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 11, value2.clone(), None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 12, value3.clone(), None)
+        .await
+        .unwrap();
 
     is.drop_prefix("svc", "api", ns.ns.clone(), key1, 10, None)
         .await
@@ -2993,42 +2724,15 @@ async fn drop_prefix_full(
     let value2 = "value2".as_bytes().to_vec();
     let value3 = "value3".as_bytes().to_vec();
 
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        10,
-        value1,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        11,
-        value2,
-        None,
-    )
-    .await
-    .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key1,
-        12,
-        value3,
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key1, 10, value1, None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 11, value2, None)
+        .await
+        .unwrap();
+    put(&*is, ns.ns.clone(), key1, 12, value3, None)
+        .await
+        .unwrap();
 
     is.drop_prefix("svc", "api", ns.ns.clone(), key1, 20, None)
         .await
@@ -3074,24 +2778,10 @@ async fn append_with_the_recorded_epoch_is_accepted(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
-    is.append_many(
-        "svc",
-        "api",
-        "entity",
-        &ns.ns,
-        key,
-        Arc::from([
-            (1, Bytes::from_static(b"a")),
-            (2, Bytes::from_static(b"b")),
-            (3, Bytes::from_static(b"c")),
-        ]),
-        Some(ShardEpoch(7)),
-    )
-    .await
-    .unwrap();
+    append_three_fenced(&is, ns, key, 7).await;
 
     assert_eq!(
         is.length("svc", "api", ns.ns.clone(), key).await.unwrap(),
@@ -3109,7 +2799,7 @@ async fn a_stale_epoch_append_is_refused_and_writes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await
         .unwrap();
     let result = is
@@ -3124,7 +2814,7 @@ async fn a_stale_epoch_append_is_refused_and_writes_nothing(
                 (2, Bytes::from_static(b"b")),
                 (3, Bytes::from_static(b"c")),
             ]),
-            Some(ShardEpoch(7)),
+            Some(OWNER_EPOCH),
         )
         .await;
 
@@ -3250,18 +2940,15 @@ async fn an_append_ahead_of_the_recorded_epoch_is_refused(
         )
         .await;
     let batch_length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
-    let single = is
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key,
-            4,
-            b"d".to_vec(),
-            Some(ShardEpoch(6)),
-        )
-        .await;
+    let single = put(
+        &*is,
+        ns.ns.clone(),
+        key,
+        4,
+        b"d".to_vec(),
+        Some(ShardEpoch(6)),
+    )
+    .await;
     let length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
 
     assert_fenced(batch, 6, Some(5));
@@ -3285,18 +2972,15 @@ async fn an_append_without_a_recorded_epoch_is_refused(
 
     // No upsert. Epoch 0 is a perfectly valid epoch, so this also pins that an absent row is not
     // silently treated as zero.
-    let result = is
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key,
-            1,
-            b"a".to_vec(),
-            Some(ShardEpoch(0)),
-        )
-        .await;
+    let result = put(
+        &*is,
+        ns.ns.clone(),
+        key,
+        1,
+        b"a".to_vec(),
+        Some(ShardEpoch(0)),
+    )
+    .await;
 
     let length = is.length("svc", "api", ns.ns.clone(), key).await.unwrap();
     assert_fenced(result, 0, None);
@@ -3317,18 +3001,9 @@ async fn an_unfenced_append_ignores_the_recorded_epoch(
         .await
         .unwrap();
     // `None` asserts nothing: it is what the archive layers and generic callers pass.
-    is.append(
-        "svc",
-        "api",
-        "entity",
-        ns.ns.clone(),
-        key,
-        1,
-        b"a".to_vec(),
-        None,
-    )
-    .await
-    .unwrap();
+    put(&*is, ns.ns.clone(), key, 1, b"a".to_vec(), None)
+        .await
+        .unwrap();
 
     assert_eq!(
         is.length("svc", "api", ns.ns.clone(), key).await.unwrap(),
@@ -3360,15 +3035,13 @@ async fn the_recorded_epoch_only_ever_climbs(
     // ... a falling one is not, or a zombie could re-open at its stale epoch and un-fence itself
     // against the current owner.
     let result = is
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+        .set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await;
 
     assert_fenced(result, 8, Some(9));
     // and the rejected upsert left the record alone
-    is.append(
-        "svc",
-        "api",
-        "entity",
+    put(
+        &*is,
         ns.ns.clone(),
         key,
         1,
@@ -3378,15 +3051,13 @@ async fn the_recorded_epoch_only_ever_climbs(
     .await
     .unwrap();
     assert_fenced(
-        is.append(
-            "svc",
-            "api",
-            "entity",
+        put(
+            &*is,
             ns.ns.clone(),
             key,
             2,
             b"b".to_vec(),
-            Some(ShardEpoch(8)),
+            Some(TAKEOVER_EPOCH),
         )
         .await,
         8,
@@ -3415,18 +3086,15 @@ async fn deleting_the_recorded_epoch_fences_later_writes(
         .await
         .unwrap();
 
-    let result = is
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key,
-            1,
-            b"a".to_vec(),
-            Some(ShardEpoch(3)),
-        )
-        .await;
+    let result = put(
+        &*is,
+        ns.ns.clone(),
+        key,
+        1,
+        b"a".to_vec(),
+        Some(ShardEpoch(3)),
+    )
+    .await;
 
     assert_fenced(result, 3, None);
 }
@@ -3451,18 +3119,16 @@ async fn a_deleted_record_does_not_remember_its_epoch(
     // The documented limit of the fence: the forward-only rule lives on the record, so once the
     // record is gone a lower epoch than the one it held is recorded and written through. Closing
     // this needs the delete to keep the epoch, which changes this test on purpose.
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await
         .unwrap();
-    is.append(
-        "svc",
-        "api",
-        "entity",
+    put(
+        &*is,
         ns.ns.clone(),
         key,
         1,
         b"a".to_vec(),
-        Some(ShardEpoch(8)),
+        Some(TAKEOVER_EPOCH),
     )
     .await
     .unwrap();
@@ -3641,10 +3307,10 @@ async fn an_unfenced_delete_removes_the_key_and_its_record(
     let key = KEY1;
 
     first
-        .set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+        .set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
-    append_fenced(&first, &ns.ns, key, &[1, 2], Some(ShardEpoch(7)))
+    append_fenced(&first, &ns.ns, key, &[1, 2], Some(OWNER_EPOCH))
         .await
         .unwrap();
 
@@ -3662,7 +3328,7 @@ async fn an_unfenced_delete_removes_the_key_and_its_record(
         0
     );
     assert_fenced(
-        append_fenced(&first, &ns.ns, key, &[3], Some(ShardEpoch(7))).await,
+        append_fenced(&first, &ns.ns, key, &[3], Some(OWNER_EPOCH)).await,
         7,
         None,
     );
@@ -3744,18 +3410,7 @@ async fn a_held_index_in_the_blob_manifest_is_a_conflict(
         .unwrap();
 
     for epoch in [Some(ShardEpoch(6)), None] {
-        let single = is
-            .append(
-                "svc",
-                "api",
-                "entity",
-                manifest.clone(),
-                &key,
-                1,
-                b"again".to_vec(),
-                epoch,
-            )
-            .await;
+        let single = put(&*is, manifest.clone(), &key, 1, b"again".to_vec(), epoch).await;
         assert!(
             matches!(single, Err(IndexedStorageError::Conflict(_))),
             "an append asserting {epoch:?} returned {single:?}"
@@ -3859,12 +3514,12 @@ async fn a_trim_with_the_recorded_epoch_removes_the_prefix(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
 
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, Some(ShardEpoch(7)))
+    is.drop_prefix("svc", "api", ns.ns.clone(), key, 1, Some(OWNER_EPOCH))
         .await
         .unwrap();
 
@@ -3888,17 +3543,17 @@ async fn a_stale_epoch_trim_is_refused_and_removes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
     // Another writer takes the key over.
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await
         .unwrap();
 
     let result = is
-        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(OWNER_EPOCH))
         .await;
 
     assert_fenced(result, 7, Some(8));
@@ -3920,22 +3575,13 @@ async fn a_trim_asserting_an_epoch_on_a_key_without_a_record_is_refused(
     let key = KEY1;
 
     for (id, value) in [(1, b"a"), (2, b"b"), (3, b"c")] {
-        is.append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key,
-            id,
-            value.to_vec(),
-            None,
-        )
-        .await
-        .unwrap();
+        put(&*is, ns.ns.clone(), key, id, value.to_vec(), None)
+            .await
+            .unwrap();
     }
 
     let result = is
-        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+        .drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(OWNER_EPOCH))
         .await;
 
     assert_fenced(result, 7, None);
@@ -3955,7 +3601,7 @@ async fn an_unfenced_trim_ignores_the_recorded_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 8).await;
@@ -3980,46 +3626,41 @@ async fn deleting_an_emptied_key_keeps_its_recorded_epoch(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(OWNER_EPOCH))
         .await
         .unwrap();
 
     let deleted = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(OWNER_EPOCH))
         .await
         .unwrap();
     assert!(deleted, "an emptied key is deleted");
     assert!(!is.exists("svc", "api", ns.ns.clone(), key).await.unwrap());
 
     // The record survives: the owner keeps writing, a stale writer is still refused.
-    is.append(
-        "svc",
-        "api",
-        "entity",
+    put(
+        &*is,
         ns.ns.clone(),
         key,
         4,
         b"d".to_vec(),
-        Some(ShardEpoch(7)),
+        Some(OWNER_EPOCH),
     )
     .await
     .unwrap();
-    let stale = is
-        .append(
-            "svc",
-            "api",
-            "entity",
-            ns.ns.clone(),
-            key,
-            5,
-            b"e".to_vec(),
-            Some(ShardEpoch(6)),
-        )
-        .await;
+    let stale = put(
+        &*is,
+        ns.ns.clone(),
+        key,
+        5,
+        b"e".to_vec(),
+        Some(ShardEpoch(6)),
+    )
+    .await;
     assert_fenced(stale, 6, Some(7));
 }
 
@@ -4033,13 +3674,13 @@ async fn a_key_that_still_holds_entries_is_not_deleted(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
 
     let deleted = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(OWNER_EPOCH))
         .await
         .unwrap();
 
@@ -4060,19 +3701,19 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
     let is = is.get_indexed_storage().await;
     let key = KEY1;
 
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(7))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, OWNER_EPOCH)
         .await
         .unwrap();
     append_three_fenced(&is, ns, key, 7).await;
-    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(ShardEpoch(7)))
+    is.drop_prefix("svc", "api", ns.ns.clone(), key, 3, Some(OWNER_EPOCH))
         .await
         .unwrap();
-    is.set_key_epoch("svc", "api", ns.ns.clone(), key, ShardEpoch(8))
+    is.set_key_epoch("svc", "api", ns.ns.clone(), key, TAKEOVER_EPOCH)
         .await
         .unwrap();
 
     let result = is
-        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(ShardEpoch(7)))
+        .delete_empty_with_epoch("svc", "api", ns.ns.clone(), key, Some(OWNER_EPOCH))
         .await;
 
     assert_fenced(result.map(|_| ()), 7, Some(8));
@@ -4084,26 +3725,6 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
 
 /// A blob manifest level no other test writes to, so a walk over it sees only this test's keys.
 const BLOB_MANIFEST_LEVEL: usize = 95;
-
-async fn scan_all(
-    is: &Arc<dyn IndexedStorage + Send + Sync>,
-    namespace: IndexedStorageMetaNamespace,
-) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut resume = None;
-    loop {
-        let (next, chunk) = is
-            .with("svc", "api")
-            .scan_stable(namespace.clone(), None, resume, 100)
-            .await
-            .unwrap();
-        keys.extend(chunk);
-        match next {
-            Some(next) => resume = Some(next),
-            None => return keys,
-        }
-    }
-}
 
 /// The blob manifest is fenced like every oplog namespace, and its entries, epoch record and scan
 /// are its own: the compressed level with the same agent and level number shares none of them.
@@ -4162,20 +3783,24 @@ async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
     );
 
     let manifest_keys = scan_all(
-        &is,
+        &*is,
         IndexedStorageMetaNamespace::BlobOplogManifest {
             agent_mode: AgentMode::Durable,
             level: BLOB_MANIFEST_LEVEL,
         },
+        None,
+        100,
     )
     .await;
     assert!(manifest_keys.contains(&key), "{manifest_keys:?}");
     let compressed_keys = scan_all(
-        &is,
+        &*is,
         IndexedStorageMetaNamespace::CompressedOplog {
             agent_mode: AgentMode::Durable,
             level: BLOB_MANIFEST_LEVEL,
         },
+        None,
+        100,
     )
     .await;
     assert!(!compressed_keys.contains(&key), "{compressed_keys:?}");

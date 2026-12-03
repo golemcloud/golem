@@ -47,16 +47,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 return true;
             }
             if matches!(kind, InterruptKind::Interrupt(_))
-                && let Some(key) = status.current_idempotency_key().copied()
+                && let Some(key) = status
+                    .running
+                    .executing()
+                    .next()
+                    .map(|running| *running.key())
             {
                 self.parent
                     .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                     .await;
-                self.parent.event_service().emit_invocation_finished(
-                    "interrupted while unloaded",
-                    &key,
-                    retry_was_live,
-                );
+                for running in status.running.executing() {
+                    self.parent.event_service().emit_invocation_finished(
+                        "interrupted while unloaded",
+                        running.key(),
+                        retry_was_live,
+                    );
+                }
             } else if matches!(kind, InterruptKind::Interrupt(_))
                 && retry_was_live
                 && self.parent.agent_mode() == AgentMode::Ephemeral
@@ -75,15 +81,16 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         .await;
                 }
             } else if matches!(kind, InterruptKind::Interrupt(_))
-                && status.settling_invocation.is_some()
+                && let Some(settling) = status
+                    .running
+                    .settling()
+                    .next()
+                    .map(|running| *running.key())
             {
                 // An interrupt of the drain of an invocation that recorded its result fails the
                 // queued invocations and keeps the recorded result.
                 self.parent
-                    .store_queued_invocation_failures(
-                        status.settling_invocation.as_ref(),
-                        &TrapType::Interrupt(kind),
-                    )
+                    .store_queued_invocation_failures(Some(&settling), &TrapType::Interrupt(kind))
                     .await;
             }
         }

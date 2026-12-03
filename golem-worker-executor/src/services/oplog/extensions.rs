@@ -314,7 +314,6 @@ pub trait OplogOps: Oplog {
             function_name,
             invocation_id,
             observational_owner: None,
-            driver: None,
             request: Some(request_payload),
             durable_function_type: function_type,
             span_started: None,
@@ -421,6 +420,7 @@ pub trait OplogOps: Oplog {
         &self,
         invocation_id: golem_common::model::InvocationId,
         result: &AgentInvocationResult,
+        returned: Option<OplogIndex>,
         method_name: Option<String>,
         consumed_fuel: u64,
         component_revision: ComponentRevision,
@@ -432,11 +432,16 @@ pub trait OplogOps: Oplog {
             consumed_fuel as i64
         };
 
-        let payload = self.upload_payload(result).await?;
+        let result = match returned {
+            Some(index) => golem_common::model::oplog::FinishedResult::Returned(index),
+            None => golem_common::model::oplog::FinishedResult::Payload(
+                self.upload_payload(result).await?,
+            ),
+        };
         let entry = OplogEntry::AgentInvocationFinished {
             timestamp: Timestamp::now_utc(),
             invocation_id,
-            result: payload,
+            result,
             method_name,
             consumed_fuel,
             component_revision,

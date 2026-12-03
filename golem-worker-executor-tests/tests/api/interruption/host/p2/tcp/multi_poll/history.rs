@@ -5,6 +5,7 @@ use golem_common::model::oplog::host_functions::{
 use golem_common::model::oplog::{
     HostRequestPollCount, HostResponsePollResult, PublicAgentInvocation, PublicDurableFunctionType,
 };
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 
 const POLL: &str = "io::poll::poll";
 
@@ -38,35 +39,33 @@ fn invocation_entries<'a>(
     Ok(&entries[start..end])
 }
 
+/// Fails unless the method invocation `key` was accepted once before it started once, and its
+/// segment holds `finished` `AgentInvocationFinished` entries.
 pub(super) fn assert_invocation(
     entries: &[PublicOplogEntryWithIndex],
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<()> {
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
     let method = invocation_entries(entries, key)?;
     let accepted: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry,
         PublicOplogEntry::PendingAgentInvocation(pending)
         if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call) if &call.invocation_id == key)
     )).collect();
     ensure!(accepted.len() == 1 && accepted[0].oplog_index < method[0].oplog_index);
-    ensure!(
-        method
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count()
-            == finished
-    );
     Ok(())
 }
 
 pub(super) fn poll_starts(entries: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start)
-        if start.function_name == POLL)
-            .then_some(entry.oplog_index)
-        })
+        .starts_of(POLL)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
 
@@ -104,12 +103,17 @@ pub(super) fn input_poll(
     for entry in method {
         if let PublicOplogEntry::Start(start) = &entry.entry {
             ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-            if start.function_name != POLL {
-                ensure!(method.iter().filter(|end| matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index)).count() == 1);
-            }
         }
-        ensure!(!matches!(entry.entry, PublicOplogEntry::Cancelled(_)));
     }
+    OplogRules::of(method)
+        .calls(Calls::matching("non-poll Start", |_, start| {
+            start.function_name != POLL
+        }))
+        .each_has(Terminals::exactly(1).ends_only())
+        .count("Cancelled", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Cancelled(_))
+        })
+        .ensure()?;
     // A reconnect after a lost connection adds two connects and a multi-poll.
     ensure!(
         polls.len() == 3 || polls.len() == 6,
@@ -168,32 +172,37 @@ pub(super) fn input_poll(
             ensure!(!method.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == *index)));
         }
     }
-    ensure!(!method.iter().any(|entry| matches!(
-        entry.entry,
-        PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-    )));
+    ensure!(
+        !method
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    );
     Ok(polls[2])
 }
 
 pub(super) fn settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<()> {
     let last = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("Finished")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => {
-                ensure!(entries.iter().filter(|end| matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index)).count() == 1);
-                ensure!(entry.oplog_index < last);
-            }
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last),
-            PublicOplogEntry::Cancelled(_) | PublicOplogEntry::Error(_) => {
-                anyhow::bail!("unexpected terminal: {entry:?}")
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .context("Finished")?;
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::exactly(1).ends_only())
+        .count_indexed(
+            "Start or End at or after last",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .count("Cancelled or Error", Count::exactly(0), |entry| {
+            matches!(
+                entry,
+                PublicOplogEntry::Cancelled(_) | PublicOplogEntry::Error(_)
+            )
+        })
+        .ensure()
 }

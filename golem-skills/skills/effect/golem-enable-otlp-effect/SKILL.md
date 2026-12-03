@@ -21,7 +21,8 @@ Add the plugin to the Effect component that should emit telemetry:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -44,8 +45,8 @@ golem deploy --yes
 ```
 
 New agents created from that component use the configured exporter. Existing plugin activation
-can also be managed per agent with `golem agent activate-plugin` and
-`golem agent deactivate-plugin`.
+can also be managed per agent with `golem agent activate-processor` and
+`golem agent deactivate-processor`.
 
 ## Add Effect Spans and Logs
 
@@ -201,7 +202,8 @@ default custom preset for local deployments:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -210,7 +212,8 @@ components:
       app-env:production:
         pluginsMergeMode: replace
         plugins:
-          - name: golem-otlp-exporter
+          - installationName: golem-otlp-exporter
+            name: golem-otlp-exporter
             version: "1.5.8"
             parameters:
               endpoint: "https://otel.prod.example.com:4318"

@@ -13,14 +13,47 @@
 // limitations under the License.
 
 use golem_common::model::caller::Caller;
-use uuid::Uuid;
 
 use golem_common::model::InvocationId;
 
 use crate::worker::*;
-use chrono::{DateTime, Utc};
+
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
+
+use super::state_actor::{InvocationAppendOutcome, StoredAppend};
+
+fn invocation_wake_time(deadline: Timestamp) -> Result<jiff::Timestamp, WorkerExecutorError> {
+    i64::try_from(deadline.to_millis())
+        .ok()
+        .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+        .ok_or_else(|| {
+            WorkerExecutorError::invalid_request(
+                "scheduled invocation deadline is outside the supported timestamp range",
+            )
+        })
+}
+
+fn scheduled_invocation_deadline(
+    scheduled_at: jiff::Timestamp,
+) -> Result<Timestamp, WorkerExecutorError> {
+    // Oplog timestamps persist milliseconds. Round up before validating so the wake cannot
+    // precede the requested instant or become unrepresentable after the pending entry commits.
+    let nanos = scheduled_at.as_nanosecond().max(0);
+    let millis = nanos.div_euclid(1_000_000) as u64 + u64::from(nanos.rem_euclid(1_000_000) != 0);
+    let deadline = Timestamp::from(millis);
+    invocation_wake_time(deadline)?;
+    Ok(deadline)
+}
+
+pub(super) enum EnqueueInvocationOutcome {
+    /// An invocation with the same key was already admitted.
+    Existing,
+    Appended {
+        stored: StoredAppend,
+        read_only_epoch: Option<u64>,
+    },
+}
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) async fn enqueue_oplog_processor<T>(
@@ -61,14 +94,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: Arc<Self>,
         invocation: AgentInvocation,
     ) -> Result<ResultOrSubscription, WorkerExecutorError> {
-        self.invoke_with_attachment(invocation, None, true).await
+        self.invoke_with_attachment(invocation, None, true, false)
+            .await
     }
 
+    /// `requires_own_record` admits a new key with its own durable record even when the
+    /// read-only cache holds a matching result, so the key can be looked up later. The
+    /// invocation keeps its read-only classification.
     async fn invoke_with_attachment(
         self: Arc<Self>,
         invocation: AgentInvocation,
         attachment: Option<StreamSessionAttachedRecord>,
         allow_cache: bool,
+        requires_own_record: bool,
     ) -> Result<ResultOrSubscription, WorkerExecutorError> {
         self.ensure_invocation_owner(&invocation)?;
         if let Some(attachment) = &attachment {
@@ -100,7 +138,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         // Cache HIT: still refuse on deleting / startup-failed worker.
-        if let Some(ro) = &read_only_ctx {
+        if let Some(ro) = read_only_ctx.as_ref().filter(|_| !requires_own_record) {
             let no_cache = !ro.cacheable || is_no_cache(&ro.cfg.cache_policy);
             if !no_cache {
                 let cur_epoch = self.read_only_cache_epoch.load(Ordering::SeqCst);
@@ -164,6 +202,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         };
 
+        let watch = read_only_ctx
+            .as_ref()
+            .map(|_| self.read_only_misses.watch(idempotency_key));
         let output = async { self.lookup_matching_invocation(&invocation).await }
             .instrument(span!(
                 Level::INFO,
@@ -192,10 +233,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 // For ReadOnly the helper returns the epoch captured under the
                 // enqueue lock; using any other epoch could store stale data.
-                let captured = self
+                let captured = match self
                     .enqueue_worker_invocation_with_attachment(invocation, effect, None, attachment)
                     .await?
-                    .0;
+                {
+                    EnqueueInvocationOutcome::Existing => None,
+                    EnqueueInvocationOutcome::Appended {
+                        stored: StoredAppend::Reported(_),
+                        read_only_epoch,
+                    } => read_only_epoch,
+                    EnqueueInvocationOutcome::Appended {
+                        stored: StoredAppend::Unreported(error),
+                        ..
+                    } => {
+                        return Err(self.resolve_committed_invocation_failure(error).await);
+                    }
+                };
                 (ResultOrSubscription::Pending(subscription), captured)
             }
         };
@@ -203,7 +256,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // Only populate the cache when this call owns the enqueue (only then
         // do we have a valid epoch).
         if let Some(ro) = read_only_ctx
-            && let (Some(mut obs_sub), Some(epoch)) = (observer_sub, enqueue_epoch)
+            && let (Some(mut obs_sub), Some(epoch), Some(watch)) =
+                (observer_sub, enqueue_epoch, watch)
         {
             // Do not capture `Arc<Self>` - a never-completing invocation would
             // otherwise pin the worker.
@@ -229,6 +283,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Ok(result) = wait_result
                     && let Ok(output) = *result
                     && matches!(output.result, AgentInvocationResult::AgentMethod { .. })
+                    && watch.ran_alone()
                 {
                     populate_read_only_cache(&cache, &read_only_cache_epoch, &ro, epoch, output)
                         .await;
@@ -303,7 +358,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .and_then(|status| status.initial_pending_invocation_oplog_index);
         let accepted_payload = self.accepted_invocation_payload(&idempotency_key).await?;
         let already_accepted = accepted_payload.is_some() || accepted_index.is_some();
-        let activation = if let Some(payload) = accepted_payload {
+        let standalone = self.initial_worker_metadata.standalone_tool.as_ref();
+        let activation = if let Some(standalone) = standalone {
+            Box::new(standalone.activation.clone())
+        } else if let Some(payload) = accepted_payload {
             let AgentInvocationPayload::ExternalTool { activation, .. } = payload else {
                 return Err(WorkerExecutorError::invalid_request(
                     "IdempotencyConflict: invocation key is already bound to an agent method",
@@ -329,9 +387,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             let payload = self
                 .oplog
-                .download_request(*operation, payload)
+                .download_request_classified(*operation, payload)
                 .await
-                .map_err(WorkerExecutorError::runtime)?;
+                .map_err(|error| {
+                    self.invocation_payload_read_error(
+                        "accepted invocation request payload",
+                        index,
+                        error,
+                    )
+                })?;
             let AgentInvocationPayload::ExternalTool { activation, .. } = payload else {
                 return Err(WorkerExecutorError::invalid_request(
                     "invocation key is already bound to an agent method",
@@ -384,6 +448,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }
         };
+        if self.initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
+            let accepted = self
+                .initial_worker_metadata
+                .standalone_tool
+                .as_ref()
+                .ok_or_else(|| WorkerExecutorError::runtime("standalone owner has no identity"))?;
+            if !matches!(
+                activation.registered_tool.source,
+                golem_common::model::tool::ToolSource::Component { .. }
+            ) {
+                return Err(WorkerExecutorError::invalid_request(
+                    "standalone durable owners require a component tool",
+                ));
+            }
+            if accepted.invocation_id != idempotency_key
+                || accepted.tool_name != tool_name
+                || accepted.command_path != command_path
+            {
+                return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                    agent_id: self.owned_agent_id.agent_id,
+                });
+            }
+        }
         if !already_accepted {
             require_expected_tool_deployment_revision(
                 expected_deployment_revision,
@@ -415,6 +502,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.ensure_matching_invocation_payload(
                 &Self::require_idempotency_key(&invocation)?,
                 &invocation.clone().into_parts().1,
+                None,
             )
             .await?;
         }
@@ -667,6 +755,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             let read_only_cache::PendingReadOnlyCacheEntry::Invocation(pending) = pending.clone() else {
                                 unreachable!("coalesced invocation created an immediate pending entry")
                             };
+                        let watch = worker.read_only_misses.watch(idem_for_closure);
                         let span = related_span!(
                             origin,
                             Level::INFO,
@@ -691,7 +780,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                     "read-only invocation produced a non-AgentMethod result",
                                 ));
                             }
-                            Ok(build_read_only_cache_entry(&ro_for_closure, output))
+                            Ok(build_read_only_cache_entry(&ro_for_closure, output, watch.ran_alone()))
                             }.instrument(span))
                         },
                     )
@@ -719,6 +808,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             self.ensure_matching_invocation_payload(
                                 &idempotency_key,
                                 &invocation.clone().into_parts().1,
+                                None,
                             )
                             .await?;
                             Ok(entry)
@@ -773,10 +863,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
                 // Stale-populate guard: if the epoch bumped while the owner ran,
                 // the entry we just inserted is keyed on the old epoch and is
-                // already unreachable for any future lookup. We could leave it
-                // for the LRU; explicitly removing it keeps the cache tidy.
-                if self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
-                    && let Ok(entry) = &entry_result
+                // already unreachable for any future lookup; a miss that ran
+                // alongside a writer inserted an entry that is already expired.
+                // We could leave either for the LRU; explicitly removing it keeps
+                // the cache tidy.
+                if let Ok(entry) = &entry_result
+                    && (self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
+                        || entry.is_expired(tokio::time::Instant::now()))
                 {
                     let me = entry.clone();
                     let _ = self
@@ -822,7 +915,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map(|_| read_only_cache::PendingReadOnlyInvocation::new());
         let admission_wait = pending.clone();
         let result = self
-            .invoke_owned_prefix_with_attachment(invocation, pending, attachment, false)
+            .invoke_owned_prefix_with_attachment(invocation, pending, attachment, false, false)
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))??;
         if let Some(tx) = admission.take() {
@@ -861,11 +954,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await
         }
     }
+    /// Admits `invocation` and starts the worker without waiting for the result.
+    /// `requires_own_record` is set for a call that returns an invocation handle: see
+    /// [`Self::invoke_with_attachment`].
     pub(crate) async fn invoke_and_start(
         self: Arc<Self>,
         invocation: AgentInvocation,
+        requires_own_record: bool,
     ) -> Result<ResultOrSubscription, WorkerExecutorError> {
-        self.invoke_owned_prefix(invocation, None)
+        self.invoke_owned_prefix(invocation, None, requires_own_record)
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
     }
@@ -873,8 +970,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         invocation: AgentInvocation,
         admission: Option<read_only_cache::PendingReadOnlyInvocation>,
+        requires_own_record: bool,
     ) -> tasks::FinishOnDrop<'_, Result<ResultOrSubscription, WorkerExecutorError>> {
-        self.invoke_owned_prefix_with_attachment(invocation, admission, None, true)
+        self.invoke_owned_prefix_with_attachment(
+            invocation,
+            admission,
+            None,
+            true,
+            requires_own_record,
+        )
     }
 
     fn invoke_owned_prefix_with_attachment(
@@ -883,12 +987,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         admission: Option<read_only_cache::PendingReadOnlyInvocation>,
         attachment: Option<StreamSessionAttachedRecord>,
         allow_cache: bool,
+        requires_own_record: bool,
     ) -> tasks::FinishOnDrop<'_, Result<ResultOrSubscription, WorkerExecutorError>> {
         let worker = self.clone();
         self.tasks.finish_on_drop(tokio::spawn(async move {
             let result = match worker
                 .clone()
-                .invoke_with_attachment(invocation, attachment, allow_cache)
+                .invoke_with_attachment(invocation, attachment, allow_cache, requires_own_record)
                 .await
             {
                 Ok(result) => result,
@@ -932,7 +1037,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         attachment: Option<StreamSessionAttachedRecord>,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         let result = self
-            .invoke_owned_prefix_with_attachment(invocation, admission, attachment, true)
+            .invoke_owned_prefix_with_attachment(invocation, admission, attachment, true, false)
             .await
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))??;
         self.await_invocation_result(idempotency_key, result).await
@@ -972,27 +1077,79 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let key = Self::require_idempotency_key(invocation)?;
         let result = self.try_lookup_invocation_result(&key).await?;
         if result != LookupResult::New {
-            self.ensure_matching_invocation_payload(&key, &invocation.clone().into_parts().1)
-                .await?;
+            self.ensure_matching_invocation_payload(
+                &key,
+                &invocation.clone().into_parts().1,
+                result.recorded_revision(),
+            )
+            .await?;
         }
         Ok(result)
     }
 
+    /// Refuses a repeated request that differs from the accepted one. `recorded_revision` is the
+    /// component revision that recorded the invocation's result, when it has one: a repeated
+    /// external REST request can then observe a result accepted in another representation if
+    /// that revision's result type holds no host-managed capability.
     async fn ensure_matching_invocation_payload(
         &self,
         key: &InvocationId,
         request: &AgentInvocationPayload,
+        recorded_revision: Option<ComponentRevision>,
     ) -> Result<(), WorkerExecutorError> {
-        if let Some(accepted) = self.accepted_invocation_payload(key).await?
-            && !accepted.same_caller_request_decoding(request, |input| {
-                self.decode_scalar_method_input(request, input)
-            })
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "IdempotencyConflict: invocation identity was already accepted with a different request",
-            ));
+        let Some(accepted) = self.accepted_invocation_payload(key).await? else {
+            return Ok(());
+        };
+        let decode = |input: &golem_common::model::agent::AgentMethodInput| {
+            self.decode_scalar_method_input(request, input)
+        };
+        if accepted.same_caller_request_decoding(request, decode, false) {
+            return Ok(());
         }
-        Ok(())
+        if let Some(revision) = recorded_revision
+            && self
+                .method_result_admits_external_rest(request, revision)
+                .await?
+            && accepted.same_caller_request_decoding(request, decode, true)
+        {
+            return Ok(());
+        }
+        Err(WorkerExecutorError::invalid_request(
+            "IdempotencyConflict: invocation identity was already accepted with a different request",
+        ))
+    }
+
+    /// Whether the result type of the method of `request` in the component `revision` holds no
+    /// host-managed capability, so that an external REST request can receive its result.
+    async fn method_result_admits_external_rest(
+        &self,
+        request: &AgentInvocationPayload,
+        revision: ComponentRevision,
+    ) -> Result<bool, WorkerExecutorError> {
+        let AgentInvocationPayload::AgentMethod { method_name, .. } = request else {
+            return Ok(false);
+        };
+        let Some(agent_type) = self.parsed_agent_id.as_ref().map(|id| &id.agent_type) else {
+            return Ok(false);
+        };
+        let component = self
+            .component_service()
+            .get_metadata(self.initial_worker_metadata.component_id, Some(revision))
+            .await?;
+        let Some(agent_type) = component.metadata.find_agent_type_by_name_ref(agent_type) else {
+            return Ok(false);
+        };
+        let Some(method) = agent_type
+            .methods
+            .iter()
+            .find(|method| method.name == *method_name)
+        else {
+            return Ok(false);
+        };
+        Ok(method.output_schema.schema().is_none_or(|output| {
+            golem_schema::schema::host_managed::find_host_managed_type(&agent_type.schema, output)
+                .is_ok_and(|occurrence| occurrence.is_none())
+        }))
     }
 
     /// Decodes a stream-free method input of `request` with the executing component's schema,
@@ -1023,6 +1180,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         operation: &str,
     ) -> Result<(), WorkerExecutorError> {
+        if matches!(
+            self.initial_worker_metadata.owner_kind,
+            OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+        ) {
+            return Err(WorkerExecutorError::NotAnAgent {
+                agent_id: self.agent_id(),
+            });
+        }
         if self.initial_worker_metadata.owner_kind != OwnerKind::ComponentAgent {
             return Err(WorkerExecutorError::invalid_request(format!(
                 "{operation} requires an agent owner"
@@ -1036,6 +1201,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation: &AgentInvocation,
     ) -> Result<(), WorkerExecutorError> {
         let kind = self.initial_worker_metadata.owner_kind;
+        if kind == OwnerKind::StandaloneTool
+            && let AgentInvocation::ExternalTool {
+                idempotency_key,
+                tool_name,
+                command_path,
+                ..
+            } = invocation
+            && !self
+                .initial_worker_metadata
+                .standalone_tool
+                .as_ref()
+                .is_some_and(|accepted| {
+                    accepted.invocation_id == *idempotency_key
+                        && accepted.tool_name == *tool_name
+                        && accepted.command_path == *command_path
+                })
+        {
+            return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                agent_id: self.agent_id(),
+            });
+        }
         let allowed = match invocation {
             AgentInvocation::ProcessOplogEntries { .. } => kind == OwnerKind::OplogProcessor,
             AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. } => {
@@ -1044,9 +1230,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             AgentInvocation::ExternalTool { .. } => kind != OwnerKind::OplogProcessor,
             AgentInvocation::ManualUpdate { .. }
             | AgentInvocation::LoadSnapshot { .. }
-            | AgentInvocation::SaveSnapshot { .. } => kind != OwnerKind::EphemeralExternalTool,
+            | AgentInvocation::SaveSnapshot { .. } => !matches!(
+                kind,
+                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
+            ),
         };
         if !allowed {
+            if matches!(
+                kind,
+                OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool
+            ) {
+                return Err(WorkerExecutorError::NotAnAgent {
+                    agent_id: self.agent_id(),
+                });
+            }
             return Err(WorkerExecutorError::invalid_request(
                 "invocation is not supported for this execution owner kind",
             ));
@@ -1067,14 +1264,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .any(|pending| pending.is_due(now))
     }
 
-    /// Reserved constructor key, also used to recognize initialization before inspecting files.
-    /// Uses the request-key root namespace so constructor-derived child keys keep their identity.
-    pub(in crate::worker) fn initialization_idempotency_key(&self) -> InvocationId {
-        InvocationId(Uuid::new_v5(
-            &uuid::uuid!("9c19b15a-c83d-46f7-9bc3-ead7923733f4"),
-            format!("init-{}", self.agent_id()).as_bytes(),
-        ))
-    }
     /// Reads the `PendingAgentInvocation` oplog entry referenced by `pending` and reconstructs the
     /// full invocation, downloading its payload from external storage if needed. The status record
     /// only keeps a lightweight reference, so callers that need to execute the invocation hydrate
@@ -1102,22 +1291,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .oplog
                     .download_request_classified(operation.clone(), payload.clone())
                     .await
-                    .map_err(|error| match error {
-                        OplogPayloadDownloadError::Backend(error) => {
-                            WorkerExecutorError::recovery_required(format!(
-                                "failed to download the pending agent invocation payload at oplog index {}: {error:#}",
-                                pending.oplog_index
-                            ))
-                        }
-                        OplogPayloadDownloadError::Corrupt(error) => {
-                            WorkerExecutorError::oplog_failed(
-                                self.agent_id(),
-                                format!(
-                                    "corrupt pending agent invocation payload at oplog index {}: {error:#}",
-                                    pending.oplog_index
-                                ),
-                            )
-                        }
+                    .map_err(|error| {
+                        self.invocation_payload_read_error(
+                            "pending invocation request payload",
+                            pending.oplog_index,
+                            error,
+                        )
                     })?;
                 let invocation_context = InvocationContextStack::from_oplog_data(
                     trace_id,
@@ -1148,15 +1327,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         invocation: AgentInvocation,
     ) -> Result<OplogIndex, WorkerExecutorError> {
-        self.enqueue_worker_invocation_with_effect(
-            invocation,
-            read_only_cache::InvocationEffect::UnknownAssumeMutating,
-            None,
-        )
-        .await
-        .map(|(_, oplog_index)| {
-            oplog_index.expect("keyless manual update admission always appends an oplog entry")
-        })
+        match self
+            .enqueue_worker_invocation_with_effect(
+                invocation,
+                read_only_cache::InvocationEffect::UnknownAssumeMutating,
+                None,
+            )
+            .await?
+        {
+            EnqueueInvocationOutcome::Appended {
+                stored: StoredAppend::Reported(index),
+                ..
+            } => Ok(index),
+            EnqueueInvocationOutcome::Appended {
+                stored: StoredAppend::Unreported(error),
+                ..
+            } => Err(error.into()),
+            EnqueueInvocationOutcome::Existing => {
+                unreachable!("keyless manual update admission always appends an oplog entry")
+            }
+        }
     }
     pub(in crate::worker) async fn pending_invocation_entry(
         &self,
@@ -1196,12 +1386,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// For `ReadOnly`, returns the epoch captured before admission. Populating
     /// the cache later must use this captured epoch, not the current one, to
     /// avoid storing a stale result under a post-mutation epoch.
-    pub(crate) async fn enqueue_worker_invocation_with_effect(
+    pub(in crate::worker) async fn enqueue_worker_invocation_with_effect(
         &self,
         invocation: AgentInvocation,
         read_only_cache_effect: read_only_cache::InvocationEffect,
         not_before: Option<Timestamp>,
-    ) -> Result<(Option<u64>, Option<OplogIndex>), WorkerExecutorError> {
+    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
         self.enqueue_worker_invocation_with_attachment(
             invocation,
             read_only_cache_effect,
@@ -1217,7 +1407,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         read_only_cache_effect: read_only_cache::InvocationEffect,
         not_before: Option<Timestamp>,
         attachment: Option<StreamSessionAttachedRecord>,
-    ) -> Result<(Option<u64>, Option<OplogIndex>), WorkerExecutorError> {
+    ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
         self.ensure_invocation_owner(&invocation)?;
         // Carried on the span so the two sides of the hand-off share a searchable
         // key: the execution runs in its own trace, linked rather than nested, so
@@ -1258,17 +1448,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
-                && self.lookup_invocation_result(idempotency_key).await != LookupResult::New
+                && let recorded = self.lookup_invocation_result(idempotency_key).await?
+                && recorded != LookupResult::New
             {
                 self.ensure_matching_invocation_payload(
                     idempotency_key,
                     &invocation.clone().into_parts().1,
+                    recorded.recorded_revision(),
                 )
                 .await?;
                 if let Some(attachment) = &attachment {
                     self.ensure_matching_stream_attachment(attachment).await?;
                 }
-                return Ok((None, None));
+                return Ok(EnqueueInvocationOutcome::Existing);
             }
 
             // A never-live agent accepts no new work. A known invocation ID still answers
@@ -1301,19 +1493,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             };
 
             let mut caller_instance_guard = Some(instance_guard);
-            let admission_index = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
+            let stored = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
                 drop(caller_instance_guard.take());
                 loop {
                     let status = self.state_actor.try_status().await?;
-                    if self.try_lookup_invocation_result(idempotency_key).await?
-                        != LookupResult::New
-                    {
-                        self.ensure_matching_invocation_payload(idempotency_key, &caller_payload)
-                            .await?;
+                    let recorded = self.try_lookup_invocation_result(idempotency_key).await?;
+                    if recorded != LookupResult::New {
+                        self.ensure_matching_invocation_payload(
+                            idempotency_key,
+                            &caller_payload,
+                            recorded.recorded_revision(),
+                        )
+                        .await?;
                         if let Some(attachment) = &attachment {
                             self.ensure_matching_stream_attachment(attachment).await?;
                         }
-                        return Ok((None, None));
+                        return Ok(EnqueueInvocationOutcome::Existing);
                     }
                     let current = self.last_known_status.load();
                     if current.invocation_results.change_generation()
@@ -1362,7 +1557,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             continue;
                         }
                     }
-                    if !self
+                    match self
                         .state_actor
                         .append_invocation_if_version(
                             entry.clone(),
@@ -1374,21 +1569,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         )
                         .await?
                     {
-                        continue;
+                        InvocationAppendOutcome::Retry => continue,
+                        InvocationAppendOutcome::Appended(stored) => break stored,
                     }
-                    break;
                 }
-                None
             } else {
-                Some(
-                    self.add_and_commit_oplog_internal(
-                        caller_instance_guard.as_ref().unwrap(),
-                        entry,
-                        None,
-                    )
-                    .await?,
+                // A keyless update has no key to look up after a failed report, so the stored
+                // entry is reported as stored, and the loop is woken for it.
+                self.add_and_commit_stored(
+                    caller_instance_guard.as_ref().unwrap(),
+                    entry,
+                    Some(WorkerCommand::WorkAvailable),
                 )
+                .await?
             };
+            if let StoredAppend::Unreported(_) = stored {
+                return Ok(EnqueueInvocationOutcome::Appended {
+                    stored,
+                    read_only_epoch: read_only_epoch_snapshot,
+                });
+            }
 
             if let Some(idempotency_key) = semantic_idempotency_key {
                 // Captured here, inside the producer span, because a consumer links
@@ -1406,15 +1606,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .insert(idempotency_key, origin);
             }
 
-            if let Some(instance_guard) = caller_instance_guard.as_ref()
-                && let WorkerInstance::Running(running) = instance_guard.state()
-            {
-                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-            };
-
             drop(caller_instance_guard);
 
-            Ok((read_only_epoch_snapshot, admission_index))
+            Ok(EnqueueInvocationOutcome::Appended {
+                stored,
+                read_only_epoch: read_only_epoch_snapshot,
+            })
         }
         .instrument(span)
         .await
@@ -1425,7 +1622,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub async fn schedule_invocation(
         &self,
         invocation: AgentInvocation,
-        scheduled_at: DateTime<Utc>,
+        scheduled_at: jiff::Timestamp,
     ) -> Result<ScheduleId, WorkerExecutorError> {
         if !matches!(invocation, AgentInvocation::ExternalTool { .. }) {
             self.ensure_component_agent_ingress("scheduled invocation")?;
@@ -1433,35 +1630,37 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let key = Self::require_idempotency_key(&invocation)?;
         let fingerprint = self.initial_worker_metadata.fingerprint;
         let schedule_id = ScheduleId::for_invocation(fingerprint, &key);
-        // Oplog timestamps persist milliseconds. Round up so serialization cannot make an
-        // invocation runnable before the requested instant, including after reconstruction.
-        let millis = scheduled_at.timestamp_millis().max(0) as u64
-            + u64::from(
-                !scheduled_at
-                    .timestamp_subsec_nanos()
-                    .is_multiple_of(1_000_000),
-            );
-        // A same-key retry returns the original receipt, also from an ephemeral agent that has
-        // already begun its execution and accepts nothing new.
+        // A same-key retry is accepted again, also from an ephemeral agent that has already begun
+        // its execution and accepts nothing new.
         if self.lookup_matching_invocation(&invocation).await? == LookupResult::New {
-            self.enqueue_worker_invocation_with_effect(
-                invocation,
-                read_only_cache::InvocationEffect::UnknownAssumeMutating,
-                Some(Timestamp::from(millis)),
-            )
-            .await?;
+            let deadline = scheduled_invocation_deadline(scheduled_at)?;
+            if let EnqueueInvocationOutcome::Appended {
+                stored: StoredAppend::Unreported(error),
+                ..
+            } = self
+                .enqueue_worker_invocation_with_effect(
+                    invocation,
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating,
+                    Some(deadline),
+                )
+                .await?
+            {
+                // This request's own commit stored this deadline even though its report failed.
+                self.register_invocation_wake(key, deadline).await?;
+                return Err(error.into());
+            }
         }
         // A local caller holds no task-scope bind, so a deletion or a retirement may have stopped
         // the state actor after the enqueue. Failing here leaves the wake to a same-key retry,
-        // which returns this receipt and registers the wake of the committed invocation.
-        let status = self.try_get_last_known_status().await?;
+        // which is accepted again and registers the wake of the committed invocation.
+        let status = self.try_get_repaired_status().await?;
         if let Some(pending) = status
             .pending_invocations
             .iter()
             .find(|pending| pending.has_idempotency_key(&key))
             && let Some(deadline) = pending.not_before
         {
-            self.register_invocation_wake(key, deadline).await;
+            self.register_invocation_wake(key, deadline).await?;
         }
         Ok(schedule_id)
     }
@@ -1485,14 +1684,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .filter_map(|pending| Some((*pending.idempotency_key()?, pending.not_before?)))
             .collect::<Vec<_>>();
         for (key, deadline) in scheduled {
-            self.register_invocation_wake(key, deadline).await;
+            if let Err(error) = self.register_invocation_wake(key, deadline).await {
+                tracing::error!(
+                    agent_id = %self.owned_agent_id,
+                    invocation_id = %key,
+                    error = %error,
+                    "Failed to register pending invocation wake"
+                );
+            }
         }
     }
 
-    async fn register_invocation_wake(&self, key: InvocationId, deadline: Timestamp) {
+    async fn register_invocation_wake(
+        &self,
+        key: InvocationId,
+        deadline: Timestamp,
+    ) -> Result<(), WorkerExecutorError> {
         let fingerprint = self.initial_worker_metadata.fingerprint;
-        let scheduled_at = DateTime::from_timestamp_millis(deadline.to_millis() as i64)
-            .expect("persisted invocation deadline is in the chrono range");
+        let scheduled_at = invocation_wake_time(deadline)?;
         self.deps
             .scheduler_service()
             .schedule_with_id(
@@ -1505,6 +1714,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 },
             )
             .await;
+        Ok(())
     }
 
     pub(in crate::worker) fn accept_ephemeral_invocation(
@@ -1531,16 +1741,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         result
     }
+    /// Lists the node at `path`. The listing runs on the caller's task beside the invocations of the
+    /// agent and sees its files as they are, partial writes included.
     pub async fn get_file_system_node(
         self: &Arc<Self>,
         path: CanonicalFilePath,
     ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        let (sender, receiver) = oneshot::channel();
-        self.enqueue_filesystem_request(QueuedWorkerInvocation::GetFileSystemNode { path, sender })
-            .await?;
-        receiver
-            .await
-            .map_err(|_| WorkerExecutorError::runtime("Filesystem inspection stopped"))?
+        loop {
+            let reads = self.await_resident_reads().await?;
+            let result = crate::durable_host::get_file_system_node(reads.generation(), &path).await;
+            // A residency that ended under the listing leaves it for the next residency.
+            if result.is_err() && self.external_reads.ended(&reads) {
+                continue;
+            }
+            return result;
+        }
     }
     /// Refuses an inspection that would be the first start of an ephemeral agent: it would run
     /// the constructor before a schedule whose commit the caller may still be repairing. A
@@ -1560,7 +1775,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let status = self.state_actor.try_status().await?;
         if super::invocation_loop::ephemeral_inspection_may_start(
             &status,
-            &self.initialization_idempotency_key(),
+            &InvocationId::constructor(self.initial_worker_metadata.fingerprint),
             Timestamp::now_utc(),
         ) {
             Ok(())
@@ -1571,47 +1786,56 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    pub(in crate::worker) async fn enqueue_filesystem_request(
+    /// The published residency that an external read or listing runs against. Without one the
+    /// request waits in the queue, which starts an unloaded worker, until the invocation loop
+    /// publishes one. The loop publishes under the queue lock, so a request either finds the
+    /// residency or is answered by its publication.
+    async fn await_resident_reads(
         self: &Arc<Self>,
-        invocation: QueuedWorkerInvocation,
-    ) -> Result<(), WorkerExecutorError> {
-        let instance_guard = self.lock_non_stopping_worker().await;
+    ) -> Result<external_reads::ResidentReads, WorkerExecutorError> {
+        loop {
+            let instance_guard = self.lock_non_stopping_worker().await;
 
-        if instance_guard.ensure_not_deleting().is_err() {
-            return Err(WorkerExecutorError::invalid_request(
-                "Cannot access filesystem of a deleting worker",
-            ));
-        };
-        if self.owner_retirement_requested.is_cancelled() {
-            return Err(self.retirement_error());
+            if instance_guard.ensure_not_deleting().is_err() {
+                return Err(WorkerExecutorError::invalid_request(
+                    "Cannot access filesystem of a deleting worker",
+                ));
+            };
+            if self.owner_retirement_requested.is_cancelled() {
+                return Err(self.retirement_error());
+            }
+
+            if let Some(err) = instance_guard.startup_failure() {
+                return Err(err.clone());
+            }
+
+            let status = self.state_actor.try_status().await?;
+            Self::ensure_not_failed(&self.deps, &self.owned_agent_id, self.agent_mode(), &status)
+                .await?;
+
+            let mut queue = self.queue.write().await;
+            if let Some(reads) = self.external_reads.resident() {
+                return Ok(reads);
+            }
+            let receiver = queue.wait_for_residency();
+            drop(queue);
+
+            if let WorkerInstance::Running(running) = instance_guard.state() {
+                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+            };
+
+            let needs_start = matches!(instance_guard.state(), WorkerInstance::Unloaded { .. });
+            drop(instance_guard);
+            if needs_start {
+                Self::start_if_needed(self.clone()).await?;
+            }
+            receiver
+                .await
+                .map_err(|_| WorkerExecutorError::runtime("Filesystem inspection stopped"))??;
         }
-
-        if let Some(err) = instance_guard.startup_failure() {
-            return Err(err.clone());
-        }
-
-        let status = self.state_actor.try_status().await?;
-        Self::ensure_not_failed(&self.deps, &self.owned_agent_id, self.agent_mode(), &status)
-            .await?;
-
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(invocation);
-        drop(queue);
-
-        if let WorkerInstance::Running(running) = instance_guard.state() {
-            running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-        };
-
-        let needs_start = matches!(instance_guard.state(), WorkerInstance::Unloaded { .. });
-        drop(instance_guard);
-        if needs_start {
-            Self::start_if_needed(self.clone()).await?;
-        }
-        Ok(())
     }
-    /// The number of transient commands, such as file reads, listings and wallet reads, that
-    /// wait in the worker's queue.
+    /// The number of transient commands, such as wallet reads and the residency waits of file
+    /// reads and listings, that wait in the worker's queue.
     #[doc(hidden)]
     pub async fn queued_command_count_for_test(&self) -> usize {
         self.queue.read().await.len()
@@ -1631,10 +1855,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let (sender, receiver) = oneshot::channel();
 
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(QueuedWorkerInvocation::GetWalletCards { sender });
-        drop(queue);
+        self.queue
+            .write()
+            .await
+            .push_back(QueuedWorkerInvocation::GetWalletCards { sender });
 
         if let WorkerInstance::Running(running) = instance_guard.state() {
             running.sender.send(WorkerCommand::WorkAvailable).unwrap();
@@ -1669,6 +1893,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         wallet.retain(|card| !revoked_cards.contains(&card.card_id()));
         Ok(wallet)
     }
+    /// Reads the file at `path`. The read runs beside the invocations of the agent and sees its
+    /// files as they are, partial writes included. A worker task copies the selected bytes into the
+    /// bounded body of the response, which streams after the head is returned.
     pub async fn read_file(
         self: &Arc<Self>,
         path: CanonicalFilePath,
@@ -1676,16 +1903,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<FileReadResponse, FileReadError> {
         validate_file_read_path(path.as_abs_str())?;
         selection.validate()?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_filesystem_request(QueuedWorkerInvocation::ReadFile {
-            path,
-            selection,
-            sender,
-        })
-        .await
-        .map_err(|_| FileReadError::Lifecycle)?;
-
-        receiver.await.map_err(|_| FileReadError::Lifecycle)?
+        loop {
+            let reads = self
+                .await_resident_reads()
+                .await
+                .map_err(|_| FileReadError::Lifecycle)?;
+            let (sender, head) = tokio::sync::oneshot::channel();
+            let generation = reads.generation().clone();
+            let read_path = path.clone();
+            self.tasks.spawn(async move {
+                crate::services::agent_filesystem::produce_file_read(
+                    &generation,
+                    read_path.as_abs_str(),
+                    selection,
+                    sender,
+                )
+                .await;
+            });
+            match head.await {
+                // A residency that ended before the head leaves the read for the next residency.
+                Ok(Err(FileReadError::Lifecycle)) if self.external_reads.ended(&reads) => continue,
+                Ok(head) => return head,
+                Err(_) => return Err(FileReadError::Lifecycle),
+            }
+        }
     }
     pub async fn await_ready_to_process_commands(&self) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
@@ -1710,10 +1951,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         let (sender, receiver) = oneshot::channel();
 
-        let mut queue = self.queue.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_back(QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender });
-        drop(queue);
+        self.queue
+            .write()
+            .await
+            .push_back(QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender });
 
         if let WorkerInstance::Running(running) = instance_guard.state() {
             running.sender.send(WorkerCommand::WorkAvailable).unwrap();

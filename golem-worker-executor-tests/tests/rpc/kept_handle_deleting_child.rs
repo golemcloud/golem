@@ -8,16 +8,17 @@
 
 use super::*;
 use crate::panic_watch::{panics_naming, watch_panics_naming};
-use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::AgentInvocation;
 use golem_common::model::component::ComponentId;
+use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
-use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
 use test_r::test;
 
@@ -61,6 +62,7 @@ impl WorkerDeletionHook for GateBeforeStage {
 
 struct RaceGate {
     target: Mutex<Option<ComponentId>>,
+    target_agent: Mutex<Option<OwnedAgentId>>,
     armed: AtomicBool,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
@@ -151,6 +153,44 @@ impl ComponentService for GatedMetadata {
     }
 }
 
+/// Holds the first schedule of the gate's target agent where the caller's schedule enters the
+/// executor's RPC, before the executor acquires the target and reads its status.
+struct GatedSchedule {
+    gate: Arc<RaceGate>,
+}
+
+#[async_trait]
+impl RpcDecorator for GatedSchedule {
+    async fn schedule_invocation(
+        &self,
+        inner: &dyn Rpc,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: golem_common::model::AgentFingerprint,
+        request_key: golem_common::model::InvocationRequestKey,
+        invocation: AgentInvocation,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &golem_common::model::AgentId,
+        auth_ctx: &AuthCtx,
+    ) -> Result<(), RpcError> {
+        let is_target = self.gate.target_agent.lock().unwrap().as_ref() == Some(owned_agent_id);
+        if is_target && self.gate.armed.swap(false, Ordering::AcqRel) {
+            self.gate.entered.add_permits(1);
+            self.gate.release.acquire().await.unwrap().forget();
+        }
+        inner
+            .schedule_invocation(
+                owned_agent_id,
+                expected_fingerprint,
+                request_key,
+                invocation,
+                scheduled_at,
+                self_agent_id,
+                auth_ctx,
+            )
+            .await
+    }
+}
+
 async fn kept_call_during_gated_deletion(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -160,11 +200,22 @@ async fn kept_call_during_gated_deletion(
     fail_removal: bool,
     suffix: &str,
 ) -> anyhow::Result<GatedDeletionAnswers> {
-    let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let executor = start_with_overrides(
+    let child_name = format!("kept-deleting-child-{suffix}");
+    watch_panics_naming(&format!("\"{child_name}\""));
+    let KeptHandle {
+        executor,
+        caller_component,
+        caller,
+        target_worker: counter_worker,
+        ..
+    } = KeptHandle::keep_with(
+        last_unique_id,
         deps,
-        &context,
+        host_api_tests,
+        agent_counters,
+        &format!("kept-deleting-caller-{suffix}"),
+        ("Counter", &child_name, "increment"),
         TestExecutorOverrides {
             wrap_key_value_storage: Some(Arc::new({
                 let faults = faults.clone();
@@ -174,36 +225,9 @@ async fn kept_call_during_gated_deletion(
         },
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let counter_component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let caller_name = format!("kept-deleting-caller-{suffix}");
-    let child_name = format!("kept-deleting-child-{suffix}");
-    watch_panics_naming(&format!("\"{child_name}\""));
-    let caller: ParsedAgentKey = agent_key!("GolemHostApi", caller_name.as_str());
-    let counter: ParsedAgentKey = agent_key!("Counter", child_name.as_str());
-    executor
-        .start_agent(&caller_component.id, caller.clone())
-        .await?;
-
-    let kept = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &caller,
-            "keep_agent_rpc",
-            data_value!("Counter", child_name.as_str(), "increment"),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert_eq!(kept, Ok(()));
-
-    let counter_worker = crate::agent::keyed_agent_id(counter_component.environment_id, &counter);
     let owned_counter = counter_worker.clone();
+
+    // The deletion of the child stops before `stage`.
     let hook = Arc::new(GateBeforeStage {
         target: owned_counter.clone(),
         stage,
@@ -217,10 +241,13 @@ async fn kept_call_during_gated_deletion(
         let counter_worker = counter_worker.clone();
         async move { executor.delete_worker(&counter_worker).await }.in_current_span()
     }));
-    tokio::time::timeout(Duration::from_secs(10), hook.entered.acquire())
-        .await
-        .map_err(|_| anyhow::anyhow!("the deletion never reached the gated stage"))??
-        .forget();
+    within(
+        GATE_TIMEOUT,
+        "the deletion to reach the gated stage",
+        hook.entered.acquire(),
+    )
+    .await??
+    .forget();
     if fail_removal {
         // The deletion stops the child's state actor, then fails to remove its durable state.
         faults.fail(
@@ -229,8 +256,12 @@ async fn kept_call_during_gated_deletion(
             KeyValueStorageError::Other("injected: removal fails".to_string()),
         );
         hook.release.add_permits(1);
-        let deleted =
-            tokio::time::timeout(Duration::from_secs(30), deleting.take().unwrap()).await??;
+        let deleted = within(
+            SETTLE_TIMEOUT,
+            "the failed deletion",
+            deleting.take().unwrap(),
+        )
+        .await??;
         assert!(
             deleted.is_err(),
             "the injected removal failure must fail the deletion"
@@ -241,26 +272,27 @@ async fn kept_call_during_gated_deletion(
         "the deleting generation must still be cached while the deletion is gated"
     );
 
+    // Each kept call runs while the deletion is gated.
     let mut results = Vec::new();
     for method in KEPT_RPC_CALLS {
-        let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            executor.invoke_and_await_agent(
+        let result = within(
+            CALL_TIMEOUT,
+            format!("{method} while the deletion is gated"),
+            executor.invoke_and_await_typed::<Result<(), String>>(
                 &caller_component,
                 &caller,
                 method,
                 data_value!("increment"),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("{method} did not finish while the deletion was gated"))??
-        .into_typed::<Result<(), String>>()?;
+        .await??;
         results.push((method.to_string(), result));
     }
     // The pinned schedule path reads the child's status after it resolves the cached
     // generation, whose state actor the deletion may have stopped.
-    let schedule = match tokio::time::timeout(
-        Duration::from_secs(20),
+    let schedule = match within(
+        CALL_TIMEOUT,
+        "kept_agent_rpc_schedule_result while the deletion is gated",
         executor.invoke_and_await_agent(
             &caller_component,
             &caller,
@@ -268,19 +300,15 @@ async fn kept_call_during_gated_deletion(
             data_value!("increment"),
         ),
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "kept_agent_rpc_schedule_result did not finish while the deletion was gated"
-        )
-    })? {
-        Err(error) => Err(format!("{error:#}")),
+    .await?
+    {
         Ok(result) => Ok(result.into_typed::<Result<(), String>>()?),
+        Err(error) => Err(error),
     };
 
     if !fail_removal {
         hook.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(30), deleting.take().unwrap()).await???;
+        within(SETTLE_TIMEOUT, "the deletion", deleting.take().unwrap()).await???;
     }
     Ok(GatedDeletionAnswers {
         calls: results,
@@ -291,27 +319,34 @@ async fn kept_call_during_gated_deletion(
 
 struct GatedDeletionAnswers {
     calls: Vec<(String, Result<(), String>)>,
-    // The guest's answer to the schedule through the kept handle, or the rendered failure of the
-    // caller's invocation.
-    schedule: Result<Result<(), String>, String>,
+    // The guest's answer to the schedule through the kept handle, or the failure of the caller's
+    // invocation.
+    schedule: Result<Result<(), String>, anyhow::Error>,
     // Panics naming the child, and every state actor panic.
     panics: Vec<String>,
 }
 
-// A failed schedule through the kept handle traps the caller, so the caller's invocation fails
-// with `refusal`. Resolving the cached generation does not panic on its stopped state actor,
-// which aborts an executor built with panic = "abort".
-fn assert_schedule_refused_without_a_panic(answers: &GatedDeletionAnswers, refusal: &str) {
+// A failed schedule through the kept handle returns its error to the guest, as the other calls
+// do, so the answers include the schedule. Resolving the cached generation does not panic on its
+// stopped state actor, which aborts an executor built with panic = "abort".
+fn kept_answers_without_a_panic(
+    answers: GatedDeletionAnswers,
+) -> Vec<(String, Result<(), String>)> {
     assert!(
         answers.panics.is_empty(),
-        "the kept schedule must not panic on the stopped state actor: {:#?}",
+        "the kept calls must not panic on the stopped state actor: {:#?}",
         answers.panics
     );
-    assert!(
-        matches!(&answers.schedule, Err(error) if error.contains(refusal)),
-        "the kept schedule must fail the caller's invocation with {refusal:?}: {:?}",
-        answers.schedule
-    );
+    let schedule = match answers.schedule {
+        Ok(schedule) => schedule,
+        Err(error) => panic!(
+            "the kept schedule must not fail the caller's invocation: {error:#}; calls: {:?}",
+            answers.calls
+        ),
+    };
+    let mut calls = answers.calls;
+    calls.push(("kept_agent_rpc_schedule_result".to_string(), schedule));
+    calls
 }
 
 #[test]
@@ -334,10 +369,9 @@ async fn kept_handle_to_a_child_whose_durable_state_is_removed_is_not_found(
         "removed",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(&results, "Not found: Worker");
-    for (method, result) in results.calls {
+    for (method, result) in kept_answers_without_a_panic(results) {
         assert!(
-            matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+            is_rpc_not_found(&result),
             "{method} through a handle to a child whose durable state is removed must fail as \
              not found: {result:?}"
         );
@@ -365,11 +399,7 @@ async fn kept_handle_to_a_child_being_deleted_is_refused(
         "running",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(
-        &results,
-        "Remote agent error: Invalid input: Worker is being deleted",
-    );
-    assert_refused_as_being_deleted(results.calls);
+    assert_refused_as_being_deleted(kept_answers_without_a_panic(results));
     Ok(())
 }
 
@@ -393,9 +423,18 @@ async fn kept_handle_to_a_child_whose_deletion_failed_is_refused(
         "failed",
     )
     .await?;
-    assert_schedule_refused_without_a_panic(
-        &results,
-        "Remote agent error: Invalid input: Worker is being deleted",
+    // The schedule answers the failed deletion with a retryable error, which traps the caller's
+    // invocation instead of reaching the guest.
+    assert!(
+        results.panics.is_empty(),
+        "the kept calls must not panic on the stopped state actor: {:#?}",
+        results.panics
+    );
+    assert!(
+        matches!(&results.schedule, Err(error)
+            if format!("{error:#}").contains("the agent's failed deletion blocks the request; try again")),
+        "the kept schedule must fail the caller's invocation with the failed-deletion refusal: {:?}",
+        results.schedule
     );
     assert_refused_as_being_deleted(results.calls);
     Ok(())
@@ -423,16 +462,29 @@ async fn pinned_call_racing_deletion(
     method: &str,
     suffix: &str,
 ) -> anyhow::Result<PinnedRaceAnswers> {
-    let context = TestContext::new(last_unique_id);
     let gate = Arc::new(RaceGate {
         target: Mutex::new(None),
+        target_agent: Mutex::new(None),
         armed: AtomicBool::new(false),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
     });
-    let executor = start_with_overrides(
+    let child_name = format!("race-deleting-child-{suffix}");
+    watch_panics_naming(&format!("\"{child_name}\""));
+    let KeptHandle {
+        executor,
+        caller_component,
+        target_component: counter_component,
+        caller,
+        target_worker: counter_worker,
+        ..
+    } = KeptHandle::keep_with(
+        last_unique_id,
         deps,
-        &context,
+        host_api_tests,
+        agent_counters,
+        &format!("race-deleting-caller-{suffix}"),
+        ("Counter", &child_name, "increment"),
         TestExecutorOverrides {
             wrap_component_service: Some(Arc::new({
                 let gate = gate.clone();
@@ -443,66 +495,39 @@ async fn pinned_call_racing_deletion(
                     })
                 }
             })),
+            wrap_rpc: Some(Arc::new(GatedSchedule { gate: gate.clone() }).wrap_rpc()),
             ..Default::default()
         },
     )
     .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let counter_component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let caller_name = format!("race-deleting-caller-{suffix}");
-    let child_name = format!("race-deleting-child-{suffix}");
-    watch_panics_naming(&format!("\"{child_name}\""));
-    let caller: ParsedAgentKey = agent_key!("GolemHostApi", caller_name.as_str());
-    let counter: ParsedAgentKey = agent_key!("Counter", child_name.as_str());
-    executor
-        .start_agent(&caller_component.id, caller.clone())
-        .await?;
-    let kept = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &caller,
-            "keep_agent_rpc",
-            data_value!("Counter", child_name.as_str(), "increment"),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert_eq!(kept, Ok(()));
-
-    let counter_worker = crate::agent::keyed_agent_id(counter_component.environment_id, &counter);
     let owned_counter = counter_worker.clone();
 
-    // The only forced-revision metadata lookup of the child on these paths follows the pin, in
-    // `rpc_target_worker` for a call and in `schedule_invocation` for a schedule, so the call is
-    // held there with the child pinned.
-    *gate.target.lock().unwrap() = Some(counter_component.id);
+    // A call is held at the forced-revision metadata lookup of the child that follows the pin in
+    // `rpc_target_worker`. A schedule makes no component lookup and is validated when it runs, so
+    // it is held where it enters the executor's RPC. After the release it acquires the retired
+    // generation that the cache still holds while the deletion waits before `CacheRemoved`, and
+    // its status read reaches the stopped state actor.
+    if method.contains("schedule") {
+        *gate.target_agent.lock().unwrap() = Some(owned_counter.clone());
+    } else {
+        *gate.target.lock().unwrap() = Some(counter_component.id);
+    }
     gate.armed.store(true, Ordering::Release);
-    let call = tokio::spawn({
-        let executor = executor.clone();
-        let caller_component = caller_component.clone();
-        let caller = caller.clone();
-        let method = method.to_string();
-        async move {
-            executor
-                .invoke_and_await_agent(
-                    &caller_component,
-                    &caller,
-                    &method,
-                    data_value!("increment"),
-                )
-                .await
-        }
-        .in_current_span()
-    });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered.acquire())
-        .await
-        .map_err(|_| anyhow::anyhow!("the pinned call never reached the metadata lookup"))??
-        .forget();
+    let call = executor.spawn_invoke_and_await(
+        &caller_component,
+        &caller,
+        method,
+        data_value!("increment"),
+    );
+    within(
+        CALL_TIMEOUT,
+        "the pinned call to reach its gate",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
+
+    // The deletion stops before `CacheRemoved`, then the held call goes on.
     let hook = Arc::new(GateBeforeStage {
         target: owned_counter.clone(),
         stage: WorkerDeletionStage::CacheRemoved,
@@ -516,33 +541,36 @@ async fn pinned_call_racing_deletion(
         let counter_worker = counter_worker.clone();
         async move { executor.delete_worker(&counter_worker).await }.in_current_span()
     });
-    tokio::time::timeout(Duration::from_secs(20), hook.entered.acquire())
-        .await
-        .map_err(|_| anyhow::anyhow!("the deletion never reached the gated stage"))??
-        .forget();
+    within(
+        CALL_TIMEOUT,
+        "the deletion to reach the gated stage",
+        hook.entered.acquire(),
+    )
+    .await??
+    .forget();
 
     gate.release.add_permits(1);
-    let result = tokio::time::timeout(Duration::from_secs(20), call)
-        .await
-        .map_err(|_| anyhow::anyhow!("{method} did not finish while the deletion was gated"))?;
+    let result = within(
+        CALL_TIMEOUT,
+        format!("{method} while the deletion is gated"),
+        call,
+    )
+    .await?;
 
     hook.release.add_permits(1);
-    let _ = tokio::time::timeout(Duration::from_secs(30), deleting).await;
+    let _ = within(SETTLE_TIMEOUT, "the deletion", deleting).await;
 
     let result = match result.map_err(|error| anyhow::anyhow!("the caller task failed: {error}"))? {
         Ok(result) => Ok(result.into_typed::<Result<(), String>>()?),
-        Err(error) => Err(format!("{error:#}")),
+        Err(error) => Err(error),
     };
     let caller_worker = crate::agent::keyed_agent_id(caller_component.environment_id, &caller);
     let caller_errors = executor
-        .get_oplog(
-            &caller_worker,
-            golem_common::model::oplog::OplogIndex::INITIAL,
-        )
-        .await?
+        .stored_oplog(&caller_worker.agent_id)
+        .await
         .into_iter()
-        .filter_map(|entry| match entry.entry {
-            golem_common::model::oplog::PublicOplogEntry::Error(error) => Some(error.error),
+        .filter_map(|entry| match entry {
+            OplogEntry::Error { error, .. } => Some(error),
             _ => None,
         })
         .collect();
@@ -554,10 +582,10 @@ async fn pinned_call_racing_deletion(
 }
 
 struct PinnedRaceAnswers {
-    // The guest's answer, or the rendered failure of the caller's invocation.
-    result: Result<Result<(), String>, String>,
-    // The errors of the caller's failed attempts, from its oplog.
-    caller_errors: Vec<String>,
+    // The guest's answer, or the failure of the caller's invocation.
+    result: Result<Result<(), String>, anyhow::Error>,
+    // The errors of the caller's failed attempts, from its stored oplog.
+    caller_errors: Vec<AgentError>,
     // Panics naming the child, and every state actor panic.
     panics: Vec<String>,
 }
@@ -585,10 +613,10 @@ async fn kept_handle_call_overtaken_by_the_deletion_is_not_found_without_a_panic
         .await;
         match result {
             Ok(PinnedRaceAnswers {
-                result: Ok(Err(error)),
+                result: Ok(result),
                 panics,
                 ..
-            }) if error.starts_with("RpcError::NotFound(") && panics.is_empty() => {}
+            }) if is_rpc_not_found(&result) && panics.is_empty() => {}
             Ok(PinnedRaceAnswers { result, panics, .. }) => failures.push(format!(
                 "{method}: result {result:?}, executor state-actor panics or panics naming the child: {panics:#?}"
             )),
@@ -614,10 +642,11 @@ async fn kept_handle_schedule_overtaken_by_the_deletion_is_not_found_without_a_p
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    // The deletion removes the child's durable state while the schedule is held after its pinned
-    // status read. A failed schedule traps the caller, so every attempt the caller makes must fail
-    // as not found, as the pinned calls do above, and none with an internal error from the
-    // stopped state actor.
+    // The deletion removes the child's durable state and stops its state actor while the schedule
+    // is held before it acquires the child, which the cache still holds. The schedule then reads
+    // the status of the stopped state actor. The schedule returns its error to the guest, as the
+    // pinned calls do above: not found, not an internal error from the stopped state actor, and
+    // without failing the caller's invocation.
     let answers = pinned_call_racing_deletion(
         last_unique_id,
         deps,
@@ -629,18 +658,13 @@ async fn kept_handle_schedule_overtaken_by_the_deletion_is_not_found_without_a_p
     .await?;
     assert!(answers.panics.is_empty(), "{:#?}", answers.panics);
     assert!(
-        matches!(&answers.result, Err(error) if error.contains("Not found: Worker")),
-        "the caller's invocation must fail as not found: {:?}",
+        matches!(&answers.result, Ok(result) if is_rpc_not_found(result)),
+        "the pinned schedule overtaken by the deletion must fail as not found: {:?}",
         answers.result
     );
     assert!(
-        !answers.caller_errors.is_empty()
-            && answers
-                .caller_errors
-                .iter()
-                .all(|error| error.contains("Not found: Worker")),
-        "every attempt of the pinned schedule overtaken by the deletion must fail as not found: \
-         {:#?}",
+        answers.caller_errors.is_empty(),
+        "a schedule refused as not found must not fail an attempt of the caller: {:#?}",
         answers.caller_errors
     );
     Ok(())

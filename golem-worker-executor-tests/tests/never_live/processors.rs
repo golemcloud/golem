@@ -277,10 +277,12 @@ async fn no_oplog_processor_receives_the_oplog_of_a_never_live_fork(
     *installation.lock().unwrap() = Some((
         component.id,
         InstalledPlugin {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: Default::default(),
+            installation_name: "never-live-processor".to_string(),
+            environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
             priority: PluginPriority(0),
             parameters: [("callback-url".to_string(), callback_url)].into(),
-            plugin_registration_id: PluginRegistrationId::new(),
+            plugin_registration_id: Some(PluginRegistrationId::new()),
             plugin_name: "never-live-processor".to_string(),
             plugin_version: "1".to_string(),
             oplog_processor_component_id: Some(processor.id),

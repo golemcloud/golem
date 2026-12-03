@@ -327,6 +327,47 @@ fn single_agent_compiles(#[tagged_as("scala_single_agent")] pkg: &GeneratedPacka
     compile(pkg.package_dir().as_path());
 }
 
+#[test]
+fn native_json_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::json_agent("scala");
+    let external = GeneratedPackage::new(agent.clone());
+    run_sbt_test(
+        external.package_dir().as_path(),
+        r#"
+package golem.bridge.runtime
+class StreamRuntimeTest extends munit.FunSuite {
+  test("JSON stays inline through native and public codecs") {
+    val codec = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"json","value":{}}}""")
+    List("""{"b":[1,null,{"x":"y"}],"a":false}""", "[null,true]", "\"text\"", "1.5", "false", "null").foreach { text =>
+      val value = SchemaValue.JsonValue(text)
+      val parsed = json.Json.parse(text).toOption.get
+      assertEquals(SchemaValueCodec.asJson(value), parsed)
+      assertEquals(SchemaValueCodec.fromJson(SchemaValueCodec.toJson(value)), Right(value))
+      assertEquals(codec.encodeApplication(value), parsed)
+    }
+    List("{", "", "null trailing").foreach { text =>
+      intercept[BridgeException](SchemaValueCodec.asJson(SchemaValue.JsonValue(text)))
+      intercept[BridgeException](codec.encode(SchemaValue.JsonValue(text)))
+    }
+    intercept[BridgeException](SchemaValueCodec.asJson(SchemaValue.StringValue("{}")))
+    intercept[BridgeException](codec.encode(SchemaValue.StringValue("{}")))
+  }
+}
+"#,
+    );
+    let guest = GeneratedPackage::new_with_mode(agent, ScalaBridgeMode::GuestWasmRpc);
+    compile_guest_if_enabled(guest.package_dir().as_path());
+}
+
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("scala");
+    let external = GeneratedPackage::new(agent.clone());
+    compile(external.package_dir().as_path());
+    let guest = GeneratedPackage::new_with_mode(agent, ScalaBridgeMode::GuestWasmRpc);
+    compile_guest_if_enabled(guest.package_dir().as_path());
+}
+
 fn native_uuid_agent() -> AgentTypeSchema {
     agent(
         "UuidAgent",
@@ -606,14 +647,15 @@ class StreamRuntimeTest extends munit.FunSuite {
     intercept[BridgeException](codec.encode(ListValue(List(stream, stream))))
     assertEquals(codec.decode(codec.encode(value)), value)
   }
-  test("prepared recursive schemas share no invocation state and retain numeric restrictions") {
+  test("prepared recursive schemas share no invocation state and leave numeric restrictions to the server") {
     val codec = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"ref","value":{"id":"node"}},"defs":[{"id":"node","body":{"kind":"record","value":{"fields":[{"name":"n","body":{"kind":"u8","value":{"restrictions":{"min":{"kind":"unsigned","value":10},"max":{"kind":"unsigned","value":20}}}}},{"name":"children","body":{"kind":"list","value":{"element":{"kind":"ref","value":{"id":"node"}}}}}]}}}]}""")
     val leaf = RecordValue(List(U8Value(10), ListValue(Nil)))
     val value = RecordValue(List(U8Value(20), ListValue(List(leaf))))
     val calls = (0 until 8).map(_ => scala.concurrent.Future(codec.decode(codec.encode(value)))(scala.concurrent.ExecutionContext.global))
     calls.foreach(call => assertEquals(scala.concurrent.Await.result(call, scala.concurrent.duration.Duration(10, "seconds")), value))
-    for (invalid <- List(9, 21)) {
-      intercept[BridgeException](codec.encode(RecordValue(List(U8Value(15), ListValue(List(RecordValue(List(U8Value(invalid), ListValue(Nil)))))))))
+    for (restricted <- List(9, 21)) {
+      val outside = RecordValue(List(U8Value(15), ListValue(List(RecordValue(List(U8Value(restricted), ListValue(Nil)))))))
+      assertEquals(codec.decode(codec.encode(outside)), outside)
     }
     assertEquals(codec.decode(codec.encode(value)), value)
   }
@@ -738,6 +780,7 @@ class StreamRuntimeTest extends munit.FunSuite {
     def acceptance(attempt: String = "attempt", agent: Json = Json.string(agentId), acceptedKey: String = key): Json =
       Json.parse(StreamSessionProtocol.message("invocationAccepted", Vector(
         "attemptId" -> Json.string(attempt),
+        "invocationId" -> Json.string(s"weather.$acceptedKey"),
         "agentId" -> agent,
         "idempotencyKey" -> Json.string(acceptedKey), "sessionToken" -> Json.string("session"), "mappings" -> Json.arr(Vector.empty)))).toOption.get
     val message = acceptance()
@@ -1120,7 +1163,10 @@ class StreamRuntimeTest extends munit.FunSuite {
     val encoded = codec.encode(value)
     assertEquals(encoded.render, """{"kind":"record","value":{"fields":[{"kind":"s64","value":"-9223372036854775808"},{"kind":"binary","value":{"bytes":[0,255],"mimeType":"application/octet-stream"}}]}}""")
     assertEquals(codec.decode(encoded), value)
-    intercept[BridgeException](codec.decode(Json.parse("""{"kind":"record","value":{"fields":[{"kind":"s64","value":"1"},{"kind":"binary","value":{"bytes":[0],"mimeType":"application/octet-stream"}}]}}""").toOption.get))
+    assertEquals(
+      codec.decode(Json.parse("""{"kind":"record","value":{"fields":[{"kind":"s64","value":"1"},{"kind":"binary","value":{"bytes":[0],"mimeType":"text/plain"}}]}}""").toOption.get),
+      SchemaValue.RecordValue(List(SchemaValue.S64Value(1), SchemaValue.BinaryValue(Vector[Byte](0), Some("text/plain"))))
+    )
   }
 
   test("config application JSON preserves reserved-looking fields and nested sums") {
@@ -1160,22 +1206,21 @@ class StreamRuntimeTest extends munit.FunSuite {
     val decoded = BridgeProtocol.decodeAgentInvocationResult(response).toOption.get.result.get
     assertEquals(decoded, SchemaValue.U32Value(5))
     val expected = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"u32","value":{"restrictions":{"min":{"kind":"unsigned","value":10}}}}}""")
-    intercept[BridgeException](expected.encode(decoded))
+    assertEquals(expected.decode(expected.encode(decoded)), decoded)
   }
 
-  test("public codec enforces quantity bounds restrictions unions and integer boundaries") {
+  test("public codec checks quantity units, unions and integer boundaries, not restrictions") {
     val quantity = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"quantity","value":{"spec":{"baseUnit":"m","allowedSuffixes":["cm"],"min":{"mantissa":1,"scale":0,"unit":"m"},"max":{"mantissa":200,"scale":0,"unit":"m"}}}}}""")
     val q = SchemaValue.QuantityValue(150, 0, "cm")
     assertEquals(quantity.decode(quantity.encode(q)), q)
-    intercept[BridgeException](quantity.decode(Json.parse("""{"kind":"quantity","value":{"mantissa":"201","scale":0,"unit":"cm"}}""").toOption.get))
+    assertEquals(
+      quantity.decode(Json.parse("""{"kind":"quantity","value":{"mantissa":"201","scale":0,"unit":"cm"}}""").toOption.get),
+      SchemaValue.QuantityValue(201, 0, "cm")
+    )
     intercept[BridgeException](quantity.decode(Json.parse("""{"kind":"quantity","value":{"mantissa":"1","scale":0,"unit":"km"}}""").toOption.get))
 
-    val overflowing = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"quantity","value":{"spec":{"baseUnit":"m","allowedSuffixes":[],"min":{"mantissa":1,"scale":-2147483648,"unit":"m"}}}}}""")
-    intercept[BridgeException](overflowing.decode(Json.parse("""{"kind":"quantity","value":{"mantissa":"1","scale":2147483647,"unit":"m"}}""").toOption.get))
-
     val bounded = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"u32","value":{"restrictions":{"min":{"kind":"unsigned","value":10},"max":{"kind":"unsigned","value":20}}}}}""")
-    assertEquals(bounded.decode(Json.parse("""{"kind":"u32","value":15}""").toOption.get), SchemaValue.U32Value(15))
-    intercept[BridgeException](bounded.decode(Json.parse("""{"kind":"u32","value":9}""").toOption.get))
+    assertEquals(bounded.decode(Json.parse("""{"kind":"u32","value":9}""").toOption.get), SchemaValue.U32Value(9))
 
     val union = PublicValueCodec.fromSchemaGraphJson("""{"root":{"kind":"union","value":{"spec":{"branches":[{"tag":"command","body":{"kind":"string","value":{}},"discriminator":{"rule":"prefix","value":{"prefix":"cmd:"}}}]}}}}""")
     val unionValue = SchemaValue.UnionValue("command", SchemaValue.StringValue("cmd:run"))
@@ -1585,9 +1630,8 @@ fn guest_recursive_stream_matrix_compiles() {
         // Only the stream-free status method retains fire-and-forget forms.
         assert_eq!(source.matches("def trigger(").count(), 1);
         assert_eq!(source.matches("def scheduleAt(").count(), 1);
-        assert_eq!(source.matches("def scheduleCancelableAt(").count(), 1);
-        // Each method has a cancelable call and a scoped cancelable call.
-        assert_eq!(source.matches("def cancelable(").count(), 16);
+        assert!(!source.contains("def scheduleCancelableAt("));
+        assert!(!source.contains("def cancelable("));
         compile_guest_if_enabled(dir.as_path());
     }
 }
@@ -1619,7 +1663,7 @@ fn guest_untyped_stream_is_rejected() {
 
 /// Guest agent bridges expose the Scala SDK RPC surface: constructors resolve
 /// remote agents through `RemoteAgentClient`, methods invoke Wasm RPC via
-/// `asyncInvokeAndAwait`, and the generated Scala.js build is ready for a real
+/// `invokeAndAwait`, `trigger` and `schedule`, and the generated Scala.js build is ready for a real
 /// compile once the in-tree Scala SDK has been published locally.
 #[test]
 fn guest_agent_client_surface_targets_scala_sdk_rpc() {
@@ -1656,15 +1700,34 @@ fn guest_agent_client_surface_targets_scala_sdk_rpc() {
     assert!(client_source.contains(
         "_root_.golem.runtime.rpc.AgentIdentity.create(agentTypeName, constructorPayload, options)"
     ));
-    assert!(client_source.contains(
-        "def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[CounterAgentRemote]"
-    ));
+    assert!(
+        client_source.contains("def getById(agentId: _root_.golem.AgentId): CounterAgentRemote =")
+    );
     assert!(client_source.contains(
         "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()"
     ));
-    assert!(client_source.contains("resolved.asyncInvokeAndAwait"));
-    assert!(client_source.contains("resolved.cancelableAsyncInvokeAndAwait"));
-    assert!(client_source.contains("_root_.golem.runtime.rpc.CancellationToken"));
+    assert!(client_source.contains("resolved.invokeAndAwait(\"increment\""));
+    assert!(client_source.contains(
+        "def trigger(amount: _root_.golem.UInt): _root_.scala.concurrent.Future[_root_.golem.runtime.rpc.Invocation[_root_.golem.UInt]]"
+    ));
+    assert!(client_source.contains(
+        "def scheduleAt(amount: _root_.golem.UInt, when: _root_.java.time.Instant): _root_.scala.concurrent.Future[_root_.golem.runtime.rpc.Invocation[_root_.golem.UInt]]"
+    ));
+    assert!(
+        client_source.contains("resolved.trigger[_root_.golem.UInt](\"increment\", parameters)")
+    );
+    for removed in [
+        "def cancelable(",
+        "def scheduleCancelableAt(",
+        "CancellationToken",
+        "asyncInvokeAndAwait",
+        "InvocationReceipt",
+    ] {
+        assert!(
+            !client_source.contains(removed),
+            "removed API {removed} is generated:\n{client_source}"
+        );
+    }
     assert!(client_source.contains("_root_.golem.host.SchemaWireInterop.valueTreeToJs"));
     assert!(client_source.contains("_root_.golem.host.SchemaWireInterop.valueTreeFromJs"));
     assert!(client_source.contains("ConcreteCodec.derived[_root_.golem.UInt]"));
@@ -1700,7 +1763,7 @@ fn guest_awaited_calls_take_a_scope_card_and_reserve_its_member_names() {
                             field("card", SchemaType::permission_card(Default::default())),
                             field("__scopeCard", SchemaType::u32()),
                             field("__await", SchemaType::u32()),
-                            field("__cancelable", SchemaType::u32()),
+                            field("__invocation", SchemaType::u32()),
                         ],
                         Some(ref_to("golem-scope-card-call")),
                     ),
@@ -1742,7 +1805,7 @@ fn guest_awaited_calls_take_a_scope_card_and_reserve_its_member_names() {
         assert!(source.contains("AgentClientRuntime.awaitedValueInput(__scopeCard)"));
         assert!(source.contains("__input.call(resolved."));
         // User parameters named like internal parameters are renamed.
-        for param in ["__scopeCard", "__await", "__cancelable"] {
+        for param in ["__scopeCard", "__await", "__invocation"] {
             assert!(
                 source.contains(&format!("{param}_2: _root_.golem.UInt")),
                 "{param} is not renamed"
@@ -1774,11 +1837,10 @@ fn guest_awaited_calls_take_a_scope_card_and_reserve_its_member_names() {
         let unscoped: Vec<&str> = source
             .lines()
             .filter(|line| {
-                line.contains("resolved.invoke")
+                line.contains("resolved.trigger")
                     || line.contains("resolved.schedule")
                     || line.contains("def trigger(")
                     || line.contains("def scheduleAt(")
-                    || line.contains("def scheduleCancelableAt(")
             })
             .collect();
         // One trigger per agent method.
@@ -1846,14 +1908,23 @@ fn guest_ephemeral_agent_uses_per_invocation_identity() {
     }
     assert!(!client_source.contains("Future[EphemeralAgentRemote]"));
     assert!(client_source.contains("_root_.golem.runtime.rpc.InvocationResult[_root_.scala.Unit]"));
-    assert!(
-        client_source
-            .contains("_root_.golem.runtime.rpc.CancelableAsyncInvocation[_root_.scala.Unit]")
-    );
-    assert!(client_source.contains("resolved.cancelableAsyncInvokeAndAwaitWithMetadata("));
-    assert!(client_source.contains("resolved.invokeWithMetadata("));
-    assert!(client_source.contains("resolved.scheduleInvocationWithMetadata("));
-    assert!(client_source.contains("resolved.scheduleCancelableInvocationWithMetadata("));
+    assert!(client_source.contains("InvocationResult(__invocation.metadata, __decoded)"));
+    assert!(client_source.contains(
+        "_root_.scala.concurrent.Future[_root_.golem.runtime.rpc.Invocation[_root_.scala.Unit]]"
+    ));
+    assert!(client_source.contains("resolved.invokeAndAwait("));
+    assert!(client_source.contains("resolved.trigger[_root_.scala.Unit]("));
+    assert!(client_source.contains("resolved.schedule[_root_.scala.Unit]("));
+    for removed in [
+        "CancelableAsyncInvocation",
+        "InvocationReceipt",
+        "CancellationToken",
+    ] {
+        assert!(
+            !client_source.contains(removed),
+            "unexpected {removed}:\n{client_source}"
+        );
+    }
     assert!(client_source.contains("EphemeralAgentRemote"));
 
     compile_guest_if_enabled(dir.as_path());
@@ -1887,7 +1958,7 @@ fn guest_durable_constructors_use_agent_identity() {
         "def create(name: _root_.scala.Predef.String, keyed: _root_.scala.Boolean = false, region: _root_.scala.Option[_root_.scala.Predef.String] = _root_.scala.None, env: _root_.scala.Predef.Map[_root_.scala.Predef.String, _root_.scala.Predef.String] = _root_.scala.Predef.Map.empty): _root_.scala.concurrent.Future[DurableAgentRemote] =",
         "_root_.golem.runtime.rpc.CreateOptions(keyed, agentConfig, env)",
         "_root_.golem.runtime.rpc.AgentIdentity.create(agentTypeName, constructorPayload, options)",
-        "def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[DurableAgentRemote] =",
+        "def getById(agentId: _root_.golem.AgentId): DurableAgentRemote =",
         "_root_.golem.runtime.rpc.AgentIdentity.getById(agentTypeName, agentId)",
         "def agentId(): _root_.scala.concurrent.Future[_root_.golem.AgentId] = resolved.agentId()",
     ] {

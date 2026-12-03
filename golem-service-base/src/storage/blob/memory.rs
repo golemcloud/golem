@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::config::S3BlobStorageConfig;
+use crate::storage::blob::s3::{
+    S3BlobStorageFactory, S3StartupNamespace, startup_failure, startup_scopes,
+};
 use crate::storage::blob::{
-    BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobRangeStream, BlobStorageBackend,
+    BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageBackend,
     BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent,
     blob_child_path, validate_range,
 };
@@ -27,8 +31,45 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     pin::Pin,
+    sync::Arc,
 };
 use tokio::sync::RwLock;
+
+/// Returns prepared storage or a prepared failure after configuration validation.
+#[derive(Debug)]
+pub struct InMemoryS3BlobStorageFactory {
+    result: Result<Arc<InMemoryBlobStorage>, Error>,
+}
+
+impl InMemoryS3BlobStorageFactory {
+    pub fn ready(storage: Arc<InMemoryBlobStorage>) -> Self {
+        Self {
+            result: Ok(storage),
+        }
+    }
+
+    /// Returns the prepared failure for any valid configuration.
+    pub fn failed(error: impl Into<Error>) -> Self {
+        Self {
+            result: Err(error.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl S3BlobStorageFactory for InMemoryS3BlobStorageFactory {
+    async fn create(
+        self,
+        config: S3BlobStorageConfig,
+        startup_namespaces: &[S3StartupNamespace],
+    ) -> Result<Arc<dyn BlobStorage>, Error> {
+        config.validate()?;
+        let scopes = startup_scopes(&config, startup_namespaces)?;
+        self.result
+            .map(|storage| storage as Arc<dyn BlobStorage>)
+            .map_err(|error| startup_failure(scopes[0].0, error))
+    }
+}
 
 /// The place of one blob, or of one directory that `create_dir` made.
 ///
@@ -238,6 +279,23 @@ impl InMemoryBlobStorage {
 
 #[async_trait]
 impl BlobStorageBackend for InMemoryBlobStorage {
+    async fn put_published_file_if_absent_at(
+        &self,
+        path: &NormalizedBlobPath<'_>,
+        file: tempfile::NamedTempFile,
+    ) -> Result<PutIfAbsent, Error> {
+        let key = Self::blob_key(BlobStorageNamespace::PublishedBlobs, path)?;
+        // This backend is itself the in-memory store. Keep only the stored copy.
+        let mut storage = self.data.write().await;
+        match storage.entry(key) {
+            std::collections::btree_map::Entry::Occupied(_) => Ok(PutIfAbsent::AlreadyExists),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(Self::file_entry(tokio::fs::read(file.path()).await?.into()));
+                Ok(PutIfAbsent::Written)
+            }
+        }
+    }
+
     async fn get_raw_at(
         &self,
         _target_label: &'static str,
@@ -263,6 +321,19 @@ impl BlobStorageBackend for InMemoryBlobStorage {
         let key = Self::blob_key(namespace, path)?;
         let data = self.data.read().await;
         Ok(data.get(&key).and_then(|entry| match entry {
+            Entry::File { data, .. } if key.namespace == BlobStorageNamespace::PublishedBlobs => {
+                let data = data.clone();
+                Some(
+                    Box::pin(futures::stream::unfold(data, |mut data| async move {
+                        if data.is_empty() {
+                            None
+                        } else {
+                            let block = data.split_to(data.len().min(BLOB_STREAM_CHUNK_SIZE));
+                            Some((Ok(block), data))
+                        }
+                    })) as BoxStream<'static, _>,
+                )
+            }
             Entry::File { data, .. } => {
                 let stream = tokio_stream::once(Ok(data.clone()));
                 let boxed: Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> =

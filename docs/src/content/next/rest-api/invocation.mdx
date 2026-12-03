@@ -43,7 +43,7 @@ cursor|string|No|-
 }
 ```
 
-## Find the invocations that the caller started on an agent with an idempotency key
+## Find the invocations that the caller started with an idempotency key
 
 Path|Method|Protected
 ---|---|---
@@ -54,12 +54,16 @@ command the agent ran, including those a later revision removed. A removed metho
 found only while one of its invocations has the method name outside an external payload;
 otherwise pass `operation`. A caller without a scope, and a key used through an HTTP
 route, find nothing. No match is `404`.
+With `tool`, match each currently deployed command, or only `command` when given.
+With both `agent` and `tool`, match hosted tool invocations on that agent.
 
 **Query Parameters**
 
 Name|Type|Required|Description
 ---|---|---|---
-agent|string|Yes|The agent ID
+agent|string|No|The agent ID
+tool|string|No|The tool name; with an agent, finds invocations hosted on that agent
+command|string|No|Only this command path; without it, finds every command of the tool
 operation|string|No|Only the invocation of this method name or `tool:<tool>/<command path>`
 
 **Example Response JSON**
@@ -86,6 +90,12 @@ operation|string|No|Only the invocation of this method name or `tool:<tool>/<com
 Path|Method|Protected
 ---|---|---
 `/v1/runtime/envs/{environment_id}/invocations/{invocation_id}`|GET|Yes
+
+**Query Parameters**
+
+Name|Type|Required|Description
+---|---|---|---
+include|#/components/schemas/OplogInclude|No|Include verified claims after authorization to read the invocation's request entry.
 
 **Example Response JSON**
 
@@ -155,6 +165,35 @@ Path|Method|Protected
         "value": true
       }
     }
+  },
+  "caller": {
+    "original": {
+      "kind": "user",
+      "pair": {
+        "issuer": "string",
+        "subject": "string"
+      },
+      "authenticatedAt": "2019-08-24T14:15:22Z",
+      "claims": {}
+    },
+    "immediate": {
+      "kind": "user",
+      "pair": {
+        "issuer": "string",
+        "subject": "string"
+      },
+      "authenticatedAt": "2019-08-24T14:15:22Z",
+      "claims": {}
+    },
+    "tokens": [
+      {
+        "id": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+        "maker": {
+          "issuer": "string",
+          "subject": "string"
+        }
+      }
+    ]
   }
 }
 ```
@@ -189,10 +228,11 @@ Status Code|Description|Body
 ---|---|---
 400||`{"code":"string","errors":["string"]}`
 401||`{"code":"string","error":"string"}`
-403||`{"code":"string","error":"string"}`
+403||`{"code":"string","error":"string","missingGrant":"string"}`
 404||`{"code":"string","error":"string"}`
 409||`{"code":"string","error":"string"}`
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
+503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

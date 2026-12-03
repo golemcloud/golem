@@ -122,6 +122,10 @@ pub struct DroppedCall {
     pub(super) function_type: DurableFunctionType,
     pub(super) request_upload: PendingUpload,
     pub(super) entity_admission: bool,
+    /// The guest dropped the call before its host function registered the span it closes on
+    /// cancellation, and no span observer owns the span that its `Start` opened. The
+    /// `Cancelled` closes that span.
+    pub(super) close_start_span: bool,
     pub(super) span_finished: Option<golem_common::model::oplog::SpanFinished>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
     /// The dropped call's own trap classification, captured from its execution scope at drop time.
@@ -197,25 +201,28 @@ impl DroppedCall {
         } else {
             partial
         };
-        let span_finished = if self.entity_admission && self.span_finished.is_none() {
-            let entry = oplog.read(self.start_idx).await?;
-            let OplogEntry::Start {
-                span_started: Some(span),
-                ..
-            } = entry
-            else {
-                return Err(WorkerExecutorError::runtime(
-                    "accepted entity admission has no opening span",
-                ));
+        let span_finished =
+            if (self.entity_admission || self.close_start_span) && self.span_finished.is_none() {
+                let span = match oplog.read(self.start_idx).await? {
+                    OplogEntry::Start { span_started, .. } => span_started,
+                    _ => None,
+                };
+                match span {
+                    Some(span) => Some(golem_common::model::oplog::SpanFinished {
+                        span_id: span.span_id,
+                        finished_at: Timestamp::now_utc(),
+                        outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
+                    }),
+                    None if self.entity_admission => {
+                        return Err(WorkerExecutorError::runtime(
+                            "accepted entity admission has no opening span",
+                        ));
+                    }
+                    None => None,
+                }
+            } else {
+                self.span_finished.clone()
             };
-            Some(golem_common::model::oplog::SpanFinished {
-                span_id: span.span_id,
-                finished_at: Timestamp::now_utc(),
-                outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
-            })
-        } else {
-            self.span_finished.clone()
-        };
         let cancelled = OplogEntry::Cancelled {
             timestamp: Timestamp::now_utc(),
             start_index: self.start_idx,
@@ -550,8 +557,8 @@ pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
 }
 
-/// Waits for the natural end of replay and for an invocation that drives the live work
-/// ([`ReplayState::await_driving_invocation`]), and switches the Store to live there, so a
+/// Waits for the natural end of replay and for an invocation that the recorded history did not
+/// close ([`ReplayState::await_unclosed_invocation`]), and switches the Store to live there, so a
 /// guest drop whose cancellation the recorded run never persisted can record it live.
 pub(crate) async fn continue_live_at_natural_tail_end_access<T, D, Ctx>(
     store: &(impl DurableAccess<T, D> + ?Sized),
@@ -571,7 +578,7 @@ where
     loop {
         replay.await_natural_tail_end(Some(activity)).await?;
         if primary {
-            replay.await_driving_invocation(activity).await;
+            replay.await_unclosed_invocation(activity).await;
         }
         let transition = store.with(|mut access| {
             get_ctx(access.data_mut())
@@ -887,6 +894,7 @@ pub(super) mod tests {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         }
     }
 
@@ -918,6 +926,7 @@ pub(super) mod tests {
             oplog.current_oplog_index().await,
             None,
             false,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
@@ -967,7 +976,6 @@ pub(super) mod tests {
                 function_name: golem_common::model::oplog::host_functions::P3HttpClientSend::HOST_FUNCTION_NAME,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(OplogPayload::Inline(Box::new(golem_common::model::oplog::HostRequestNoInput {}.into()))),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
@@ -1100,7 +1108,6 @@ pub(super) mod tests {
                 timestamp: Timestamp::now_utc(),
                 parent_start_index: None,
                 observational_owner: None,
-                driver: None,
                 function_name: other_name.clone(),
                 invocation_id: None,
                 request: Some(OplogPayload::Inline(Box::new(

@@ -110,12 +110,12 @@ fn guest_rust_streaming_matrix_compiles_native_producers_and_consumers() {
         "pairs",
         "tree_items",
     ] {
-        assert!(!source.contains(&format!("pub fn trigger_{method}(")));
-        assert!(!source.contains(&format!("pub fn schedule_{method}(")));
-        assert!(!source.contains(&format!("pub fn schedule_cancelable_{method}(")));
+        assert!(!source.contains(&format!("fn trigger_{method}(")));
+        assert!(!source.contains(&format!("fn schedule_{method}(")));
     }
-    assert!(source.contains("pub fn trigger_status("));
-    assert!(source.contains("pub fn schedule_status("));
+    assert!(source.contains("pub async fn trigger_status("));
+    assert!(source.contains("pub async fn schedule_status("));
+    assert!(!source.contains("schedule_cancelable"));
     let parsed = syn::parse_file(&source).unwrap();
     let mut factory_count = 0;
     let mut codec_count = 0;
@@ -479,21 +479,32 @@ fn guest_generation_uses_logical_ephemeral_proxies_and_invocation_metadata() {
 
     let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
     for ephemeral_shape in [
-        "pub use golem_rust::agentic::EphemeralInvocationResult",
+        "golem_rust::InvocationOutput<",
         "pub fn upsert(",
         "golem_rust::agentic::__upsert_agent(\n                \"AlphaAgent\",\n                constructor_value,\n            )",
-        "async_invoke_and_await",
-        ".invoke(",
-        "schedule_invocation",
-        "schedule_cancelable_invocation",
+        "golem_rust::permissions::__invoke_and_await(",
+        ".trigger(\"run\"",
+        ".schedule(__golem_bridge_scheduled_time",
     ] {
         assert!(
-            lib_rs.contains(ephemeral_shape),
+            without_whitespace(&lib_rs).contains(&without_whitespace(ephemeral_shape)),
             "missing ephemeral guest wasm-rpc API shape {ephemeral_shape}:\n{lib_rs}"
         );
     }
     assert!(!lib_rs.contains("pub struct AlphaAgentInvocationResult"));
     assert!(!lib_rs.contains("_with_metadata"));
+    for removed in [
+        "EphemeralInvocationResult",
+        "async_invoke_and_await",
+        "schedule_invocation",
+        "schedule_cancelable",
+        "CancellationToken",
+    ] {
+        assert!(
+            !lib_rs.contains(removed),
+            "removed guest wasm-rpc API shape {removed}:\n{lib_rs}"
+        );
+    }
     for absent in [
         "pub async fn create(",
         "pub fn get_by_id(",
@@ -644,12 +655,12 @@ fn guest_generation_compiles_host_managed_capability_methods() {
     }
     assert_eq!(
         lib_rs
-            .matches("golem_rust::permissions::__async_invoke_and_await")
+            .matches("golem_rust::permissions::__invoke_and_await")
             .count(),
         7,
         "every awaited call, and only awaited calls, must go through the scope-card helper:\n{lib_rs}"
     );
-    assert!(!lib_rs.contains("wasm_rpc.async_invoke_and_await"));
+    assert!(!lib_rs.contains("wasm_rpc.invoke_and_await"));
     // Every awaited implementation resolves the scope card before it encodes
     // the input, so a dropped default fails before any argument card moves.
     let impls = lib_rs
@@ -1523,9 +1534,10 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
     assert!(cargo_toml.contains("name = \"alpha-agent-guest-client\""));
     assert!(cargo_toml.contains("golem-rust"));
     assert!(cargo_toml.contains("export_golem_agentic"));
-    assert!(cargo_toml.contains("chrono = \"0.4.42\""));
+    assert!(cargo_toml.contains("jiff = \"1.0.1\""));
     assert!(
-        cargo_toml.contains("features = [\"export_golem_agentic\", \"macro\"]"),
+        cargo_toml
+            .contains("features = [\"export_golem_agentic\", \"macro\", \"serde_json_types\"]"),
         "{cargo_toml}"
     );
     assert!(cargo_toml.contains("url = \"2.5.7\""));
@@ -1549,23 +1561,23 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
         "golem_rust::agentic::__create_agent(",
         "golem_rust::agentic::__get_agent_by_id(\"AlphaAgent\", agent_id)",
         "pub async fn run(\n        &self,\n        value: i32,",
-        "pub fn trigger_run(\n        &self,\n        value: i32,",
-        "pub fn schedule_run(\n        &self,\n        value: i32,\n        golem_bridge_scheduled_time: golem_rust::ScheduledTime,",
-        "pub fn schedule_cancelable_run(\n        &self,\n        value: i32,\n        golem_bridge_scheduled_time: golem_rust::ScheduledTime,",
-        "async_invoke_and_await",
+        "pub async fn trigger_run(\n        &self,\n        value: i32,\n    ) -> Result<golem_rust::Invocation<",
+        "pub async fn schedule_run(\n        &self,\n        value: i32,\n        golem_bridge_scheduled_time: golem_rust::ScheduledTime,\n    ) -> Result<golem_rust::Invocation<",
+        "golem_rust::permissions::__invoke_and_await(",
         "WireReader::new",
-        ".invoke(",
-        "schedule_invocation",
-        "schedule_cancelable_invocation",
+        ".trigger(\"run\"",
+        ".schedule(golem_bridge_scheduled_time",
         "MissingResult",
+        "CannotCancelRunning { message: String }",
     ] {
         assert!(
-            lib_rs.contains(guest_shape),
+            without_whitespace(&lib_rs).contains(&without_whitespace(guest_shape)),
             "missing guest wasm-rpc API shape {guest_shape}:\n{lib_rs}"
         );
     }
-    assert!(!lib_rs.contains("pub fn __golem_bridge_trigger_run"));
-    assert!(!lib_rs.contains("pub fn __golem_bridge_schedule_run"));
+    assert!(!lib_rs.contains("fn __golem_bridge_trigger_run"));
+    assert!(!lib_rs.contains("fn __golem_bridge_schedule_run"));
+    assert!(!lib_rs.contains("schedule_cancelable"));
     assert!(!lib_rs.contains("golem_client"));
     assert!(!lib_rs.contains("reqwest"));
     assert!(!lib_rs.contains("constructor_parameters"));
@@ -2552,9 +2564,11 @@ fn minimal_agent_type(type_name: &str) -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
@@ -2816,6 +2830,42 @@ fn colliding_names_tool() -> Tool {
             nodes: vec![root, sub],
         },
         schema: SchemaGraph::empty(),
+    }
+}
+
+#[test]
+fn native_json_clients_compile_in_both_modes() {
+    for mode in [RustBridgeMode::ExternalRest, RustBridgeMode::GuestWasmRpc] {
+        let dir = TempDir::new().unwrap();
+        let package_dir = Utf8Path::from_path(dir.path()).unwrap();
+        RustBridgeGenerator::new_with_mode(
+            crate::bridge_gen::fixtures::json_agent("rust"),
+            package_dir,
+            true,
+            mode,
+        )
+        .unwrap()
+        .generate()
+        .unwrap();
+        cargo_check(package_dir);
+    }
+}
+
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    for mode in [RustBridgeMode::ExternalRest, RustBridgeMode::GuestWasmRpc] {
+        let dir = TempDir::new().unwrap();
+        let package_dir = Utf8Path::from_path(dir.path()).unwrap();
+        RustBridgeGenerator::new_with_mode(
+            crate::bridge_gen::fixtures::a2a_handler_agent("rust"),
+            package_dir,
+            true,
+            mode,
+        )
+        .unwrap()
+        .generate()
+        .unwrap();
+        cargo_check(package_dir);
     }
 }
 
@@ -3320,40 +3370,40 @@ fn time_url_agent() -> AgentTypeSchema {
 
 fn assert_time_url_types(source: &str) {
     for expected in [
-        "pub at: chrono::DateTime<chrono::Utc>",
-        "pub every: chrono::TimeDelta",
+        "pub at: jiff::Timestamp",
+        "pub every: jiff::SignedDuration",
         "pub link: url::Url",
         "pub file: String",
         "pub labels: Vec<(String, u32)>",
-        "pub next: Option<chrono::DateTime<chrono::Utc>>",
+        "pub next: Option<jiff::Timestamp>",
     ] {
         assert!(source.contains(expected), "missing {expected}:\n{source}");
     }
 }
 
 const TIME_URL_FIXTURE: &str = r#"
-        fn at() -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::parse_from_rfc3339("2026-01-02T05:04:05.123456789+02:00").unwrap().with_timezone(&chrono::Utc)
+        fn at() -> jiff::Timestamp {
+            "2026-01-02T05:04:05.123456789+02:00".parse().unwrap()
         }
 
         fn schedule() -> Schedule {
             Schedule {
                 at: at(),
-                every: chrono::TimeDelta::nanoseconds(-1_500_000_001),
+                every: jiff::SignedDuration::from_nanos(-1_500_000_001),
                 link: url::Url::parse("https://example.com/a?b=c").unwrap(),
                 file: "/data/report.txt".to_string(),
                 labels: vec![("z".to_string(), 1), ("a".to_string(), 2), ("z".to_string(), 3)],
-                next: Some(chrono::DateTime::from_timestamp(0, 0).unwrap()),
+                next: Some(jiff::Timestamp::UNIX_EPOCH),
             }
         }
 
-        fn year(year: i32) -> chrono::DateTime<chrono::Utc> {
-            chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc()
+        fn year(year: i16) -> jiff::Timestamp {
+            jiff::civil::date(year, 1, 1).at(0, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).unwrap().timestamp()
         }
 "#;
 
 #[test]
-fn external_datetime_duration_url_use_chrono_and_url_types() {
+fn external_datetime_duration_url_use_jiff_and_url_types() {
     let dir = TempDir::new().unwrap();
     let package_dir = Utf8Path::from_path(dir.path())
         .unwrap()
@@ -3366,10 +3416,7 @@ fn external_datetime_duration_url_use_chrono_and_url_types() {
     let lib_path = package_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path).unwrap();
     assert_time_url_types(&source);
-    assert!(
-        source.contains("until: chrono::DateTime<chrono::Utc>"),
-        "{source}"
-    );
+    assert!(source.contains("until: jiff::Timestamp"), "{source}");
 
     let client_module = "mod __golem_bridge_client {\n    use super::*;\n";
     assert!(source.contains(client_module), "{source}");
@@ -3413,14 +3460,14 @@ fn external_datetime_duration_url_use_chrono_and_url_types() {
         fn duration_covers_the_s64_nanosecond_range() {
             for nanoseconds in [i64::MIN, i64::MAX] {
                 let mut value = schedule();
-                value.every = chrono::TimeDelta::nanoseconds(nanoseconds);
+                value.every = jiff::SignedDuration::from_nanos(nanoseconds);
                 let fields = encoded_fields_of(value);
                 assert_eq!(fields[1], SchemaValue::Duration(DurationValuePayload { nanoseconds }));
                 let decoded = decode_Schedule(SchemaValue::Record { fields }).unwrap();
-                assert_eq!(decoded.every.num_nanoseconds(), Some(nanoseconds));
+                assert_eq!(decoded.every.as_nanos(), i128::from(nanoseconds));
             }
             let mut value = schedule();
-            value.every = chrono::TimeDelta::MAX;
+            value.every = jiff::SignedDuration::MAX;
             let error = encode_Schedule(value).unwrap_err();
             assert!(error.contains("nanosecond range"), "{error}");
         }
@@ -3437,7 +3484,9 @@ fn external_datetime_duration_url_use_chrono_and_url_types() {
                 value.at = year(edge);
                 assert!(encode_Schedule(value).is_ok());
             }
-            for outside in [-1, 10000] {
+            // Jiff cannot represent year 10000; negative years still need schema validation.
+            assert!("+010000-01-01T00:00:00Z".parse::<jiff::Timestamp>().is_err());
+            for outside in [-1, -9998] {
                 let mut value = schedule();
                 value.next = Some(year(outside));
                 let error = encode_Schedule(value).unwrap_err();
@@ -3488,7 +3537,7 @@ fn external_datetime_duration_url_use_chrono_and_url_types() {
 }
 
 #[test]
-fn guest_datetime_duration_url_use_chrono_and_url_types() {
+fn guest_datetime_duration_url_use_jiff_and_url_types() {
     let dir = TempDir::new().unwrap();
     let package_dir = Utf8Path::from_path(dir.path())
         .unwrap()
@@ -3537,7 +3586,7 @@ mod time_url_codec {
         let tree = encode(&schedule()).unwrap();
         let nodes = &tree.value_nodes;
         let expected_at = at();
-        assert!(matches!(&nodes[field_index(&tree, 0)], __wire::SchemaValueNode::DatetimeValue(d) if d.seconds == expected_at.timestamp() && d.nanoseconds == 123_456_789), "{nodes:?}");
+        assert!(matches!(&nodes[field_index(&tree, 0)], __wire::SchemaValueNode::DatetimeValue(d) if d.seconds == expected_at.as_second() && d.nanoseconds == 123_456_789), "{nodes:?}");
         assert!(matches!(&nodes[field_index(&tree, 1)], __wire::SchemaValueNode::DurationValue(d) if d.nanoseconds == -1_500_000_001), "{nodes:?}");
         assert!(matches!(&nodes[field_index(&tree, 2)], __wire::SchemaValueNode::UrlValue(u) if u == "https://example.com/a?b=c"), "{nodes:?}");
         assert!(matches!(&nodes[field_index(&tree, 3)], __wire::SchemaValueNode::PathValue(p) if p == "/data/report.txt"), "{nodes:?}");
@@ -3555,12 +3604,12 @@ mod time_url_codec {
     fn duration_covers_the_s64_nanosecond_range() {
         for nanoseconds in [i64::MIN, i64::MAX] {
             let mut value = schedule();
-            value.every = chrono::TimeDelta::nanoseconds(nanoseconds);
+            value.every = jiff::SignedDuration::from_nanos(nanoseconds);
             let decoded = decode(encode(&value).unwrap()).unwrap();
-            assert_eq!(decoded.every.num_nanoseconds(), Some(nanoseconds));
+            assert_eq!(decoded.every.as_nanos(), i128::from(nanoseconds));
         }
         let mut value = schedule();
-        value.every = chrono::TimeDelta::MAX;
+        value.every = jiff::SignedDuration::MAX;
         let error = encode(&value).unwrap_err();
         assert!(error.contains("nanosecond range"), "{error}");
         let error = preflight_Schedule(&value, &mut WirePreflight::default()).unwrap_err();
@@ -3575,7 +3624,8 @@ mod time_url_codec {
             assert!(encode(&value).is_ok());
             assert!(preflight_Schedule(&value, &mut WirePreflight::default()).is_ok());
         }
-        for outside in [-1, 10000] {
+        assert!("+010000-01-01T00:00:00Z".parse::<jiff::Timestamp>().is_err());
+        for outside in [-1, -9998] {
             let mut value = schedule();
             value.next = Some(year(outside));
             let error = encode(&value).unwrap_err();
@@ -3587,12 +3637,19 @@ mod time_url_codec {
             let index = field_index(&tree, 0);
             let outside = year(outside);
             tree.value_nodes[index] = __wire::SchemaValueNode::DatetimeValue(__wire::Datetime {
-                seconds: outside.timestamp(),
+                seconds: outside.as_second(),
                 nanoseconds: 0,
             });
             let error = decode(tree).unwrap_err();
             assert!(error.contains("outside the supported range"), "{error}");
         }
+        let mut tree = encode(&schedule()).unwrap();
+        let index = field_index(&tree, 0);
+        tree.value_nodes[index] = __wire::SchemaValueNode::DatetimeValue(__wire::Datetime {
+            seconds: 253_402_300_800,
+            nanoseconds: 0,
+        });
+        assert!(decode(tree).is_err());
     }
 
     #[test]
@@ -3631,4 +3688,10 @@ fn cargo_test_lib_with_args(target_path: &Utf8Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The source text without whitespace, so that a shape check does not depend on how the
+/// formatter wraps the generated code.
+fn without_whitespace(text: &str) -> String {
+    text.split_whitespace().collect()
 }

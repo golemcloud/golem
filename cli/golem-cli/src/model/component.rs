@@ -27,7 +27,7 @@ use crate::model::masking::{
     mask_typed_agent_config_entries,
 };
 use crate::model::text_format::*;
-use chrono::{DateTime, Utc};
+use anyhow::bail;
 use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
@@ -64,6 +64,7 @@ use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::tool::Tool;
 use heck::{ToLowerCamelCase, ToSnakeCase};
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::Serializer;
 use serde::ser::Error;
 use serde::{Deserialize, Serialize};
@@ -181,7 +182,7 @@ pub struct ComponentView {
     pub component_id: ComponentId,
     pub component_revision: u64,
     pub component_size: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub environment_id: EnvironmentId,
     pub exports: Vec<String>,
     pub agent_types: Vec<AgentTypeSchema>,
@@ -519,6 +520,68 @@ pub struct ComponentDeployProperties {
     >,
 }
 
+impl ComponentDeployProperties {
+    /// The components of the application that this component installs as oplog processors.
+    pub fn processor_components(&self) -> impl Iterator<Item = &ComponentName> {
+        let tools = self.tool_deployment_configs.values().map(|c| &c.provision);
+        let middlewares = self.tool_middleware_provision_configs.values();
+        self.component_plugins
+            .iter()
+            .chain(self.agent_type_configs.values().flat_map(|c| &c.plugins))
+            .chain(tools.chain(middlewares).flat_map(|c| &c.plugins))
+            .filter_map(|plugin| plugin.component.as_ref())
+    }
+}
+
+/// The components in the order that staging has to follow: a component comes after every
+/// processor component that it installs, because an installation pins the processor
+/// component's revision that is staged when the installation is written. Components that no
+/// installation relates keep their name order. Fails on a cycle of installations.
+pub fn processor_staging_order(
+    components: &BTreeMap<ComponentName, ComponentDeployProperties>,
+) -> anyhow::Result<Vec<&ComponentName>> {
+    fn visit<'a>(
+        name: &'a ComponentName,
+        components: &'a BTreeMap<ComponentName, ComponentDeployProperties>,
+        path: &mut Vec<&'a ComponentName>,
+        done: &mut BTreeSet<&'a ComponentName>,
+        order: &mut Vec<&'a ComponentName>,
+    ) -> anyhow::Result<()> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if let Some(start) = path.iter().position(|visited| *visited == name) {
+            let cycle = path[start..]
+                .iter()
+                .chain([&name])
+                .map(|component| component.0.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            bail!("Components install each other as oplog processors: {cycle}");
+        }
+        path.push(name);
+        if let Some(properties) = components.get(name) {
+            let processors = properties.processor_components().collect::<BTreeSet<_>>();
+            for processor in processors {
+                if let Some((processor, _)) = components.get_key_value(processor) {
+                    visit(processor, components, path, done, order)?;
+                }
+            }
+        }
+        path.pop();
+        done.insert(name);
+        order.push(name);
+        Ok(())
+    }
+
+    let mut order = Vec::with_capacity(components.len());
+    let mut done = BTreeSet::new();
+    for name in components.keys() {
+        visit(name, components, &mut Vec::new(), &mut done, &mut order)?;
+    }
+    Ok(order)
+}
+
 #[derive(Debug)]
 pub struct ResolvedManifestComponentsAndTools {
     pub components: BTreeMap<ComponentName, ComponentDeployProperties>,
@@ -808,9 +871,11 @@ mod tests {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -1235,6 +1300,76 @@ mod tests {
             component: ComponentName("cart-svc".to_string()),
             owner: RecipientOwnerContext::AgentType(AgentTypeName("Cart".to_string())),
         }
+    }
+
+    fn properties_installing(processors: &[&str]) -> super::ComponentDeployProperties {
+        super::ComponentDeployProperties {
+            wasm_path: Default::default(),
+            package_metadata: None,
+            config_schema: Default::default(),
+            component_config: Vec::new(),
+            component_initial_card: None,
+            component_env: Default::default(),
+            component_files: Vec::new(),
+            component_plugins: processors
+                .iter()
+                .map(|processor| app_raw::PluginInstallation {
+                    installation_name: format!("install-{processor}"),
+                    account: None,
+                    name: None,
+                    version: None,
+                    component: Some(ComponentName((*processor).to_string())),
+                    parameters: Default::default(),
+                })
+                .collect(),
+            agent_types: Vec::new(),
+            tools: Vec::new(),
+            tool_middlewares: Vec::new(),
+            agent_type_configs: Default::default(),
+            tool_deployment_configs: Default::default(),
+            tool_middleware_provision_configs: Default::default(),
+        }
+    }
+
+    fn manifest(
+        installs: &[(&str, &[&str])],
+    ) -> std::collections::BTreeMap<ComponentName, super::ComponentDeployProperties> {
+        installs
+            .iter()
+            .map(|(name, processors)| {
+                (
+                    ComponentName((*name).to_string()),
+                    properties_installing(processors),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn staging_order_puts_a_processor_component_before_the_components_that_install_it() {
+        // a-consumer installs b-middle, which installs c-leaf: the name order is the reverse.
+        let components = manifest(&[
+            ("a-consumer", &["b-middle"]),
+            ("b-middle", &["c-leaf"]),
+            ("c-leaf", &[]),
+            ("d-unrelated", &[]),
+        ]);
+
+        let order = super::processor_staging_order(&components).unwrap();
+
+        assert_eq!(
+            order.iter().map(|name| name.0.as_str()).collect::<Vec<_>>(),
+            ["c-leaf", "b-middle", "a-consumer", "d-unrelated"]
+        );
+    }
+
+    #[test]
+    fn staging_order_refuses_components_that_install_each_other() {
+        let components = manifest(&[("a", &["b"]), ("b", &["a"])]);
+
+        let error = super::processor_staging_order(&components).unwrap_err();
+
+        assert!(error.to_string().contains("a -> b -> a"), "{error}");
     }
 }
 

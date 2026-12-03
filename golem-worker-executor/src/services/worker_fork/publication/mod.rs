@@ -249,7 +249,6 @@ pub(crate) async fn write_guest_result(
                 function_name: GolemApiFork::HOST_FUNCTION_NAME,
                 invocation_id: owner.invocation_id,
                 observational_owner: owner.observational_owner,
-                driver: owner.driver,
                 request: Some(request_payload),
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,

@@ -7,7 +7,7 @@ QuickJS-backed WASI Preview 3 components.
 
 - Agent metadata uses `id`, methods use `input`, and `defineAgent` returns a spec with `.client` and
   `.implement(...)`. Do not reintroduce `constructorParams`, `params`, or standalone old clients.
-- Agent IDs are opaque UUIDs that the host issues. `AgentId` (`{ uuid }`, text form the UUID) is
+- Agent IDs are opaque UUIDs that the host issues. `AgentId` (a branded string, the lower-case UUID text) is
   the only ID type; `AgentId.parse` checks only the text form. Guest code never derives an ID
   offline and never reads the agent type or constructor input out of an ID.
 - Durable agents expose `client.bindSelf`, `upsert`, `create`, and `getById`; ephemeral agents
@@ -16,7 +16,10 @@ QuickJS-backed WASI Preview 3 components.
   with a typed `conflict` when the key is current. `getById(id)` never creates: an unknown or
   wrong-type ID is a typed `not-found`. Every durable remote client has an `agentId` Effect that
   calls the WIT `agent-id` method, so a method named `agentId` is not part of a typed client. RPC
-  call/trigger/schedule input is one object. Awaited calls are fiber-interruptible.
+  call/trigger/schedule input is one object. Awaited calls are fiber-interruptible: the interrupt
+  aborts the signal that `invokeAndAwait` passes to `withSignal` from `wasm-rquickjs:import-abort`,
+  so the runtime drops the import. `trigger`/`schedule` return scoped `Invocation` handles; closing
+  the scope or interrupting `awaitResult` only detaches.
 - `defineAgentClient({ name, id, methods, mode?, config? })` is the recommended full caller-owned
   client with lifecycle factories. Its method-only `{ methods }` form has no factory; bind it with
   `Client.bind(id, definition)`, which reads the agent type from `getAgentTypeByAgentId` and
@@ -70,7 +73,8 @@ QuickJS-backed WASI Preview 3 components.
   and value-only binding in `DynamicClient`. Parse ID text through `AgentId.parse` once; pass the
   typed `AgentId` to typed, reflected, and dynamic binding. Narrow reflected `mode` before
   selecting a lifecycle factory; ephemeral clients expose their ID only in invocation metadata.
-- Snapshot envelopes hold only the principal and the state. Restoration reads the agent type from
+- Snapshot envelopes are `{ version: 2, state }`; a 1.6 envelope (`version: 1`) is still read, and its
+  principal is checked and dropped. Restoration reads the agent type from
   `GOLEM_AGENT_TYPE` and decodes the constructor input from the `constructor` parameter of
   `load-snapshot`, as `initialize` decodes its input.
 

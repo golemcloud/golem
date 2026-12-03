@@ -21,9 +21,9 @@ use crate::custom_api::oidc::model::{
 use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
 use fred::types::Expiration;
 use golem_common::redis::RedisPool;
+use jiff::Timestamp;
 
 #[derive(Clone)]
 pub struct RedisSessionStore {
@@ -78,8 +78,12 @@ return value
         format!("mcp_proxy_code:{}", code)
     }
 
-    fn expiration(expires_at: chrono::DateTime<Utc>) -> Expiration {
-        Expiration::PX((expires_at - Utc::now()).num_milliseconds().max(1))
+    fn expiration(expires_at: jiff::Timestamp) -> Expiration {
+        Expiration::PX(
+            (expires_at - Timestamp::now())
+                .as_millis()
+                .clamp(1, i64::MAX as i128) as i64,
+        )
     }
 
     async fn atomic_take(
@@ -136,7 +140,7 @@ impl SessionStore for RedisSessionStore {
 
         if let Some(bytes) = maybe_bytes {
             let record: records::PendingOidcLoginRecord =
-                golem_common::serialization::deserialize(&bytes)
+                golem_common::serialization::decode(&bytes)
                     .map_err(|e| anyhow!("PendingOidcLogin deserialization error: {e}"))?;
             Ok(Some(PendingOidcLogin::from(record)))
         } else {
@@ -257,8 +261,8 @@ impl SessionStore for RedisSessionStore {
         session_id: &SessionId,
         session: OidcSession,
     ) -> Result<(), SessionStoreError> {
-        let ttl_secs = (session.expires_at - chrono::Utc::now()).num_milliseconds();
-        let expiration = Expiration::PX(ttl_secs.max(1));
+        let ttl_secs = (session.expires_at - jiff::Timestamp::now()).as_millis();
+        let expiration = Expiration::PX(ttl_secs.clamp(1, i64::MAX as i128) as i64);
 
         let record = records::OidcSessionRecord::try_from(session)?;
         let serialized = golem_common::serialization::serialize(&record)
@@ -290,9 +294,8 @@ impl SessionStore for RedisSessionStore {
             .await?;
 
         if let Some(bytes) = maybe_bytes {
-            let record: records::OidcSessionRecord =
-                golem_common::serialization::deserialize(&bytes)
-                    .map_err(|e| anyhow!("OidcSession deserialization error: {e}"))?;
+            let record: records::OidcSessionRecord = golem_common::serialization::decode(&bytes)
+                .map_err(|e| anyhow!("OidcSession deserialization error: {e}"))?;
             let session = OidcSession::try_from(record)?;
 
             Ok(Some(session))
@@ -337,9 +340,8 @@ impl SessionStore for RedisSessionStore {
             .await?;
 
         if let Some(bytes) = maybe_bytes {
-            let record: records::McpPendingAuthRecord =
-                golem_common::serialization::deserialize(&bytes)
-                    .map_err(|e| anyhow!("McpPendingAuth deserialization error: {e}"))?;
+            let record: records::McpPendingAuthRecord = golem_common::serialization::decode(&bytes)
+                .map_err(|e| anyhow!("McpPendingAuth deserialization error: {e}"))?;
 
             let _: i32 = self
                 .redis
@@ -389,7 +391,7 @@ impl SessionStore for RedisSessionStore {
 
         if let Some(bytes) = maybe_bytes {
             let record: records::McpProxyCodeEntryRecord =
-                golem_common::serialization::deserialize(&bytes)
+                golem_common::serialization::decode(&bytes)
                     .map_err(|e| anyhow!("McpProxyCodeEntry deserialization error: {e}"))?;
 
             let _: i32 = self

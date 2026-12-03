@@ -23,7 +23,6 @@ use super::resource_definition_fetcher::{FetchError, ResourceDefinitionFetcher};
 use crate::config::QuotaServiceConfig;
 use crate::sharding::persistence::ExternalRevision;
 use async_trait::async_trait;
-use chrono::Utc;
 use golem_common::model::Pod;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::LeaseEpoch;
@@ -33,6 +32,7 @@ use golem_common::model::quota::{
     ResourceRateLimit, TimePeriod,
 };
 use golem_service_base::repo::Blob;
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -282,6 +282,58 @@ async fn acquire_lease_returns_lease_for_existing_resource() {
 
     assert_eq!(lease.id(), def.id);
     assert_eq!(lease.epoch(), LeaseEpoch::initial());
+}
+
+#[test]
+async fn quota_lease_wire_replies_include_configured_ttl() {
+    use golem_api_grpc::proto::golem::common::{QuotaLease as WireQuotaLease, quota_lease::Kind};
+
+    let fetcher = Arc::new(InMemoryFetcher::new());
+    let env = env_id();
+    fetcher.put(make_definition(env, "tokens")).await;
+    let config = QuotaServiceConfig {
+        lease_duration: Duration::new(17, 250_000_000),
+        ..test_config()
+    };
+    let expected = Some(prost_types::Duration {
+        seconds: 17,
+        nanos: 250_000_000,
+    });
+    let svc = QuotaService::new(config, fetcher, test_repo());
+
+    let bounded = svc
+        .acquire_lease(env, ResourceName("tokens".into()), test_pod())
+        .await
+        .unwrap();
+    let bounded_record = (bounded.id(), bounded.epoch());
+    let unlimited = svc
+        .acquire_lease(env, ResourceName("unmetered".into()), test_pod())
+        .await
+        .unwrap();
+
+    let Some(Kind::Bounded(bounded)) = WireQuotaLease::from(bounded).kind else {
+        panic!("expected a bounded wire reply");
+    };
+    let Some(Kind::Unlimited(unlimited)) = WireQuotaLease::from(unlimited).kind else {
+        panic!("expected an unlimited wire reply");
+    };
+    assert_eq!(bounded.lease_ttl, expected);
+    assert_eq!(unlimited.lease_ttl, expected);
+
+    let renewed = svc
+        .renew_lease(
+            bounded_record.0,
+            test_pod(),
+            bounded_record.1,
+            bounded.allocation,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let Some(Kind::Bounded(renewed)) = WireQuotaLease::from(renewed).kind else {
+        panic!("expected a bounded wire renewal");
+    };
+    assert_eq!(renewed.lease_ttl, expected);
 }
 
 #[test]
@@ -1635,7 +1687,7 @@ async fn capacity_shrink_below_an_outstanding_lease_caps_its_return() {
 /// `count` one-slot leases on a 200-slot concurrency resource, all expired, the `i`-th expiring
 /// `i` milliseconds after the first.
 fn state_with_expired_leases(count: usize) -> QuotaState {
-    let first_expiry = Utc::now() - chrono::Duration::minutes(5);
+    let first_expiry = Timestamp::now() - jiff::SignedDuration::from_mins(5);
     let leases = (0..count)
         .map(|i| {
             let pod = Pod {
@@ -1645,8 +1697,8 @@ fn state_with_expired_leases(count: usize) -> QuotaState {
             let lease = PodLease {
                 epoch: LeaseEpoch(1),
                 allocated: 1,
-                granted_at: first_expiry - chrono::Duration::minutes(1),
-                expires_at: first_expiry + chrono::Duration::milliseconds(i as i64),
+                granted_at: first_expiry - jiff::SignedDuration::from_mins(1),
+                expires_at: first_expiry + jiff::SignedDuration::from_millis(i as i64),
                 pending_reservations: vec![],
             };
             (pod, lease)
@@ -1656,8 +1708,8 @@ fn state_with_expired_leases(count: usize) -> QuotaState {
         make_concurrency_definition(env_id(), "slots", 200),
         200 - count as u64,
         0,
-        Utc::now(),
-        Utc::now(),
+        Timestamp::now(),
+        Timestamp::now(),
         leases,
     )
 }

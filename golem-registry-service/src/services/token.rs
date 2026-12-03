@@ -15,13 +15,14 @@
 use super::account::{AccountError, AccountService};
 use crate::repo::model::token::TokenRecord;
 use crate::repo::token::TokenRepo;
+use crate::services::decision::{Decisions, account_target};
 use crate::services::registry_change_notifier::{
     RegistryChangeNotifier, RequiresNotificationSignalExt,
 };
-use chrono::{DateTime, Utc};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::TokenId;
 use golem_common::model::auth::{TokenSecret, TokenWithSecret};
+use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::owner::{AccountOwnerPattern, EmptyOwnerPattern};
 use golem_common::model::card::{
     AccountTokenResourcePattern, AccountTokenVerb, ClassPermissionTarget, PermissionTarget,
@@ -30,6 +31,7 @@ use golem_common::model::card::{
 use golem_common::{SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::RepoError;
+use jiff::Timestamp;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -68,6 +70,7 @@ pub struct TokenService {
     token_repo: Arc<dyn TokenRepo>,
     account_service: Arc<AccountService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+    decisions: Decisions,
 }
 
 impl TokenService {
@@ -75,11 +78,13 @@ impl TokenService {
         token_repo: Arc<dyn TokenRepo>,
         account_service: Arc<AccountService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             token_repo,
             account_service,
             registry_change_notifier,
+            decisions,
         }
     }
 
@@ -94,17 +99,49 @@ impl TokenService {
             .await?
             .ok_or(TokenError::TokenNotFound(token_id))?;
         let account_email = record.account_email();
+        let account_id = AccountId(record.token.account_id);
         let token: TokenWithSecret = record.token.into();
 
-        authorize_account_token_permission(
+        self.authorize_token(
             auth,
+            account_id,
             &account_email,
+            CatalogOperation::ViewApiToken,
             AccountTokenVerb::View,
-            AccountTokenResourcePattern::Token(token_id),
+            Some(token_id),
         )
-        .map_err(|_| TokenError::TokenNotFound(token_id))?;
+        .await
+        .map_err(|error| error.hide_denial(|| TokenError::TokenNotFound(token_id)))?;
 
         Ok(token)
+    }
+
+    /// Decides `operation` on the API tokens of `account_id`, from today's check of `verb` on the
+    /// token (or on every token of the account).
+    async fn authorize_token(
+        &self,
+        auth: &AuthCtx,
+        account_id: AccountId,
+        account_email: &AccountEmail,
+        operation: CatalogOperation,
+        verb: AccountTokenVerb,
+        token: Option<TokenId>,
+    ) -> Result<(), AuthorizationError> {
+        let (resource, token_resource) = match token {
+            Some(token_id) => (
+                Resource::ApiToken(token_id),
+                AccountTokenResourcePattern::Token(token_id),
+            ),
+            None => (Resource::None, AccountTokenResourcePattern::Any),
+        };
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(operation, resource, account_target(account_id)),
+                account_token_permission_target(account_email, verb, token_resource),
+            )
+            .await
+            .map(|_| ())
     }
 
     pub async fn get_by_secret(
@@ -118,15 +155,19 @@ impl TokenService {
             .await?
             .ok_or(TokenError::TokenBySecretNotFound)?;
         let account_email = record.account_email();
+        let account_id = AccountId(record.token.account_id);
         let token: TokenWithSecret = record.token.into();
 
-        authorize_account_token_permission(
+        self.authorize_token(
             auth,
+            account_id,
             &account_email,
+            CatalogOperation::ViewApiToken,
             AccountTokenVerb::View,
-            AccountTokenResourcePattern::Token(token.id),
+            Some(token.id),
         )
-        .map_err(|_| TokenError::TokenBySecretNotFound)?;
+        .await
+        .map_err(|error| error.hide_denial(|| TokenError::TokenBySecretNotFound))?;
 
         Ok(token)
     }
@@ -161,6 +202,20 @@ impl TokenService {
                     other => other.into(),
                 })?;
 
+        // The listing's one decision. Today's code checks nothing for the listing as a whole: its
+        // gate is the account check in `get` above, and each row has its own check below. The
+        // listing hands out no token secret, so this record is its audit.
+        self.decisions
+            .decide_not_checked_today(
+                auth,
+                Operation::single(
+                    CatalogOperation::ListApiTokens,
+                    Resource::All,
+                    account_target(account.id),
+                ),
+            )
+            .await?;
+
         let tokens: Vec<TokenWithSecret> = self
             .token_repo
             .get_by_account(account_id.0)
@@ -169,15 +224,16 @@ impl TokenService {
             .map(|r| r.into())
             .collect();
 
+        // A token that the caller may not view is left out by today's check of its row. That
+        // check makes no decision, so a hidden row writes no record and counts in no metric.
         Ok(tokens
             .into_iter()
             .filter(|token| {
-                authorize_account_token_permission(
-                    auth,
+                auth.authorize_permission(&account_token_permission_target(
                     &account.email,
                     AccountTokenVerb::View,
                     AccountTokenResourcePattern::Token(token.id),
-                )
+                ))
                 .is_ok()
             })
             .collect())
@@ -186,7 +242,7 @@ impl TokenService {
     pub async fn create(
         &self,
         account_id: AccountId,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
         auth: &AuthCtx,
     ) -> Result<TokenWithSecret, TokenError> {
         let account =
@@ -200,12 +256,15 @@ impl TokenService {
                     other => other.into(),
                 })?;
 
-        authorize_account_token_permission(
+        self.authorize_token(
             auth,
+            account.id,
             &account.email,
+            CatalogOperation::CreateApiTokens,
             AccountTokenVerb::Create,
-            AccountTokenResourcePattern::Any,
-        )?;
+            None,
+        )
+        .await?;
 
         let secret = TokenSecret::new();
         self.create_known_secret(account_id, secret, expires_at, None)
@@ -216,10 +275,10 @@ impl TokenService {
         &self,
         account_id: AccountId,
         secret: TokenSecret,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
         impersonated_by: Option<AccountId>,
     ) -> Result<TokenWithSecret, TokenError> {
-        let created_at = Utc::now();
+        let created_at = Timestamp::now();
         let token_id = TokenId::new();
 
         let record = TokenRecord {
@@ -249,13 +308,8 @@ impl TokenService {
                 .get_optional_by_secret(secret, &AuthCtx::System)
                 .await?;
             if existing.is_none() {
-                self.create_known_secret(
-                    *account_id,
-                    secret.clone(),
-                    DateTime::<Utc>::MAX_UTC,
-                    None,
-                )
-                .await?;
+                self.create_known_secret(*account_id, secret.clone(), Timestamp::MAX, None)
+                    .await?;
             }
         }
         Ok(())
@@ -269,7 +323,7 @@ impl TokenService {
     pub async fn create_impersonation_token(
         &self,
         target_account_id: AccountId,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
         auth: &AuthCtx,
     ) -> Result<TokenWithSecret, TokenError> {
         authorize_system_permission(auth, SystemVerb::ImpersonateUser)?;
@@ -302,21 +356,9 @@ impl TokenService {
             .await?
             .ok_or(TokenError::TokenNotFound(token_id))?;
         let account_email = record.account_email();
+        let account_id = AccountId(record.token.account_id);
 
-        authorize_account_token_permission(
-            auth,
-            &account_email,
-            AccountTokenVerb::View,
-            AccountTokenResourcePattern::Token(token_id),
-        )
-        .map_err(|_| TokenError::TokenNotFound(token_id))?;
-
-        authorize_account_token_permission(
-            auth,
-            &account_email,
-            AccountTokenVerb::Delete,
-            AccountTokenResourcePattern::Token(token_id),
-        )?;
+        decide_revoke(&self.decisions, auth, account_id, &account_email, token_id).await?;
 
         if let Some(account_id) = self.token_repo.delete(token_id.0).await? {
             let _ = account_id.signal_new_events_available(&self.registry_change_notifier);
@@ -326,17 +368,52 @@ impl TokenService {
     }
 }
 
-fn authorize_account_token_permission(
+/// Decides the revoke of `token_id` of `account_id` in one decision, `revoke-api-token`, with
+/// today's two checks: view, then delete.
+pub(crate) async fn decide_revoke(
+    decisions: &Decisions,
     auth: &AuthCtx,
+    account_id: AccountId,
     account_email: &AccountEmail,
-    verb: AccountTokenVerb,
-    resource: AccountTokenResourcePattern,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&account_token_permission_target(
-        account_email,
-        verb,
-        resource,
-    ))
+    token_id: TokenId,
+) -> Result<(), TokenError> {
+    let token = AccountTokenResourcePattern::Token(token_id);
+    let view =
+        account_token_permission_target(account_email, AccountTokenVerb::View, token.clone());
+    let revoke = account_token_permission_target(account_email, AccountTokenVerb::Delete, token);
+    decisions
+        .decide_checks(
+            auth,
+            Operation::single(
+                CatalogOperation::RevokeApiToken,
+                Resource::ApiToken(token_id),
+                account_target(account_id),
+            ),
+            vec![view, revoke.clone()],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| revoke_refusal(error, &revoke, token_id))
+}
+
+/// The error of a refused revoke: a `403` when the delete check `revoke` refused, so the caller
+/// may see the token; otherwise "token not found", as for an unknown token. A revoke whose audit
+/// record cannot be written is not a refusal: it keeps its retryable error.
+fn revoke_refusal(
+    error: AuthorizationError,
+    revoke: &PermissionTarget,
+    token_id: TokenId,
+) -> TokenError {
+    match &error {
+        AuthorizationError::AuditUnavailable(_) => TokenError::Unauthorized(error),
+        AuthorizationError::PermissionNotAllowed(check)
+        | AuthorizationError::PermissionEvaluationFailed { target: check, .. }
+            if **check == *revoke =>
+        {
+            TokenError::Unauthorized(error)
+        }
+        _ => TokenError::TokenNotFound(token_id),
+    }
 }
 
 fn authorize_system_permission(auth: &AuthCtx, verb: SystemVerb) -> Result<(), AuthorizationError> {
@@ -347,7 +424,7 @@ fn authorize_system_permission(auth: &AuthCtx, verb: SystemVerb) -> Result<(), A
     }))
 }
 
-fn account_token_permission_target(
+pub(crate) fn account_token_permission_target(
     account_email: &AccountEmail,
     verb: AccountTokenVerb,
     resource: AccountTokenResourcePattern,

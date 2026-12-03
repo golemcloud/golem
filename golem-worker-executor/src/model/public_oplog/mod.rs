@@ -21,6 +21,8 @@ mod reading;
 mod snapshots;
 
 use attribution::PublicOplogAttributionResolver;
+pub(crate) use attribution::{OwnerStartAccess, UnrestrictedOwnerStarts, enrichment_attributions};
+pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;
 pub(crate) use conversion::with_expected_request;
@@ -28,9 +30,11 @@ use invocation::{agent_invocation_result_to_public, agent_invocation_to_public};
 pub use reading::{
     PublicOplogRangePage, check_oplog_cursor_query, find_component_revision_at,
     get_public_oplog_chunk, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
-    search_public_oplog, search_public_oplog_page,
+    get_public_oplog_range_page, guest_search_start, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, read_expected_requests, search_public_oplog_page,
+    unread_expected_requests,
 };
+pub(crate) use reading::{get_guest_oplog_chunk, guest_oplog_read_error, search_guest_oplog};
 use snapshots::raw_snapshot_to_public;
 
 #[cfg(test)]
@@ -58,14 +62,15 @@ use golem_common::model::oplog::public_oplog_entry::{
     CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
     CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
+    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
+    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
     RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
-    StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
+    RolledBackRemoteTransactionParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
+    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
+    SuspendParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,
@@ -102,6 +107,7 @@ use golem_common::schema::{
 use golem_schema::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 pub struct PublicOplogChunk<E = PublicOplogEntryWithIndex> {
     pub entries: Vec<E>,
@@ -132,9 +138,17 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
 }
 
 /// The public form of the raw oplog entries. `claims` says whether the callers of the public
-/// entries hold the users' verified claims.
+/// entries hold the users' verified claims. Standalone Create projections and checkpoints need
+/// `pinned_plugins` from the owner's persisted activation. A range-scoped reader must authorize
+/// the Create index before disclosing those descriptors, even if it already resolved the owner.
+/// A stored payload of the entry that does not read gives [`PublicEntryError::Unreadable`] at
+/// `oplog_index`.
 #[async_trait]
 pub trait PublicOplogEntryOps: Sized {
+    /// Converts the entry at `oplog_index`. The expected request of a replay divergence reads the
+    /// recorded `Start` at the index of the divergence; `expected_request_window` limits that
+    /// read to its indexes, and the request stays unknown for a divergence outside it. `None`
+    /// reads the `Start` at any index.
     async fn from_oplog_entry(
         oplog_index: OplogIndex,
         value: OplogEntry,
@@ -147,7 +161,9 @@ pub trait PublicOplogEntryOps: Sized {
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
-    ) -> Result<Self, String> {
+        pinned_plugins: Option<&[InstalledPlugin]>,
+        expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+    ) -> Result<Self, PublicEntryError> {
         Self::from_enrichment_entry(
             oplog_index,
             value.into(),
@@ -160,6 +176,8 @@ pub trait PublicOplogEntryOps: Sized {
             agent_type,
             component_revision,
             claims,
+            pinned_plugins,
+            expected_request_window,
         )
         .await
     }
@@ -176,7 +194,9 @@ pub trait PublicOplogEntryOps: Sized {
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
-    ) -> Result<Self, String>;
+        pinned_plugins: Option<&[InstalledPlugin]>,
+        expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+    ) -> Result<Self, PublicEntryError>;
 }
 
 fn public_attributes(attributes: golem_common::model::oplog::AttributeMap) -> Vec<PublicAttribute> {

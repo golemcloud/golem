@@ -58,7 +58,7 @@ use crate::model::app::{
 };
 use crate::model::component::{
     PendingRemoteInitialFile, RemoteToolMiddlewareDeploymentPlan,
-    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig,
+    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig, processor_staging_order,
 };
 use crate::model::config::{collect_unused_leaf_paths, value_at_path};
 use crate::model::deploy::{
@@ -1669,18 +1669,33 @@ impl AppCommandHandler {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let diffable_local_components = {
+            let component_handler = self.ctx.component_handler();
+            let wasm_hashes = components
+                .iter()
+                .map(|(component_name, properties)| {
+                    Ok((
+                        component_name.clone(),
+                        component_handler.component_wasm_hash(component_name, properties)?,
+                    ))
+                })
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
-            for (component_name, component_deploy_properties) in &components {
-                let diffable_component = self
-                    .ctx
-                    .component_handler()
+            // A processor component comes before the components that install it, because an
+            // installation compares the deployment hash of the whole processor component.
+            let mut component_hashes = BTreeMap::<ComponentName, diff::Hash>::new();
+            for component_name in processor_staging_order(&components)? {
+                let diffable_component = component_handler
                     .diffable_local_component(
                         &environment,
                         component_name,
-                        component_deploy_properties,
+                        &components[component_name],
+                        &wasm_hashes,
+                        &component_hashes,
                     )
                     .await?;
-                diffable_components.insert(component_name.0.clone(), diffable_component.into());
+                let diffable_component: diff::HashOf<diff::Component> = diffable_component.into();
+                component_hashes.insert(component_name.clone(), diffable_component.hash()?);
+                diffable_components.insert(component_name.0.clone(), diffable_component);
             }
             diffable_components
         };
@@ -2092,7 +2107,7 @@ impl AppCommandHandler {
             .values;
         let secret_paths_with_value = current_agent_secrets
             .iter()
-            .filter(|secret| secret.secret_value.is_some())
+            .filter(|secret| secret.has_value)
             .map(|secret| secret.path.to_string())
             .collect::<BTreeSet<_>>();
         let agent_secret_defaults = resolve_agent_secret_defaults_without_value(
@@ -3148,7 +3163,16 @@ impl AppCommandHandler {
             Ok(())
         };
 
-        for (component_name, component_diff) in &diff_stage.components {
+        // Components that the manifest no longer has (deletions) go first.
+        let staging_rank = deploy_diff
+            .staging_order()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.0.as_str(), index + 1))
+            .collect::<HashMap<_, _>>();
+        let mut staged_components = diff_stage.components.iter().collect::<Vec<_>>();
+        staged_components.sort_by_key(|(name, _)| staging_rank.get(name.as_str()).copied());
+        for (component_name, component_diff) in staged_components {
             approve(staging_operation(component_diff), component_name)?;
 
             let component_name = ComponentName(component_name.to_string());
@@ -4630,7 +4654,6 @@ mod tests {
     use crate::fuzzy::Match;
     use crate::model::app::EnvironmentToolBridgeRequests;
     use crate::model::deploy::EnvironmentToolGrantPlanAction;
-    use chrono::Utc;
     use golem_common::model::account::{AccountEmail, AccountId, AccountSummary};
     use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
     use golem_common::model::deployment::DeploymentAgentSecretDefault;
@@ -4650,6 +4673,7 @@ mod tests {
     };
     use golem_common::schema::SchemaGraph;
     use golem_common::schema::tool::{CommandNode, CommandTree, Doc, Globals, Tool};
+    use jiff::Timestamp;
     use std::collections::{BTreeSet, HashMap};
     use test_r::test;
 
@@ -5178,7 +5202,7 @@ mod tests {
     ) -> EnvironmentToolGrantWithDetails {
         let release_id = ToolReleaseId::new();
         let actor = AccountId::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let name = ToolName::try_from(name).unwrap();
         let definition = Tool {
             version: version.to_string(),

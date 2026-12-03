@@ -42,6 +42,8 @@ object OplogApi {
   // ---------------------------------------------------------------------------
 
   final case class PluginInstallationDescription(
+    installationId: java.util.UUID,
+    installationName: String,
     name: String,
     version: String,
     parameters: Map[String, String]
@@ -125,8 +127,7 @@ object OplogApi {
     request: Option[TypedSchemaValue],
     wrappedFunctionType: DurabilityApi.DurableFunctionType,
     spanStarted: Option[SpanStarted] = None,
-    denial: Option[String] = None,
-    driver: Option[OplogIndex] = None
+    denial: Option[String] = None
   )
 
   final case class EndParameters(
@@ -190,8 +191,7 @@ object OplogApi {
     final case class Account(pair: PublicPrincipalRef, accountId: UUID, authentication: String) extends PublicPrincipal
     final case class Agent(
       pair: PublicPrincipalRef,
-      componentId: UUID,
-      agentId: String,
+      agentId: AgentId,
       agentType: String,
       environmentId: UUID
     ) extends PublicPrincipal
@@ -223,6 +223,14 @@ object OplogApi {
     invocationContext: List[List[SpanData]],
     walletPin: PublicInvocationWalletPin,
     caller: Option[PublicCaller] = None
+  )
+
+  final case class AgentInvocationReturnedParameters(
+    timestamp: ContextApi.DateTime,
+    invocationId: UUID,
+    result: TypedSchemaValue,
+    methodName: Option[String],
+    componentRevision: Long
   )
 
   final case class AgentInvocationFinishedParameters(
@@ -261,13 +269,9 @@ object OplogApi {
 
   final case class OplogRegion(start: OplogIndex, end: OplogIndex)
 
-  final case class JumpParameters(
-    timestamp: ContextApi.DateTime,
-    jump: OplogRegion
-  )
-
   final case class SetRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String,
     priority: Long,
     predicateJson: String,
@@ -276,6 +280,7 @@ object OplogApi {
 
   final case class RemoveRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String
   )
 
@@ -414,7 +419,8 @@ object OplogApi {
   final case class RevertParameters(
     timestamp: ContextApi.DateTime,
     start: OplogIndex,
-    end: OplogIndex
+    end: OplogIndex,
+    restoredRevision: BigInt
   )
 
   final case class CancelPendingInvocationParameters(
@@ -460,6 +466,9 @@ object OplogApi {
     final case class AgentInvocationStarted(params: AgentInvocationStartedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
+    final case class AgentInvocationReturned(params: AgentInvocationReturnedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
     final case class AgentInvocationFinished(params: AgentInvocationFinishedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -477,9 +486,6 @@ object OplogApi {
     }
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
-    }
-    final case class Jump(params: JumpParameters) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -570,11 +576,18 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SpanClosed(
       ts: ContextApi.DateTime,
       resourceStartIndex: Option[OplogIndex],
       spanFinished: SpanFinished
     ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class FilesystemOrderingPoint(ts: ContextApi.DateTime, anchor: OplogIndex, point: BigInt)
+        extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
@@ -621,6 +634,17 @@ object OplogApi {
           AgentInvocationStarted(
             parseAgentInvocationStartedParameters(v.asInstanceOf[JsAgentInvocationStartedParameters])
           )
+        case "agent-invocation-returned" =>
+          val p = v.asInstanceOf[JsAgentInvocationReturnedParameters]
+          AgentInvocationReturned(
+            AgentInvocationReturnedParameters(
+              timestamp = parseDateTime(p.timestamp),
+              invocationId = JsUuid.toUuid(p.invocationId),
+              result = typedFromJs(p.result),
+              methodName = p.methodName.toOption,
+              componentRevision = BigInt(p.componentRevision.toString).toLong
+            )
+          )
         case "agent-invocation-finished" | "exported-function-completed" =>
           AgentInvocationFinished(
             parseAgentInvocationFinishedParameters(v.asInstanceOf[JsAgentInvocationFinishedParameters])
@@ -647,7 +671,6 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "jump"               => Jump(parseJumpParameters(v.asInstanceOf[JsJumpParameters]))
         case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
@@ -706,12 +729,22 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "secret-stand-in-created" =>
+          val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
+          SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
         case "span-closed" =>
           val sc = v.asInstanceOf[JsSpanClosedParameters]
           SpanClosed(
             ts = parseDateTime(sc.timestamp),
             resourceStartIndex = sc.resourceStartIndex.toOption.map(index => BigInt(index.toString)),
             spanFinished = parseSpanFinished(sc.spanFinished)
+          )
+        case "filesystem-ordering-point" =>
+          val fp = v.asInstanceOf[JsFilesystemOrderingPointParameters]
+          FilesystemOrderingPoint(
+            ts = parseDateTime(fp.timestamp),
+            anchor = BigInt(fp.anchor.toString),
+            point = BigInt(fp.point.toString)
           )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
@@ -767,8 +800,7 @@ object OplogApi {
         val p = value[JsPublicAgentPrincipal]
         PublicPrincipal.Agent(
           pair = parsePublicPrincipalRef(p.pair),
-          componentId = JsUuid.toUuid(p.agentId.componentId.uuid),
-          agentId = p.agentId.agentId,
+          agentId = JsAgentId.toAgentId(p.agentId),
           agentType = p.agentType,
           environmentId = JsUuid.toUuid(p.environmentId.uuid)
         )
@@ -793,6 +825,8 @@ object OplogApi {
 
   private def parsePluginInstallationDescription(raw: JsPluginInstallationDescription): PluginInstallationDescription =
     PluginInstallationDescription(
+      installationId = JsUuid.toUuid(raw.installationId.uuid),
+      installationName = raw.installationName,
       name = raw.pluginName,
       version = raw.pluginVersion,
       parameters = raw.parameters.toSeq.map(t => t._1 -> t._2).toMap
@@ -840,8 +874,7 @@ object OplogApi {
       request = raw.request.toOption.map(typedFromJs),
       wrappedFunctionType = DurabilityApi.DurableFunctionType.fromJs(raw.durableFunctionType),
       spanStarted = raw.spanStarted.toOption.map(parseSpanStarted),
-      denial = raw.denial.toOption,
-      driver = raw.driver.toOption.map(index => BigInt(index.toString))
+      denial = raw.denial.toOption
     )
 
   private def parseEndParameters(raw: JsEndParameters): EndParameters =
@@ -1068,16 +1101,11 @@ object OplogApi {
       retryFrom = BigInt(raw.retryFrom.toString)
     )
 
-  private def parseJumpParameters(raw: JsJumpParameters): JumpParameters =
-    JumpParameters(
-      timestamp = parseDateTime(raw.timestamp),
-      jump = OplogRegion(BigInt(raw.jump.start.toString), BigInt(raw.jump.end.toString))
-    )
-
   private def parseSetRetryPolicyParameters(raw: JsSetRetryPolicyParameters): SetRetryPolicyParameters = {
     val p = raw.policy
     SetRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = p.name,
       priority =
         if (
@@ -1095,6 +1123,7 @@ object OplogApi {
   private def parseRemoveRetryPolicyParameters(raw: JsRemoveRetryPolicyParameters): RemoveRetryPolicyParameters =
     RemoveRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = raw.name
     )
 
@@ -1247,7 +1276,8 @@ object OplogApi {
     RevertParameters(
       timestamp = parseDateTime(raw.timestamp),
       start = BigInt(raw.droppedRegion.start.toString),
-      end = BigInt(raw.droppedRegion.end.toString)
+      end = BigInt(raw.droppedRegion.end.toString),
+      restoredRevision = BigInt(raw.restoredRevision.toString)
     )
 
   private def parseCancelPendingInvocationParameters(
@@ -1273,17 +1303,129 @@ object OplogApi {
     )
 
   // ---------------------------------------------------------------------------
+  // Attribution
+  // ---------------------------------------------------------------------------
+
+  enum AgentEntityKind {
+    case Tool, ToolMiddleware
+  }
+
+  enum EntityCallMode {
+    case Synchronous, Asynchronous, FireAndForget
+  }
+
+  /** An entity that runs inside an agent. */
+  final case class AgentEntity(kind: AgentEntityKind, name: String)
+
+  /** The tool command that an entity invocation ran. */
+  final case class ToolInvocationOperation(
+    commandPath: List[String],
+    hasStdin: Boolean,
+    hasStdout: Boolean,
+    declaresStdout: Boolean,
+    hasStderr: Boolean,
+    declaresStderr: Boolean
+  )
+
+  /** One entity invocation; `startIndex` is the index of its `start` entry. */
+  final case class EntityInvocation(
+    entity: AgentEntity,
+    startIndex: OplogIndex,
+    callMode: EntityCallMode,
+    operation: Option[ToolInvocationOperation]
+  )
+
+  /**
+   * The entity invocation that executed an entry. `ancestors` are ordered from
+   * the root entity invocation to the immediate parent of `invocation`.
+   */
+  final case class EntityInvocationContext(invocation: EntityInvocation, ancestors: List[EntityInvocation])
+
+  /**
+   * What executed an oplog entry: the agent itself, or an entity that runs
+   * inside it.
+   */
+  sealed trait Attribution extends Product with Serializable
+  object Attribution {
+    case object Agent                                         extends Attribution
+    final case class Entity(context: EntityInvocationContext) extends Attribution
+
+    private[host] def fromJs(raw: js.Any): Attribution = {
+      val dyn = raw.asInstanceOf[js.Dynamic]
+      dyn.tag.asInstanceOf[String] match {
+        case "agent"  => Agent
+        case "entity" =>
+          val context = dyn.selectDynamic("val")
+          Entity(
+            EntityInvocationContext(
+              invocation = parseEntityInvocation(context.invocation),
+              ancestors = context.ancestors.asInstanceOf[js.Array[js.Dynamic]].toList.map(parseEntityInvocation)
+            )
+          )
+        case other => throw new IllegalArgumentException(s"Unknown oplog entry attribution: $other")
+      }
+    }
+
+    private def parseEntityInvocation(raw: js.Dynamic): EntityInvocation = {
+      val entity    = raw.entity
+      val operation = raw.operation
+      EntityInvocation(
+        entity = AgentEntity(
+          kind = entity.kind.asInstanceOf[String] match {
+            case "tool"            => AgentEntityKind.Tool
+            case "tool-middleware" => AgentEntityKind.ToolMiddleware
+            case other             => throw new IllegalArgumentException(s"Unknown agent entity kind: $other")
+          },
+          name = entity.name.asInstanceOf[String]
+        ),
+        startIndex = BigInt(raw.startIndex.toString),
+        callMode = raw.callMode.asInstanceOf[String] match {
+          case "synchronous"     => EntityCallMode.Synchronous
+          case "asynchronous"    => EntityCallMode.Asynchronous
+          case "fire-and-forget" => EntityCallMode.FireAndForget
+          case other             => throw new IllegalArgumentException(s"Unknown entity call mode: $other")
+        },
+        operation =
+          if (js.isUndefined(operation) || operation == null) None
+          else {
+            val tool = operation.selectDynamic("val")
+            Some(
+              ToolInvocationOperation(
+                commandPath = tool.commandPath.asInstanceOf[js.Array[String]].toList,
+                hasStdin = tool.hasStdin.asInstanceOf[Boolean],
+                hasStdout = tool.hasStdout.asInstanceOf[Boolean],
+                declaresStdout = tool.declaresStdout.asInstanceOf[Boolean],
+                hasStderr = tool.hasStderr.asInstanceOf[Boolean],
+                declaresStderr = tool.declaresStderr.asInstanceOf[Boolean]
+              )
+            )
+          }
+      )
+    }
+  }
+
+  /** An oplog entry with what executed it. */
+  final case class AttributedOplogEntry(attribution: Attribution, entry: OplogEntry)
+
+  object AttributedOplogEntry {
+    private[host] def fromJs(raw: js.Any): AttributedOplogEntry = {
+      val dyn = raw.asInstanceOf[js.Dynamic]
+      AttributedOplogEntry(Attribution.fromJs(dyn.attribution), OplogEntry.fromJs(dyn.entry))
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // GetOplog resource
   // ---------------------------------------------------------------------------
 
   final class GetOplog private (private val handle: JsGetOplog) {
 
-    def getNext(): Option[List[OplogEntry]] = {
+    def getNext(): Option[List[AttributedOplogEntry]] = {
       val batch = handle.getNext()
       if (js.isUndefined(batch) || batch == null) None
       else {
         val arr = batch.asInstanceOf[js.Array[js.Any]]
-        Some(arr.toList.map(OplogEntry.fromJs))
+        Some(arr.toList.map(AttributedOplogEntry.fromJs))
       }
     }
   }
@@ -1302,14 +1444,14 @@ object OplogApi {
 
   final class SearchOplog private (private val handle: JsSearchOplog) {
 
-    def getNext(): Option[List[(OplogIndex, OplogEntry)]] = {
+    def getNext(): Option[List[(OplogIndex, AttributedOplogEntry)]] = {
       val batch = handle.getNext()
       if (js.isUndefined(batch) || batch == null) None
       else {
         val arr = batch.asInstanceOf[js.Array[js.Tuple2[js.Any, js.Any]]]
         Some(arr.toList.map { t =>
           val idx   = BigInt(t._1.toString)
-          val entry = OplogEntry.fromJs(t._2)
+          val entry = AttributedOplogEntry.fromJs(t._2)
           (idx, entry)
         })
       }

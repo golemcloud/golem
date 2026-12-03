@@ -1418,6 +1418,9 @@ async fn test_streaming_invocation_cli_end_to_end() {
             Duration::from_millis(25),
         )
         .await;
+    // The takeover revokes the original attachment and attaches to the same invocation. Its
+    // acceptance or readiness carries the output stream that the original attachment read, and
+    // the result that follows names that stream.
     let mut takeover = ctx
         .cli_process_after(
             [
@@ -1431,17 +1434,21 @@ async fn test_streaming_invocation_cli_end_to_end() {
                 "--takeover-session",
                 takeover_checkpoint.to_str().unwrap(),
             ],
-            "\"kind\":\"accepted\"",
+            "\"kind\":\"result\"",
             Duration::ZERO,
         )
         .await;
     assert!(
-        !tokio::time::timeout(Duration::from_secs(10), original_attachment.wait())
+        !tokio::time::timeout(Duration::from_secs(40), original_attachment.wait())
             .await
             .expect("the original attachment was not revoked by takeover")
             .unwrap()
             .success(),
         "the revoked original attachment exited successfully"
+    );
+    assert!(
+        takeover.try_wait().unwrap().is_none(),
+        "the takeover attachment exited instead of staying attached"
     );
     takeover.start_kill().unwrap();
     takeover.wait().await.unwrap();
@@ -3488,12 +3495,12 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
     )
     .await;
 
-    // Multimodal with the built-in unstructured text / binary element types
+    // The standard multimodal value, whose text and binary parts are records
     run_and_assert(
         &ctx,
         "fun_multi_modal_basic",
         &[
-            r#"[Text(Url(Url("https://example.com/foo"))), Binary(Inline(Binary("data:text/plain;base64,Zm9v")))]"#,
+            r#"[Text({ text: "foo", media_type: None, filename: None, metadata: None }), Binary({ content: Inline(Binary("data:text/plain;base64,Zm9v")), media_type: Some("text/plain"), filename: None, metadata: None })]"#,
         ],
     )
     .await;
@@ -4012,8 +4019,8 @@ async fn rust_ambient_native_client_executes_through_golem() {
         .await;
     assert!(denied.success_or_dump());
     assert!(
-        denied.stdout_contains("permission target Tool")
-            && denied.stdout_contains("is not allowed")
+        denied.stdout_contains("Access denied: tool invoke")
+            && !denied.stdout_contains("permission target")
             && !denied.stdout_contains("Evidence { value: \"denied\""),
         "the unauthorized agent must return a tool permission denial without native fixture evidence"
     );
@@ -4244,6 +4251,7 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
             pub trait RawOutput {
                 async fn emit(&self, stdout: OutputStream);
                 fn repeat(&self, text: String, count: u32) -> String;
+                fn length(&self, text: String) -> u32;
                 async fn flood(&self, stdout: OutputStream);
                 #[arg(diagnostics, channel = "stderr")]
                 async fn flood_diagnostics(&self, diagnostics: OutputStream);
@@ -4259,6 +4267,10 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
 
                 fn repeat(&self, text: String, count: u32) -> String {
                     text.repeat(count as usize)
+                }
+
+                fn length(&self, text: String) -> u32 {
+                    text.len() as u32
                 }
 
                 async fn flood(&self, mut stdout: OutputStream) {
@@ -4363,25 +4375,64 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     let receipt = &document["response"];
     let owner: golem_common::model::AgentId =
         serde_json::from_value(receipt["agentId"].clone()).unwrap();
-    let owner = owner.to_string();
     let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
     Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
     assert_ne!(invocation_id, "structured-cli-repeat");
+    let public_id = receipt["invocationId"]
+        .as_str()
+        .expect("scalar receipt invocation ID");
+    assert_eq!(public_id, format!("raw-output.{invocation_id}"));
+    let direct = ctx.cli(["invocation", "get", public_id]).await;
+    assert!(direct.success_or_dump());
+
+    let triggered = ctx
+        .cli([
+            "--format",
+            "json",
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "--trigger",
+            "raw-output",
+            "--",
+            "repeat",
+            "triggered",
+            "2",
+        ])
+        .await;
+    assert!(triggered.success_or_dump());
+    let trigger_receipt = triggered.stdout_json::<serde_json::Value>().pop().unwrap();
+    let trigger_id = trigger_receipt["response"]["invocationId"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        trigger_id,
+        format!(
+            "raw-output.{}",
+            trigger_receipt["response"]["idempotencyKey"]
+                .as_str()
+                .unwrap()
+        )
+    );
+    assert!(
+        ctx.cli(["invocation", "get", trigger_id])
+            .await
+            .success_or_dump()
+    );
 
     let lookup = ctx
         .cli_with_input(
             [
                 "--format",
                 "json",
-                cmd::TOOL,
-                cmd::INVOKE,
-                "--agent",
-                &owner,
-                "--lookup",
-                "--idempotency-key",
-                invocation_id,
+                "invocation",
+                "get",
+                "--tool",
                 "raw-output",
-                "--",
+                "--idempotency-key",
+                "structured-cli-repeat",
+                "--command",
                 "repeat",
             ],
             &[],
@@ -4393,6 +4444,70 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         String::from_utf8_lossy(&lookup.stderr)
     );
     assert!(String::from_utf8_lossy(lookup.stdout()).contains("a ba ba b"));
+    let found: serde_json::Value = serde_json::from_slice(lookup.stdout()).unwrap();
+    assert_eq!(
+        found["summary"]["invocationId"],
+        format!("raw-output.{invocation_id}")
+    );
+    assert!(owner.type_id().is_some());
+    let second = ctx
+        .cli([
+            flag::YES,
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "--idempotency-key",
+            "structured-cli-repeat",
+            "raw-output",
+            "--",
+            "length",
+            "abcdef",
+        ])
+        .await;
+    assert!(second.success_or_dump());
+    let lookup = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "raw-output",
+            "--idempotency-key",
+            "structured-cli-repeat",
+        ])
+        .await;
+    assert!(lookup.success_or_dump());
+    let found = lookup.stdout_json::<serde_json::Value>().pop().unwrap();
+    let matches = found["invocations"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    let operations = matches
+        .iter()
+        .map(|item| item["summary"]["operation"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        operations,
+        std::collections::HashSet::from(["tool:raw-output/repeat", "tool:raw-output/length"])
+    );
+    let removed = ctx
+        .cli([
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "raw-output",
+            "--lookup",
+        ])
+        .await;
+    assert!(!removed.success());
+    assert!(
+        removed
+            .stderr_text()
+            .contains("unexpected argument '--lookup'"),
+        "{}",
+        removed.stderr_text()
+    );
 
     let output = ctx
         .cli_with_input(
@@ -6881,8 +6996,9 @@ async fn test_agent_oplog_served_viewer() {
 
 /// `--show-claims` shows the verified claims of a signed-in user on every output of the oplog
 /// that is not obfuscated: the text output, the JSON output, one page, the HTML export, the live
-/// viewer and the MCP `agent_oplog` tool. Each structured output gives the claims as a JSON
-/// object. Without the flag, no output shows claims.
+/// viewer and the MCP `agent_oplog` tool. `invocation get` also shows them, in its JSON and
+/// text outputs. Each structured output gives the claims as a JSON object. Without the flag, no
+/// output shows claims.
 #[test]
 #[timeout("20 minutes")]
 async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
@@ -6978,13 +7094,19 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
     let text = ctx.cli([cmd::AGENT, "oplog", agent, "--show-claims"]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(text.contains("claims:"), "{text}");
     assert!(text.contains(r#""sub":"bob""#), "{text}");
     let text = ctx.cli([cmd::AGENT, "oplog", agent]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(!text.contains("claims:"), "{text}");
 
     // JSON output: the stream of entries.
@@ -7098,4 +7220,67 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
         .cli([cmd::AGENT, "oplog", agent, "--show-claims", "--obfuscate"])
         .await;
     assert!(!refused.success());
+
+    // `invocation get` of the invocation of `bob`.
+    let listed = ctx
+        .cli([
+            flag::FORMAT,
+            "json",
+            "invocation",
+            cmd::LIST,
+            "--agent",
+            agent,
+        ])
+        .await;
+    assert!(listed.success_or_dump());
+    let listed = listed.stdout_json::<serde_json::Value>().remove(0);
+    let invocation_id = listed["invocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invocation| invocation["operation"] == "increment")
+        .unwrap_or_else(|| panic!("no increment invocation in {listed}"))["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let invocation_id = invocation_id.as_str();
+    let original_caller = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![flag::FORMAT, "json", "invocation", cmd::GET, invocation_id];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let outputs = ctx.cli(args).await;
+            assert!(outputs.success_or_dump());
+            outputs.stdout_json::<serde_json::Value>().remove(0)["caller"]["original"].clone()
+        }
+    };
+    let shown = original_caller(true).await;
+    assert_eq!(shown["kind"], "user", "{shown}");
+    assert!(shown["claims"].is_object(), "{shown}");
+    assert_eq!(shown["claims"]["sub"], "bob", "{shown}");
+    assert_eq!(shown["claims"]["iss"], "http://test-idp.com", "{shown}");
+    let hidden = original_caller(false).await;
+    assert_eq!(hidden["kind"], "user", "{hidden}");
+    assert!(hidden.get("claims").is_none(), "{hidden}");
+
+    let text = ctx
+        .cli(["invocation", cmd::GET, invocation_id, "--show-claims"])
+        .await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(text.contains(r#""sub":"bob""#), "{text}");
+    let text = ctx.cli(["invocation", cmd::GET, invocation_id]).await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(!text.contains("claims:"), "{text}");
 }

@@ -102,6 +102,7 @@ export interface AgentMetadataSpec {
   readonly description?: string;
   readonly promptHint?: string;
   readonly mode?: 'durable' | 'ephemeral';
+  readonly serial?: boolean;
   readonly dependencies?: readonly string[];
   readonly snapshotting?: SnapshottingSpec;
   readonly config?: ConfigSpec;
@@ -109,6 +110,31 @@ export interface AgentMetadataSpec {
   readonly http?: HttpMountSpec;
   /** @internal Compiled by the dedicated router authoring surface. */
   readonly router?: RouterMountOptions;
+  /** A2A handler declaration; surfaced as `agent-type.a2a`. */
+  readonly a2a?: A2aSpec;
+}
+
+/** A skill that the agent card of an A2A handler advertises. */
+export interface A2aSkillSpec {
+  id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  examples?: string[];
+}
+
+/**
+ * The A2A handler of an agent type. `handler` names the method that handles A2A
+ * messages: it takes one `s.multimodal()` input and returns a multimodal value,
+ * a stream of them or a stream of `s.taskUpdate()`, optionally inside
+ * `s.result(...)`. `accepts` and `produces` are the media types the agent card
+ * advertises by default.
+ */
+export interface A2aSpec<Handler extends string = string> {
+  handler: Handler;
+  accepts?: string[];
+  produces?: string[];
+  skills?: A2aSkillSpec[];
 }
 
 type InferRecord<R extends Record<string, StandardSchemaV1>> = {
@@ -189,6 +215,8 @@ export type AgentImplementation<
   : {
       /** Custom byte hooks, or a restoration factory for automatic typed saving. */
       snapshot?: {
+        /** Also warm open SQLite connections returned by `load`. Defaults to false. */
+        warmDatabases?: boolean;
         load: (
           this: void,
           bytes: Uint8Array,
@@ -226,12 +254,12 @@ export interface MethodOnlyAgentClientDefinition<Methods extends MethodsRecord> 
   /**
    * Address the existing durable agent with this ID; its type comes from the ID's type tag.
    * Never creates the agent: an ID whose tag names no deployed agent type, or an unknown agent,
-   * rejects with a `not-found` {@link import('./client').RemoteCallError}.
+   * throws a `not-found` {@link import('./client').RemoteCallError}.
    */
   getById(
     agentId: AgentId,
     options?: import('./client').RemoteClientOptions,
-  ): Promise<import('./client').RemoteClient<Methods>>;
+  ): import('./client').RemoteClient<Methods>;
 }
 
 export interface FullAgentClientDefinition<
@@ -314,12 +342,20 @@ interface AgentSpecBase<
   /** Snapshotting policy; defaults to `'disabled'`. Surfaced as `agent-type.snapshotting`. */
   snapshotting?: SnapshottingSpec<StateSchema>;
   /**
+   * Whether the agent starts an invocation only while it is idle; defaults to `true`. With
+   * `false`, a new invocation can start while others wait, and the overlapping invocations share
+   * the agent's state. Surfaced as `agent-type.serial`.
+   */
+  serial?: boolean;
+  /**
    * Named config fields, one Standard Schema value each. Mark a field with
    * `s.secret(inner)` to declare it to the host as `secret<inner>`; any other
    * field is a plain local field. Surfaced as `agent-type.config` and typed on
    * `this.config` / `InitContext.config` via {@link ConfigView}.
    */
   config?: Config;
+  /** Declares one of the methods as the agent's A2A handler. */
+  a2a?: A2aSpec<keyof Methods & string>;
 }
 
 type AgentModeSpec<Mode extends 'durable' | 'ephemeral'> = {
@@ -434,12 +470,14 @@ export function defineAgent<
       description: spec.description,
       promptHint: spec.promptHint,
       mode: spec.mode,
+      serial: spec.serial,
       dependencies: (spec.dependencies ?? []).map((d) => d.name),
       snapshotting: spec.snapshotting,
       config: spec.config,
       // The branded `MountSpecCovering<…>` type is a compile-time gate only; strip
       // the phantom brands back to the wide registration-side `HttpMountSpec`.
       http: spec.http as HttpMountSpec | undefined,
+      a2a: spec.a2a,
     });
   } catch (error) {
     AgentTypeRegistry.recordRegistrationError(

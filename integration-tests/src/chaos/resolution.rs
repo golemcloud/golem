@@ -71,9 +71,8 @@
 //! says the steady state is back. So the recovery reading stays on p50, and the
 //! post-fault p99 is reported as context rather than judged.
 //!
-//! [`crate::chaos::skew`] compares p50 for both, and that is not an
-//! inconsistency: a clock skew shifts *every* renewal's timing, which is a
-//! location shift. The statistic follows the mechanism.
+//! [`crate::chaos::skew`] compares p50 for both. The wall clock step does not
+//! shift every quota renewal because renewal eligibility uses monotonic time.
 //!
 //! Both are recorded rather than failed. What fails an S4 run lives elsewhere:
 //! the exactly-once oracle, and a shard assignment that moved.
@@ -426,7 +425,7 @@ fn findings(report: &ResolutionReport) -> Vec<ResolutionFinding> {
 mod tests {
     use super::*;
     use crate::chaos::history::{Outcome, Phase};
-    use chrono::{DateTime, Utc};
+
     use std::collections::BTreeMap;
     use test_r::test;
 
@@ -434,8 +433,8 @@ mod tests {
     const FLOOR: f64 = 150.0;
     const NAME: &str = "shard-manager.golem-release.svc.cluster.local";
 
-    fn at(offset_secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + offset_secs, 0).unwrap()
+    fn at(offset_secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::new(1_800_000_000 + offset_secs, 0).unwrap()
     }
 
     fn fault() -> FaultWindow {

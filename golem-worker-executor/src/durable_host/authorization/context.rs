@@ -15,6 +15,12 @@
 use super::super::*;
 use golem_common::model::card::RdbmsVerb;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperatorBypass {
+    Allowed,
+    CardRequired,
+}
+
 /// The ID of the runtime card that the durable call at `oplog_index` derives.
 pub(crate) fn derived_card_id(
     owned_agent_id: &OwnedAgentId,
@@ -234,7 +240,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .state
             .published_authority_generation
             .load(Ordering::Acquire);
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         if self.state.authority().is_current_at(
             self.state.card_interest_index.authority_is_open(),
             published_generation,
@@ -284,7 +290,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .published_authority_generation
                     .load(Ordering::Acquire),
                 self.state.authority().next_expiration(),
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
     }
 
@@ -332,6 +338,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         targets: &[PermissionTarget],
     ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
+        self.authorize_live_permissions_with(targets, OperatorBypass::Allowed)
+            .await
+    }
+
+    pub(crate) async fn authorize_live_permissions_with(
+        &mut self,
+        targets: &[PermissionTarget],
+        bypass: OperatorBypass,
+    ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
         self.process_pending_replay_events().await?;
         if self.state.durability_is_suppressed() && !self.state.is_live() {
             // In snapshotting mode a durable call resolves as live and records nothing, also while
@@ -343,6 +358,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         if operator_bypasses_permission_checks(
             self.operator_authorizes_current_invocation(),
+            bypass,
             targets,
         ) {
             record_permission_decisions(targets, true);
@@ -353,7 +369,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .state
             .published_authority_generation
             .load(Ordering::Acquire);
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         if self.state.authority().is_current_at(
             self.state.card_interest_index.authority_is_open(),
             published_generation,
@@ -432,27 +448,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Ok(result)
     }
 
-    pub(crate) async fn try_agent_auth_ctx_at_boundary(
-        &mut self,
-    ) -> Result<Option<AuthCtx>, WorkerExecutorError> {
-        let Some(_boundary_guard) = self
-            .try_lock_synchronized_card_event_boundary_with_authority()
-            .await?
-        else {
-            return Ok(None);
-        };
-        let generation = self
-            .state
-            .published_authority_generation
-            .load(Ordering::Acquire);
-        self.refresh_authority_expiration_deadline();
-        if !self.authority_snapshot_is_stable(generation) {
-            return Ok(None);
-        }
-        self.adopt_authority_generation(generation);
-        Ok(Some(self.agent_auth_ctx()))
-    }
-
     pub(in crate::durable_host) async fn lock_synchronized_card_event_boundary(
         &mut self,
     ) -> Result<Arc<CardEventBoundary>, WorkerExecutorError> {
@@ -467,13 +462,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.lock_synchronized_card_event_boundary_inner(true, true)
             .await?
             .ok_or_else(|| WorkerExecutorError::runtime("card authority boundary did not reopen"))
-    }
-
-    async fn try_lock_synchronized_card_event_boundary_with_authority(
-        &mut self,
-    ) -> Result<Option<Arc<CardEventBoundary>>, WorkerExecutorError> {
-        self.lock_synchronized_card_event_boundary_inner(true, false)
-            .await
     }
 
     async fn lock_synchronized_card_event_boundary_inner(
@@ -706,7 +694,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     Some(root_states) => scope.check_roots(root_states)?,
                     None => true,
                 };
-                !all_live || scope.roots_expired(Utc::now())
+                !all_live || scope.roots_expired(jiff::Timestamp::now())
             }
             None => false,
         };
@@ -844,15 +832,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     async fn remove_expired_invocation_scope_roots(&mut self) -> Result<(), WorkerExecutorError> {
         let expired_root_ids = expired_wallet_card_ids_at(
             self.state.authority().scope_root_cards().values(),
-            Utc::now(),
+            jiff::Timestamp::now(),
         );
         if !expired_root_ids.is_empty() {
-            self.apply_card_revoked_cascade(
-                self.entity_parent_start_index(),
-                &expired_root_ids,
-                true,
-            )
-            .await?;
+            self.apply_card_revoked_cascade(self.entity_parent_start_index(), &expired_root_ids)
+                .await?;
         }
         Ok(())
     }
@@ -876,7 +860,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         entity_parent_start_index: Option<OplogIndex>,
         card_ids: &[CardId],
-        commit_immediately: bool,
     ) -> Result<(), WorkerExecutorError> {
         let mut card_ids = card_ids.to_vec();
         card_ids.sort_unstable();
@@ -924,14 +907,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             affected_wallets,
             local_wallet_generation: self.state.wallet_generation,
         };
-        if commit_immediately {
-            self.public_state
-                .worker()
-                .add_and_commit_oplog(entry)
-                .await?;
-        } else {
-            self.public_state.worker().add_to_oplog(entry).await?;
-        }
+        self.public_state
+            .worker()
+            .add_and_commit_oplog(entry)
+            .await?;
 
         Ok(())
     }
@@ -974,7 +953,7 @@ impl InheritedInvocationScope {
             .any(|root_id| card_ids.contains(root_id))
     }
 
-    pub(in crate::durable_host) fn roots_expired(&self, now: DateTime<Utc>) -> bool {
+    pub(in crate::durable_host) fn roots_expired(&self, now: jiff::Timestamp) -> bool {
         self.roots
             .as_ref()
             .is_some_and(|roots| !expired_wallet_card_ids_at(roots.values(), now).is_empty())
@@ -1145,9 +1124,11 @@ pub(crate) fn card_holder_is_agent(holder: &CardHolder, agent_id: &AgentId) -> b
 
 fn operator_bypasses_permission_checks(
     operator_authorized: bool,
+    bypass: OperatorBypass,
     targets: &[PermissionTarget],
 ) -> bool {
     operator_authorized
+        && bypass == OperatorBypass::Allowed
         && !targets.iter().any(|target| {
             matches!(target, PermissionTarget::Rdbms(target) if target.verb == Some(RdbmsVerb::Unanalyzed))
         })
@@ -1178,8 +1159,8 @@ pub(crate) fn authority_snapshot_is_current_at(
     authority_open: bool,
     processed_generation: u64,
     published_generation: u64,
-    next_expiration: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    next_expiration: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
 ) -> bool {
     initialized
         && authority_open
@@ -1356,7 +1337,7 @@ pub(crate) fn remove_wallet_cards(
 
 pub(in crate::durable_host) fn expired_wallet_card_ids_at<'a>(
     cards: impl IntoIterator<Item = &'a StoredCard>,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<CardId> {
     cards
         .into_iter()
@@ -1521,13 +1502,11 @@ mod tests {
 
     #[test]
     fn operator_authorization_does_not_bypass_unanalyzed_rdbms_authority() {
-        let active = Arc::new(AtomicBool::new(false));
-        let _guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-        let operator_authorized = active.load(Ordering::Acquire);
-        assert!(operator_authorized);
+        let operator_authorized = true;
         let target = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(!operator_bypasses_permission_checks(
             operator_authorized,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&target),
         ));
 
@@ -1551,7 +1530,7 @@ mod tests {
             lower_negative: Vec::new(),
             upper_positive: Vec::new(),
             upper_negative: Vec::new(),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
         });
@@ -1612,17 +1591,28 @@ mod tests {
         let unanalyzed = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(operator_bypasses_permission_checks(
             true,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&ordinary),
         ));
         assert!(!operator_bypasses_permission_checks(
             false,
+            OperatorBypass::Allowed,
+            std::slice::from_ref(&ordinary),
+        ));
+        assert!(!operator_bypasses_permission_checks(
+            true,
+            OperatorBypass::CardRequired,
             std::slice::from_ref(&ordinary),
         ));
         for targets in [
             vec![ordinary.clone(), unanalyzed.clone()],
             vec![unanalyzed, ordinary],
         ] {
-            assert!(!operator_bypasses_permission_checks(true, &targets));
+            assert!(!operator_bypasses_permission_checks(
+                true,
+                OperatorBypass::Allowed,
+                &targets
+            ));
         }
     }
 }

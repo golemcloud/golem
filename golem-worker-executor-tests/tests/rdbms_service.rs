@@ -18,15 +18,20 @@ use golem_common::model::oplog::types::{
     Enumeration, EnumerationType, Interval, SparseVec, TimeTz, ValuesRange,
 };
 use golem_common::model::{AgentId, RdbmsPoolKey, TransactionId};
+use golem_service_base::repo::SqlDateTime;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::{RdbmsConfig, RdbmsPoolConfig};
 use golem_worker_executor::services::rdbms::RdbmsService;
 use golem_worker_executor::services::rdbms::mysql::{MysqlType, types as mysql_types};
-use golem_worker_executor::services::rdbms::postgres::types::Range;
+use golem_worker_executor::services::rdbms::postgres::types::{Composite, Range};
 use golem_worker_executor::services::rdbms::postgres::{PostgresType, types as postgres_types};
 use golem_worker_executor::services::rdbms::{DbResult, DbRow, RdbmsError, RdbmsTransactionStatus};
 use golem_worker_executor::services::rdbms::{Rdbms, RdbmsServiceDefault, RdbmsType};
+use half::vec::HalfFloatVecExt;
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::TimeZone;
 use mac_address::MacAddress;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -40,6 +45,14 @@ use test_r::{test, test_dep};
 use tokio::task::JoinSet;
 use tracing::{Instrument, info};
 use uuid::Uuid;
+
+type PgValue = postgres_types::DbValue;
+type PgColumnType = postgres_types::DbColumnType;
+type MysqlValue = mysql_types::DbValue;
+type MysqlColumnType = mysql_types::DbColumnType;
+
+const DATA_TYPE_ROWS: usize = 4;
+const TRANSACTION_ROWS: usize = 60;
 
 #[test_dep(scope = Shared)]
 async fn postgres() -> DockerPostgresRdb {
@@ -202,12 +215,95 @@ struct RdbmsTest<T: RdbmsType> {
 }
 
 impl<T: RdbmsType> RdbmsTest<T> {
-    fn new(statements: Vec<StatementTest<T>>, transaction_end: Option<TransactionEnd>) -> Self {
+    fn without_transaction(statements: Vec<StatementTest<T>>) -> Self {
         Self {
             statements,
-            transaction_end,
+            transaction_end: None,
         }
     }
+
+    fn in_transaction(statements: Vec<StatementTest<T>>, transaction_end: TransactionEnd) -> Self {
+        Self {
+            statements,
+            transaction_end: Some(transaction_end),
+        }
+    }
+}
+
+struct ExecutedTest<T: RdbmsType + 'static> {
+    transaction_id: Option<TransactionId>,
+    results: Vec<Result<StatementResult<T>, RdbmsError>>,
+}
+
+struct Connection {
+    agent_id: AgentId,
+    pool_key: RdbmsPoolKey,
+}
+
+async fn connect<T: RdbmsType>(
+    rdbms: &Arc<dyn Rdbms<T> + Send + Sync>,
+    db_address: &str,
+) -> Connection {
+    let agent_id = new_agent_id();
+    let connection = rdbms.create(db_address, &agent_id).await;
+    assert!(connection.is_ok(), "connection to {} is ok", db_address);
+    Connection {
+        agent_id,
+        pool_key: connection.unwrap(),
+    }
+}
+
+fn postgres_columns<const N: usize>(
+    columns: [(&str, PgColumnType, &str); N],
+) -> Vec<postgres_types::DbColumn> {
+    columns
+        .into_iter()
+        .enumerate()
+        .map(
+            |(ordinal, (name, db_type, db_type_name))| postgres_types::DbColumn {
+                ordinal: ordinal as u64,
+                name: name.to_string(),
+                db_type,
+                db_type_name: db_type_name.to_string(),
+            },
+        )
+        .collect()
+}
+
+fn mysql_columns<const N: usize>(
+    columns: [(&str, MysqlColumnType, &str); N],
+) -> Vec<mysql_types::DbColumn> {
+    columns
+        .into_iter()
+        .enumerate()
+        .map(
+            |(ordinal, (name, db_type, db_type_name))| mysql_types::DbColumn {
+                ordinal: ordinal as u64,
+                name: name.to_string(),
+                db_type,
+                db_type_name: db_type_name.to_string(),
+            },
+        )
+        .collect()
+}
+
+fn date(year: i16, month: i8, day: i8) -> Date {
+    Date::new(year, month, day).unwrap()
+}
+
+fn time(hour: i8, minute: i8, second: i8, nanosecond: i32) -> Time {
+    Time::new(hour, minute, second, nanosecond).unwrap()
+}
+
+fn datetime(date: Date, time: Time) -> DateTime {
+    DateTime::from_parts(date, time)
+}
+
+fn utc_timestamp(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+    datetime(date(year, month, day), time(hour, minute, second, 0))
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
 }
 
 #[test]
@@ -215,31 +311,20 @@ async fn postgres_regclass_results_use_oid_values(
     postgres: &DockerPostgresRdb,
     rdbms_service: &RdbmsServiceDefault,
 ) {
-    use postgres_types::{DbColumn, DbColumnType, DbValue};
-
-    let columns = [
-        ("relation", DbColumnType::Oid, "REGCLASS"),
-        ("relations", DbColumnType::Oid.into_array(), "REGCLASS[]"),
-        ("oid", DbColumnType::Oid, "OID"),
-        ("oids", DbColumnType::Oid.into_array(), "OID[]"),
-        ("absent", DbColumnType::Oid, "REGCLASS"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(ordinal, (name, db_type, db_type_name))| DbColumn {
-        ordinal: ordinal as u64,
-        name: name.to_string(),
-        db_type,
-        db_type_name: db_type_name.to_string(),
-    })
-    .collect::<Vec<_>>();
+    let columns = postgres_columns([
+        ("relation", PgColumnType::Oid, "REGCLASS"),
+        ("relations", PgColumnType::Oid.into_array(), "REGCLASS[]"),
+        ("oid", PgColumnType::Oid, "OID"),
+        ("oids", PgColumnType::Oid.into_array(), "OID[]"),
+        ("absent", PgColumnType::Oid, "REGCLASS"),
+    ]);
     let rows = vec![DbRow {
         values: vec![
-            DbValue::Oid(4_000_000_001),
-            DbValue::Array(vec![DbValue::Oid(17), DbValue::Oid(71_029)]),
-            DbValue::Oid(90_001),
-            DbValue::Array(vec![DbValue::Oid(53), DbValue::Oid(107)]),
-            DbValue::Null,
+            PgValue::Oid(4_000_000_001),
+            PgValue::Array(vec![PgValue::Oid(17), PgValue::Oid(71_029)]),
+            PgValue::Oid(90_001),
+            PgValue::Array(vec![PgValue::Oid(53), PgValue::Oid(107)]),
+            PgValue::Null,
         ],
     }];
     let query = StatementTest::query_test(
@@ -273,15 +358,12 @@ async fn postgres_regclass_results_use_oid_values(
         rdbms_test(
             service.clone(),
             address,
-            RdbmsTest::new(
-                vec![
-                    query.clone(),
-                    query
-                        .clone()
-                        .with_query_stream_expected(Some(columns.clone()), Some(rows.clone())),
-                ],
-                None,
-            ),
+            RdbmsTest::without_transaction(vec![
+                query.clone(),
+                query
+                    .clone()
+                    .with_query_stream_expected(Some(columns.clone()), Some(rows.clone())),
+            ]),
         )
         .await;
     }
@@ -302,8 +384,6 @@ async fn postgres_catalog_qualified_migrator_dispatch_ignores_session_shadows(
     postgres: &DockerPostgresRdb,
     rdbms_service: &RdbmsServiceDefault,
 ) {
-    use postgres_types::DbValue;
-
     let service = rdbms_service.postgres();
     let agent_id = new_agent_id();
     let key = service
@@ -335,16 +415,16 @@ async fn postgres_catalog_qualified_migrator_dispatch_ignores_session_shadows(
     }
     transaction.execute(
         &format!("INSERT INTO {schema}.migrations (migration_id, user_id, tags) VALUES (2, $1::pg_catalog.uuid, $2)"),
-        vec![DbValue::Text(Uuid::new_v4().to_string()), DbValue::Array(vec![DbValue::Text("tag".to_string())])],
+        vec![PgValue::Text(Uuid::new_v4().to_string()), PgValue::Array(vec![PgValue::Text("tag".to_string())])],
     ).await.unwrap();
     // Return a built-in OID so SQLx does not discover regclass through its own
     // unqualified text cast while the hostile search path is active.
     let statement = "SELECT pg_catalog.now() IS NOT NULL, $1::pg_catalog.regclass::pg_catalog.oid";
-    let params = vec![DbValue::Text(format!("{schema}.migrations"))];
+    let params = vec![PgValue::Text(format!("{schema}.migrations"))];
     let result = transaction.query(statement, params.clone()).await.unwrap();
     assert!(matches!(
         result.rows[0].values.as_slice(),
-        [DbValue::Boolean(true), DbValue::Oid(_)]
+        [PgValue::Boolean(true), PgValue::Oid(_)]
     ));
     let stream = transaction.query_stream(statement, params).await.unwrap();
     let streamed = DbResult::from(stream).await.unwrap();
@@ -353,7 +433,7 @@ async fn postgres_catalog_qualified_migrator_dispatch_ignores_session_shadows(
         .query(&format!("SELECT value FROM {schema}.effects"), vec![])
         .await
         .unwrap();
-    assert_eq!(effects.rows[0].values, vec![DbValue::Int4(0)]);
+    assert_eq!(effects.rows[0].values, vec![PgValue::Int4(0)]);
 
     // Establish that the session really resolves the unqualified spellings to
     // the hostile objects, rather than merely using an ineffective search path.
@@ -365,7 +445,7 @@ async fn postgres_catalog_qualified_migrator_dispatch_ignores_session_shadows(
         .query(&format!("SELECT value FROM {schema}.effects"), vec![])
         .await
         .unwrap();
-    assert_eq!(effects.rows[0].values, vec![DbValue::Int4(2)]);
+    assert_eq!(effects.rows[0].values, vec![PgValue::Int4(2)]);
     transaction.rollback().await.unwrap();
     service.remove(&key, &agent_id).await;
 }
@@ -375,8 +455,6 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
     postgres: &DockerPostgresRdb,
     rdbms_service: &RdbmsServiceDefault,
 ) {
-    use postgres_types::{Composite, DbValue};
-
     let service = rdbms_service.postgres();
     let agent_id = new_agent_id();
     let key = service
@@ -399,10 +477,10 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
     ] {
         transaction.execute(&statement, vec![]).await.unwrap();
     }
-    let text = DbValue::Text(format!("{schema}.effects"));
-    let payload = DbValue::Composite(Composite::new(
+    let text = PgValue::Text(format!("{schema}.effects"));
+    let payload = PgValue::Composite(Composite::new(
         format!("{schema}.payload"),
-        vec![DbValue::Int4(1)],
+        vec![PgValue::Int4(1)],
     ));
     assert!(PostgresType::is_builtin_text_parameter(&text));
     assert!(!PostgresType::is_builtin_text_parameter(&payload));
@@ -412,7 +490,7 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
         .query(&format!("SELECT value FROM {schema}.effects"), vec![])
         .await
         .unwrap();
-    assert_eq!(effects.rows[0].values, vec![DbValue::Int4(0)]);
+    assert_eq!(effects.rows[0].values, vec![PgValue::Int4(0)]);
 
     // Direct service calls have no card gate. This control demonstrates why host
     // admission must check the encoder's source type as well as the SQL type name.
@@ -429,7 +507,7 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
         .query(&format!("SELECT value FROM {schema}.effects"), vec![])
         .await
         .unwrap();
-    assert_eq!(effects.rows[0].values, vec![DbValue::Int4(2)]);
+    assert_eq!(effects.rows[0].values, vec![PgValue::Int4(2)]);
 
     // Enum labels and text share their wire representation. Reusing a statement
     // prepared for the enum would execute its cast even when the next value is Text.
@@ -446,7 +524,7 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
     }
     for (index, operation) in ["execute", "query", "stream"].into_iter().enumerate() {
         let statement = format!("SELECT $1::pg_catalog.regclass /* {operation} source type */");
-        let custom = DbValue::Enumeration(Enumeration::new(
+        let custom = PgValue::Enumeration(Enumeration::new(
             format!("{schema}.label"),
             format!("{schema}.effects"),
         ));
@@ -466,7 +544,7 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
             }
             _ => unreachable!(),
         }
-        let expected_effects = vec![DbValue::Int4(3 + index as i32)];
+        let expected_effects = vec![PgValue::Int4(3 + index as i32)];
         let effects = transaction
             .query(&format!("SELECT value FROM {schema}.effects"), vec![])
             .await
@@ -474,12 +552,12 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
         assert_eq!(effects.rows[0].values, expected_effects, "{operation}");
 
         let result = transaction
-            .query(&statement, vec![DbValue::Text(format!("{schema}.effects"))])
+            .query(&statement, vec![PgValue::Text(format!("{schema}.effects"))])
             .await
             .unwrap();
         assert!(matches!(
             result.rows[0].values.as_slice(),
-            [DbValue::Oid(_)]
+            [PgValue::Oid(_)]
         ));
         let effects = transaction
             .query(&format!("SELECT value FROM {schema}.effects"), vec![])
@@ -515,14 +593,11 @@ async fn postgres_transaction_tests(
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
-            vec![StatementTest::execute_test(
-                create_table_statement,
-                vec![],
-                None,
-            )],
+        RdbmsTest::without_transaction(vec![StatementTest::execute_test(
+            create_table_statement,
+            vec![],
             None,
-        ),
+        )]),
     )
     .await;
 
@@ -533,19 +608,17 @@ async fn postgres_transaction_tests(
             ($1, $2, $3)
         "#;
 
-    let count = 60;
+    let mut rows: Vec<DbRow<PgValue>> = Vec::with_capacity(TRANSACTION_ROWS);
 
-    let mut rows: Vec<DbRow<postgres_types::DbValue>> = Vec::with_capacity(count);
+    let mut statements: Vec<StatementTest<PostgresType>> = Vec::with_capacity(TRANSACTION_ROWS);
 
-    let mut statements: Vec<StatementTest<PostgresType>> = Vec::with_capacity(count);
-
-    for i in 0..count {
-        let params: Vec<postgres_types::DbValue> = vec![
-            postgres_types::DbValue::Text(format!("{i:03}")),
-            postgres_types::DbValue::Text(format!("name-{i:03}")),
-            postgres_types::DbValue::Array(vec![
-                postgres_types::DbValue::Text(format!("tag-1-{i}")),
-                postgres_types::DbValue::Text(format!("tag-2-{i}")),
+    for i in 0..TRANSACTION_ROWS {
+        let params: Vec<PgValue> = vec![
+            PgValue::Text(format!("{i:03}")),
+            PgValue::Text(format!("name-{i:03}")),
+            PgValue::Array(vec![
+                PgValue::Text(format!("tag-1-{i}")),
+                PgValue::Text(format!("tag-2-{i}")),
             ]),
         ];
 
@@ -570,7 +643,7 @@ async fn postgres_transaction_tests(
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(statements, Some(TransactionEnd::Commit)),
+        RdbmsTest::in_transaction(statements, TransactionEnd::Commit),
     )
     .await;
 
@@ -579,9 +652,9 @@ async fn postgres_transaction_tests(
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![delete_statement_test.clone()],
-            Some(TransactionEnd::Rollback),
+            TransactionEnd::Rollback,
         ),
     )
     .await;
@@ -589,9 +662,9 @@ async fn postgres_transaction_tests(
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![select_statement_test.with_query_stream_expected(None, Some(rows.clone()))],
-            Some(TransactionEnd::Commit),
+            TransactionEnd::Commit,
         ),
     )
     .await;
@@ -599,16 +672,16 @@ async fn postgres_transaction_tests(
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(vec![delete_statement_test], Some(TransactionEnd::Commit)),
+        RdbmsTest::in_transaction(vec![delete_statement_test], TransactionEnd::Commit),
     )
     .await;
 
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![select_statement_test.with_query_expected(Some(vec![]), Some(vec![]))],
-            Some(TransactionEnd::None),
+            TransactionEnd::None,
         ),
     )
     .await;
@@ -630,6 +703,12 @@ async fn postgres_create_insert_select_test(
 
     let db_address = db_addresses[0].clone();
 
+    postgres_create_data_types_schema(&rdbms, &db_address).await;
+    let rows = postgres_insert_data_type_rows(&rdbms, &db_address, DATA_TYPE_ROWS).await;
+    postgres_select_data_type_rows(&rdbms, &db_address, postgres_data_type_columns(), rows).await;
+}
+
+async fn create_vector_extension(rdbms: &Arc<dyn Rdbms<PostgresType>>, db_address: &str) {
     let statements = vec![
         r#"
              CREATE EXTENSION IF NOT EXISTS vector;
@@ -638,16 +717,19 @@ async fn postgres_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
+        db_address,
+        RdbmsTest::without_transaction(
             statements
                 .into_iter()
                 .map(|s| StatementTest::execute_test(s, vec![], Some(0)))
                 .collect(),
-            None,
         ),
     )
     .await;
+}
+
+async fn postgres_create_data_types_schema(rdbms: &Arc<dyn Rdbms<PostgresType>>, db_address: &str) {
+    create_vector_extension(rdbms, db_address).await;
 
     let statements = vec![
         r#"
@@ -723,17 +805,23 @@ async fn postgres_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
+        db_address,
+        RdbmsTest::in_transaction(
             statements
                 .into_iter()
                 .map(|s| StatementTest::execute_test(s, vec![], Some(0)))
                 .collect(),
-            Some(TransactionEnd::Commit),
+            TransactionEnd::Commit,
         ),
     )
     .await;
+}
 
+async fn postgres_insert_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<PostgresType>>,
+    db_address: &str,
+    count: usize,
+) -> Vec<DbRow<PgValue>> {
     let insert_statement = r#"
             INSERT INTO data_types
             (
@@ -793,79 +881,55 @@ async fn postgres_create_insert_select_test(
             );
         "#;
 
-    let count = 4;
-
-    let mut rows: Vec<DbRow<postgres_types::DbValue>> = Vec::with_capacity(count);
+    let mut rows: Vec<DbRow<PgValue>> = Vec::with_capacity(count);
     let mut statements: Vec<StatementTest<PostgresType>> = Vec::with_capacity(count);
     for i in 0..count {
-        let mut params: Vec<postgres_types::DbValue> =
-            vec![postgres_types::DbValue::Varchar(format!("{i:03}"))];
+        let mut params: Vec<PgValue> = vec![PgValue::Varchar(format!("{i:03}"))];
 
         if i % 2 == 0 {
             let tstzbounds = ValuesRange::new(
-                Bound::Included(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2023, 3, 2 + i as u32).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
-                Bound::Excluded(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2024, 1, 1 + i as u32).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
+                Bound::Included(utc_timestamp(2023, 3, (2 + i as u32) as i8, 10, 20, 30)),
+                Bound::Excluded(utc_timestamp(2024, 1, (1 + i as u32) as i8, 10, 20, 30)),
             );
             let tsbounds = ValuesRange::new(
-                Bound::Included(chrono::NaiveDateTime::new(
-                    chrono::NaiveDate::from_ymd_opt(2022, 2, 2 + i as u32).unwrap(),
-                    chrono::NaiveTime::from_hms_opt(16, 50, 30).unwrap(),
+                Bound::Included(datetime(
+                    date(2022, 2, (2 + i as u32) as i8),
+                    time(16, 50, 30, 0),
                 )),
-                Bound::Excluded(chrono::NaiveDateTime::new(
-                    chrono::NaiveDate::from_ymd_opt(2024, 1, 1 + i as u32).unwrap(),
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
+                Bound::Excluded(datetime(
+                    date(2024, 1, (1 + i as u32) as i8),
+                    time(10, 20, 30, 0),
                 )),
             );
 
             params.append(&mut vec![
-                postgres_types::DbValue::Enumeration(Enumeration::new(
+                PgValue::Enumeration(Enumeration::new(
                     "test_enum".to_string(),
                     "regular".to_string(),
                 )),
-                postgres_types::DbValue::Character(2),
-                postgres_types::DbValue::Int2(1),
-                postgres_types::DbValue::Int4(2),
-                postgres_types::DbValue::Int8(3),
-                postgres_types::DbValue::Float4(4.0),
-                postgres_types::DbValue::Float8(5.0),
-                postgres_types::DbValue::Numeric(BigDecimal::from(48888)),
-                postgres_types::DbValue::Boolean(true),
-                postgres_types::DbValue::Text("text".to_string()),
-                postgres_types::DbValue::Varchar("varchar".to_string()),
-                postgres_types::DbValue::Bpchar("0123456789".to_string()),
-                postgres_types::DbValue::Timestamp(chrono::NaiveDateTime::new(
-                    chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap(),
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                )),
-                postgres_types::DbValue::Timestamptz(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
-                postgres_types::DbValue::Date(chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap()),
-                postgres_types::DbValue::Time(chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap()),
-                postgres_types::DbValue::Timetz(TimeTz::new(
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    chrono::FixedOffset::west_opt(3 * 60 * 60).unwrap(),
-                )),
-                postgres_types::DbValue::Interval(Interval::new(10, 20, 30)),
-                postgres_types::DbValue::Bytea("bytea".as_bytes().to_vec()),
-                postgres_types::DbValue::Uuid(Uuid::new_v4()),
-                postgres_types::DbValue::Json(
+                PgValue::Character(2),
+                PgValue::Int2(1),
+                PgValue::Int4(2),
+                PgValue::Int8(3),
+                PgValue::Float4(4.0),
+                PgValue::Float8(5.0),
+                PgValue::Numeric(BigDecimal::from(48888)),
+                PgValue::Boolean(true),
+                PgValue::Text("text".to_string()),
+                PgValue::Varchar("varchar".to_string()),
+                PgValue::Bpchar("0123456789".to_string()),
+                PgValue::Timestamp(datetime(date(2023, 1, 1), time(10, 20, 30, 0))),
+                PgValue::Timestamptz(utc_timestamp(2026, 1, 1, 10, 20, 30)),
+                PgValue::Date(date(2023, 1, 1)),
+                PgValue::Time(time(10, 20, 30, 0)),
+                PgValue::Timetz(TimeTz {
+                    time: time(10, 20, 30, 0),
+                    offset: 3 * 60 * 60,
+                }),
+                PgValue::Interval(Interval::new(10, 20, 30)),
+                PgValue::Bytea("bytea".as_bytes().to_vec()),
+                PgValue::Uuid(Uuid::new_v4()),
+                PgValue::Json(
                     json!(
                            {
                               "id": i
@@ -873,7 +937,7 @@ async fn postgres_create_insert_select_test(
                     )
                     .to_string(),
                 ),
-                postgres_types::DbValue::Jsonb(
+                PgValue::Jsonb(
                     json!(
                            {
                               "index": i
@@ -881,71 +945,59 @@ async fn postgres_create_insert_select_test(
                     )
                     .to_string(),
                 ),
-                postgres_types::DbValue::Inet(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
-                postgres_types::DbValue::Cidr(IpAddr::V6(Ipv6Addr::new(
+                PgValue::Inet(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+                PgValue::Cidr(IpAddr::V6(Ipv6Addr::new(
                     0, 0, 0, 0, 0, 0xffff, 0xc00a, 0x2ff,
                 ))),
-                postgres_types::DbValue::Macaddr(MacAddress::new([0, 1, 2, 3, 4, i as u8])),
-                postgres_types::DbValue::Bit(BitVec::from_iter(vec![true, false, true])),
-                postgres_types::DbValue::Varbit(BitVec::from_iter(vec![true, false, false])),
-                postgres_types::DbValue::Xml(format!("<foo>{i}</foo>")),
-                postgres_types::DbValue::Int4range(ValuesRange::new(
-                    Bound::Included(1),
-                    Bound::Excluded(4),
-                )),
-                postgres_types::DbValue::Int8range(ValuesRange::new(
-                    Bound::Included(1),
-                    Bound::Unbounded,
-                )),
-                postgres_types::DbValue::Numrange(ValuesRange::new(
+                PgValue::Macaddr(MacAddress::new([0, 1, 2, 3, 4, i as u8])),
+                PgValue::Bit(BitVec::from_iter(vec![true, false, true])),
+                PgValue::Varbit(BitVec::from_iter(vec![true, false, false])),
+                PgValue::Xml(format!("<foo>{i}</foo>")),
+                PgValue::Int4range(ValuesRange::new(Bound::Included(1), Bound::Excluded(4))),
+                PgValue::Int8range(ValuesRange::new(Bound::Included(1), Bound::Unbounded)),
+                PgValue::Numrange(ValuesRange::new(
                     Bound::Included(BigDecimal::from(11)),
                     Bound::Excluded(BigDecimal::from(221)),
                 )),
-                postgres_types::DbValue::Tsrange(tsbounds),
-                postgres_types::DbValue::Tstzrange(tstzbounds),
-                postgres_types::DbValue::Daterange(ValuesRange::new(
-                    Bound::Included(
-                        chrono::NaiveDate::from_ymd_opt(2023 + i as i32, 2, 3).unwrap(),
-                    ),
+                PgValue::Tsrange(tsbounds),
+                PgValue::Tstzrange(tstzbounds),
+                PgValue::Daterange(ValuesRange::new(
+                    Bound::Included(date((2023 + i as i32) as i16, 2, 3)),
                     Bound::Unbounded,
                 )),
-                postgres_types::DbValue::Money(12345),
-                postgres_types::DbValue::Jsonpath("$.id".to_string()),
-                postgres_types::DbValue::Text(
-                    "'a' 'and' 'ate' 'cat' 'fat' 'mat' 'on' 'rat' 'sat'".to_string(),
-                ),
-                postgres_types::DbValue::Text("'fat' & 'rat' & !'cat'".to_string()),
-                postgres_types::DbValue::Composite(postgres_types::Composite::new(
+                PgValue::Money(12345),
+                PgValue::Jsonpath("$.id".to_string()),
+                PgValue::Text("'a' 'and' 'ate' 'cat' 'fat' 'mat' 'on' 'rat' 'sat'".to_string()),
+                PgValue::Text("'fat' & 'rat' & !'cat'".to_string()),
+                PgValue::Composite(Composite::new(
                     "inventory_item".to_string(),
                     vec![
-                        postgres_types::DbValue::Uuid(Uuid::new_v4()),
-                        postgres_types::DbValue::Text("text".to_string()),
-                        postgres_types::DbValue::Int4(i as i32),
-                        postgres_types::DbValue::Numeric(BigDecimal::from(111)),
+                        PgValue::Uuid(Uuid::new_v4()),
+                        PgValue::Text("text".to_string()),
+                        PgValue::Int4(i as i32),
+                        PgValue::Numeric(BigDecimal::from(111)),
                     ],
                 )),
-                postgres_types::DbValue::Domain(Box::new(postgres_types::Domain::new(
+                PgValue::Domain(Box::new(postgres_types::Domain::new(
                     "posint4".to_string(),
-                    postgres_types::DbValue::Int4(1 + i as i32),
+                    PgValue::Int4(1 + i as i32),
                 ))),
-                postgres_types::DbValue::Range(Box::new(Range::new(
+                PgValue::Range(Box::new(Range::new(
                     "float8range".to_string(),
                     ValuesRange::new(
-                        Bound::Included(postgres_types::DbValue::Float8(1.23)),
-                        Bound::Excluded(postgres_types::DbValue::Float8(4.55)),
+                        Bound::Included(PgValue::Float8(1.23)),
+                        Bound::Excluded(PgValue::Float8(4.55)),
                     ),
                 ))),
-                postgres_types::DbValue::Vector(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
-                postgres_types::DbValue::Halfvec(half::vec::HalfFloatVecExt::from_f32_slice(&[
-                    1.0, 2.0, 3.0, 4.0, 5.0,
-                ])),
-                postgres_types::DbValue::Sparsevec(
+                PgValue::Vector(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+                PgValue::Halfvec(HalfFloatVecExt::from_f32_slice(&[1.0, 2.0, 3.0, 4.0, 5.0])),
+                PgValue::Sparsevec(
                     SparseVec::try_new(5, vec![1, 2, 4], vec![1.0, 2.0, 4.0]).unwrap(),
                 ),
             ]);
         } else {
             for _ in 0..44 {
-                params.push(postgres_types::DbValue::Null);
+                params.push(PgValue::Null);
             }
         }
 
@@ -958,7 +1010,7 @@ async fn postgres_create_insert_select_test(
         let values = params
             .into_iter()
             .map(|v| match v {
-                postgres_types::DbValue::Domain(v) => v.value,
+                PgValue::Domain(v) => v.value,
                 _ => v,
             })
             .collect();
@@ -968,300 +1020,93 @@ async fn postgres_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(statements, Some(TransactionEnd::Commit)),
+        db_address,
+        RdbmsTest::in_transaction(statements, TransactionEnd::Commit),
     )
     .await;
 
-    let expected_columns = vec![
-        postgres_types::DbColumn {
-            name: "id".to_string(),
-            ordinal: 0,
-            db_type: postgres_types::DbColumnType::Varchar,
-            db_type_name: "VARCHAR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "enum_col".to_string(),
-            ordinal: 1,
-            db_type: postgres_types::DbColumnType::Enumeration(EnumerationType::new(
-                "test_enum".to_string(),
-            )),
-            db_type_name: "test_enum".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "char_col".to_string(),
-            ordinal: 2,
-            db_type: postgres_types::DbColumnType::Character,
-            db_type_name: "\"CHAR\"".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int2_col".to_string(),
-            ordinal: 3,
-            db_type: postgres_types::DbColumnType::Int2,
-            db_type_name: "INT2".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int4_col".to_string(),
-            ordinal: 4,
-            db_type: postgres_types::DbColumnType::Int4,
-            db_type_name: "INT4".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int8_col".to_string(),
-            ordinal: 5,
-            db_type: postgres_types::DbColumnType::Int8,
-            db_type_name: "INT8".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float4_col".to_string(),
-            ordinal: 6,
-            db_type: postgres_types::DbColumnType::Float4,
-            db_type_name: "FLOAT4".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float8_col".to_string(),
-            ordinal: 7,
-            db_type: postgres_types::DbColumnType::Float8,
-            db_type_name: "FLOAT8".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "numeric_col".to_string(),
-            ordinal: 8,
-            db_type: postgres_types::DbColumnType::Numeric,
-            db_type_name: "NUMERIC".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "boolean_col".to_string(),
-            ordinal: 9,
-            db_type: postgres_types::DbColumnType::Boolean,
-            db_type_name: "BOOL".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "text_col".to_string(),
-            ordinal: 10,
-            db_type: postgres_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "varchar_col".to_string(),
-            ordinal: 11,
-            db_type: postgres_types::DbColumnType::Varchar,
-            db_type_name: "VARCHAR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bpchar_col".to_string(),
-            ordinal: 12,
-            db_type: postgres_types::DbColumnType::Bpchar,
-            db_type_name: "CHAR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timestamp_col".to_string(),
-            ordinal: 13,
-            db_type: postgres_types::DbColumnType::Timestamp,
-            db_type_name: "TIMESTAMP".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timestamptz_col".to_string(),
-            ordinal: 14,
-            db_type: postgres_types::DbColumnType::Timestamptz,
-            db_type_name: "TIMESTAMPTZ".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "date_col".to_string(),
-            ordinal: 15,
-            db_type: postgres_types::DbColumnType::Date,
-            db_type_name: "DATE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "time_col".to_string(),
-            ordinal: 16,
-            db_type: postgres_types::DbColumnType::Time,
-            db_type_name: "TIME".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timetz_col".to_string(),
-            ordinal: 17,
-            db_type: postgres_types::DbColumnType::Timetz,
-            db_type_name: "TIMETZ".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "interval_col".to_string(),
-            ordinal: 18,
-            db_type: postgres_types::DbColumnType::Interval,
-            db_type_name: "INTERVAL".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bytea_col".to_string(),
-            ordinal: 19,
-            db_type: postgres_types::DbColumnType::Bytea,
-            db_type_name: "BYTEA".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "uuid_col".to_string(),
-            ordinal: 20,
-            db_type: postgres_types::DbColumnType::Uuid,
-            db_type_name: "UUID".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "json_col".to_string(),
-            ordinal: 21,
-            db_type: postgres_types::DbColumnType::Json,
-            db_type_name: "JSON".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "jsonb_col".to_string(),
-            ordinal: 22,
-            db_type: postgres_types::DbColumnType::Jsonb,
-            db_type_name: "JSONB".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "inet_col".to_string(),
-            ordinal: 23,
-            db_type: postgres_types::DbColumnType::Inet,
-            db_type_name: "INET".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "cidr_col".to_string(),
-            ordinal: 24,
-            db_type: postgres_types::DbColumnType::Cidr,
-            db_type_name: "CIDR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "macaddr_col".to_string(),
-            ordinal: 25,
-            db_type: postgres_types::DbColumnType::Macaddr,
-            db_type_name: "MACADDR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bit_col".to_string(),
-            ordinal: 26,
-            db_type: postgres_types::DbColumnType::Bit,
-            db_type_name: "BIT".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "varbit_col".to_string(),
-            ordinal: 27,
-            db_type: postgres_types::DbColumnType::Varbit,
-            db_type_name: "VARBIT".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "xml_col".to_string(),
-            ordinal: 28,
-            db_type: postgres_types::DbColumnType::Xml,
-            db_type_name: "XML".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int4range_col".to_string(),
-            ordinal: 29,
-            db_type: postgres_types::DbColumnType::Int4range,
-            db_type_name: "INT4RANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int8range_col".to_string(),
-            ordinal: 30,
-            db_type: postgres_types::DbColumnType::Int8range,
-            db_type_name: "INT8RANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "numrange_col".to_string(),
-            ordinal: 31,
-            db_type: postgres_types::DbColumnType::Numrange,
-            db_type_name: "NUMRANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsrange_col".to_string(),
-            ordinal: 32,
-            db_type: postgres_types::DbColumnType::Tsrange,
-            db_type_name: "TSRANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tstzrange_col".to_string(),
-            ordinal: 33,
-            db_type: postgres_types::DbColumnType::Tstzrange,
-            db_type_name: "TSTZRANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "daterange_col".to_string(),
-            ordinal: 34,
-            db_type: postgres_types::DbColumnType::Daterange,
-            db_type_name: "DATERANGE".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "money_col".to_string(),
-            ordinal: 35,
-            db_type: postgres_types::DbColumnType::Money,
-            db_type_name: "MONEY".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "jsonpath_col".to_string(),
-            ordinal: 36,
-            db_type: postgres_types::DbColumnType::Jsonpath,
-            db_type_name: "JSONPATH".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsvector_col".to_string(),
-            ordinal: 37,
-            db_type: postgres_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsquery_col".to_string(),
-            ordinal: 38,
-            db_type: postgres_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "inventory_item_col".to_string(),
-            ordinal: 39,
-            db_type: postgres_types::DbColumnType::Composite(postgres_types::CompositeType::new(
+    rows
+}
+
+fn postgres_data_type_columns() -> Vec<postgres_types::DbColumn> {
+    postgres_columns([
+        ("id", PgColumnType::Varchar, "VARCHAR"),
+        (
+            "enum_col",
+            PgColumnType::Enumeration(EnumerationType::new("test_enum".to_string())),
+            "test_enum",
+        ),
+        ("char_col", PgColumnType::Character, "\"CHAR\""),
+        ("int2_col", PgColumnType::Int2, "INT2"),
+        ("int4_col", PgColumnType::Int4, "INT4"),
+        ("int8_col", PgColumnType::Int8, "INT8"),
+        ("float4_col", PgColumnType::Float4, "FLOAT4"),
+        ("float8_col", PgColumnType::Float8, "FLOAT8"),
+        ("numeric_col", PgColumnType::Numeric, "NUMERIC"),
+        ("boolean_col", PgColumnType::Boolean, "BOOL"),
+        ("text_col", PgColumnType::Text, "TEXT"),
+        ("varchar_col", PgColumnType::Varchar, "VARCHAR"),
+        ("bpchar_col", PgColumnType::Bpchar, "CHAR"),
+        ("timestamp_col", PgColumnType::Timestamp, "TIMESTAMP"),
+        ("timestamptz_col", PgColumnType::Timestamptz, "TIMESTAMPTZ"),
+        ("date_col", PgColumnType::Date, "DATE"),
+        ("time_col", PgColumnType::Time, "TIME"),
+        ("timetz_col", PgColumnType::Timetz, "TIMETZ"),
+        ("interval_col", PgColumnType::Interval, "INTERVAL"),
+        ("bytea_col", PgColumnType::Bytea, "BYTEA"),
+        ("uuid_col", PgColumnType::Uuid, "UUID"),
+        ("json_col", PgColumnType::Json, "JSON"),
+        ("jsonb_col", PgColumnType::Jsonb, "JSONB"),
+        ("inet_col", PgColumnType::Inet, "INET"),
+        ("cidr_col", PgColumnType::Cidr, "CIDR"),
+        ("macaddr_col", PgColumnType::Macaddr, "MACADDR"),
+        ("bit_col", PgColumnType::Bit, "BIT"),
+        ("varbit_col", PgColumnType::Varbit, "VARBIT"),
+        ("xml_col", PgColumnType::Xml, "XML"),
+        ("int4range_col", PgColumnType::Int4range, "INT4RANGE"),
+        ("int8range_col", PgColumnType::Int8range, "INT8RANGE"),
+        ("numrange_col", PgColumnType::Numrange, "NUMRANGE"),
+        ("tsrange_col", PgColumnType::Tsrange, "TSRANGE"),
+        ("tstzrange_col", PgColumnType::Tstzrange, "TSTZRANGE"),
+        ("daterange_col", PgColumnType::Daterange, "DATERANGE"),
+        ("money_col", PgColumnType::Money, "MONEY"),
+        ("jsonpath_col", PgColumnType::Jsonpath, "JSONPATH"),
+        ("tsvector_col", PgColumnType::Text, "TEXT"),
+        ("tsquery_col", PgColumnType::Text, "TEXT"),
+        (
+            "inventory_item_col",
+            PgColumnType::Composite(postgres_types::CompositeType::new(
                 "inventory_item".to_string(),
                 vec![
-                    ("product_id".to_string(), postgres_types::DbColumnType::Uuid),
-                    ("name".to_string(), postgres_types::DbColumnType::Text),
-                    (
-                        "supplier_id".to_string(),
-                        postgres_types::DbColumnType::Int4,
-                    ),
-                    ("price".to_string(), postgres_types::DbColumnType::Numeric),
+                    ("product_id".to_string(), PgColumnType::Uuid),
+                    ("name".to_string(), PgColumnType::Text),
+                    ("supplier_id".to_string(), PgColumnType::Int4),
+                    ("price".to_string(), PgColumnType::Numeric),
                 ],
             )),
-            db_type_name: "inventory_item".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "posint4_col".to_string(),
-            ordinal: 40,
-            db_type: postgres_types::DbColumnType::Int4,
-            db_type_name: "INT4".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float8range_col".to_string(),
-            ordinal: 41,
-            db_type: postgres_types::DbColumnType::Range(postgres_types::RangeType::new(
+            "inventory_item",
+        ),
+        ("posint4_col", PgColumnType::Int4, "INT4"),
+        (
+            "float8range_col",
+            PgColumnType::Range(postgres_types::RangeType::new(
                 "float8range".to_string(),
-                postgres_types::DbColumnType::Float8,
+                PgColumnType::Float8,
             )),
-            db_type_name: "float8range".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "vector_col".to_string(),
-            ordinal: 42,
-            db_type: postgres_types::DbColumnType::Vector,
-            db_type_name: "VECTOR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "halfvec_col".to_string(),
-            ordinal: 43,
-            db_type: postgres_types::DbColumnType::Halfvec,
-            db_type_name: "HALFVEC".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "sparsevec_col".to_string(),
-            ordinal: 44,
-            db_type: postgres_types::DbColumnType::Sparsevec,
-            db_type_name: "SPARSEVEC".to_string(),
-        },
-    ];
+            "float8range",
+        ),
+        ("vector_col", PgColumnType::Vector, "VECTOR"),
+        ("halfvec_col", PgColumnType::Halfvec, "HALFVEC"),
+        ("sparsevec_col", PgColumnType::Sparsevec, "SPARSEVEC"),
+    ])
+}
 
+async fn postgres_select_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<PostgresType>>,
+    db_address: &str,
+    expected_columns: Vec<postgres_types::DbColumn>,
+    rows: Vec<DbRow<PgValue>>,
+) {
     let select_statement = r#"
             SELECT
             id,
@@ -1314,19 +1159,16 @@ async fn postgres_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
-            vec![
-                StatementTest::query_stream_test(
-                    select_statement,
-                    vec![],
-                    Some(expected_columns),
-                    Some(rows),
-                ),
-                StatementTest::execute_test("DELETE FROM data_types;", vec![], None),
-            ],
-            None,
-        ),
+        db_address,
+        RdbmsTest::without_transaction(vec![
+            StatementTest::query_stream_test(
+                select_statement,
+                vec![],
+                Some(expected_columns),
+                Some(rows),
+            ),
+            StatementTest::execute_test("DELETE FROM data_types;", vec![], None),
+        ]),
     )
     .await;
 }
@@ -1347,24 +1189,22 @@ async fn postgres_create_insert_select_array_test(
 
     let db_address = db_addresses[0].clone();
 
-    let statements = vec![
-        r#"
-             CREATE EXTENSION IF NOT EXISTS vector;
-        "#,
-    ];
-
-    rdbms_test(
-        rdbms.clone(),
+    postgres_array_create_data_types_schema(&rdbms, &db_address).await;
+    let rows = postgres_array_insert_data_type_rows(&rdbms, &db_address, DATA_TYPE_ROWS).await;
+    postgres_array_select_data_type_rows(
+        &rdbms,
         &db_address,
-        RdbmsTest::new(
-            statements
-                .into_iter()
-                .map(|s| StatementTest::execute_test(s, vec![], Some(0)))
-                .collect(),
-            None,
-        ),
+        postgres_array_data_type_columns(),
+        rows,
     )
     .await;
+}
+
+async fn postgres_array_create_data_types_schema(
+    rdbms: &Arc<dyn Rdbms<PostgresType>>,
+    db_address: &str,
+) {
+    create_vector_extension(rdbms, db_address).await;
 
     let statements = vec![
         r#"
@@ -1512,17 +1352,22 @@ async fn postgres_create_insert_select_array_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
+        db_address,
+        RdbmsTest::without_transaction(
             statements
                 .into_iter()
                 .map(|s| StatementTest::execute_test(s, vec![], Some(0)))
                 .collect(),
-            None,
         ),
     )
     .await;
+}
 
+async fn postgres_array_insert_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<PostgresType>>,
+    db_address: &str,
+    count: usize,
+) -> Vec<DbRow<PgValue>> {
     let insert_statement = r#"
             INSERT INTO array_data_types
             (
@@ -1583,105 +1428,66 @@ async fn postgres_create_insert_select_array_test(
             );
         "#;
 
-    let count = 4;
-
-    let mut rows: Vec<DbRow<postgres_types::DbValue>> = Vec::with_capacity(count);
+    let mut rows: Vec<DbRow<PgValue>> = Vec::with_capacity(count);
     let mut statements: Vec<StatementTest<PostgresType>> = Vec::with_capacity(count);
     for i in 0..count {
-        let mut params: Vec<postgres_types::DbValue> =
-            vec![postgres_types::DbValue::Varchar(format!("{i:03}"))];
+        let mut params: Vec<PgValue> = vec![PgValue::Varchar(format!("{i:03}"))];
 
         if i % 2 == 0 {
             let tstzbounds = ValuesRange::new(
-                Bound::Included(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2023, 3, 2 + i as u32).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
-                Bound::Excluded(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2024, 1, 1 + i as u32).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
+                Bound::Included(utc_timestamp(2023, 3, (2 + i as u32) as i8, 10, 20, 30)),
+                Bound::Excluded(utc_timestamp(2024, 1, (1 + i as u32) as i8, 10, 20, 30)),
             );
             let tsbounds = ValuesRange::new(
-                Bound::Included(chrono::NaiveDateTime::new(
-                    chrono::NaiveDate::from_ymd_opt(2022, 2, 2 + i as u32).unwrap(),
-                    chrono::NaiveTime::from_hms_opt(16, 50, 30).unwrap(),
+                Bound::Included(datetime(
+                    date(2022, 2, (2 + i as u32) as i8),
+                    time(16, 50, 30, 0),
                 )),
-                Bound::Excluded(chrono::NaiveDateTime::new(
-                    chrono::NaiveDate::from_ymd_opt(2024, 1, 1 + i as u32).unwrap(),
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
+                Bound::Excluded(datetime(
+                    date(2024, 1, (1 + i as u32) as i8),
+                    time(10, 20, 30, 0),
                 )),
             );
 
             params.append(&mut vec![
-                postgres_types::DbValue::Array(vec![
-                    postgres_types::DbValue::Enumeration(Enumeration::new(
+                PgValue::Array(vec![
+                    PgValue::Enumeration(Enumeration::new(
                         "a_test_enum".to_string(),
                         "second".to_string(),
                     )),
-                    postgres_types::DbValue::Enumeration(Enumeration::new(
+                    PgValue::Enumeration(Enumeration::new(
                         "a_test_enum".to_string(),
                         "third".to_string(),
                     )),
                 ]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Character(2)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Int2(1)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Int4(2)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Int8(3)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Float4(4.0)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Float8(5.0)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Numeric(
-                    BigDecimal::from(48888),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Boolean(true)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
-                    "text".to_string(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Varchar(
-                    "varchar".to_string(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Bpchar(
-                    "0123456789".to_string(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Timestamp(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Timestamptz(
-                    chrono::DateTime::from_naive_utc_and_offset(
-                        chrono::NaiveDateTime::new(
-                            chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
-                            chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                        ),
-                        chrono::Utc,
-                    ),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Date(
-                    chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Time(
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Timetz(TimeTz::new(
-                    chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    chrono::FixedOffset::east_opt(5 * 60 * 60).unwrap(),
+                PgValue::Array(vec![PgValue::Character(2)]),
+                PgValue::Array(vec![PgValue::Int2(1)]),
+                PgValue::Array(vec![PgValue::Int4(2)]),
+                PgValue::Array(vec![PgValue::Int8(3)]),
+                PgValue::Array(vec![PgValue::Float4(4.0)]),
+                PgValue::Array(vec![PgValue::Float8(5.0)]),
+                PgValue::Array(vec![PgValue::Numeric(BigDecimal::from(48888))]),
+                PgValue::Array(vec![PgValue::Boolean(true)]),
+                PgValue::Array(vec![PgValue::Text("text".to_string())]),
+                PgValue::Array(vec![PgValue::Varchar("varchar".to_string())]),
+                PgValue::Array(vec![PgValue::Bpchar("0123456789".to_string())]),
+                PgValue::Array(vec![PgValue::Timestamp(datetime(
+                    date(2023, 1, 1),
+                    time(10, 20, 30, 0),
                 ))]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Interval(
-                    Interval::new(10, 20, 30),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Bytea(
-                    "bytea".as_bytes().to_vec(),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Uuid(Uuid::new_v4())]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Json(
+                PgValue::Array(vec![PgValue::Timestamptz(utc_timestamp(
+                    2026, 1, 1, 10, 20, 30,
+                ))]),
+                PgValue::Array(vec![PgValue::Date(date(2023, 1, 1))]),
+                PgValue::Array(vec![PgValue::Time(time(10, 20, 30, 0))]),
+                PgValue::Array(vec![PgValue::Timetz(TimeTz {
+                    time: time(10, 20, 30, 0),
+                    offset: -5 * 60 * 60,
+                })]),
+                PgValue::Array(vec![PgValue::Interval(Interval::new(10, 20, 30))]),
+                PgValue::Array(vec![PgValue::Bytea("bytea".as_bytes().to_vec())]),
+                PgValue::Array(vec![PgValue::Uuid(Uuid::new_v4())]),
+                PgValue::Array(vec![PgValue::Json(
                     json!(
                            {
                               "id": i
@@ -1689,7 +1495,7 @@ async fn postgres_create_insert_select_array_test(
                     )
                     .to_string(),
                 )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Jsonb(
+                PgValue::Array(vec![PgValue::Jsonb(
                     json!(
                            {
                               "index": i
@@ -1697,175 +1503,147 @@ async fn postgres_create_insert_select_array_test(
                     )
                     .to_string(),
                 )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Inet(IpAddr::V4(
-                    Ipv4Addr::new(127, 0, 0, 1),
+                PgValue::Array(vec![PgValue::Inet(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))]),
+                PgValue::Array(vec![PgValue::Cidr(IpAddr::V6(Ipv6Addr::new(
+                    0, 0, 0, 0, 0, 0xffff, 0xc00a, 0x2ff,
+                )))]),
+                PgValue::Array(vec![PgValue::Macaddr(MacAddress::new([
+                    0, 1, 2, 3, 4, i as u8,
+                ]))]),
+                PgValue::Array(vec![PgValue::Bit(BitVec::from_iter(vec![
+                    true, false, true,
+                ]))]),
+                PgValue::Array(vec![PgValue::Varbit(BitVec::from_iter(vec![
+                    true, false, false,
+                ]))]),
+                PgValue::Array(vec![PgValue::Xml(format!("<foo>{i}</foo>"))]),
+                PgValue::Array(vec![PgValue::Int4range(ValuesRange::new(
+                    Bound::Included(1),
+                    Bound::Excluded(4),
                 ))]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Cidr(IpAddr::V6(
-                    Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc00a, 0x2ff),
+                PgValue::Array(vec![PgValue::Int8range(ValuesRange::new(
+                    Bound::Included(1),
+                    Bound::Unbounded,
                 ))]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Macaddr(
-                    MacAddress::new([0, 1, 2, 3, 4, i as u8]),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Bit(
-                    BitVec::from_iter(vec![true, false, true]),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Varbit(
-                    BitVec::from_iter(vec![true, false, false]),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Xml(format!(
-                    "<foo>{i}</foo>"
+                PgValue::Array(vec![PgValue::Numrange(ValuesRange::new(
+                    Bound::Included(BigDecimal::from(11)),
+                    Bound::Excluded(BigDecimal::from(221)),
                 ))]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Int4range(
-                    ValuesRange::new(Bound::Included(1), Bound::Excluded(4)),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Int8range(
-                    ValuesRange::new(Bound::Included(1), Bound::Unbounded),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Numrange(
-                    ValuesRange::new(
-                        Bound::Included(BigDecimal::from(11)),
-                        Bound::Excluded(BigDecimal::from(221)),
-                    ),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Tsrange(tsbounds)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Tstzrange(
-                    tstzbounds,
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Daterange(
-                    ValuesRange::new(
-                        Bound::Included(
-                            chrono::NaiveDate::from_ymd_opt(2023 + i as i32, 2, 3).unwrap(),
-                        ),
-                        Bound::Unbounded,
-                    ),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Money(1234)]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Jsonpath(
+                PgValue::Array(vec![PgValue::Tsrange(tsbounds)]),
+                PgValue::Array(vec![PgValue::Tstzrange(tstzbounds)]),
+                PgValue::Array(vec![PgValue::Daterange(ValuesRange::new(
+                    Bound::Included(date((2023 + i as i32) as i16, 2, 3)),
+                    Bound::Unbounded,
+                ))]),
+                PgValue::Array(vec![PgValue::Money(1234)]),
+                PgValue::Array(vec![PgValue::Jsonpath(
                     "$.user.addresses[0].city".to_string(),
                 )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
+                PgValue::Array(vec![PgValue::Text(
                     "'a' 'and' 'ate' 'cat' 'fat' 'mat' 'on' 'rat' 'sat'".to_string(),
                 )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
-                    "'fat' & 'rat' & !'cat'".to_string(),
-                )]),
-                postgres_types::DbValue::Array(vec![
-                    postgres_types::DbValue::Composite(postgres_types::Composite::new(
+                PgValue::Array(vec![PgValue::Text("'fat' & 'rat' & !'cat'".to_string())]),
+                PgValue::Array(vec![
+                    PgValue::Composite(Composite::new(
                         "a_inventory_item".to_string(),
                         vec![
-                            postgres_types::DbValue::Uuid(Uuid::new_v4()),
-                            postgres_types::DbValue::Text("text".to_string()),
-                            postgres_types::DbValue::Int4(i as i32),
-                            postgres_types::DbValue::Numeric(BigDecimal::from(111)),
+                            PgValue::Uuid(Uuid::new_v4()),
+                            PgValue::Text("text".to_string()),
+                            PgValue::Int4(i as i32),
+                            PgValue::Numeric(BigDecimal::from(111)),
                         ],
                     )),
-                    postgres_types::DbValue::Composite(postgres_types::Composite::new(
+                    PgValue::Composite(Composite::new(
                         "a_inventory_item".to_string(),
                         vec![
-                            postgres_types::DbValue::Uuid(Uuid::new_v4()),
-                            postgres_types::DbValue::Text("text".to_string()),
-                            postgres_types::DbValue::Int4(2 + i as i32),
-                            postgres_types::DbValue::Numeric(BigDecimal::from(111)),
+                            PgValue::Uuid(Uuid::new_v4()),
+                            PgValue::Text("text".to_string()),
+                            PgValue::Int4(2 + i as i32),
+                            PgValue::Numeric(BigDecimal::from(111)),
                         ],
                     )),
                 ]),
-                postgres_types::DbValue::Array(vec![
-                    postgres_types::DbValue::Domain(Box::new(postgres_types::Domain::new(
+                PgValue::Array(vec![
+                    PgValue::Domain(Box::new(postgres_types::Domain::new(
                         "posint8".to_string(),
-                        postgres_types::DbValue::Int8(1 + i as i64),
+                        PgValue::Int8(1 + i as i64),
                     ))),
-                    postgres_types::DbValue::Domain(Box::new(postgres_types::Domain::new(
+                    PgValue::Domain(Box::new(postgres_types::Domain::new(
                         "posint8".to_string(),
-                        postgres_types::DbValue::Int8(2 + i as i64),
+                        PgValue::Int8(2 + i as i64),
                     ))),
                 ]),
-                postgres_types::DbValue::Array(vec![
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                PgValue::Array(vec![
+                    PgValue::Range(Box::new(Range::new(
                         "float4range".to_string(),
                         ValuesRange::new(Bound::Unbounded, Bound::Unbounded),
                     ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                    PgValue::Range(Box::new(Range::new(
+                        "float4range".to_string(),
+                        ValuesRange::new(Bound::Unbounded, Bound::Excluded(PgValue::Float4(6.55))),
+                    ))),
+                    PgValue::Range(Box::new(Range::new(
                         "float4range".to_string(),
                         ValuesRange::new(
-                            Bound::Unbounded,
-                            Bound::Excluded(postgres_types::DbValue::Float4(6.55)),
+                            Bound::Included(PgValue::Float4(2.23)),
+                            Bound::Excluded(PgValue::Float4(4.55)),
                         ),
                     ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                    PgValue::Range(Box::new(Range::new(
                         "float4range".to_string(),
-                        ValuesRange::new(
-                            Bound::Included(postgres_types::DbValue::Float4(2.23)),
-                            Bound::Excluded(postgres_types::DbValue::Float4(4.55)),
-                        ),
-                    ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
-                        "float4range".to_string(),
-                        ValuesRange::new(
-                            Bound::Included(postgres_types::DbValue::Float4(1.23)),
-                            Bound::Unbounded,
-                        ),
+                        ValuesRange::new(Bound::Included(PgValue::Float4(1.23)), Bound::Unbounded),
                     ))),
                 ]),
-                postgres_types::DbValue::Array(vec![
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                PgValue::Array(vec![
+                    PgValue::Range(Box::new(Range::new(
                         "a_custom_type_range".to_string(),
                         ValuesRange::new(Bound::Unbounded, Bound::Unbounded),
                     ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                    PgValue::Range(Box::new(Range::new(
                         "a_custom_type_range".to_string(),
                         ValuesRange::new(
                             Bound::Unbounded,
-                            Bound::Excluded(postgres_types::DbValue::Composite(
-                                postgres_types::Composite::new(
-                                    "a_custom_type".to_string(),
-                                    vec![postgres_types::DbValue::Int4(i as i32 + 1)],
-                                ),
-                            )),
+                            Bound::Excluded(PgValue::Composite(Composite::new(
+                                "a_custom_type".to_string(),
+                                vec![PgValue::Int4(i as i32 + 1)],
+                            ))),
                         ),
                     ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                    PgValue::Range(Box::new(Range::new(
                         "a_custom_type_range".to_string(),
                         ValuesRange::new(
-                            Bound::Included(postgres_types::DbValue::Composite(
-                                postgres_types::Composite::new(
-                                    "a_custom_type".to_string(),
-                                    vec![postgres_types::DbValue::Int4(i as i32 + 2)],
-                                ),
-                            )),
-                            Bound::Excluded(postgres_types::DbValue::Composite(
-                                postgres_types::Composite::new(
-                                    "a_custom_type".to_string(),
-                                    vec![postgres_types::DbValue::Int4(i as i32 + 5)],
-                                ),
-                            )),
+                            Bound::Included(PgValue::Composite(Composite::new(
+                                "a_custom_type".to_string(),
+                                vec![PgValue::Int4(i as i32 + 2)],
+                            ))),
+                            Bound::Excluded(PgValue::Composite(Composite::new(
+                                "a_custom_type".to_string(),
+                                vec![PgValue::Int4(i as i32 + 5)],
+                            ))),
                         ),
                     ))),
-                    postgres_types::DbValue::Range(Box::new(Range::new(
+                    PgValue::Range(Box::new(Range::new(
                         "a_custom_type_range".to_string(),
                         ValuesRange::new(
-                            Bound::Included(postgres_types::DbValue::Composite(
-                                postgres_types::Composite::new(
-                                    "a_custom_type".to_string(),
-                                    vec![postgres_types::DbValue::Int4(i as i32 + 1)],
-                                ),
-                            )),
+                            Bound::Included(PgValue::Composite(Composite::new(
+                                "a_custom_type".to_string(),
+                                vec![PgValue::Int4(i as i32 + 1)],
+                            ))),
                             Bound::Unbounded,
                         ),
                     ))),
                 ]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Vector(vec![
+                PgValue::Array(vec![PgValue::Vector(vec![1.0, 2.0, 3.0, 4.0, 5.0])]),
+                PgValue::Array(vec![PgValue::Halfvec(HalfFloatVecExt::from_f32_slice(&[
                     1.0, 2.0, 3.0, 4.0, 5.0,
-                ])]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Halfvec(
-                    half::vec::HalfFloatVecExt::from_f32_slice(&[1.0, 2.0, 3.0, 4.0, 5.0]),
-                )]),
-                postgres_types::DbValue::Array(vec![postgres_types::DbValue::Sparsevec(
+                ]))]),
+                PgValue::Array(vec![PgValue::Sparsevec(
                     SparseVec::try_new(5, vec![1, 2, 4], vec![1.0, 2.0, 4.0]).unwrap(),
                 )]),
             ]);
         } else {
             for _ in 0..45 {
-                params.push(postgres_types::DbValue::Array(vec![]));
+                params.push(PgValue::Array(vec![]));
             }
         }
 
@@ -1880,322 +1658,179 @@ async fn postgres_create_insert_select_array_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(statements, Some(TransactionEnd::Commit)),
+        db_address,
+        RdbmsTest::in_transaction(statements, TransactionEnd::Commit),
     )
     .await;
 
-    let expected_columns = vec![
-        postgres_types::DbColumn {
-            name: "id".to_string(),
-            ordinal: 0,
-            db_type: postgres_types::DbColumnType::Varchar,
-            db_type_name: "VARCHAR".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "enum_col".to_string(),
-            ordinal: 1,
-            db_type: postgres_types::DbColumnType::Enumeration(EnumerationType::new(
-                "a_test_enum".to_string(),
-            ))
-            .into_array(),
-            db_type_name: "a_test_enum[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "char_col".to_string(),
-            ordinal: 2,
-            db_type: postgres_types::DbColumnType::Character.into_array(),
-            db_type_name: "\"CHAR\"[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int2_col".to_string(),
-            ordinal: 3,
-            db_type: postgres_types::DbColumnType::Int2.into_array(),
-            db_type_name: "INT2[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int4_col".to_string(),
-            ordinal: 4,
-            db_type: postgres_types::DbColumnType::Int4.into_array(),
-            db_type_name: "INT4[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int8_col".to_string(),
-            ordinal: 5,
-            db_type: postgres_types::DbColumnType::Int8.into_array(),
-            db_type_name: "INT8[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float4_col".to_string(),
-            ordinal: 6,
-            db_type: postgres_types::DbColumnType::Float4.into_array(),
-            db_type_name: "FLOAT4[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float8_col".to_string(),
-            ordinal: 7,
-            db_type: postgres_types::DbColumnType::Float8.into_array(),
-            db_type_name: "FLOAT8[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "numeric_col".to_string(),
-            ordinal: 8,
-            db_type: postgres_types::DbColumnType::Numeric.into_array(),
-            db_type_name: "NUMERIC[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "boolean_col".to_string(),
-            ordinal: 9,
-            db_type: postgres_types::DbColumnType::Boolean.into_array(),
-            db_type_name: "BOOL[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "text_col".to_string(),
-            ordinal: 10,
-            db_type: postgres_types::DbColumnType::Text.into_array(),
-            db_type_name: "TEXT[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "varchar_col".to_string(),
-            ordinal: 11,
-            db_type: postgres_types::DbColumnType::Varchar.into_array(),
-            db_type_name: "VARCHAR[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bpchar_col".to_string(),
-            ordinal: 12,
-            db_type: postgres_types::DbColumnType::Bpchar.into_array(),
-            db_type_name: "CHAR[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timestamp_col".to_string(),
-            ordinal: 13,
-            db_type: postgres_types::DbColumnType::Timestamp.into_array(),
-            db_type_name: "TIMESTAMP[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timestamptz_col".to_string(),
-            ordinal: 14,
-            db_type: postgres_types::DbColumnType::Timestamptz.into_array(),
-            db_type_name: "TIMESTAMPTZ[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "date_col".to_string(),
-            ordinal: 15,
-            db_type: postgres_types::DbColumnType::Date.into_array(),
-            db_type_name: "DATE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "time_col".to_string(),
-            ordinal: 16,
-            db_type: postgres_types::DbColumnType::Time.into_array(),
-            db_type_name: "TIME[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "timetz_col".to_string(),
-            ordinal: 17,
-            db_type: postgres_types::DbColumnType::Timetz.into_array(),
-            db_type_name: "TIMETZ[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "interval_col".to_string(),
-            ordinal: 18,
-            db_type: postgres_types::DbColumnType::Interval.into_array(),
-            db_type_name: "INTERVAL[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bytea_col".to_string(),
-            ordinal: 19,
-            db_type: postgres_types::DbColumnType::Bytea.into_array(),
-            db_type_name: "BYTEA[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "uuid_col".to_string(),
-            ordinal: 20,
-            db_type: postgres_types::DbColumnType::Uuid.into_array(),
-            db_type_name: "UUID[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "json_col".to_string(),
-            ordinal: 21,
-            db_type: postgres_types::DbColumnType::Json.into_array(),
-            db_type_name: "JSON[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "jsonb_col".to_string(),
-            ordinal: 22,
-            db_type: postgres_types::DbColumnType::Jsonb.into_array(),
-            db_type_name: "JSONB[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "inet_col".to_string(),
-            ordinal: 23,
-            db_type: postgres_types::DbColumnType::Inet.into_array(),
-            db_type_name: "INET[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "cidr_col".to_string(),
-            ordinal: 24,
-            db_type: postgres_types::DbColumnType::Cidr.into_array(),
-            db_type_name: "CIDR[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "macaddr_col".to_string(),
-            ordinal: 25,
-            db_type: postgres_types::DbColumnType::Macaddr.into_array(),
-            db_type_name: "MACADDR[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "bit_col".to_string(),
-            ordinal: 26,
-            db_type: postgres_types::DbColumnType::Bit.into_array(),
-            db_type_name: "BIT[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "varbit_col".to_string(),
-            ordinal: 27,
-            db_type: postgres_types::DbColumnType::Varbit.into_array(),
-            db_type_name: "VARBIT[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "xml_col".to_string(),
-            ordinal: 28,
-            db_type: postgres_types::DbColumnType::Xml.into_array(),
-            db_type_name: "XML[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int4range_col".to_string(),
-            ordinal: 29,
-            db_type: postgres_types::DbColumnType::Int4range.into_array(),
-            db_type_name: "INT4RANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "int8range_col".to_string(),
-            ordinal: 30,
-            db_type: postgres_types::DbColumnType::Int8range.into_array(),
-            db_type_name: "INT8RANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "numrange_col".to_string(),
-            ordinal: 31,
-            db_type: postgres_types::DbColumnType::Numrange.into_array(),
-            db_type_name: "NUMRANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsrange_col".to_string(),
-            ordinal: 32,
-            db_type: postgres_types::DbColumnType::Tsrange.into_array(),
-            db_type_name: "TSRANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tstzrange_col".to_string(),
-            ordinal: 33,
-            db_type: postgres_types::DbColumnType::Tstzrange.into_array(),
-            db_type_name: "TSTZRANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "daterange_col".to_string(),
-            ordinal: 34,
-            db_type: postgres_types::DbColumnType::Daterange.into_array(),
-            db_type_name: "DATERANGE[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "money_col".to_string(),
-            ordinal: 35,
-            db_type: postgres_types::DbColumnType::Money.into_array(),
-            db_type_name: "MONEY[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "jsonpath_col".to_string(),
-            ordinal: 36,
-            db_type: postgres_types::DbColumnType::Jsonpath.into_array(),
-            db_type_name: "JSONPATH[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsvector_col".to_string(),
-            ordinal: 37,
-            db_type: postgres_types::DbColumnType::Text.into_array(),
-            db_type_name: "TEXT[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "tsquery_col".to_string(),
-            ordinal: 38,
-            db_type: postgres_types::DbColumnType::Text.into_array(),
-            db_type_name: "TEXT[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "inventory_item_col".to_string(),
-            ordinal: 39,
-            db_type: postgres_types::DbColumnType::Composite(postgres_types::CompositeType::new(
+    rows
+}
+
+fn postgres_array_data_type_columns() -> Vec<postgres_types::DbColumn> {
+    postgres_columns([
+        ("id", PgColumnType::Varchar, "VARCHAR"),
+        (
+            "enum_col",
+            PgColumnType::Enumeration(EnumerationType::new("a_test_enum".to_string())).into_array(),
+            "a_test_enum[]",
+        ),
+        (
+            "char_col",
+            PgColumnType::Character.into_array(),
+            "\"CHAR\"[]",
+        ),
+        ("int2_col", PgColumnType::Int2.into_array(), "INT2[]"),
+        ("int4_col", PgColumnType::Int4.into_array(), "INT4[]"),
+        ("int8_col", PgColumnType::Int8.into_array(), "INT8[]"),
+        ("float4_col", PgColumnType::Float4.into_array(), "FLOAT4[]"),
+        ("float8_col", PgColumnType::Float8.into_array(), "FLOAT8[]"),
+        (
+            "numeric_col",
+            PgColumnType::Numeric.into_array(),
+            "NUMERIC[]",
+        ),
+        ("boolean_col", PgColumnType::Boolean.into_array(), "BOOL[]"),
+        ("text_col", PgColumnType::Text.into_array(), "TEXT[]"),
+        (
+            "varchar_col",
+            PgColumnType::Varchar.into_array(),
+            "VARCHAR[]",
+        ),
+        ("bpchar_col", PgColumnType::Bpchar.into_array(), "CHAR[]"),
+        (
+            "timestamp_col",
+            PgColumnType::Timestamp.into_array(),
+            "TIMESTAMP[]",
+        ),
+        (
+            "timestamptz_col",
+            PgColumnType::Timestamptz.into_array(),
+            "TIMESTAMPTZ[]",
+        ),
+        ("date_col", PgColumnType::Date.into_array(), "DATE[]"),
+        ("time_col", PgColumnType::Time.into_array(), "TIME[]"),
+        ("timetz_col", PgColumnType::Timetz.into_array(), "TIMETZ[]"),
+        (
+            "interval_col",
+            PgColumnType::Interval.into_array(),
+            "INTERVAL[]",
+        ),
+        ("bytea_col", PgColumnType::Bytea.into_array(), "BYTEA[]"),
+        ("uuid_col", PgColumnType::Uuid.into_array(), "UUID[]"),
+        ("json_col", PgColumnType::Json.into_array(), "JSON[]"),
+        ("jsonb_col", PgColumnType::Jsonb.into_array(), "JSONB[]"),
+        ("inet_col", PgColumnType::Inet.into_array(), "INET[]"),
+        ("cidr_col", PgColumnType::Cidr.into_array(), "CIDR[]"),
+        (
+            "macaddr_col",
+            PgColumnType::Macaddr.into_array(),
+            "MACADDR[]",
+        ),
+        ("bit_col", PgColumnType::Bit.into_array(), "BIT[]"),
+        ("varbit_col", PgColumnType::Varbit.into_array(), "VARBIT[]"),
+        ("xml_col", PgColumnType::Xml.into_array(), "XML[]"),
+        (
+            "int4range_col",
+            PgColumnType::Int4range.into_array(),
+            "INT4RANGE[]",
+        ),
+        (
+            "int8range_col",
+            PgColumnType::Int8range.into_array(),
+            "INT8RANGE[]",
+        ),
+        (
+            "numrange_col",
+            PgColumnType::Numrange.into_array(),
+            "NUMRANGE[]",
+        ),
+        (
+            "tsrange_col",
+            PgColumnType::Tsrange.into_array(),
+            "TSRANGE[]",
+        ),
+        (
+            "tstzrange_col",
+            PgColumnType::Tstzrange.into_array(),
+            "TSTZRANGE[]",
+        ),
+        (
+            "daterange_col",
+            PgColumnType::Daterange.into_array(),
+            "DATERANGE[]",
+        ),
+        ("money_col", PgColumnType::Money.into_array(), "MONEY[]"),
+        (
+            "jsonpath_col",
+            PgColumnType::Jsonpath.into_array(),
+            "JSONPATH[]",
+        ),
+        ("tsvector_col", PgColumnType::Text.into_array(), "TEXT[]"),
+        ("tsquery_col", PgColumnType::Text.into_array(), "TEXT[]"),
+        (
+            "inventory_item_col",
+            PgColumnType::Composite(postgres_types::CompositeType::new(
                 "a_inventory_item".to_string(),
                 vec![
-                    ("product_id".to_string(), postgres_types::DbColumnType::Uuid),
-                    ("name".to_string(), postgres_types::DbColumnType::Text),
-                    (
-                        "supplier_id".to_string(),
-                        postgres_types::DbColumnType::Int4,
-                    ),
-                    ("price".to_string(), postgres_types::DbColumnType::Numeric),
+                    ("product_id".to_string(), PgColumnType::Uuid),
+                    ("name".to_string(), PgColumnType::Text),
+                    ("supplier_id".to_string(), PgColumnType::Int4),
+                    ("price".to_string(), PgColumnType::Numeric),
                 ],
             ))
             .into_array(),
-            db_type_name: "a_inventory_item[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "posint8_col".to_string(),
-            ordinal: 40,
-            db_type: postgres_types::DbColumnType::Domain(Box::new(
-                postgres_types::DomainType::new(
-                    "posint8".to_string(),
-                    postgres_types::DbColumnType::Int8,
-                ),
-            ))
+            "a_inventory_item[]",
+        ),
+        (
+            "posint8_col",
+            PgColumnType::Domain(Box::new(postgres_types::DomainType::new(
+                "posint8".to_string(),
+                PgColumnType::Int8,
+            )))
             .into_array(),
-            db_type_name: "posint8[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "float4range_col".to_string(),
-            ordinal: 41,
-            db_type: postgres_types::DbColumnType::Range(postgres_types::RangeType::new(
+            "posint8[]",
+        ),
+        (
+            "float4range_col",
+            PgColumnType::Range(postgres_types::RangeType::new(
                 "float4range".to_string(),
-                postgres_types::DbColumnType::Float4,
+                PgColumnType::Float4,
             ))
             .into_array(),
-            db_type_name: "float4range[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "a_custom_type_range_col".to_string(),
-            ordinal: 42,
-            db_type: postgres_types::DbColumnType::Range(postgres_types::RangeType::new(
+            "float4range[]",
+        ),
+        (
+            "a_custom_type_range_col",
+            PgColumnType::Range(postgres_types::RangeType::new(
                 "a_custom_type_range".to_string(),
-                postgres_types::DbColumnType::Composite(postgres_types::CompositeType::new(
+                PgColumnType::Composite(postgres_types::CompositeType::new(
                     "a_custom_type".to_string(),
-                    vec![("val".to_string(), postgres_types::DbColumnType::Int4)],
+                    vec![("val".to_string(), PgColumnType::Int4)],
                 )),
             ))
             .into_array(),
-            db_type_name: "a_custom_type_range[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "vector_col".to_string(),
-            ordinal: 43,
-            db_type: postgres_types::DbColumnType::Vector.into_array(),
-            db_type_name: "VECTOR[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "halfvec_col".to_string(),
-            ordinal: 44,
-            db_type: postgres_types::DbColumnType::Halfvec.into_array(),
-            db_type_name: "HALFVEC[]".to_string(),
-        },
-        postgres_types::DbColumn {
-            name: "sparsevec_col".to_string(),
-            ordinal: 45,
-            db_type: postgres_types::DbColumnType::Sparsevec.into_array(),
-            db_type_name: "SPARSEVEC[]".to_string(),
-        },
-    ];
+            "a_custom_type_range[]",
+        ),
+        ("vector_col", PgColumnType::Vector.into_array(), "VECTOR[]"),
+        (
+            "halfvec_col",
+            PgColumnType::Halfvec.into_array(),
+            "HALFVEC[]",
+        ),
+        (
+            "sparsevec_col",
+            PgColumnType::Sparsevec.into_array(),
+            "SPARSEVEC[]",
+        ),
+    ])
+}
 
+async fn postgres_array_select_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<PostgresType>>,
+    db_address: &str,
+    expected_columns: Vec<postgres_types::DbColumn>,
+    rows: Vec<DbRow<PgValue>>,
+) {
     let select_statement = r#"
             SELECT
             id,
@@ -2249,19 +1884,16 @@ async fn postgres_create_insert_select_array_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
-            vec![
-                StatementTest::query_stream_test(
-                    select_statement,
-                    vec![],
-                    Some(expected_columns),
-                    Some(rows),
-                ),
-                StatementTest::execute_test("DELETE FROM array_data_types;", vec![], None),
-            ],
-            None,
-        ),
+        db_address,
+        RdbmsTest::without_transaction(vec![
+            StatementTest::query_stream_test(
+                select_statement,
+                vec![],
+                Some(expected_columns),
+                Some(rows),
+            ),
+            StatementTest::execute_test("DELETE FROM array_data_types;", vec![], None),
+        ]),
     )
     .await;
 }
@@ -2283,18 +1915,15 @@ async fn postgres_schema_test(postgres: &DockerPostgresRdb, rdbms_service: &Rdbm
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
-            vec![
-                StatementTest::execute_test("CREATE SCHEMA IF NOT EXISTS test1;", vec![], None),
-                StatementTest::execute_test(create_table_statement, vec![], None),
-                StatementTest::execute_test(
-                    "SELECT component_id, namespace, name from test1.components",
-                    vec![],
-                    Some(0),
-                ),
-            ],
-            None,
-        ),
+        RdbmsTest::without_transaction(vec![
+            StatementTest::execute_test("CREATE SCHEMA IF NOT EXISTS test1;", vec![], None),
+            StatementTest::execute_test(create_table_statement, vec![], None),
+            StatementTest::execute_test(
+                "SELECT component_id, namespace, name from test1.components",
+                vec![],
+                Some(0),
+            ),
+        ]),
     )
     .await;
 }
@@ -2317,14 +1946,11 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
-            vec![StatementTest::execute_test(
-                create_table_statement,
-                vec![],
-                None,
-            )],
+        RdbmsTest::without_transaction(vec![StatementTest::execute_test(
+            create_table_statement,
+            vec![],
             None,
-        ),
+        )]),
     )
     .await;
 
@@ -2335,16 +1961,14 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
             (?, ?)
         "#;
 
-    let count = 60;
+    let mut rows: Vec<DbRow<MysqlValue>> = Vec::with_capacity(TRANSACTION_ROWS);
 
-    let mut rows: Vec<DbRow<mysql_types::DbValue>> = Vec::with_capacity(count);
+    let mut statements: Vec<StatementTest<MysqlType>> = Vec::with_capacity(TRANSACTION_ROWS);
 
-    let mut statements: Vec<StatementTest<MysqlType>> = Vec::with_capacity(count);
-
-    for i in 0..count {
-        let params: Vec<mysql_types::DbValue> = vec![
-            mysql_types::DbValue::Varchar(format!("{i:03}")),
-            mysql_types::DbValue::Varchar(format!("name-{i:03}")),
+    for i in 0..TRANSACTION_ROWS {
+        let params: Vec<MysqlValue> = vec![
+            MysqlValue::Varchar(format!("{i:03}")),
+            MysqlValue::Varchar(format!("name-{i:03}")),
         ];
 
         statements.push(StatementTest::execute_test(
@@ -2368,7 +1992,7 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(statements, Some(TransactionEnd::Commit)),
+        RdbmsTest::in_transaction(statements, TransactionEnd::Commit),
     )
     .await;
 
@@ -2377,9 +2001,9 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![delete_statement_test.clone()],
-            Some(TransactionEnd::Rollback),
+            TransactionEnd::Rollback,
         ),
     )
     .await;
@@ -2387,9 +2011,9 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![select_statement_test.with_query_stream_expected(None, Some(rows.clone()))],
-            Some(TransactionEnd::Commit),
+            TransactionEnd::Commit,
         ),
     )
     .await;
@@ -2397,16 +2021,16 @@ async fn mysql_transaction_tests(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsSe
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(vec![delete_statement_test], Some(TransactionEnd::Commit)),
+        RdbmsTest::in_transaction(vec![delete_statement_test], TransactionEnd::Commit),
     )
     .await;
 
     rdbms_test(
         rdbms.clone(),
         &db_address,
-        RdbmsTest::new(
+        RdbmsTest::in_transaction(
             vec![select_statement_test.with_query_expected(Some(vec![]), Some(vec![]))],
-            Some(TransactionEnd::None),
+            TransactionEnd::None,
         ),
     )
     .await;
@@ -2419,6 +2043,13 @@ async fn mysql_create_insert_select_test(
 ) {
     let db_address = mysql.public_connection_string();
     let rdbms = rdbms_service.mysql();
+
+    mysql_create_data_types_schema(&rdbms, &db_address).await;
+    let rows = mysql_insert_data_type_rows(&rdbms, &db_address, DATA_TYPE_ROWS).await;
+    mysql_select_data_type_rows(&rdbms, &db_address, mysql_data_type_columns(), rows).await;
+}
+
+async fn mysql_create_data_types_schema(rdbms: &Arc<dyn Rdbms<MysqlType>>, db_address: &str) {
     let create_table_statement = r#"
             CREATE TABLE IF NOT EXISTS data_types
             (
@@ -2462,18 +2093,21 @@ async fn mysql_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
-            vec![StatementTest::execute_test(
-                create_table_statement,
-                vec![],
-                None,
-            )],
+        db_address,
+        RdbmsTest::without_transaction(vec![StatementTest::execute_test(
+            create_table_statement,
+            vec![],
             None,
-        ),
+        )]),
     )
     .await;
+}
 
+async fn mysql_insert_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<MysqlType>>,
+    db_address: &str,
+    count: usize,
+) -> Vec<DbRow<MysqlValue>> {
     let insert_statement = r#"
             INSERT INTO data_types (
               id,
@@ -2499,56 +2133,39 @@ async fn mysql_create_insert_select_test(
             );
         "#;
 
-    let count = 4;
-
-    let mut rows: Vec<DbRow<mysql_types::DbValue>> = Vec::with_capacity(count);
+    let mut rows: Vec<DbRow<MysqlValue>> = Vec::with_capacity(count);
     let mut statements: Vec<StatementTest<MysqlType>> = Vec::with_capacity(count);
     for i in 0..count {
-        let mut params: Vec<mysql_types::DbValue> =
-            vec![mysql_types::DbValue::Varchar(format!("{i:03}"))];
+        let mut params: Vec<MysqlValue> = vec![MysqlValue::Varchar(format!("{i:03}"))];
 
         if i % 2 == 0 {
             params.append(&mut vec![
-                mysql_types::DbValue::Tinyint(1),
-                mysql_types::DbValue::Smallint(2),
-                mysql_types::DbValue::Mediumint(3),
-                mysql_types::DbValue::Int(4),
-                mysql_types::DbValue::Bigint(5),
-                mysql_types::DbValue::Float(6.0),
-                mysql_types::DbValue::Double(7.0),
-                mysql_types::DbValue::Decimal(BigDecimal::from_str("80.00").unwrap()),
-                mysql_types::DbValue::Date(
-                    chrono::NaiveDate::from_ymd_opt(2030 + i as i32, 10, 12).unwrap(),
-                ),
-                mysql_types::DbValue::Datetime(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2023 + i as i32, 1, 1).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
-                mysql_types::DbValue::Timestamp(chrono::DateTime::from_naive_utc_and_offset(
-                    chrono::NaiveDateTime::new(
-                        chrono::NaiveDate::from_ymd_opt(2023 + i as i32, 1, 1).unwrap(),
-                        chrono::NaiveTime::from_hms_opt(10, 20, 30).unwrap(),
-                    ),
-                    chrono::Utc,
-                )),
-                mysql_types::DbValue::Fixchar("0123456789".to_string()),
-                mysql_types::DbValue::Varchar(format!("name-{}", Uuid::new_v4())),
-                mysql_types::DbValue::Tinytext("Tinytext".to_string()),
-                mysql_types::DbValue::Text("text".to_string()),
-                mysql_types::DbValue::Mediumtext("Mediumtext".to_string()),
-                mysql_types::DbValue::Longtext("Longtext".to_string()),
-                mysql_types::DbValue::Binary(vec![66, 105, 110, 97, 114, 121]),
-                mysql_types::DbValue::Varbinary("Varbinary".as_bytes().to_vec()),
-                mysql_types::DbValue::Tinyblob("Tinyblob".as_bytes().to_vec()),
-                mysql_types::DbValue::Blob("Blob".as_bytes().to_vec()),
-                mysql_types::DbValue::Mediumblob("Mediumblob".as_bytes().to_vec()),
-                mysql_types::DbValue::Longblob("Longblob".as_bytes().to_vec()),
-                mysql_types::DbValue::Enumeration("value2".to_string()),
-                mysql_types::DbValue::Set("value1,value2".to_string()),
-                mysql_types::DbValue::Json(
+                MysqlValue::Tinyint(1),
+                MysqlValue::Smallint(2),
+                MysqlValue::Mediumint(3),
+                MysqlValue::Int(4),
+                MysqlValue::Bigint(5),
+                MysqlValue::Float(6.0),
+                MysqlValue::Double(7.0),
+                MysqlValue::Decimal(BigDecimal::from_str("80.00").unwrap()),
+                MysqlValue::Date(date((2030 + i as i32) as i16, 10, 12)),
+                MysqlValue::Datetime(utc_timestamp((2023 + i as i32) as i16, 1, 1, 10, 20, 30)),
+                MysqlValue::Timestamp(utc_timestamp((2023 + i as i32) as i16, 1, 1, 10, 20, 30)),
+                MysqlValue::Fixchar("0123456789".to_string()),
+                MysqlValue::Varchar(format!("name-{}", Uuid::new_v4())),
+                MysqlValue::Tinytext("Tinytext".to_string()),
+                MysqlValue::Text("text".to_string()),
+                MysqlValue::Mediumtext("Mediumtext".to_string()),
+                MysqlValue::Longtext("Longtext".to_string()),
+                MysqlValue::Binary(vec![66, 105, 110, 97, 114, 121]),
+                MysqlValue::Varbinary("Varbinary".as_bytes().to_vec()),
+                MysqlValue::Tinyblob("Tinyblob".as_bytes().to_vec()),
+                MysqlValue::Blob("Blob".as_bytes().to_vec()),
+                MysqlValue::Mediumblob("Mediumblob".as_bytes().to_vec()),
+                MysqlValue::Longblob("Longblob".as_bytes().to_vec()),
+                MysqlValue::Enumeration("value2".to_string()),
+                MysqlValue::Set("value1,value2".to_string()),
+                MysqlValue::Json(
                     json!(
                            {
                               "id": i
@@ -2556,18 +2173,18 @@ async fn mysql_create_insert_select_test(
                     )
                     .to_string(),
                 ),
-                mysql_types::DbValue::Bit(BitVec::from_iter([true, false, false])),
-                mysql_types::DbValue::TinyintUnsigned(10),
-                mysql_types::DbValue::SmallintUnsigned(20),
-                mysql_types::DbValue::MediumintUnsigned(30),
-                mysql_types::DbValue::IntUnsigned(40),
-                mysql_types::DbValue::BigintUnsigned(50),
-                mysql_types::DbValue::Year(2020),
-                mysql_types::DbValue::Time(chrono::NaiveTime::from_hms_opt(1, 20, 30).unwrap()),
+                MysqlValue::Bit(BitVec::from_iter([true, false, false])),
+                MysqlValue::TinyintUnsigned(10),
+                MysqlValue::SmallintUnsigned(20),
+                MysqlValue::MediumintUnsigned(30),
+                MysqlValue::IntUnsigned(40),
+                MysqlValue::BigintUnsigned(50),
+                MysqlValue::Year(2020),
+                MysqlValue::Time(time(1, 20, 30, 0)),
             ]);
         } else {
             for _ in 0..34 {
-                params.push(mysql_types::DbValue::Null);
+                params.push(MysqlValue::Null);
             }
         };
 
@@ -2580,13 +2197,13 @@ async fn mysql_create_insert_select_test(
         let values = params
             .into_iter()
             .map(|v| match v {
-                mysql_types::DbValue::Mediumtext(v) => mysql_types::DbValue::Text(v),
-                mysql_types::DbValue::Longtext(v) => mysql_types::DbValue::Text(v),
-                mysql_types::DbValue::Tinytext(v) => mysql_types::DbValue::Text(v),
-                mysql_types::DbValue::Mediumblob(v) => mysql_types::DbValue::Blob(v),
-                mysql_types::DbValue::Longblob(v) => mysql_types::DbValue::Blob(v),
-                mysql_types::DbValue::Tinyblob(v) => mysql_types::DbValue::Blob(v),
-                mysql_types::DbValue::Set(v) => mysql_types::DbValue::Fixchar(v),
+                MysqlValue::Mediumtext(v) => MysqlValue::Text(v),
+                MysqlValue::Longtext(v) => MysqlValue::Text(v),
+                MysqlValue::Tinytext(v) => MysqlValue::Text(v),
+                MysqlValue::Mediumblob(v) => MysqlValue::Blob(v),
+                MysqlValue::Longblob(v) => MysqlValue::Blob(v),
+                MysqlValue::Tinyblob(v) => MysqlValue::Blob(v),
+                MysqlValue::Set(v) => MysqlValue::Fixchar(v),
                 _ => v,
             })
             .collect();
@@ -2596,224 +2213,80 @@ async fn mysql_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(statements, Some(TransactionEnd::Commit)),
+        db_address,
+        RdbmsTest::in_transaction(statements, TransactionEnd::Commit),
     )
     .await;
 
-    let expected_columns = vec![
-        mysql_types::DbColumn {
-            name: "id".to_string(),
-            ordinal: 0,
-            db_type: mysql_types::DbColumnType::Varchar,
-            db_type_name: "VARCHAR".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "tinyint_col".to_string(),
-            ordinal: 1,
-            db_type: mysql_types::DbColumnType::Tinyint,
-            db_type_name: "TINYINT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "smallint_col".to_string(),
-            ordinal: 2,
-            db_type: mysql_types::DbColumnType::Smallint,
-            db_type_name: "SMALLINT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "mediumint_col".to_string(),
-            ordinal: 3,
-            db_type: mysql_types::DbColumnType::Mediumint,
-            db_type_name: "MEDIUMINT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "int_col".to_string(),
-            ordinal: 4,
-            db_type: mysql_types::DbColumnType::Int,
-            db_type_name: "INT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "bigint_col".to_string(),
-            ordinal: 5,
-            db_type: mysql_types::DbColumnType::Bigint,
-            db_type_name: "BIGINT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "float_col".to_string(),
-            ordinal: 6,
-            db_type: mysql_types::DbColumnType::Float,
-            db_type_name: "FLOAT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "double_col".to_string(),
-            ordinal: 7,
-            db_type: mysql_types::DbColumnType::Double,
-            db_type_name: "DOUBLE".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "decimal_col".to_string(),
-            ordinal: 8,
-            db_type: mysql_types::DbColumnType::Decimal,
-            db_type_name: "DECIMAL".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "date_col".to_string(),
-            ordinal: 9,
-            db_type: mysql_types::DbColumnType::Date,
-            db_type_name: "DATE".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "datetime_col".to_string(),
-            ordinal: 10,
-            db_type: mysql_types::DbColumnType::Datetime,
-            db_type_name: "DATETIME".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "timestamp_col".to_string(),
-            ordinal: 11,
-            db_type: mysql_types::DbColumnType::Timestamp,
-            db_type_name: "TIMESTAMP".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "char_col".to_string(),
-            ordinal: 12,
-            db_type: mysql_types::DbColumnType::Fixchar,
-            db_type_name: "CHAR".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "varchar_col".to_string(),
-            ordinal: 13,
-            db_type: mysql_types::DbColumnType::Varchar,
-            db_type_name: "VARCHAR".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "tinytext_col".to_string(),
-            ordinal: 14,
-            db_type: mysql_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "text_col".to_string(),
-            ordinal: 15,
-            db_type: mysql_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "mediumtext_col".to_string(),
-            ordinal: 16,
-            db_type: mysql_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "longtext_col".to_string(),
-            ordinal: 17,
-            db_type: mysql_types::DbColumnType::Text,
-            db_type_name: "TEXT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "binary_col".to_string(),
-            ordinal: 18,
-            db_type: mysql_types::DbColumnType::Binary,
-            db_type_name: "BINARY".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "varbinary_col".to_string(),
-            ordinal: 19,
-            db_type: mysql_types::DbColumnType::Varbinary,
-            db_type_name: "VARBINARY".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "tinyblob_col".to_string(),
-            ordinal: 20,
-            db_type: mysql_types::DbColumnType::Blob,
-            db_type_name: "BLOB".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "blob_col".to_string(),
-            ordinal: 21,
-            db_type: mysql_types::DbColumnType::Blob,
-            db_type_name: "BLOB".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "mediumblob_col".to_string(),
-            ordinal: 22,
-            db_type: mysql_types::DbColumnType::Blob,
-            db_type_name: "BLOB".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "longblob_col".to_string(),
-            ordinal: 23,
-            db_type: mysql_types::DbColumnType::Blob,
-            db_type_name: "BLOB".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "enum_col".to_string(),
-            ordinal: 24,
-            db_type: mysql_types::DbColumnType::Enumeration,
-            db_type_name: "ENUM".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "set_col".to_string(),
-            ordinal: 25,
-            db_type: mysql_types::DbColumnType::Fixchar,
-            db_type_name: "CHAR".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "json_col".to_string(),
-            ordinal: 26,
-            db_type: mysql_types::DbColumnType::Json,
-            db_type_name: "JSON".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "bit_col".to_string(),
-            ordinal: 27,
-            db_type: mysql_types::DbColumnType::Bit,
-            db_type_name: "BIT".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "tinyint_unsigned_col".to_string(),
-            ordinal: 28,
-            db_type: mysql_types::DbColumnType::TinyintUnsigned,
-            db_type_name: "TINYINT UNSIGNED".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "smallint_unsigned_col".to_string(),
-            ordinal: 29,
-            db_type: mysql_types::DbColumnType::SmallintUnsigned,
-            db_type_name: "SMALLINT UNSIGNED".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "mediumint_unsigned_col".to_string(),
-            ordinal: 30,
-            db_type: mysql_types::DbColumnType::MediumintUnsigned,
-            db_type_name: "MEDIUMINT UNSIGNED".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "int_unsigned_col".to_string(),
-            ordinal: 31,
-            db_type: mysql_types::DbColumnType::IntUnsigned,
-            db_type_name: "INT UNSIGNED".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "bigint_unsigned_col".to_string(),
-            ordinal: 32,
-            db_type: mysql_types::DbColumnType::BigintUnsigned,
-            db_type_name: "BIGINT UNSIGNED".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "year_col".to_string(),
-            ordinal: 33,
-            db_type: mysql_types::DbColumnType::Year,
-            db_type_name: "YEAR".to_string(),
-        },
-        mysql_types::DbColumn {
-            name: "time_col".to_string(),
-            ordinal: 34,
-            db_type: mysql_types::DbColumnType::Time,
-            db_type_name: "TIME".to_string(),
-        },
-    ];
+    rows
+}
 
+fn mysql_data_type_columns() -> Vec<mysql_types::DbColumn> {
+    mysql_columns([
+        ("id", MysqlColumnType::Varchar, "VARCHAR"),
+        ("tinyint_col", MysqlColumnType::Tinyint, "TINYINT"),
+        ("smallint_col", MysqlColumnType::Smallint, "SMALLINT"),
+        ("mediumint_col", MysqlColumnType::Mediumint, "MEDIUMINT"),
+        ("int_col", MysqlColumnType::Int, "INT"),
+        ("bigint_col", MysqlColumnType::Bigint, "BIGINT"),
+        ("float_col", MysqlColumnType::Float, "FLOAT"),
+        ("double_col", MysqlColumnType::Double, "DOUBLE"),
+        ("decimal_col", MysqlColumnType::Decimal, "DECIMAL"),
+        ("date_col", MysqlColumnType::Date, "DATE"),
+        ("datetime_col", MysqlColumnType::Datetime, "DATETIME"),
+        ("timestamp_col", MysqlColumnType::Timestamp, "TIMESTAMP"),
+        ("char_col", MysqlColumnType::Fixchar, "CHAR"),
+        ("varchar_col", MysqlColumnType::Varchar, "VARCHAR"),
+        ("tinytext_col", MysqlColumnType::Text, "TEXT"),
+        ("text_col", MysqlColumnType::Text, "TEXT"),
+        ("mediumtext_col", MysqlColumnType::Text, "TEXT"),
+        ("longtext_col", MysqlColumnType::Text, "TEXT"),
+        ("binary_col", MysqlColumnType::Binary, "BINARY"),
+        ("varbinary_col", MysqlColumnType::Varbinary, "VARBINARY"),
+        ("tinyblob_col", MysqlColumnType::Blob, "BLOB"),
+        ("blob_col", MysqlColumnType::Blob, "BLOB"),
+        ("mediumblob_col", MysqlColumnType::Blob, "BLOB"),
+        ("longblob_col", MysqlColumnType::Blob, "BLOB"),
+        ("enum_col", MysqlColumnType::Enumeration, "ENUM"),
+        ("set_col", MysqlColumnType::Fixchar, "CHAR"),
+        ("json_col", MysqlColumnType::Json, "JSON"),
+        ("bit_col", MysqlColumnType::Bit, "BIT"),
+        (
+            "tinyint_unsigned_col",
+            MysqlColumnType::TinyintUnsigned,
+            "TINYINT UNSIGNED",
+        ),
+        (
+            "smallint_unsigned_col",
+            MysqlColumnType::SmallintUnsigned,
+            "SMALLINT UNSIGNED",
+        ),
+        (
+            "mediumint_unsigned_col",
+            MysqlColumnType::MediumintUnsigned,
+            "MEDIUMINT UNSIGNED",
+        ),
+        (
+            "int_unsigned_col",
+            MysqlColumnType::IntUnsigned,
+            "INT UNSIGNED",
+        ),
+        (
+            "bigint_unsigned_col",
+            MysqlColumnType::BigintUnsigned,
+            "BIGINT UNSIGNED",
+        ),
+        ("year_col", MysqlColumnType::Year, "YEAR"),
+        ("time_col", MysqlColumnType::Time, "TIME"),
+    ])
+}
+
+async fn mysql_select_data_type_rows(
+    rdbms: &Arc<dyn Rdbms<MysqlType>>,
+    db_address: &str,
+    expected_columns: Vec<mysql_types::DbColumn>,
+    rows: Vec<DbRow<MysqlValue>>,
+) {
     let select_statement = r#"
             SELECT
               id,
@@ -2831,19 +2304,16 @@ async fn mysql_create_insert_select_test(
 
     rdbms_test(
         rdbms.clone(),
-        &db_address,
-        RdbmsTest::new(
-            vec![
-                StatementTest::query_stream_test(
-                    select_statement,
-                    vec![],
-                    Some(expected_columns),
-                    Some(rows),
-                ),
-                StatementTest::execute_test("DELETE FROM data_types;", vec![], None),
-            ],
-            None,
-        ),
+        db_address,
+        RdbmsTest::without_transaction(vec![
+            StatementTest::query_stream_test(
+                select_statement,
+                vec![],
+                Some(expected_columns),
+                Some(rows),
+            ),
+            StatementTest::execute_test("DELETE FROM data_types;", vec![], None),
+        ]),
     )
     .await;
 }
@@ -2853,10 +2323,7 @@ async fn execute_rdbms_test<T: RdbmsType + 'static>(
     pool_key: &RdbmsPoolKey,
     agent_id: &AgentId,
     test: RdbmsTest<T>,
-) -> (
-    Option<TransactionId>,
-    Vec<Result<StatementResult<T>, RdbmsError>>,
-) {
+) -> ExecutedTest<T> {
     let mut results: Vec<Result<StatementResult<T>, RdbmsError>> =
         Vec::with_capacity(test.statements.len());
     let mut transaction_id: Option<TransactionId> = None;
@@ -2939,7 +2406,10 @@ async fn execute_rdbms_test<T: RdbmsType + 'static>(
         }
     }
 
-    (transaction_id, results)
+    ExecutedTest {
+        transaction_id,
+        results,
+    }
 }
 
 async fn rdbms_test<T: RdbmsType + 'static>(
@@ -2947,12 +2417,11 @@ async fn rdbms_test<T: RdbmsType + 'static>(
     db_address: &str,
     test: RdbmsTest<T>,
 ) {
-    let agent_id = new_agent_id();
-    let connection = rdbms.create(db_address, &agent_id).await;
-    assert!(connection.is_ok(), "connection to {} is ok", db_address);
-    let pool_key = connection.unwrap();
-    let (transaction_id, results) =
-        execute_rdbms_test::<T>(rdbms.clone(), &pool_key, &agent_id, test.clone()).await;
+    let Connection { agent_id, pool_key } = connect(&rdbms, db_address).await;
+    let ExecutedTest {
+        transaction_id,
+        results,
+    } = execute_rdbms_test::<T>(rdbms.clone(), &pool_key, &agent_id, test.clone()).await;
 
     check_transaction(
         rdbms.clone(),
@@ -2965,6 +2434,7 @@ async fn rdbms_test<T: RdbmsType + 'static>(
 
     check_test_results::<T>(&agent_id, test, results);
 
+    // Removing the connection leaves no pool entry for the agent.
     let _ = rdbms.remove(&pool_key, &agent_id).await;
     let exists = rdbms.exists(&pool_key, &agent_id).await;
     assert!(!exists);
@@ -3146,6 +2616,84 @@ async fn postgres_connection_err_test(rdbms_service: &RdbmsServiceDefault) {
 }
 
 #[test]
+async fn postgres_temporal_decoding_rejects_out_of_range_values(
+    postgres: &DockerPostgresRdb,
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    let rdbms = rdbms_service.postgres();
+    let agent_id = new_agent_id();
+    let key = rdbms
+        .create(&postgres.public_connection_string(), &agent_id)
+        .await
+        .unwrap();
+
+    for expression in [
+        "'10000-01-01'::date",
+        "'10000-01-01'::timestamp",
+        "'10000-01-01 UTC'::timestamptz",
+        "ARRAY['10000-01-01'::date]",
+        "ARRAY['10000-01-01'::timestamp]",
+        "ARRAY['10000-01-01 UTC'::timestamptz]",
+        "daterange('10000-01-01', NULL)",
+        "tsrange('10000-01-01', NULL)",
+        "tstzrange('10000-01-01 UTC', NULL)",
+        "ARRAY[daterange(NULL, '10000-01-01')]",
+        "ARRAY[tsrange(NULL, '10000-01-01')]",
+        "ARRAY[tstzrange(NULL, '10000-01-01 UTC')]",
+        "'infinity'::date",
+        "'-infinity'::timestamp",
+    ] {
+        let statement = format!("SELECT {expression}");
+        let result = rdbms.query(&key, &agent_id, &statement, vec![]).await;
+        assert!(
+            matches!(&result, Err(RdbmsError::QueryResponseFailure(_))),
+            "{statement} must return a response error, got {result:?}"
+        );
+    }
+
+    for expression in [
+        "'1969-12-31 23:59:59.999999'::timestamp",
+        "ARRAY['1969-12-31 23:59:59.999999 UTC'::timestamptz]",
+        "daterange('1969-12-31', NULL)",
+        "ARRAY[tsrange(NULL, '1969-12-31 23:59:59.999999')]",
+        "'empty'::tstzrange",
+        "NULL::date, NULL::timestamp, NULL::daterange",
+    ] {
+        let statement = format!("SELECT {expression}");
+        let result = rdbms.query(&key, &agent_id, &statement, vec![]).await;
+        assert!(result.is_ok(), "{statement} must decode, got {result:?}");
+    }
+    assert!(rdbms.remove(&key, &agent_id).await);
+}
+
+#[test]
+async fn postgres_repository_datetime_decoding_rejects_out_of_range_values(
+    postgres: &DockerPostgresRdb,
+) {
+    let pool = sqlx::PgPool::connect(&postgres.public_connection_string())
+        .await
+        .unwrap();
+    for expression in ["'10000-01-01'::timestamp", "'infinity'::timestamp"] {
+        let result = sqlx::query_scalar::<_, SqlDateTime>(&format!("SELECT {expression}"))
+            .fetch_one(&pool)
+            .await;
+        assert!(
+            matches!(&result, Err(sqlx::Error::ColumnDecode { .. })),
+            "{expression} must return a decode error, got {result:?}"
+        );
+    }
+    let actual: SqlDateTime = sqlx::query_scalar("SELECT '1969-12-31 23:59:59.999999'::timestamp")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        actual.into_utc(),
+        Timestamp::from_nanosecond(-1_000).unwrap()
+    );
+    pool.close().await;
+}
+
+#[test]
 async fn postgres_query_err_test(
     postgres: &DockerPostgresRdb,
     rdbms_service: &RdbmsServiceDefault,
@@ -3176,9 +2724,9 @@ async fn postgres_query_err_test(
         rdbms.clone(),
         &db_address,
         "SELECT 1",
-        vec![postgres_types::DbValue::Array(vec![
-            postgres_types::DbValue::Text("tag1".to_string()),
-            postgres_types::DbValue::Int8(0),
+        vec![PgValue::Array(vec![
+            PgValue::Text("tag1".to_string()),
+            PgValue::Int8(0),
         ])],
         RdbmsError::QueryParameterFailure(
             "Array element '0' with index 1 has different type than expected (value do not have 'text' type)".to_string(),
@@ -3210,9 +2758,9 @@ async fn postgres_execute_err_test(
         rdbms.clone(),
         &db_address,
         "SELECT 1",
-        vec![postgres_types::DbValue::Array(vec![
-            postgres_types::DbValue::Text("tag1".to_string()),
-            postgres_types::DbValue::Int8(0),
+        vec![PgValue::Array(vec![
+            PgValue::Text("tag1".to_string()),
+            PgValue::Int8(0),
         ])],
         RdbmsError::QueryParameterFailure(
             "Array element '0' with index 1 has different type than expected (value do not have 'text' type)".to_string(),
@@ -3309,10 +2857,7 @@ async fn rdbms_query_err_test<T: RdbmsType>(
     params: Vec<T::DbValue>,
     expected: RdbmsError,
 ) {
-    let agent_id = new_agent_id();
-    let connection = rdbms.create(db_address, &agent_id).await;
-    assert!(connection.is_ok(), "connection to {} is ok", db_address);
-    let pool_key = connection.unwrap();
+    let Connection { agent_id, pool_key } = connect(&rdbms, db_address).await;
 
     let result = rdbms
         .query_stream(&pool_key, &agent_id, query, params)
@@ -3342,10 +2887,7 @@ async fn rdbms_execute_err_test<T: RdbmsType>(
     params: Vec<T::DbValue>,
     expected: RdbmsError,
 ) {
-    let agent_id = new_agent_id();
-    let connection = rdbms.create(db_address, &agent_id).await;
-    assert!(connection.is_ok(), "connection to {} is ok", db_address);
-    let pool_key = connection.unwrap();
+    let Connection { agent_id, pool_key } = connect(&rdbms, db_address).await;
 
     let result = rdbms.execute(&pool_key, &agent_id, query, params).await;
 
@@ -3403,10 +2945,11 @@ async fn mysql_par_test(mysql: &DockerMysqlRdb, rdbms_service: &RdbmsServiceDefa
         rdbms,
         db_addresses,
         3,
-        RdbmsTest::new(
-            vec![StatementTest::execute_test("SELECT 1", vec![], Some(0))],
-            None,
-        ),
+        RdbmsTest::without_transaction(vec![StatementTest::execute_test(
+            "SELECT 1",
+            vec![],
+            Some(0),
+        )]),
     )
     .await
 }
@@ -3426,10 +2969,11 @@ async fn postgres_par_test(postgres: &DockerPostgresRdb, rdbms_service: &RdbmsSe
         rdbms,
         db_addresses,
         3,
-        RdbmsTest::new(
-            vec![StatementTest::execute_test("SELECT 1", vec![], Some(1))],
-            None,
-        ),
+        RdbmsTest::without_transaction(vec![StatementTest::execute_test(
+            "SELECT 1",
+            vec![],
+            Some(1),
+        )]),
     )
     .await
 }
@@ -3441,11 +2985,7 @@ async fn create_test_databases<T: RdbmsType + 'static>(
     count: u8,
     to_db_address: impl Fn(String) -> String,
 ) -> Vec<String> {
-    let agent_id = new_agent_id();
-
-    let connection = rdbms.create(db_address, &agent_id).await;
-    assert!(connection.is_ok(), "connection to {} is ok", db_address);
-    let pool_key = connection.unwrap();
+    let Connection { agent_id, pool_key } = connect(&rdbms, db_address).await;
 
     let mut values: Vec<String> = Vec::with_capacity(count as usize);
 
@@ -3492,11 +3032,13 @@ async fn rdbms_par_test<T: RdbmsType + 'static>(
 
                     let pool_key = connection.unwrap();
 
-                    let (transaction_id, result) =
-                        execute_rdbms_test(rdbms_clone.clone(), &pool_key, &agent_id, test_clone)
-                            .await;
+                    let ExecutedTest {
+                        transaction_id,
+                        results,
+                    } = execute_rdbms_test(rdbms_clone.clone(), &pool_key, &agent_id, test_clone)
+                        .await;
 
-                    (agent_id, pool_key, transaction_id, result)
+                    (agent_id, pool_key, transaction_id, results)
                 }
                 .in_current_span(),
             );

@@ -17,6 +17,7 @@ import {
   SearchOplog as RawSearchOplog,
   enrichOplogEntries as rawEnrichOplogEntries,
   PublicOplogEntry as RawPublicOplogEntry,
+  AttributedPublicOplogEntry as RawAttributedPublicOplogEntry,
   AgentId as RawAgentId,
   EnvironmentId as RawEnvironmentId,
 } from 'golem:api/oplog@1.5.0';
@@ -36,6 +37,7 @@ export type Datetime = OplogTypes.Datetime;
 export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
+export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -54,7 +56,6 @@ export type ExternalSpanData = OplogTypes.ExternalSpanData;
 export type OplogErrorKind = OplogTypes.OplogErrorKind;
 export type ErrorParameters = OplogTypes.ErrorParameters;
 export type OplogRegion = OplogTypes.OplogRegion;
-export type JumpParameters = OplogTypes.JumpParameters;
 export type SetRetryPolicyParameters = OplogTypes.SetRetryPolicyParameters;
 export type TypedSchemaValue = OplogTypes.TypedSchemaValue;
 export type AgentInitializationParameters = OplogTypes.AgentInitializationParameters;
@@ -108,7 +109,16 @@ export type RemoteTransactionParameters = OplogTypes.RemoteTransactionParameters
 export type SnapshotParameters = OplogTypes.SnapshotParameters;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
+export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type Timestamp = OplogTypes.Timestamp;
+export type PublicAgentEntityKind = OplogTypes.PublicAgentEntityKind;
+export type PublicAgentEntity = OplogTypes.PublicAgentEntity;
+export type PublicEntityCallMode = OplogTypes.PublicEntityCallMode;
+export type PublicToolInvocationOperation = OplogTypes.PublicToolInvocationOperation;
+export type PublicEntityInvocationOperation = OplogTypes.PublicEntityInvocationOperation;
+export type PublicEntityInvocation = OplogTypes.PublicEntityInvocation;
+export type PublicEntityInvocationContext = OplogTypes.PublicEntityInvocationContext;
+export type PublicOplogEntryAttribution = OplogTypes.PublicOplogEntryAttribution;
 
 // Re-export raw/internal types
 export type OplogPayload = OplogTypes.OplogPayload;
@@ -145,7 +155,7 @@ export type OplogEntry = OplogTypes.OplogEntry;
 
 // Enriched types containing UUID-based fields
 
-export type EnvironmentPluginGrantId = {
+export type PluginInstallationId = {
   uuid: Uuid;
 };
 
@@ -188,7 +198,6 @@ export type PublicOplogEntry =
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'jump'; val: JumpParameters }
   | { tag: 'interrupted'; val: Timestamp }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }
@@ -214,12 +223,20 @@ export type PublicOplogEntry =
   | { tag: 'snapshot'; val: SnapshotParameters }
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
+  | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
+  | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
+
+/** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
+export type AttributedPublicOplogEntry = {
+  attribution: PublicOplogEntryAttribution;
+  entry: PublicOplogEntry;
+};
 
 // Wrapping helpers
 
 function wrapAgentId(raw: RawAgentId): AgentId {
-  return AgentId.from(raw);
+  return AgentId.fromWit(raw);
 }
 
 function wrapPublicOplogEntry(raw: RawPublicOplogEntry): PublicOplogEntry {
@@ -248,33 +265,43 @@ function wrapPublicOplogEntry(raw: RawPublicOplogEntry): PublicOplogEntry {
   }
 }
 
+function wrapAttributedPublicOplogEntry(
+  raw: RawAttributedPublicOplogEntry,
+): AttributedPublicOplogEntry {
+  return { attribution: raw.attribution, entry: wrapPublicOplogEntry(raw.entry) };
+}
+
 // Wrapped classes and functions
 
 export class GetOplog {
   private readonly inner: RawGetOplog;
 
-  constructor(agentId: RawAgentId, start: OplogIndex) {
-    this.inner = new RawGetOplog(agentId, start);
+  constructor(agentId: AgentId, start: OplogIndex) {
+    this.inner = new RawGetOplog(AgentId.toWit(agentId), start);
   }
 
-  getNext(): PublicOplogEntry[] | undefined {
+  getNext(): AttributedPublicOplogEntry[] | undefined {
     const raw = this.inner.getNext();
-    return raw ? raw.map(wrapPublicOplogEntry) : undefined;
+    return raw ? raw.map(wrapAttributedPublicOplogEntry) : undefined;
   }
 }
 
 export class SearchOplog {
   private readonly inner: RawSearchOplog;
 
-  constructor(agentId: RawAgentId, text: string) {
-    this.inner = new RawSearchOplog(agentId, text);
+  constructor(agentId: AgentId, text: string) {
+    this.inner = new RawSearchOplog(AgentId.toWit(agentId), text);
   }
 
-  getNext(): [OplogIndex, PublicOplogEntry][] | undefined {
+  getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined {
     const raw = this.inner.getNext();
     return raw
       ? raw.map(
-          ([idx, entry]) => [idx, wrapPublicOplogEntry(entry)] as [OplogIndex, PublicOplogEntry],
+          ([idx, entry]) =>
+            [idx, wrapAttributedPublicOplogEntry(entry)] as [
+              OplogIndex,
+              AttributedPublicOplogEntry,
+            ],
         )
       : undefined;
   }
@@ -282,11 +309,14 @@ export class SearchOplog {
 
 export function enrichOplogEntries(
   environmentId: RawEnvironmentId,
-  agentId: RawAgentId,
+  agentId: AgentId,
   entries: [OplogIndex, import('golem:api/oplog@1.5.0').OplogEntry][],
   componentRevision: ComponentRevision,
-): PublicOplogEntry[] {
-  return rawEnrichOplogEntries(environmentId, agentId, entries, componentRevision).map(
-    wrapPublicOplogEntry,
-  );
+): AttributedPublicOplogEntry[] {
+  return rawEnrichOplogEntries(
+    environmentId,
+    AgentId.toWit(agentId),
+    entries,
+    componentRevision,
+  ).map(wrapAttributedPublicOplogEntry);
 }

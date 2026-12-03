@@ -17,13 +17,16 @@ use futures::FutureExt;
 use golem_common::model::{
     ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision, Timestamp,
 };
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};
 use golem_worker_executor::services::HasEvents;
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor_test_utils::start_with_concurrent_agent_limit_and_overrides;
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use test_r::test;
+use tokio::sync::broadcast::error::TryRecvError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NextStart {
@@ -114,7 +117,7 @@ async fn pending_suspend_append_keeps_result_and_cleanup_ownership_through_a_lat
             crate::raw_params(vec![promise]),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), outcome).await??;
+    within(GATE_TIMEOUT, "the outcome append gate", outcome).await??;
     let requested = InterruptKind::Suspend(Timestamp::now_utc());
     assert!(!worker.terminal_interrupt_pending_for_test());
 
@@ -136,73 +139,51 @@ async fn pending_suspend_append_keeps_result_and_cleanup_ownership_through_a_lat
     assert!(worker.terminal_interrupt_pending_for_test());
 
     let mut joined = Box::pin(worker.join_accepted_stops_for_test());
-    tokio::time::timeout(Duration::from_secs(10), &mut joined).await??;
+    within(GATE_TIMEOUT, "the accepted stops", &mut joined).await??;
     assert_eq!(signal.recv().await?, requested);
     assert!(worker.terminal_interrupt_pending_for_test());
     // The ordinary status no longer keeps the old raw sender after notification.
-    assert_eq!(
-        signal.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Closed)
-    );
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
+    assert_eq!(signal.try_recv(), Err(TryRecvError::Closed));
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     assert!((&mut held_permit).now_or_never().is_none());
-    let unwritten = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let unwritten = raw_history(&worker).await?.entries;
     assert!(!unwritten.values().any(|entry| matches!(
         entry,
         OplogEntry::Suspend { .. } | OplogEntry::Interrupted { .. } | OplogEntry::Error { .. }
     )));
-    assert_eq!(
-        signal.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Closed)
-    );
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
+    assert_eq!(signal.try_recv(), Err(TryRecvError::Closed));
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     let mut unloaded = Box::pin(worker.await_ready_to_process_commands());
     assert!((&mut unloaded).now_or_never().is_none());
 
     release_outcome.send(false).unwrap();
-    assert_eq!(
-        signal.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Closed)
-    );
+    assert_eq!(signal.try_recv(), Err(TryRecvError::Closed));
     assert_eq!(
         worker.selected_owner_failure_for_test().await,
         Some(ToolOwnerFailureMetadata::Lifecycle)
     );
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(
+        GATE_TIMEOUT,
+        "the accepted stops",
         worker.join_accepted_stops_for_test(),
     )
     .await??;
-    tokio::time::timeout(Duration::from_secs(10), &mut unloaded).await??;
+    within(
+        GATE_TIMEOUT,
+        "the stopped worker's command loop",
+        &mut unloaded,
+    )
+    .await??;
     drop(unloaded);
     worker.retained_cleanup_for_test().await?;
-    tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
+    within(GATE_TIMEOUT, "the stop receipt", receipt.recv()).await??;
     assert!(matches!(
         receipt.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty
-            | tokio::sync::broadcast::error::TryRecvError::Closed)
+        Err(TryRecvError::Empty | TryRecvError::Closed)
     ));
-    let held_permit = tokio::time::timeout(Duration::from_secs(10), held_permit).await?;
+    let held_permit = within(GATE_TIMEOUT, "the held account permit", held_permit).await?;
     assert!(!worker.is_loaded().await);
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let entries = raw_history(&worker).await?.entries;
     assert_eq!(
         entries
             .values()
@@ -210,16 +191,7 @@ async fn pending_suspend_append_keeps_result_and_cleanup_ownership_through_a_lat
             .count(),
         1
     );
-    let starts = entries
-        .iter()
-        .filter_map(|(index, entry)| match entry {
-            OplogEntry::AgentInvocationStarted {
-                invocation_id: idempotency_key,
-                ..
-            } if idempotency_key == &stored_key => Some(*index),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let starts = stored_key_starts(&entries, &stored_key);
     assert_eq!(starts.len(), 1);
     assert!(
         !entries.range(starts[0].next()..).any(|(_, entry)| matches!(
@@ -293,25 +265,21 @@ async fn retained_terminal(
         )
         .await?;
     executor
-        .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&id, AgentStatus::Suspended, GATE_TIMEOUT)
         .await?;
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(
+        GATE_TIMEOUT,
+        "the suspended worker\'s command loop",
         worker.await_ready_to_process_commands(),
     )
     .await??;
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(
+        GATE_TIMEOUT,
+        "the accepted stops",
         worker.join_accepted_stops_for_test(),
     )
     .await??;
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let entries = raw_history(&worker).await?.entries;
     let suspensions: Vec<_> = entries
         .values()
         .filter_map(|entry| match entry {
@@ -330,8 +298,9 @@ async fn retained_terminal(
     assert!(!worker.is_loaded().await);
     // The old resident is physically gone. A real account permit now keeps only the next
     // startup waiting; no private pre-fence phase is needed to distinguish their markers.
-    let held_permit = tokio::time::timeout(
-        Duration::from_secs(10),
+    let held_permit = within(
+        GATE_TIMEOUT,
+        "an account permit",
         executor.acquire_account_concurrent_agent_permit(
             crate::agent::keyed_agent_id(
                 component.environment_id,
@@ -341,13 +310,7 @@ async fn retained_terminal(
         ),
     )
     .await?;
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let entries = raw_history(&worker).await?.entries;
     assert_eq!(
         entries
             .values()
@@ -355,7 +318,7 @@ async fn retained_terminal(
             .count(),
         1
     );
-    assert_eq!(entries.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+    assert_eq!(stored_key_starts(&entries, &stored_key).len(), 1);
     assert!(!entries.values().any(|entry| matches!(
         entry,
         OplogEntry::Interrupted { .. } | OplogEntry::Error { .. }
@@ -384,7 +347,7 @@ async fn retained_terminal(
     let (observe, release) = pause_admission(&admission_pause, &id.agent_id);
     if next != NextStart::Waiting {
         drop(held_permit.take());
-        tokio::time::timeout(Duration::from_secs(10), observe).await??;
+        within(GATE_TIMEOUT, "the startup admission pause", observe).await??;
         assert!(worker.is_loaded().await);
         assert_eq!(
             Worker::start_if_needed(worker.clone()).await?,
@@ -404,10 +367,7 @@ async fn retained_terminal(
         .context("new startup stop receipt missing")?;
     if let Some(observe) = waiting_handoff {
         assert_eq!(signal.recv().await?, first);
-        assert!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(
             Worker::start_if_needed(worker.clone()).await?,
             Some(attempt)
@@ -415,12 +375,13 @@ async fn retained_terminal(
         // Initial stops queue until permit grant. The old Suspend must not settle
         // this receipt either before the handoff or before the new owner starts.
         drop(held_permit.take());
-        tokio::time::timeout(Duration::from_secs(10), observe).await??;
+        within(GATE_TIMEOUT, "the startup admission pause", observe).await??;
     } else {
         assert_eq!(signal.recv().await?, first);
     }
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(
+        GATE_TIMEOUT,
+        "the accepted stops",
         worker.join_accepted_stops_for_test(),
     )
     .await??;
@@ -428,10 +389,7 @@ async fn retained_terminal(
         worker.terminal_interrupt_pending_for_test(),
         next != NextStart::RestartFollower
     );
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(
         Worker::start_if_needed(worker.clone()).await?,
         Some(attempt)
@@ -444,19 +402,21 @@ async fn retained_terminal(
         release
             .send(())
             .map_err(|_| anyhow!("startup admission gate was lost"))?;
-        tokio::time::timeout(Duration::from_secs(10), continued).await??;
+        within(
+            GATE_TIMEOUT,
+            "the startup admission continuation",
+            continued,
+        )
+        .await??;
         assert!(!worker.terminal_interrupt_pending_for_test());
         assert_eq!(
             Worker::start_if_needed(worker.clone()).await?,
             Some(attempt)
         );
         if next == NextStart::RestartFollower {
-            tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
+            within(GATE_TIMEOUT, "the stop receipt", receipt.recv()).await??;
         } else {
-            assert!(matches!(
-                receipt.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
+            assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
         }
         let later = InterruptKind::Interrupt(Timestamp::now_utc());
         let later_receipt = worker.set_interrupting(later).await?;
@@ -468,26 +428,30 @@ async fn retained_terminal(
         release_continuation
             .send(())
             .map_err(|_| anyhow!("startup admission continuation was lost"))?;
-        tokio::time::timeout(Duration::from_secs(10), &mut stopped).await??;
+        within(
+            GATE_TIMEOUT,
+            "the stopped worker's command loop",
+            &mut stopped,
+        )
+        .await??;
         if let Some(mut later_receipt) = later_receipt {
-            tokio::time::timeout(Duration::from_secs(10), later_receipt.recv()).await??;
+            within(GATE_TIMEOUT, "the later stop receipt", later_receipt.recv()).await??;
             assert!(matches!(
                 later_receipt.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty
-                    | tokio::sync::broadcast::error::TryRecvError::Closed)
+                Err(TryRecvError::Empty | TryRecvError::Closed)
             ));
         }
     }
     if next != NextStart::RestartFollower {
-        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
+        within(GATE_TIMEOUT, "the stop receipt", receipt.recv()).await??;
     }
     assert!(matches!(
         receipt.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty
-            | tokio::sync::broadcast::error::TryRecvError::Closed)
+        Err(TryRecvError::Empty | TryRecvError::Closed)
     ));
-    let startup_result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let startup_result = within(
+        GATE_TIMEOUT,
+        "the WorkerLoaded event of the stopped startup",
         events.wait_for(|event| match event {
             Event::WorkerLoaded {
                 agent_id,
@@ -499,18 +463,21 @@ async fn retained_terminal(
     )
     .await??;
     assert!(
-        startup_result
-            .unwrap_err()
-            .to_string()
-            .contains("Worker stopped before startup completed")
+        matches!(
+            &startup_result,
+            Err(WorkerExecutorError::Unknown { details })
+                if details == "Worker stopped before startup completed"
+        ),
+        "{startup_result:?}"
     );
     worker.join_accepted_stops_for_test().await?;
     worker.retained_cleanup_for_test().await?;
     assert!(!worker.is_loaded().await);
     // A no-Store stop completes startup before the invocation-loop task drops its permit.
     // Require the actual scheduler return, not that notification.
-    let returned = tokio::time::timeout(
-        Duration::from_secs(10),
+    let returned = within(
+        GATE_TIMEOUT,
+        "an account permit",
         executor.acquire_account_concurrent_agent_permit(
             crate::agent::keyed_agent_id(
                 component.environment_id,
@@ -521,13 +488,7 @@ async fn retained_terminal(
     )
     .await?;
     drop(returned);
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let entries = raw_history(&worker).await?.entries;
     assert_eq!(
         entries
             .values()
@@ -601,10 +562,11 @@ impl ShardService for StartupAdmissionGate {
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
             // The service boundary is synchronous. Return the Tokio worker while it is held.
-            tokio::task::block_in_place(|| pause.release.recv_timeout(Duration::from_secs(30)))
-                .map_err(|error| {
+            tokio::task::block_in_place(|| pause.release.recv_timeout(SETTLE_TIMEOUT)).map_err(
+                |error| {
                     WorkerExecutorError::runtime(format!("startup admission gate failed: {error}"))
-                })?;
+                },
+            )?;
         }
         self.inner.check_admission(agent_id)
     }
@@ -620,9 +582,10 @@ impl ShardService for StartupAdmissionGate {
         number_of_shards: usize,
         shard_epochs: &HashMap<ShardId, ShardEpoch>,
         revision: ShardLeaseRevision,
+        executor_count: NonZeroUsize,
     ) -> Result<ShardDeliveryOutcome, WorkerExecutorError> {
         self.inner
-            .assign_shards(number_of_shards, shard_epochs, revision)
+            .assign_shards(number_of_shards, shard_epochs, revision, executor_count)
     }
     fn register(
         &self,
@@ -630,9 +593,15 @@ impl ShardService for StartupAdmissionGate {
         shard_epochs: &HashMap<ShardId, ShardEpoch>,
         expires_at: Option<Instant>,
         revision: ShardLeaseRevision,
+        executor_count: NonZeroUsize,
     ) -> ShardDeliveryOutcome {
-        self.inner
-            .register(number_of_shards, shard_epochs, expires_at, revision)
+        self.inner.register(
+            number_of_shards,
+            shard_epochs,
+            expires_at,
+            revision,
+            executor_count,
+        )
     }
     fn install_unexpiring(
         &self,
@@ -646,16 +615,20 @@ impl ShardService for StartupAdmissionGate {
         &self,
         shard_ids: &HashSet<ShardId>,
         revision: ShardLeaseRevision,
+        executor_count: NonZeroUsize,
     ) -> Result<ShardDeliveryOutcome, WorkerExecutorError> {
-        self.inner.revoke_shards(shard_ids, revision)
+        self.inner
+            .revoke_shards(shard_ids, revision, executor_count)
     }
     fn update_lease(
         &self,
         shard_epochs: &HashMap<ShardId, ShardEpoch>,
         expires_at: Instant,
         revision: ShardLeaseRevision,
+        executor_count: NonZeroUsize,
     ) -> Result<ShardDeliveryOutcome, WorkerExecutorError> {
-        self.inner.update_lease(shard_epochs, expires_at, revision)
+        self.inner
+            .update_lease(shard_epochs, expires_at, revision, executor_count)
     }
     fn clear_assignment(&self) {
         self.inner.clear_assignment()
@@ -665,5 +638,9 @@ impl ShardService for StartupAdmissionGate {
     }
     fn try_get_current_assignment(&self) -> Option<ShardAssignment> {
         self.inner.try_get_current_assignment()
+    }
+
+    fn executor_count(&self) -> Option<usize> {
+        self.inner.executor_count()
     }
 }

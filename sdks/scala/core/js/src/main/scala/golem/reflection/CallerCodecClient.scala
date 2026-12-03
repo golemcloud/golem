@@ -12,7 +12,7 @@ package golem.reflection
 
 import golem.config.ConfigOverride
 import golem.runtime.{InputRecordCodec, OutputCodec, OutputMetadata}
-import golem.runtime.rpc.CreateOptions
+import golem.runtime.rpc.{CreateOptions, Invocation}
 import golem.schema.SchemaValue
 import golem.{AgentId, Datetime}
 
@@ -72,11 +72,12 @@ final class AgentClientDefinition[Capability <: AgentClientCapability, Construct
    */
   def getById(agentId: AgentId)(implicit
     canBind: CanBindAgentClient[Capability]
-  ): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
-    contractName.map(Right(_)).getOrElse(Transport.typeNameOf(agentId)) match {
-      case Left(error) => Future.successful(Left(error))
-      case Right(name) => Transport.getById(name, agentId).map(_.map(new CallerCodecAgentClient(_)))
-    }
+  ): Either[GolemReflectError, CallerCodecAgentClient] =
+    contractName
+      .map(Right(_))
+      .getOrElse(Transport.typeNameOf(agentId))
+      .flatMap(Transport.getById(_, agentId))
+      .map(new CallerCodecAgentClient(_))
 }
 
 object AgentClientDefinition {
@@ -171,12 +172,10 @@ final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
     }
 
   /** See [[AgentClientDefinition.getById]]. */
-  def getById(agentId: AgentId): Future[Either[GolemReflectError, CallerCodecAgentClient]] =
-    requireDurable("getById") match {
-      case Left(error) => Future.successful(Left(error))
-      case Right(_)    =>
-        Transport.getById(definition.contractName.get, agentId).map(_.map(new CallerCodecAgentClient(_)))
-    }
+  def getById(agentId: AgentId): Either[GolemReflectError, CallerCodecAgentClient] =
+    requireDurable("getById")
+      .flatMap(_ => Transport.getById(definition.contractName.get, agentId))
+      .map(new CallerCodecAgentClient(_))
 
   private def createWithOverrides(
     input: Constructor,
@@ -238,13 +237,32 @@ final class CallerCodecBoundMethod[Input, Output] private[reflection] (
           })
     }
 
-  def trigger(input: Input): Either[GolemReflectError, InvocationMetadata] =
-    rejectNonAwaitedStreams("trigger").flatMap(_ => encodeInput(input)).flatMap(transport.trigger(definition.name, _))
+  /**
+   * Triggers the method, and returns the invocation's handle once the target
+   * has durably accepted it. Never lends a scope card, and rejects streaming
+   * methods. See [[golem.runtime.rpc.Invocation]].
+   */
+  def trigger(input: Input): Future[Either[GolemReflectError, Invocation[Output]]] =
+    started("trigger", input)(transport.trigger(definition.name, _))
 
-  def schedule(at: Datetime, input: Input): Either[GolemReflectError, ScheduledInvocation] =
-    rejectNonAwaitedStreams("schedule")
-      .flatMap(_ => encodeInput(input))
-      .flatMap(transport.schedule(at, definition.name, _))
+  /**
+   * Schedules the method for `at`, and returns the invocation's handle once the
+   * target has durably accepted it. Never lends a scope card, and rejects
+   * streaming methods. See [[golem.runtime.rpc.Invocation]].
+   */
+  def schedule(at: Datetime, input: Input): Future[Either[GolemReflectError, Invocation[Output]]] =
+    started("schedule", input)(transport.schedule(at, definition.name, _))
+
+  private def started(operation: String, input: Input)(
+    start: SchemaValue => Future[Either[GolemReflectError, Invocation[Option[SchemaValue]]]]
+  ): Future[Either[GolemReflectError, Invocation[Output]]] =
+    rejectNonAwaitedStreams(operation).flatMap(_ => encodeInput(input)) match {
+      case Left(error)  => Future.successful(Left(error))
+      case Right(value) =>
+        start(value).map(_.map(_.mapResult { output =>
+          decodeOutput(output).fold(error => throw new IllegalArgumentException(error.message), identity)
+        }))
+    }
 
   private def encodeInput(input: Input): Either[GolemReflectError, SchemaValue] =
     try Right(definition.input.toValue(input))
@@ -282,4 +300,7 @@ final class CallerCodecBoundMethod[Input, Output] private[reflection] (
   }
 }
 
+/**
+ * The result of an awaited typed invocation together with its final identity.
+ */
 final case class TypedInvocation[+A](metadata: InvocationMetadata, value: A)

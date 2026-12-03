@@ -19,16 +19,14 @@
 //! work in this module is establishing *why* that is the honest answer rather
 //! than the answer of an experiment that was never wired up.
 //!
-//! ## Skew is invisible to anything that judges its own timestamps
+//! ## Quota leases and scheduled actions
 //!
-//! A clock that is uniformly wrong is undetectable from inside. Every
-//! comparison a skewed pod makes between two of its own readings gives the
-//! right answer, because the error cancels. Only a comparison between *its*
-//! clock and *someone else's* can go wrong, so those comparisons are the entire
-//! surface a skew can attack, and there are exactly two of them on this
-//! platform.
+//! The executor sets a quota lease deadline from the grant duration and the
+//! local monotonic send time of the successful request. It uses that deadline
+//! for expiry and periodic renewal eligibility. Wall time can still affect
+//! waiter credit. The shard manager uses its own wall clock to reclaim grants.
 //!
-//! **The scheduler is not one of them.** An executor claims scheduled actions
+//! An executor claims scheduled actions
 //! `WHERE shard_id = ANY(...) AND available_at_ms <= now`, and shard sets are
 //! disjoint, so two executors can never contend for one action however far
 //! apart their clocks are. There is no lease to lose and no double fire to
@@ -36,40 +34,14 @@
 //! is aimed at the quota lease and not at the recurring schedules the ticket
 //! originally named.
 //!
-//! **The quota lease is.** The shard-manager mints `expires_at` on its own
-//! clock and the executor judges it on the executor's, in two places
-//! (`quota.rs`): whether to renew, and whether the lease is already dead. That
-//! asymmetry is the fault surface, and the platform already ships a fence for
-//! it — `LeaseEpoch` exists so "an executor must reject operations from a stale
-//! epoch". S19 asks whether the fence holds when the two clocks disagree.
-//!
-//! ## Why thirty seconds, and why backwards
-//!
-//! Not a round number picked for the ticket. On golem-dev the lease runs for
-//! `60s` and the executor renews once fewer than `20s` remain, so a renewal
-//! normally lands 40 seconds into a 60-second lease with 20 seconds of headroom.
-//! A skew smaller than that headroom keeps every renewal inside the valid window
-//! and the fault is inert. Thirty seconds overshoots it by ten, so the skewed
-//! executor renews **ten seconds after its own lease has, by the granting
-//! authority's clock, already expired** — and does so on every cycle, for the
-//! whole window.
-//!
-//! Backwards, because forwards does nothing. A clock that runs fast makes the
-//! executor renew *early*: more RPCs, no disagreement.
+//! The 30-second backward step does not shift the executor's quota lease
+//! renewal threshold. It can delay scheduled actions on that executor.
 //!
 //! ## Why the control group also needs quota agents
 //!
-//! The shard-manager's expiry is lazy. `reclaim_expired` runs only inside
-//! `acquire_lease` and `renew_lease`, and `renew_lease` refreshes the caller's
-//! own `expires_at` *before* it housekeeps. So a skewed executor renewing late
-//! rescues its own lease and nothing ever notices. The stale lease is only
-//! reclaimed if some *other* pod touches the same resource inside that
-//! ten-second window.
-//!
-//! This is why S19 departs from the ticket's "pin recurring agents to the
-//! skewed executor": the quota population has to span both executors. The
-//! skewed one holds the stale lease; the healthy one is what makes the
-//! disagreement real.
+//! S19 uses quota agents in both placement groups for the clock probes and
+//! quota latency cells. The control group contains agents outside the selected
+//! executor.
 //!
 //! ## What can actually be measured, and by whom
 //!
@@ -119,7 +91,7 @@ use crate::chaos::history::{OperationRecord, Stream};
 use crate::chaos::pinned::routing_agent_id;
 use crate::chaos::split::{self, FaultWindow, Group, PodSplit, Window};
 use crate::chaos::workload::{QUOTA_COUNTER_AGENT, WorkloadContext};
-use chrono::{DateTime, Utc};
+
 use golem_common::base_model::OplogIndex;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_test_framework::dsl::TestDsl;
@@ -167,10 +139,10 @@ pub struct ClockProbe {
     /// different reports.
     pub window: Window,
     /// The driver's clock, immediately before the invocation.
-    pub asked_at: DateTime<Utc>,
+    pub asked_at: jiff::Timestamp,
     /// The executor's stamp on the oplog entry, when it could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stamped_at: Option<DateTime<Utc>>,
+    pub stamped_at: Option<jiff::Timestamp>,
     /// `stamped_at - asked_at`, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_ms: Option<i64>,
@@ -495,7 +467,7 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
         &routing_agent_id(ctx, QUOTA_COUNTER_AGENT, agent),
     );
 
-    let failed = |asked_at: DateTime<Utc>, error: String| ClockProbe {
+    let failed = |asked_at: jiff::Timestamp, error: String| ClockProbe {
         agent: agent.to_string(),
         group,
         window: Window::Unknown,
@@ -508,10 +480,15 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
     let before =
         match tokio::time::timeout(PROBE_TIMEOUT, ctx.user.get_oplog_last_index(&agent_id)).await {
             Ok(Ok(index)) => index,
-            Ok(Err(e)) => return failed(Utc::now(), format!("reading the oplog length: {e:#}")),
+            Ok(Err(e)) => {
+                return failed(
+                    jiff::Timestamp::now(),
+                    format!("reading the oplog length: {e:#}"),
+                );
+            }
             Err(_) => {
                 return failed(
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                     format!("reading the oplog length timed out after {PROBE_TIMEOUT:?}"),
                 );
             }
@@ -519,7 +496,7 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
 
     // Taken as late as possible, so the interval this reading has to absorb is
     // the invocation alone rather than the invocation plus the read before it.
-    let asked_at = Utc::now();
+    let asked_at = jiff::Timestamp::now();
     let parsed = golem_common::agent_key!(QUOTA_COUNTER_AGENT, agent.to_string());
     if let Err(e) = tokio::time::timeout(
         PROBE_TIMEOUT,
@@ -571,7 +548,7 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
         window: Window::Unknown,
         asked_at,
         stamped_at: Some(stamped_at),
-        offset_ms: Some((stamped_at - asked_at).num_milliseconds()),
+        offset_ms: Some((stamped_at - asked_at).as_millis() as i64),
         error: None,
     }
 }
@@ -583,12 +560,10 @@ pub async fn probe_clock(ctx: &WorkloadContext, agent: &str, group: Group) -> Cl
 /// of the serialised form whatever the entry turned out to be. Going through
 /// JSON rather than matching thirty variants keeps this from needing an arm per
 /// entry kind, which is a list that grows.
-fn entry_timestamp(entry: &PublicOplogEntry) -> Option<DateTime<Utc>> {
+fn entry_timestamp(entry: &PublicOplogEntry) -> Option<jiff::Timestamp> {
     let value = serde_json::to_value(entry).ok()?;
     let raw = value.get("timestamp")?.as_str()?;
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
+    str::parse::<jiff::Timestamp>(raw).ok()
 }
 
 /// Takes a round of readings, `per_group` from each side of the split.
@@ -632,7 +607,7 @@ pub async fn probe_round(
 mod tests {
     use super::*;
     use crate::chaos::history::{Outcome, Phase};
-    use chrono::TimeDelta;
+
     use std::collections::BTreeMap;
     use test_r::test;
 
@@ -640,8 +615,8 @@ mod tests {
     const TOLERANCE_MS: i64 = 5_000;
     const RECOVERY_FLOOR: f64 = 150.0;
 
-    fn at(offset_secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + offset_secs, 0).unwrap()
+    fn at(offset_secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::new(1_800_000_000 + offset_secs, 0).unwrap()
     }
 
     /// Injected at +100s, healed at +200s, so `at(50)` is baseline, `at(150)`
@@ -673,7 +648,7 @@ mod tests {
             group,
             window: Window::Unknown,
             asked_at: at(asked_secs),
-            stamped_at: offset_ms.map(|ms| at(asked_secs) + TimeDelta::milliseconds(ms)),
+            stamped_at: offset_ms.map(|ms| at(asked_secs) + jiff::SignedDuration::from_millis(ms)),
             offset_ms,
             error: offset_ms.is_none().then(|| "unreadable".to_string()),
         }

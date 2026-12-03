@@ -17,20 +17,21 @@
 //! to the outer path argument (see the fixture source), and reports the inner outcome as its
 //! result: `ok:<leaf result>`, `denied`, or `error:<detail>`.
 
-use super::{deployment_state, install_chain};
+use super::{
+    ENTITY_INVOKE, EffectServer, MIDDLEWARE_COMPONENT_NAME, MiddlewareChain, deployment_state,
+    install_chain, start_effect_server, store_middleware_chain,
+};
 use crate::Tracing;
 use anyhow::Context;
 use async_trait::async_trait;
-use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::routing::post;
-use chrono::{DateTime, Utc};
+use golem_api_grpc::proto::golem::worker::{
+    AgentInvocationMode, ExternalToolInvocation, InvocationRejectionReason, InvocationStart,
+    invocation_session_result,
+};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::card::owner::{PolymorphicToolOwnerPattern, ToolOwnerPattern};
@@ -45,26 +46,35 @@ use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::payload::types::SerializableToolRpcError;
 use golem_common::model::oplog::{
-    OplogIndex, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
-    PublicQueuedCardEvent,
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
-    AgentInvocationResult, AgentStatus, IdempotencyKey, PromiseId, ScheduleId, ScheduledAction,
-    ShardAssignment, ShardId,
+    AgentFingerprint, AgentInvocationResult, AgentStatus, IdempotencyKey, InterruptKind,
+    InvocationRequestKey, OwnedAgentId, PromiseId, ScheduleId, ScheduledAction, ShardAssignment,
+    ShardId, Timestamp,
 };
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::schema::tool::Tool;
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::TestDsl;
-use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
-use golem_worker_executor::storage::scheduler::{
-    ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+use golem_test_framework::dsl::invocation_error::{InvocationError, InvocationErrorExt};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, spin_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::{
+    Boundary, Calls, Forbid, OplogRules, OplogView, Terminals, Until,
 };
+use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
+use golem_worker_executor::storage::scheduler::SchedulerStorageError;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
+use golem_worker_executor_test_utils::id_target;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
@@ -75,7 +85,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -92,7 +101,17 @@ inherit_test_dep!(
 const OWNER_AGENT_TYPE: &str = "ToolRuntimeBypassOwner";
 const PERMISSION_PROBE: &str = "permission-probe";
 const PERMISSION_MIDDLEWARE: &str = "runtime-bypass-permission";
-const MIDDLEWARE_COMPONENT: &str = "golem-it:tool-runtime-bypass-middleware";
+
+/// How often [`wait_for_effect`] reads the recorded effects again.
+const EFFECT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How long a test waits for a call that a promise checkpoint held to settle.
+const HELD_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// The lease with which a test claims the due wakes from the scheduler storage.
+const WAKE_CLAIM_LEASE: Duration = Duration::from_secs(60);
+/// How far in the future the scheduled invocation is due.
+const SCHEDULE_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+/// How much later than the first request the retry asks the invocation to be due.
+const RETRY_POSTPONEMENT: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// Card registry for the owner. Registered cards are live with their registered payload, other
 /// cards are live as in [`TestCardService`], and revoked cards report `Revoked`.
@@ -150,49 +169,17 @@ impl CardService for PermissionCardService {
     }
 }
 
-#[derive(Clone)]
-struct EffectRecorder {
-    effects: Arc<Mutex<Vec<String>>>,
-}
-
-async fn start_effect_server() -> anyhow::Result<(
-    u16,
-    tokio_util::task::AbortOnDropHandle<()>,
-    Arc<Mutex<Vec<String>>>,
-)> {
-    let effects = Arc::new(Mutex::new(Vec::new()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let app = Router::new()
-        .route("/{*path}", post(record_effect))
-        .with_state(EffectRecorder {
-            effects: effects.clone(),
-        });
-    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    }));
-    Ok((port, server, effects))
-}
-
-async fn record_effect(
-    State(recorder): State<EffectRecorder>,
-    Path(path): Path<String>,
-) -> StatusCode {
-    recorder.effects.lock().unwrap().push(path);
-    StatusCode::NO_CONTENT
-}
-
 struct PermissionFixture {
     executor: TestWorkerExecutor,
     owner_component: ComponentDto,
-    owner_id: golem_common::model::OwnedAgentId,
+    owner_id: OwnedAgentId,
     environment_id: EnvironmentId,
     account_id: AccountId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    probe: golem_common::schema::tool::Tool,
+    fingerprint: AgentFingerprint,
+    probe: Tool,
     effects: Arc<Mutex<Vec<String>>>,
     cards: Arc<PermissionCards>,
-    _effect_server: tokio_util::task::AbortOnDropHandle<()>,
+    _effect_server: LocalHttpServer,
 }
 
 /// Starts an owner whose initial card keeps every default grant except the Tool class, and adds
@@ -228,15 +215,19 @@ async fn permission_fixture_with_overrides(
     let publisher_environment_id = EnvironmentId::new();
     let environment = Arc::new(TestEnvironmentStateService::default());
     let cards = Arc::new(PermissionCards::default());
-    let (effect_port, effect_server, effects) = start_effect_server().await?;
+    let EffectServer {
+        port: effect_port,
+        server: effect_server,
+        effects,
+    } = start_effect_server().await?;
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
-        secret_type: golem_common::schema::SchemaGraph::anonymous(
-            golem_common::schema::SchemaType::string(),
-        ),
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String("caller-secret".to_string())),
     });
     let executor = start_with_overrides(
@@ -269,30 +260,11 @@ async fn permission_fixture_with_overrides(
         })
         .store()
         .await?;
-    let middleware_component = executor
-        .component(
-            &publisher_environment_id,
-            "golem_it_tool_runtime_bypass_middleware_release",
-        )
-        .name(MIDDLEWARE_COMPONENT)
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let middleware_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_runtime_bypass_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
+    let MiddlewareChain {
+        component: middleware_component,
+        provider_metadata,
+        middleware_metadata,
+    } = store_middleware_chain(&executor, deps, &publisher_environment_id, provider).await?;
     let probe = provider_metadata
         .tools
         .iter()
@@ -301,8 +273,7 @@ async fn permission_fixture_with_overrides(
         .ok_or_else(|| anyhow::anyhow!("the provider does not define {PERMISSION_PROBE}"))?;
     let mut deployment = deployment_state(
         context.account_id,
-        provider_component.id,
-        provider_component.revision,
+        &provider_component,
         provider_metadata.tools.clone(),
     );
     install_chain(
@@ -369,7 +340,7 @@ fn middleware_component_grant(command: &str, path: &str) -> PolymorphicPermissio
     PolymorphicPermissionPattern::Tool(PolymorphicClassPermissionPattern {
         verb: Some(ToolVerb::Invoke),
         owner: PolymorphicToolOwnerPattern::EnvTool {
-            component: ComponentName(MIDDLEWARE_COMPONENT.to_string()),
+            component: ComponentName(MIDDLEWARE_COMPONENT_NAME.to_string()),
             tool: PERMISSION_PROBE.to_string(),
         },
         recipient: RecipientPattern::Any,
@@ -405,7 +376,7 @@ fn tool_card(grants: Vec<PolymorphicPermissionPattern>) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
     })
@@ -546,7 +517,7 @@ fn entity_starts<'a>(
         .iter()
         .filter_map(move |entry| match (&entry.entry, &entry.attribution) {
             (PublicOplogEntry::Start(start), PublicOplogEntryAttribution::Entity(entity))
-                if start.function_name == "golem::entity::invoke"
+                if start.function_name == ENTITY_INVOKE
                     && entity.invocation.entity.name == name =>
             {
                 Some(entry.oplog_index)
@@ -554,8 +525,6 @@ fn entity_starts<'a>(
             _ => None,
         })
 }
-
-const ENTITY_INVOKE: &str = "golem::entity::invoke";
 
 fn is_invocation_rejected(function_name: &str) -> bool {
     function_name.ends_with("invocation-rejected")
@@ -574,96 +543,60 @@ fn rejection_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
         .collect()
 }
 
-fn terminal_count(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)
-                || matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start)
-        })
-        .count()
+/// Fails unless every entity invocation and invocation-rejected `Start` has exactly one `End`
+/// or `Cancelled`.
+fn assert_entity_starts_terminated(oplog: &[PublicOplogEntryWithIndex]) {
+    entity_starts_terminated(oplog).check();
 }
 
-/// Returns the entity invocation and invocation-rejected `Start`s that have no `End` or
-/// `Cancelled`, and fails when one has more than one terminal.
-fn unterminated_entity_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == ENTITY_INVOKE
-                    || is_invocation_rejected(&start.function_name) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .filter(|start| {
-            let terminals = terminal_count(oplog, *start);
-            assert!(
-                terminals <= 1,
-                "entity invocation {start} has {terminals} terminals"
-            );
-            terminals == 0
-        })
-        .collect()
+fn entity_starts_terminated(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(oplog)
+        .calls(Calls::named(ENTITY_INVOKE).or(Calls::name_ends_with("invocation-rejected")))
+        .each_has(Terminals::exactly(1))
 }
 
 /// Fails when a positional record (`Start`, `End` or `Cancelled`) follows the last
 /// `AgentInvocationFinished` before the next invocation starts.
 fn assert_no_positional_records_after_last_finished(oplog: &[PublicOplogEntryWithIndex]) {
-    let Some(finished) = oplog
-        .iter()
-        .rposition(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-    else {
-        panic!("no invocation has finished");
-    };
-    for entry in oplog[finished + 1..]
-        .iter()
-        .take_while(|entry| !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-    {
-        assert!(
-            !matches!(
-                entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            ),
-            "positional record {} follows AgentInvocationFinished at {}: {:?}",
-            entry.oplog_index,
-            oplog[finished].oplog_index,
-            entry.entry
-        );
-    }
+    no_positional_records_after_last_finished(oplog).check();
 }
 
-async fn wait_for_effect(fixture: &PermissionFixture, prefix: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(effect) = fixture
+fn no_positional_records_after_last_finished(
+    oplog: &[PublicOplogEntryWithIndex],
+) -> OplogRules<'_> {
+    OplogRules::of(oplog).nothing_after(
+        Boundary::LastFinished,
+        Until::NextInvocationStarted,
+        Forbid::START_END_CANCELLED,
+    )
+}
+
+async fn wait_for_effect(fixture: &PermissionFixture, prefix: &str) -> anyhow::Result<String> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        EFFECT_POLL_INTERVAL,
+        format!("a `{prefix}` effect"),
+        || async {
+            Ok(fixture
                 .effects
                 .lock()
                 .unwrap()
                 .iter()
                 .find_map(|effect| effect.strip_prefix(prefix).map(str::to_string))
-            {
-                break effect;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+                .ok_or_else(|| format!("no `{prefix}` effect was recorded")))
+        },
+    )
     .await
-    .unwrap_or_else(|_| panic!("no `{prefix}` effect was recorded"))
 }
 
 /// An invocation key with the request it was recorded for and its recorded outcome.
-type RecordedCall = (
-    IdempotencyKey,
-    &'static str,
-    &'static str,
-    Option<ScopeCard>,
-    Outcome,
-);
+struct RecordedCall {
+    key: IdempotencyKey,
+    command: &'static str,
+    path: &'static str,
+    scope: Option<ScopeCard>,
+    outcome: Outcome,
+}
 
 /// Public oplog entry content without the rendering order of span attributes, which the public
 /// oplog does not preserve across a reload.
@@ -732,7 +665,7 @@ impl HistoryBeforeCrash {
             entity_starts(&self.oplog, PERMISSION_PROBE).count(),
             "the restart started a new leaf invocation for a recorded call"
         );
-        assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+        assert_entity_starts_terminated(&oplog);
         Ok(())
     }
 }
@@ -744,7 +677,14 @@ async fn assert_recorded_outcomes_survive_restart(
     recorded: &[RecordedCall],
 ) -> anyhow::Result<()> {
     let history = crash_and_recover(fixture).await?;
-    for (key, command, path, scope, outcome) in recorded {
+    for RecordedCall {
+        key,
+        command,
+        path,
+        scope,
+        outcome,
+    } in recorded
+    {
         assert_eq!(
             &probe(fixture, key, command, path, scope.clone()).await?,
             outcome,
@@ -810,7 +750,7 @@ async fn underlying_admission_denies_middleware_rewritten_command_and_argument(
         1,
         "a denied Underlying call started the provider"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(())
 }
 
@@ -859,7 +799,7 @@ async fn adapter_needs_caller_owned_grants_for_outer_and_inner_representations(
     assert_eq!(permission_effects(&fixture), vec!["permission/read/public"]);
     let oplog = owner_oplog(&fixture).await?;
     assert_eq!(entity_starts(&oplog, PERMISSION_PROBE).count(), 1);
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(())
 }
 
@@ -943,10 +883,7 @@ async fn underlying_admission_composes_the_inherited_invocation_scope(
         permission_effects(&fixture),
         vec!["permission/read/public", "permission/delete/public"]
     );
-    assert_eq!(
-        unterminated_entity_starts(&owner_oplog(&fixture).await?),
-        Vec::new()
-    );
+    assert_entity_starts_terminated(&owner_oplog(&fixture).await?);
     Ok(())
 }
 
@@ -963,7 +900,7 @@ async fn revocation_between_underlying_calls(
         let key = key.clone();
         async move { probe(&fixture, &key, "read", "/twice/public", scope).await }
     });
-    let checkpoint = wait_for_effect(&fixture, "permission-ready/").await;
+    let checkpoint = wait_for_effect(&fixture, "permission-ready/").await?;
     assert_eq!(permission_effects(&fixture), vec!["permission/read/public"]);
 
     revoke_card(&fixture, revoked_card).await?;
@@ -979,9 +916,7 @@ async fn revocation_between_underlying_calls(
             Vec::new(),
         )
         .await?;
-    let outcome = tokio::time::timeout(Duration::from_secs(60), call)
-        .await
-        .expect("the revoked call settles")??;
+    let outcome = within(HELD_CALL_TIMEOUT, "the revoked call settles", call).await???;
     assert_eq!(
         outcome,
         Outcome::Result("first=ok:read:/public;second=denied".to_string()),
@@ -994,7 +929,7 @@ async fn revocation_between_underlying_calls(
     );
     let oplog = owner_oplog(&fixture).await?;
     assert_eq!(entity_starts(&oplog, PERMISSION_PROBE).count(), 1);
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     Ok(key)
 }
 
@@ -1023,13 +958,13 @@ async fn scope_root_revoked_between_underlying_calls_denies_the_later_admission(
 
     assert_recorded_outcomes_survive_restart(
         &fixture,
-        &[(
+        &[RecordedCall {
             key,
-            "read",
-            "/twice/public",
-            Some(scope),
-            Outcome::Result("first=ok:read:/public;second=denied".to_string()),
-        )],
+            command: "read",
+            path: "/twice/public",
+            scope: Some(scope),
+            outcome: Outcome::Result("first=ok:read:/public;second=denied".to_string()),
+        }],
     )
     .await?;
     let fresh_scope = scope_card(
@@ -1066,13 +1001,13 @@ async fn wallet_card_revoked_between_underlying_calls_denies_the_later_admission
 
     assert_recorded_outcomes_survive_restart(
         &fixture,
-        &[(
+        &[RecordedCall {
             key,
-            "read",
-            "/twice/public",
-            None,
-            Outcome::Result("first=ok:read:/public;second=denied".to_string()),
-        )],
+            command: "read",
+            path: "/twice/public",
+            scope: None,
+            outcome: Outcome::Result("first=ok:read:/public;second=denied".to_string()),
+        }],
     )
     .await?;
     assert_eq!(
@@ -1104,17 +1039,36 @@ async fn recorded_admission_and_denials_replay_unchanged_after_grants_change(
     let inner_denial = IdempotencyKey::fresh();
     let outer_denial = IdempotencyKey::fresh();
     let recorded: [RecordedCall; 3] = [
-        (admitted, "read", "/public", None, ok("read:/public")),
-        (
-            inner_denial,
-            "read",
-            "/as-delete/public",
-            None,
-            inner_denied(),
-        ),
-        (outer_denial, "delete", "/public", None, Outcome::Denied),
+        RecordedCall {
+            key: admitted,
+            command: "read",
+            path: "/public",
+            scope: None,
+            outcome: ok("read:/public"),
+        },
+        RecordedCall {
+            key: inner_denial,
+            command: "read",
+            path: "/as-delete/public",
+            scope: None,
+            outcome: inner_denied(),
+        },
+        RecordedCall {
+            key: outer_denial,
+            command: "delete",
+            path: "/public",
+            scope: None,
+            outcome: Outcome::Denied,
+        },
     ];
-    for (key, command, path, scope, outcome) in &recorded {
+    for RecordedCall {
+        key,
+        command,
+        path,
+        scope,
+        outcome,
+    } in &recorded
+    {
         assert_eq!(
             &probe(&fixture, key, command, path, scope.clone()).await?,
             outcome
@@ -1181,7 +1135,7 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
         async move { probe(&fixture, &key, "read", "/recover/public", Some(scope)).await }
     });
     // The leaf of the first Underlying call performs its effect and then waits at a promise.
-    let checkpoint = wait_for_effect(&fixture, "held-ready/").await;
+    let checkpoint = wait_for_effect(&fixture, "held-ready/").await?;
     assert_eq!(
         permission_effects(&fixture),
         vec!["permission/read/held/public"]
@@ -1189,7 +1143,7 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
     let oplog = owner_oplog(&fixture).await?;
     let leaf = entity_starts(&oplog, PERMISSION_PROBE).collect::<Vec<_>>();
     assert_eq!(leaf.len(), 1, "the admitted leaf must have a durable Start");
-    assert_eq!(terminal_count(&oplog, leaf[0]), 0);
+    assert_eq!(oplog.call(leaf[0]).terminal_count(), 0);
 
     // Withdraw the inherited scope that admitted the leaf, then crash mid-execution.
     revoke_card(&fixture, root).await?;
@@ -1206,10 +1160,7 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
             Vec::new(),
         )
         .await?;
-    let outcome = match tokio::time::timeout(Duration::from_secs(60), call)
-        .await
-        .expect("the interrupted call settles")?
-    {
+    let outcome = match within(HELD_CALL_TIMEOUT, "the interrupted call settles", call).await?? {
         Ok(outcome) => outcome,
         Err(error)
             if matches!(
@@ -1241,24 +1192,30 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
         leaf,
         "recovery must complete the admitted leaf under its original Start"
     );
-    assert_eq!(terminal_count(&oplog, leaf[0]), 1);
+    assert_eq!(oplog.call(leaf[0]).terminal_count(), 1);
     assert_eq!(
         rejection_starts(&oplog).len(),
         1,
         "the descendant started after recovery must leave a durable rejection"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }
 
-type WakeInsert = (ScheduleId, DateTime<Utc>, ShardId, ScheduledAction);
+/// One wake-invocation `insert` that the scheduler storage received.
+#[derive(Debug, Clone)]
+struct WakeInsert {
+    id: ScheduleId,
+    due: jiff::Timestamp,
+    shard: ShardId,
+    action: ScheduledAction,
+}
 
 /// Pauses the first invocation wake after the pending invocation commit, then loses that put.
 /// Subsequent puts use the real storage so a retry must repair the missing registration.
 #[derive(Debug)]
 struct LostInvocationWake {
-    inner: Arc<dyn SchedulerStorage + Send + Sync>,
     lose_next: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -1266,68 +1223,30 @@ struct LostInvocationWake {
 }
 
 #[async_trait]
-impl SchedulerStorage for LostInvocationWake {
+impl SchedulerStorageDecorator for LostInvocationWake {
     async fn insert(
         &self,
+        inner: &InnerSchedulerStorage,
         id: ScheduleId,
-        due: DateTime<Utc>,
+        due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
         let decoded = deserialize::<ScheduledAction>(action).unwrap();
         if matches!(decoded, ScheduledAction::WakeInvocation { .. }) {
-            self.attempts
-                .lock()
-                .unwrap()
-                .push((id, due, shard, decoded));
+            self.attempts.lock().unwrap().push(WakeInsert {
+                id,
+                due,
+                shard,
+                action: decoded,
+            });
             if self.lose_next.swap(false, Ordering::AcqRel) {
                 self.entered.notify_one();
                 self.release.notified().await;
                 return Ok(());
             }
         }
-        self.inner.insert(id, due, shard, action).await
-    }
-
-    async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
-        self.inner.cancel(id).await
-    }
-
-    async fn claim_due(
-        &self,
-        now: DateTime<Utc>,
-        assignment: &ShardAssignment,
-        limit: u32,
-        ttl: Duration,
-    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        self.inner.claim_due(now, assignment, limit, ttl).await
-    }
-
-    async fn count_due(
-        &self,
-        now: DateTime<Utc>,
-        assignment: &ShardAssignment,
-    ) -> Result<u64, SchedulerStorageError> {
-        self.inner.count_due(now, assignment).await
-    }
-
-    async fn extend_lease(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        until: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until, now).await
-    }
-
-    async fn ack(
-        &self,
-        id: &ScheduleId,
-        owner: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<bool, SchedulerStorageError> {
-        self.inner.ack(id, owner, now).await
+        inner.insert(id, due, shard, action).await
     }
 }
 
@@ -1340,12 +1259,13 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     #[tagged_as("tool_runtime_bypass_provider")] provider: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::{
-        AgentInvocationMode, ExternalToolInvocation, InvocationStart,
-    };
-    use golem_common::model::oplog::PublicAgentInvocation;
-
-    let storage = Arc::new(Mutex::new(None));
+    let storage = Arc::new(LostInvocationWake {
+        lose_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+        attempts: Mutex::new(Vec::new()),
+    });
+    let inner_storage = Arc::new(Mutex::new(None));
     let fixture = Arc::new(
         permission_fixture_with_overrides(
             last_unique_id,
@@ -1358,17 +1278,11 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             ],
             TestExecutorOverrides {
                 wrap_scheduler_storage: Some(Arc::new({
-                    let storage = storage.clone();
+                    let inner_storage = inner_storage.clone();
+                    let wrap = storage.clone().wrap_scheduler_storage();
                     move |inner| {
-                        let wrapped = Arc::new(LostInvocationWake {
-                            inner,
-                            lose_next: AtomicBool::new(true),
-                            entered: Notify::new(),
-                            release: Notify::new(),
-                            attempts: Mutex::new(Vec::new()),
-                        });
-                        *storage.lock().unwrap() = Some(wrapped.clone());
-                        wrapped
+                        *inner_storage.lock().unwrap() = Some(inner.clone());
+                        wrap(inner)
                     }
                 })),
                 ..Default::default()
@@ -1376,23 +1290,27 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         )
         .await?,
     );
-    let storage = storage.lock().unwrap().clone().unwrap();
+    let inner_storage = inner_storage.lock().unwrap().clone().unwrap();
     fixture
         .executor
         .interrupt_loaded_worker(
             &fixture.owner_id.agent_id,
-            InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
+            InterruptKind::Suspend(Timestamp::now_utc()),
         )
         .await?;
-    let owned =
-        golem_common::model::OwnedAgentId::new(fixture.environment_id, &fixture.owner_id.agent_id);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while fixture.executor.worker_is_loaded(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the target must unload before scheduling")?;
+    let owned = OwnedAgentId::new(fixture.environment_id, &fixture.owner_id.agent_id);
+    spin_until(
+        SETTLE_TIMEOUT,
+        "the target must unload before scheduling",
+        || async {
+            Ok(if fixture.executor.worker_is_loaded(&owned).await {
+                Err("the target is still loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     assert_eq!(
         fixture
             .executor
@@ -1403,10 +1321,8 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     );
 
     let key = IdempotencyKey::fresh();
-    let request_key = golem_common::model::InvocationRequestKey::external(
-        fixture.executor.auth_ctx().idempotency_scope(),
-        Some(&key),
-    );
+    let request_key =
+        InvocationRequestKey::external(fixture.executor.idempotency_scope(), Some(&key));
     let stored_key = fixture
         .executor
         .finalized_invocation_key(
@@ -1415,10 +1331,10 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             &format!("tool:{PERMISSION_PROBE}/read"),
         )
         .await?;
-    let due = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap()
-        + chrono::Duration::hours(24);
+    let due = jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond()).unwrap()
+        + SCHEDULE_DELAY;
     let request =
-        |command: &str, path: &str, at: DateTime<Utc>| -> anyhow::Result<InvocationStart> {
+        |command: &str, path: &str, at: jiff::Timestamp| -> anyhow::Result<InvocationStart> {
             let command_path = vec![command.to_string()];
             let index = fixture.probe.command_index_by_path(&command_path).unwrap();
             let input = TypedSchemaValue::new(
@@ -1428,12 +1344,12 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
                 },
             );
             Ok(InvocationStart {
-                target: Some(crate::agent::id_target(&fixture.owner_id)),
+                target: Some(id_target(&fixture.owner_id)),
                 idempotency_key: Some(key.clone().into()),
                 mode: AgentInvocationMode::Schedule as i32,
                 schedule_at: Some(prost_types::Timestamp {
-                    seconds: at.timestamp(),
-                    nanos: at.timestamp_subsec_nanos() as i32,
+                    seconds: at.as_second(),
+                    nanos: at.subsec_nanosecond() as u32 as i32,
                 }),
                 auth_ctx: Some(fixture.executor.auth_ctx().into()),
                 caller: Some(callers::account(fixture.account_id).into()),
@@ -1452,7 +1368,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             })
         };
     let first_request = request("read", "/public", due)?;
-    let retry_request = request("read", "/public", due + chrono::Duration::hours(1))?;
+    let retry_request = request("read", "/public", due + RETRY_POSTPONEMENT)?;
     let first = tokio::spawn({
         let fixture = fixture.clone();
         async move { fixture.executor.invoke_agent_session(first_request).await }
@@ -1471,7 +1387,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     );
     assert_eq!(
         pending[0].not_before.unwrap().to_millis(),
-        due.timestamp_millis() as u64
+        due.as_millisecond() as u64
     );
     let PublicAgentInvocation::ExternalTool(original) = &pending[0].invocation else {
         unreachable!()
@@ -1483,13 +1399,17 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             fields: vec![SchemaValue::String("/public".to_string())],
         }
     );
-    let (id, original_due, shard, original_action) = storage.attempts.lock().unwrap()[0].clone();
+    let WakeInsert {
+        id,
+        due: original_due,
+        shard,
+        action: original_action,
+    } = storage.attempts.lock().unwrap()[0].clone();
     let assignment = ShardAssignment::unexpiring(1, [shard]);
     storage.release.notify_one();
     first.await??;
-    let missing = storage
-        .inner
-        .claim_due(due, &assignment, 100, Duration::from_secs(60))
+    let missing = inner_storage
+        .claim_due(due, &assignment, 100, WAKE_CLAIM_LEASE)
         .await?;
     assert!(
         missing.iter().all(|wake| wake.schedule_id != id),
@@ -1512,8 +1432,11 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
             .invoke_agent_session(conflicting)
             .await
             .expect_err(name);
-        assert!(
-            conflict.to_string().contains("IdempotencyConflict"),
+        assert_eq!(
+            conflict
+                .invocation_error()
+                .and_then(InvocationError::rejection_reason),
+            Some(InvocationRejectionReason::IdempotencyConflict),
             "{name}: {conflict}"
         );
     }
@@ -1524,9 +1447,8 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         2,
         "a pending Schedule retry must repair the wake registration"
     );
-    let wakes = storage
-        .inner
-        .claim_due(due, &assignment, 100, Duration::from_secs(60))
+    let wakes = inner_storage
+        .claim_due(due, &assignment, 100, WAKE_CLAIM_LEASE)
         .await?;
     let wakes = wakes
         .iter()
@@ -1584,40 +1506,19 @@ async fn invoke_owner_method_with_scope(
     method: &str,
     scope: &ScopeCard,
 ) -> anyhow::Result<String> {
-    use golem_api_grpc::proto::golem::worker::{
-        AgentInvocationMode, InvocationFreshnessDisposition, InvocationStart,
-        invocation_session_result,
-    };
-    let (_, input) = data_value!().into_parts();
     let result = fixture
         .executor
-        .invoke_agent_session(InvocationStart {
-            target: Some(crate::agent::id_target(&fixture.owner_id)),
-            constructor: None,
-            component_id: Some(fixture.owner_component.id.into()),
-            method_name: Some(method.to_string()),
-            allow_streams: false,
-            captured_method_input: None,
-            input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-            mode: AgentInvocationMode::Await as i32,
-            schedule_at: None,
-            idempotency_key: Some(IdempotencyKey::fresh().into()),
-            component_owner_account_id: Some(fixture.owner_component.account_id.into()),
-            environment_id: Some(fixture.owner_component.environment_id.into()),
-            auth_ctx: Some(fixture.executor.auth_ctx().into()),
-            context: None,
-            caller: Some(callers::anonymous().into()),
-            freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
-            config: Vec::new(),
-            attempt_id: None,
-            expected_callee_fingerprint: None,
-            durable_input_mappings: Vec::new(),
-            scope_card: Some(scope.try_into().map_err(anyhow::Error::msg)?),
-            origin_invocation: None,
-            external_tool: None,
-            request_key: Some(
-                golem_common::model::InvocationRequestKey::external(None, None).into(),
-            ),
+        .invoke_agent_session({
+            let mut start = fixture
+                .executor
+                .invocation(&fixture.owner_component, method)
+                .on_agent(&fixture.owner_id)
+                .with_component_id()
+                .input(data_value!())?
+                .build()?;
+            start.scope_card = Some(scope.try_into().map_err(anyhow::Error::msg)?);
+            start.request_key = Some(InvocationRequestKey::external(None, None).into());
+            start
         })
         .await?;
     let Some(invocation_session_result::Result::MethodResult(value)) = result.result else {
@@ -1670,7 +1571,7 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
     });
     // The middleware waits at a promise. The revocation is queued while every Store of the owner
     // is blocked, and the middleware Store consumes it before starting its delete.
-    let checkpoint = wait_for_effect(&fixture, "wait-ready/").await;
+    let checkpoint = wait_for_effect(&fixture, "wait-ready/").await?;
     revoke_card(&fixture, root).await?;
     fixture
         .executor
@@ -1684,9 +1585,7 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
             Vec::new(),
         )
         .await?;
-    let result = tokio::time::timeout(Duration::from_secs(60), call)
-        .await
-        .expect("the owner invocation settles")??;
+    let result = within(HELD_CALL_TIMEOUT, "the owner invocation settles", call).await???;
     let (underlying, ambient) = result
         .strip_prefix("underlying=")
         .and_then(|rest| rest.split_once(";ambient="))
@@ -1727,25 +1626,15 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
         "the first delete must be a child of the gated middleware invocation"
     );
     let queued_at = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::CardEventQueued(params)
-                if matches!(&params.event, PublicQueuedCardEvent::Revoke(event) if event.card_id == root) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::CardEventQueued(params)
+                if matches!(&params.event, PublicQueuedCardEvent::Revoke(event) if event.card_id == root))
         })
         .expect("the scope root revocation is queued");
     let revoked_at = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::CardRevokedCascade(params)
-                if params.revoked_card_ids.contains(&root) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::CardRevokedCascade(params)
+                if params.revoked_card_ids.contains(&root))
         })
         .expect("the queued scope root revocation is consumed");
     // A queued event retains its original attribution, not that of the consuming Store.
@@ -1754,7 +1643,7 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
         middleware_start < queued_at && queued_at < revoked_at && revoked_at < delete_start,
         "the middleware must consume the scope root revocation before starting its delete"
     );
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }
@@ -1832,7 +1721,7 @@ async fn structural_wildcards_and_denials_apply_to_ambient_and_underlying_calls(
         ]
     );
     let oplog = owner_oplog(&fixture).await?;
-    assert_eq!(unterminated_entity_starts(&oplog), Vec::new());
+    assert_entity_starts_terminated(&oplog);
     assert_no_positional_records_after_last_finished(&oplog);
     Ok(())
 }

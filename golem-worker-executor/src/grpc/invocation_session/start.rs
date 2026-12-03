@@ -24,7 +24,7 @@ use super::{
     rejection_worker_error, request_agent_id, request_idempotency_key, route_durable_request,
     send_attachment_revocation, send_protocol_failure, send_rejection,
     send_rejection_with_worker_error, send_unvalidated_rejection, send_worker_failure,
-    until_response_closed,
+    until_response_closed, with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -295,7 +295,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     accepted.component_revision =
                         Some(prepared.attempt.invocation.target_component_revision);
                     accepted.prepared = Some(prepared);
-                    accepted.durable_streams = Some(streams);
+                    // The ready session replaces the queued one, so it keeps the queued
+                    // response's ephemeral lease until the response ends.
+                    let lease = accepted
+                        .durable_streams
+                        .as_ref()
+                        .and_then(StreamSession::response_lease);
+                    accepted.durable_streams = Some(streams.with_response_lease(lease));
                 }
                 Err(error) => {
                     send_worker_failure(&responses, error).await;
@@ -338,6 +344,44 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         } else {
             HashMap::new()
         };
+        let stream_mappings = match &accepted.durable_streams {
+            Some(streams) => match streams.input_server_terminals().await.and_then(|terminals| {
+                with_input_server_terminals(
+                    streams
+                        .materialized_mappings()
+                        .iter()
+                        .map(|mapping| {
+                            durable_stream_mapping_to_proto(
+                                mapping,
+                                high_waters.get(&mapping.transport_stream_id),
+                            )
+                        })
+                        .collect(),
+                    &terminals,
+                )
+                .map_err(SessionError::from)
+            }) {
+                Ok(stream_mappings) => stream_mappings,
+                Err(error) => {
+                    tracing::warn!(
+                        target = ?start.target,
+                        attempt_id = ?start.attempt_id,
+                        error = %error,
+                        "Invocation session input terminal lookup failed"
+                    );
+                    send_rejection_with_worker_error(
+                        &responses,
+                        InvocationRejectionReason::Internal,
+                        error.to_string(),
+                        rejection_worker_error(&error),
+                        &start,
+                    )
+                    .await;
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
 
         let acceptance_forwarded = response_state_changed.notified();
         tokio::pin!(acceptance_forwarded);
@@ -365,22 +409,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         epoch: accepted.durable_streams.as_ref()
                             .filter(|_| !accepted.joined_origin_observer)
                             .map(StreamSession::attachment_epoch).unwrap_or_default(),
-                        stream_mappings: accepted
-                            .durable_streams
-                            .as_ref()
-                            .map(|streams| {
-                                streams
-                                    .materialized_mappings()
-                                    .iter()
-                                    .map(|mapping| {
-                                        durable_stream_mapping_to_proto(
-                                            mapping,
-                                            high_waters.get(&mapping.transport_stream_id),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        stream_mappings,
                         environment_id: accepted.prepared.as_ref().map(|prepared| {
                             prepared.attempt.session_key.callee_environment_id.into()
                         }),
@@ -421,7 +450,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         if let Some(result) = streams.persisted_result().await.map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))? {
                             break result;
                         }
-                        outcome.map_err(|details| WorkerExecutorError::runtime(String::from_utf8_lossy(&details).into_owned()))?;
+                        if let Err(failure) = outcome {
+                            return Err(super::response::session_failure_error::<Ctx, _>(self, streams, failure).await);
+                        }
                         return Err(WorkerExecutorError::runtime("session finished successfully without a persisted result"));
                     }
                     if let Some(output) = completed.take() {
@@ -461,8 +492,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             })),
                         }).await;
                     }
-                    Err(details) => send_worker_failure(&responses,
-                        WorkerExecutorError::runtime(String::from_utf8_lossy(&details).into_owned())).await,
+                    Err(failure) => send_worker_failure(&responses,
+                        super::response::session_failure_error::<Ctx, _>(self, streams, failure).await).await,
                 }
                 Ok(())
             };
@@ -634,7 +665,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     unreachable!("completed output was checked to contain an error");
                 };
                 let details = error.to_string();
-                if let Err(finish_error) = durable_streams.fail_invocation(details).await {
+                let cause = super::response::session_failure_cause::<Ctx, _>(self, durable_streams, &error).await;
+                if let Err(finish_error) = durable_streams.fail(cause, details).await {
                     send_protocol_failure(&responses, finish_error).await;
                     return;
                 }
@@ -697,8 +729,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         },
                         Err(error) => {
                             let details = error.to_string();
+                            let cause = super::response::session_failure_cause::<Ctx, _>(self, durable_streams, &error).await;
                             if let Err(finish_error) = durable_streams
-                                .fail_invocation(details)
+                                .fail(cause, details)
                                 .await
                             {
                                 send_protocol_failure(&responses, finish_error).await;
@@ -763,9 +796,40 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 send_worker_failure(&responses, error).await;
                 return;
             }
-            if let Err(error) = durable_streams.complete().await {
+            if native_tool && let Err(error) = durable_streams.complete().await {
                 send_protocol_failure(&responses, error).await;
                 return;
+            }
+            let finished = durable_streams.wait_persisted_finished();
+            tokio::pin!(finished);
+            let outcome = loop {
+                tokio::select! {
+                    result = &mut finished => break result,
+                    request = inbound.message() => match request {
+                        Ok(Some(request)) => {
+                            if let Err(error) = route_durable_request(durable_streams, &responses, &state, request).await {
+                                end_attachment_on_failure(durable_streams, &responses, &high_waters, error, async {}).await;
+                                return;
+                            }
+                        }
+                        Ok(None) | Err(_) => return,
+                    },
+                    revocation = &mut attachment_revoked => {
+                        send_attachment_revocation(&responses, revocation).await;
+                        return;
+                    },
+                }
+            };
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(failure)) => {
+                    send_worker_failure(&responses, super::response::session_failure_error::<Ctx, _>(self, durable_streams, failure).await).await;
+                    return;
+                }
+                Err(error) => {
+                    send_protocol_failure(&responses, error).await;
+                    return;
+                }
             }
             if let Err(error) = durable_streams.pump_input_cancellations(&responses, &high_waters).await {
                 send_protocol_failure(&responses, error).await;

@@ -164,14 +164,20 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
         context.default_environment_id,
         component.id,
         component.revision,
-        Some(crate::tool_streaming::deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
-            metadata.tools,
-        )),
+        Some(
+            golem_worker_executor_test_utils::tool_deployment::ToolDeployment::new(
+                context.account_id,
+                &provider_component,
+            )
+            .provider_name("golem-it:tool-streaming-rust-provider")
+            .tools(metadata.tools)
+            .filesystem_access(
+                "capable-streaming",
+                golem_common::model::tool::ToolFilesystemAccess::Allowed,
+            )
+            .bound_to("ToolStreamingCaller")
+            .build(),
+        ),
     );
 
     let http_peer = TcpPeer::silent().await?;

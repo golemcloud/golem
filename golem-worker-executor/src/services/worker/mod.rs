@@ -47,6 +47,7 @@ use golem_common::base_model::durable_stream::StreamSessionKey;
 use golem_common::model::InvocationEnd;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::CardTransferIndex;
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
@@ -56,7 +57,7 @@ use golem_common::model::{
     ReceivedCardTransferState, ShardEpoch, ShardId, SourceCardTransferIndex,
     SourceCardTransferState, SuccessfulUpdateRecord,
 };
-use golem_common::serialization::{deserialize, serialize, try_deserialize};
+use golem_common::serialization::{decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -145,6 +146,7 @@ struct SplitStatusParts {
     resolved_names: golem_common::model::agent::ResolvedNameIndex,
     failed_updates: Vec<FailedUpdateRecord>,
     successful_updates: Vec<SuccessfulUpdateRecord>,
+    component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     skipped_regions: DeletedRegions,
     deleted_regions: DeletedRegions,
 }
@@ -328,6 +330,7 @@ pub trait WorkerService: Send + Sync {
     async fn read_durable_stream_consumer_page(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
         _fingerprint: AgentFingerprint,
         _key: &StreamSessionKey,
         _reader: golem_common::model::durable_stream::LocalStreamReaderId,

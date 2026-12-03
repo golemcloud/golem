@@ -42,8 +42,6 @@ use discovery::{merge_discovered_tools, terminal_tool_discovery_error};
 #[cfg(test)]
 use endpoints::cleanup_tool_endpoints;
 #[cfg(test)]
-use execution::capable_result_await_cohort;
-#[cfg(test)]
 use native::{
     await_native_entity_body, native_output_runtime_teardown_probe, select_native_body_result,
 };
@@ -54,13 +52,13 @@ use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use call::dispatch_tool_attempt;
 use call::dispatch_tool_call;
-pub(crate) use call::invoke_external_tool;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
 use call::register_tool_admission;
 use call::tool_admission_activity;
 use call::tool_rpc_for_current_owner;
 use call::tool_rpc_resource;
+pub(crate) use call::{ExternalToolCall, invoke_external_tool};
 use command::resolve_tool_command;
 use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
@@ -77,9 +75,8 @@ pub use execution::fence_tool_operations_for_jump;
 use execution::get_tool_invoke_results;
 use execution::observe_tool_invoke_plans;
 pub(crate) use execution::prepare_tool_parent_end;
-pub(crate) use execution::prepare_tool_parent_end_owned;
-pub(crate) use execution::settle_admitted_tool_children;
 pub(crate) use execution::settle_tool_children;
+pub(crate) use execution::settle_tool_children_at_return;
 pub(crate) use execution::settle_tool_children_owned;
 use execution::spawn_tool_execution;
 use native::guest_body_accepts_admission_rejection;
@@ -114,14 +111,15 @@ pub use attachment::{
     ToolAttachmentMetadata, ToolAttachmentModeMetadata, ToolAttachmentTerminalMetadata,
 };
 pub use operation::{
-    ToolBodyAdmissionMetadata, ToolOperationLaneMetadata, ToolOperationMetadata,
-    ToolOperationSetMetadata, ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
+    ToolBodyAdmissionMetadata, ToolOperationMetadata, ToolOperationSetMetadata,
+    ToolOperationWinnerMetadata, ToolOwnerFailureMetadata,
 };
 
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
     CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
-    authorize_live_permissions_at_serialized_access, reserve_invocation_id_before_await,
+    authorize_live_permissions_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::durable_session::{
@@ -177,6 +175,7 @@ use crate::worker::invocation::{
 use crate::workerctx::WorkerCtx;
 use crate::workerctx::WorkerCtxExecutable;
 use anyhow::{Context, anyhow};
+use golem_common::model::InterruptKind;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::ResolvedOwnerContext;
@@ -225,9 +224,7 @@ use golem_common::schema::{
 };
 use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph};
 use golem_schema::schema::SchemaValueStream;
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -380,7 +377,6 @@ struct ToolExecution {
     parent: crate::worker::owner_lane::OwnerInvocationId,
     invocation: golem_common::model::entity::EntityInvocationId,
     start: golem_common::model::oplog::OplogIndex,
-    filesystem: golem_common::model::entity::FilesystemCapability,
     operation: operation::OwnerToolOperation,
     cancellable: bool,
     state: Mutex<ToolExecutionState>,
@@ -420,19 +416,11 @@ enum ToolCallPreparation {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolAttachmentCounterparty {
-    Guest,
-    SessionJournal,
-}
-
 struct AcceptedToolCall {
     durability: EntityInvocationDurability,
     operation: operation::OwnerToolOperation,
     stdin: Option<ToolCallStdin>,
-    deferred_admission_inserted: bool,
-    incapable_lane_ticket: Option<crate::worker::owner_lane::OwnerInvocationTicket>,
-    attachment_counterparty: ToolAttachmentCounterparty,
+    graph_registration: Option<crate::worker::owner_lane::OwnerInvocationRegistration>,
 }
 
 /// Caller protocol handles, not a second guest context. Accepted work retains these before
@@ -511,7 +499,7 @@ enum ToolCallTarget {
 }
 
 struct ToolSidecarInvocation {
-    tool_name: String,
+    tool_name: ToolName,
     position: crate::durable_host::entity::ResolvedEntityInvocationPosition,
     command_path: Vec<String>,
     input: ModelTypedSchemaValue,
@@ -538,12 +526,6 @@ struct SkippedToolAttachmentEndpoints {
     stdin: Option<ToolStdinEntry>,
     stdout: Option<ToolOutputWriterEntry>,
     stderr: Option<ToolOutputWriterEntry>,
-}
-
-struct DeferredAdmissionCleanup {
-    table: Arc<operation::DeferredAdmissionTable>,
-    parent: crate::worker::owner_lane::OwnerInvocationId,
-    start: Option<golem_common::model::oplog::OplogIndex>,
 }
 
 struct NativeToolTask {
