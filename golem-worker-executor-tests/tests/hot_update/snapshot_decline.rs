@@ -90,6 +90,71 @@ async fn manual_update_declined_snapshot_fails_once_and_keeps_the_source_running
     Ok(())
 }
 
+/// A save hook that traps for a reason other than out of memory fails the manual update. A restart
+/// would not heal the trap, so the agent keeps its instance and its source revision, and a second
+/// update requested right after it fails without running the save hook again.
+#[test]
+#[timeout("120s")]
+async fn manual_update_whose_save_traps_fails_without_saving_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, snapshot_decline).await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "trap", data_value!())
+        .await?;
+    let target = executor
+        .update_component(&component.id, SNAPSHOT_DECLINE_WASM)
+        .await?;
+
+    executor
+        .manual_update_worker(&worker, target.revision, false)
+        .await?;
+    let failed = executor
+        .wait_for_update_counts(&worker, ONE_FAILED, SETTLE_TIMEOUT)
+        .await?;
+
+    assert_eq!(failed.component_revision, component.revision);
+    let failure = failed_updates(&failed)
+        .next()
+        .expect("the trap must fail the manual update");
+    assert_eq!(failure.failure_class, UpdateFailureClass::Other);
+    let details = failure.details.as_deref().unwrap_or_default();
+    assert!(
+        details.starts_with("failed to get a snapshot for manual update: "),
+        "the failed update must report the trap, not a decline: {details}"
+    );
+    // The guest records each save in its file system before it traps.
+    assert_eq!(
+        executor.get_file_contents(&worker, "/saves").await?,
+        "save\n"
+    );
+
+    executor
+        .manual_update_worker(&worker, target.revision, false)
+        .await?;
+    let settled = executor
+        .wait_for_update_counts(&worker, UpdateCounts::new(0, 0, 2), SETTLE_TIMEOUT)
+        .await?;
+
+    assert_eq!(settled.component_revision, component.revision);
+    assert_eq!(
+        executor.get_file_contents(&worker, "/saves").await?,
+        "save\n",
+        "the second update must fail without running the save hook again: {:?}",
+        settled.updates
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn automatic_update_replays_when_declines_leave_no_snapshot(
