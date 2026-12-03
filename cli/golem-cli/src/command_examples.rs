@@ -455,25 +455,19 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
-pub const AGENT_ACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_ACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Activate by plugin name
-  golem-cli agent activate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
+  # Activate by installation name
+  golem-cli agent activate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent activate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
-
-pub const AGENT_DEACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_DEACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Deactivate by plugin name
-  golem-cli agent deactivate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
-
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent deactivate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
+  # Deactivate by installation name
+  golem-cli agent deactivate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
 // Agent type commands ------------------------------------------------------------------------------
 

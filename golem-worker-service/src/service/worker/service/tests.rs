@@ -1995,10 +1995,10 @@ fn test_component(
         plugins: vec![InstalledPlugin {
             installation_id: Default::default(),
             installation_name: "test-installation".to_string(),
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
             priority: PluginPriority(7),
             parameters: BTreeMap::new(),
-            plugin_registration_id: PluginRegistrationId::new(),
+            plugin_registration_id: Some(PluginRegistrationId::new()),
             plugin_name: "audit-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
             oplog_processor_component_id: None,

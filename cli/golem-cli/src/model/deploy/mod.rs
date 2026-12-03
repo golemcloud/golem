@@ -596,7 +596,8 @@ pub struct DeploymentDisplayAgentFile {
 pub struct DeploymentDisplayPlugin {
     pub name: String,
     pub version: String,
-    pub grant_id: uuid::Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<uuid::Uuid>,
     pub priority: i32,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,

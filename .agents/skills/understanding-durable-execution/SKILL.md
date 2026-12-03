@@ -3417,6 +3417,15 @@ supported"); an entity body's synchronous call into its owner must pass
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
+For now, both hooks also run read-only: `lower_invocation` gives `save-snapshot` and
+`load-snapshot` a `read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP,
+RPC, promise and wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a
+call. The tool-attachment constructors (`create-stdin`, `create-stdin-from-stream`,
+`create-output`) open no durable call in snapshotting mode, so they check `check_read_only_allows`
+themselves before they create anything. A refused save gives no snapshot: a periodic save emits a
+`save-snapshot` log event with the error and restarts the agent, and a manual update fails. This
+is an interim restriction, not the permanent contract of the hooks: tool calls from snapshot
+functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
@@ -4872,7 +4881,30 @@ Guest `search-oplog.get-next` authorizes a 100-index window from the search curs
 the candidate budget to the window size, also at full retention. Revision lookup and the pinned
 oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
 and each new live
-batch checks the grant for its own window. Completed calls replay their recorded results.
+batch checks the grant for its own window. Completed calls replay their recorded results. Guest
+`get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
+attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
+outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
+refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+its divergence index outside the window, the batch also checks the grant for that index, as
+`enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
+it. A failed batch, such as a refused one, leaves the resource as it was, also its component
+revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
+indexes it reads.
+A guest batch that starts after index 1 takes the component revision at its start from the latest
+status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
+revision that the agent runs the entries after it with (`restored_revision`, the revision of the
+retained history in the status fold), and `OplogEntry::specifies_component_revision` returns it, as
+it returns the revision of `Create` and `SuccessfulUpdate`. Every public oplog read, guest or
+remote, walks the entries in order and switches the decoding revision at these entries: an entry in
+a dropped region decodes with the update before it, and the entries after the revert with the
+restored revision, also in a batch or page that continues after a later revert. Every read decodes
+the output of an `AgentInvocationFinished` with the revision that the entry recorded. A guest
+batch takes the revision at its start from the status: `component_revision_switches` holds the index
+and the revision of every entry that switches the revision, also inside dropped regions, and
+`worker::status::decoding_revision_at` gives the revision of the last switch before the start. So a
+guest batch that starts inside a dropped region after an update decodes with the revision of that
+update, as a read from index 1 does.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that

@@ -16,13 +16,14 @@ use anyhow::Context;
 use axum::Router;
 use axum::routing::{get, post};
 use bytes::Bytes;
-use golem_client::api::RegistryServiceClient;
+use golem_client::api::{RegistryServiceClient, WorkerClient};
 use golem_common::model::agent::{
     AgentMode, AgentTypeName, OwnedAgentId, OwnerKind, ParsedAgentKey,
 };
 use golem_common::model::component::{
-    AgentTypeProvisionConfigUpdate, ComponentDto, PluginInstallation, PluginInstallationAction,
-    PluginInstallationUpdate, PluginPriority, PluginUninstallation,
+    AgentTypeProvisionConfigUpdate, ComponentDto, PluginGrantSource, PluginInstallation,
+    PluginInstallationAction, PluginInstallationSource, PluginInstallationUpdate, PluginPriority,
+    PluginUninstallation,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
@@ -394,7 +395,9 @@ async fn assert_batches_run_as_the_installer(
             Some(repository_plugin_update(PluginInstallationAction::Install(
                 PluginInstallation {
                     installation_name: "processor".to_string(),
-                    environment_plugin_grant_id: processor.grant.id,
+                    source: PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: processor.grant.id,
+                    }),
                     priority: PluginPriority(0),
                     parameters: callbacks.plugin_parameters(),
                 },
@@ -412,6 +415,7 @@ async fn assert_batches_run_as_the_installer(
                 Some(repository_plugin_update(PluginInstallationAction::Update(
                     PluginInstallationUpdate {
                         installation_name: "processor".to_string(),
+                        refresh_component: false,
                         new_priority: Some(PluginPriority(1)),
                         new_parameters: Some(BTreeMap::from([
                             ("callback-url".to_string(), callbacks.url()),
@@ -1414,6 +1418,7 @@ async fn update_first_installation_parameters(
             Some(repository_plugin_update(PluginInstallationAction::Update(
                 PluginInstallationUpdate {
                     installation_name: "processor-0".to_string(),
+                    refresh_component: false,
                     new_priority: None,
                     new_parameters: Some(callbacks.plugin_parameters()),
                 },
@@ -1552,7 +1557,9 @@ async fn oplog_processor_activation_mid_stream(
             Some(repository_plugin_update(PluginInstallationAction::Install(
                 PluginInstallation {
                     installation_name: "processor".to_string(),
-                    environment_plugin_grant_id: processor.grant.id,
+                    source: PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: processor.grant.id,
+                    }),
                     priority: PluginPriority(0),
                     parameters: callbacks.plugin_parameters(),
                 },
@@ -1978,6 +1985,257 @@ async fn a_guest_oplog_read_records_no_installation_parameters(
     for chunk in &chunks {
         assert!(!chunk.contains(MARKER), "a recorded chunk: {chunk}");
     }
+
+    Ok(())
+}
+
+/// The processor installations of the agent type of a component, in list order.
+fn processor_installations(
+    component: &ComponentDto,
+    agent_type: &str,
+) -> Vec<golem_common::model::component::InstalledPlugin> {
+    component.metadata.agent_type_provision_configs[&AgentTypeName(agent_type.to_string())]
+        .plugins
+        .clone()
+}
+
+#[test]
+#[tracing::instrument]
+async fn oplog_processor_installed_from_environment_component_in_list_order(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+
+    let audit_callbacks = OplogProcessorCallbacks::start().await?;
+    let metrics_callbacks = OplogProcessorCallbacks::start().await?;
+
+    let processor = user
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+
+    let component = user
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .with_processor_component(
+            "Repository",
+            "audit",
+            &processor.component_name,
+            0,
+            audit_callbacks.plugin_parameters(),
+        )
+        .with_processor_component(
+            "Repository",
+            "metrics",
+            &processor.component_name,
+            1,
+            metrics_callbacks.plugin_parameters(),
+        )
+        .store()
+        .await?;
+
+    let installations = processor_installations(&component, "Repository");
+    assert_eq!(
+        installations
+            .iter()
+            .map(|i| (i.installation_name.as_str(), i.priority))
+            .collect::<Vec<_>>(),
+        [("audit", PluginPriority(0)), ("metrics", PluginPriority(1))]
+    );
+    assert_ne!(
+        installations[0].installation_id,
+        installations[1].installation_id
+    );
+    for installation in &installations {
+        assert_eq!(installation.environment_plugin_grant_id, None);
+        assert_eq!(installation.plugin_name, processor.component_name.0);
+        assert_eq!(
+            installation.oplog_processor_component_id,
+            Some(processor.id)
+        );
+        assert_eq!(
+            installation.oplog_processor_component_revision,
+            Some(processor.revision)
+        );
+    }
+
+    let repo_id = agent_key!("Repository", "worker1");
+    let worker_id = user.start_agent(&component.id, repo_id.clone()).await?;
+    for (sku, name) in [("G1000", "Golem T-Shirt M"), ("G1001", "Mud Golem")] {
+        user.invoke_and_await_agent(&component, &repo_id, "add", data_value!(sku, name))
+            .await?;
+    }
+    audit_callbacks
+        .wait_for_oplog_completions(&user, &worker_id, 3, CALLBACK_TIMEOUT)
+        .await?;
+    let (audit, metrics) = OplogProcessorCallbacks::wait_for_invocations_of_both(
+        &audit_callbacks,
+        &metrics_callbacks,
+        3,
+        CALLBACK_TIMEOUT,
+    )
+    .await?;
+    let expected = ["agent-initialization", "add", "add"];
+    assert_eq!(audit.function_names(), expected);
+    assert_eq!(metrics.function_names(), expected);
+
+    let mut first_checkpoints = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in user.get_oplog(&worker_id, OplogIndex::INITIAL).await? {
+        if let PublicOplogEntry::OplogProcessorCheckpoint(checkpoint) = entry.entry
+            && seen.insert(checkpoint.plugin.installation_id)
+        {
+            first_checkpoints.push(checkpoint.plugin.installation_name);
+        }
+    }
+    assert_eq!(first_checkpoints, ["audit", "metrics"]);
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn deactivating_a_processor_stops_delivery_for_one_agent_only(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = user
+        .deps
+        .worker_service()
+        .worker_http_client(&user.token)
+        .await;
+
+    let callbacks = OplogProcessorCallbacks::start().await?;
+
+    let processor = user
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let component = user
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .with_processor_component(
+            "Repository",
+            "audit",
+            &processor.component_name,
+            0,
+            callbacks.plugin_parameters(),
+        )
+        .store()
+        .await?;
+
+    let stopped_key = agent_key!("Repository", "stopped");
+    let running_key = agent_key!("Repository", "running");
+    let stopped = user.start_agent(&component.id, stopped_key.clone()).await?;
+    let running = user.start_agent(&component.id, running_key.clone()).await?;
+    let add = |key, sku: &'static str| {
+        let user = &user;
+        let component = &component;
+        async move {
+            user.invoke_and_await_agent(component, key, "add", data_value!(sku, "Item"))
+                .await
+        }
+    };
+    let delivered_of =
+        |agent: &OwnedAgentId| callbacks.batches().from_source(&agent.agent_id.to_string());
+    let wait_for_agent = |agent: &OwnedAgentId, count: usize| {
+        let agent = agent.clone();
+        let callbacks = &callbacks;
+        async move {
+            let source = agent.agent_id.to_string();
+            let start = tokio::time::Instant::now();
+            while callbacks.batches().from_source(&source).invocation_count() < count {
+                assert!(
+                    start.elapsed() < CALLBACK_TIMEOUT,
+                    "timed out waiting for {count} delivered invocations of {source}"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+
+    add(&stopped_key, "G1").await?;
+    add(&running_key, "G1").await?;
+    // Each agent: agent-initialization and one add.
+    wait_for_agent(&stopped, 2).await;
+    wait_for_agent(&running, 2).await;
+
+    client
+        .deactivate_plugin(&env.id.0, &stopped.agent_id.0, 0, None)
+        .await?;
+
+    add(&stopped_key, "G2").await?;
+    add(&running_key, "G2").await?;
+    wait_for_agent(&running, 3).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        delivered_of(&stopped).invocation_count(),
+        2,
+        "a deactivated processor receives nothing for its agent"
+    );
+    assert_eq!(delivered_of(&running).invocation_count(), 3);
+
+    client
+        .activate_plugin(&env.id.0, &stopped.agent_id.0, 0, None)
+        .await?;
+    add(&stopped_key, "G3").await?;
+    add(&running_key, "G3").await?;
+    wait_for_agent(&stopped, 3).await;
+    wait_for_agent(&running, 4).await;
+    let delivered = delivered_of(&stopped);
+    delivered.assert_unique_oplog_indices();
+    assert_eq!(
+        delivered_of(&running).function_names(),
+        ["agent-initialization", "add", "add", "add"],
+        "the other agent keeps receiving before, during and after the interval"
+    );
+
+    // The agent's oplog places the entries of the three adds before, during and after the
+    // inactive interval, which the deactivation and the activation entries bound.
+    let oplog = user.get_oplog(&stopped, OplogIndex::INITIAL).await?;
+    let index_of = |wanted: &dyn Fn(&PublicOplogEntry) -> bool| {
+        oplog
+            .iter()
+            .find(|entry| wanted(&entry.entry))
+            .map(|entry| entry.oplog_index.as_u64())
+            .expect("the oplog has the entry")
+    };
+    let deactivated_at = index_of(&|e| matches!(e, PublicOplogEntry::DeactivatePlugin(_)));
+    let activated_at = index_of(&|e| matches!(e, PublicOplogEntry::ActivatePlugin(_)));
+    assert!(deactivated_at < activated_at);
+    let finished_during = oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .filter(|entry| (deactivated_at..activated_at).contains(&entry.oplog_index.as_u64()))
+        .count();
+    assert_eq!(
+        finished_during, 1,
+        "one add ran while the processor was inactive"
+    );
+
+    let mut before = Vec::new();
+    let mut during = Vec::new();
+    let mut after = Vec::new();
+    for batch in delivered.iter() {
+        for invocation in &batch.invocations {
+            let bucket = if invocation.oplog_index < deactivated_at {
+                &mut before
+            } else if invocation.oplog_index < activated_at {
+                &mut during
+            } else {
+                &mut after
+            };
+            bucket.push(invocation.fn_name.as_str());
+        }
+    }
+    assert_eq!(before, ["agent-initialization", "add"]);
+    assert!(
+        during.is_empty(),
+        "the inactive interval is not backfilled, got {during:?}"
+    );
+    assert_eq!(after, ["add"], "delivery resumes after the activation");
 
     Ok(())
 }
