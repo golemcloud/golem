@@ -78,6 +78,35 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.state_actor.bind_awaited_rpc(binding).await
     }
 
+    /// `None` resolves a previously dispatched incomplete call from retained history.
+    pub(crate) fn rpc_cancellation_recorder(
+        self: &Arc<Self>,
+        expected_binding: Option<OplogIndex>,
+    ) -> Arc<crate::durable_host::concurrent::CancellationRecorder> {
+        let worker = Arc::downgrade(self);
+        crate::durable_host::concurrent::CancellationRecorder::new(move |entry| {
+            match worker.upgrade() {
+                Some(worker) => {
+                    worker
+                        .state_actor
+                        .enqueue_dropped_rpc(entry, expected_binding, worker.clone())
+                }
+                None => futures::future::ready(Err(WorkerExecutorError::runtime(
+                    "Source cancellation owner is retired",
+                )))
+                .boxed()
+                .shared(),
+            }
+        })
+    }
+
+    pub(crate) fn spawn_rpc_cleanup(
+        &self,
+        cleanup: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.tasks.spawn(cleanup);
+    }
+
     pub(crate) async fn begin_invocation_admission(
         &self,
         invocation: &AgentInvocation,

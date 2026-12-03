@@ -243,7 +243,7 @@ pub(crate) async fn validate_cancellation(
     Ok(VerifiedDroppedRpc { binding })
 }
 
-async fn validate_retained_binding(
+pub(crate) async fn validate_retained_binding(
     deps: &(impl HasOplogService + Sync),
     source: &AwaitedRpcSource,
     binding_index: OplogIndex,

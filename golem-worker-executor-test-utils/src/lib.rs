@@ -10608,7 +10608,7 @@ impl RpcDecorator for WakeRecording {
     }
 }
 
-/// Holds every cancel that goes through [`Rpc::invocation_handle`] until [`Self::release`], and
+/// Holds public and proof-bearing invocation cancels until [`HeldCancels::release`], and
 /// counts them. The other non-streaming calls pass through; the streaming calls and durable
 /// stream reads keep the trait's defaults.
 pub struct HeldCancelRpc {
@@ -10661,6 +10661,18 @@ impl Rpc for HeldCancelRpc {
         golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
         WorkerExecutorError,
     > {
+        if matches!(
+            request.operation,
+            Some(
+                golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Cancel(
+                    _
+                )
+            )
+        ) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            let mut released = self.released.subscribe();
+            let _ = released.wait_for(|released| *released).await;
+        }
         self.inner.relay_awaited_rpc(request).await
     }
 

@@ -20,6 +20,37 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::model::entity::OwnerRuntime;
 
+pub(crate) type CancellationReceipt = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
+
+/// One terminal operation and receipt, retained even when its drain is dropped.
+pub(crate) struct CancellationRecorder {
+    submit: Box<dyn Fn(OplogEntry) -> CancellationReceipt + Send + Sync>,
+    receipt: std::sync::OnceLock<CancellationReceipt>,
+}
+
+impl std::fmt::Debug for CancellationRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationRecorder")
+            .field("submitted", &self.receipt.get().is_some())
+            .finish()
+    }
+}
+
+impl CancellationRecorder {
+    pub(crate) fn new(
+        submit: impl Fn(OplogEntry) -> CancellationReceipt + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            submit: Box::new(submit),
+            receipt: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn record(&self, entry: OplogEntry) -> CancellationReceipt {
+        self.receipt.get_or_init(|| (self.submit)(entry)).clone()
+    }
+}
+
 /// Store-independent inputs captured before a synchronous HTTP resource/terminal drop.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpSpanCleanupRecorder {
@@ -121,6 +152,7 @@ pub struct DroppedCall {
     pub(super) start_idx: OplogIndex,
     pub(super) function_type: DurableFunctionType,
     pub(super) request_upload: PendingUpload,
+    pub(super) cancellation_recorder: Option<Arc<CancellationRecorder>>,
     pub(super) entity_admission: bool,
     /// The guest dropped the call before its host function registered the span it closes on
     /// cancellation, and no span observer owns the span that its `Start` opened. The
@@ -231,7 +263,11 @@ impl DroppedCall {
             awaited_rpc_binding: None,
         };
         self.notify_span_closed();
-        oplog.add(cancelled).await?;
+        if let Some(recorder) = &self.cancellation_recorder {
+            recorder.record(cancelled).await?;
+        } else {
+            oplog.add(cancelled).await?;
+        }
         Ok(())
     }
 }
@@ -333,10 +369,35 @@ impl AccessDropEventDrainGuard {
         }
     }
 
-    fn start_next(&mut self) -> bool {
+    pub(super) fn start_next(&mut self) -> bool {
         debug_assert!(self.current.is_none());
         self.current = self.pending.pop_front();
         self.current.is_some()
+    }
+
+    pub(super) async fn record_cancellation(
+        &mut self,
+        oplog: Arc<dyn Oplog>,
+    ) -> Result<DurableFunctionType, TerminalCallError> {
+        let DropEvent::UnfinishedCancellable { call } = self.current_mut() else {
+            unreachable!("cancellation drain requires an unfinished cancellable call");
+        };
+        let context = call.trap_context();
+        let function_type = call.function_type().clone();
+        call.wait_request_upload()
+            .await
+            .map_err(|error| TerminalCallError::new(error, context))?;
+        call.append_cancelled_with_oplog(oplog, None)
+            .await
+            .map_err(|error| TerminalCallError::new(error, context))?;
+        // Neutralize before the next await: a torn scope close must not append again.
+        let live_call_permit = call.live_call_permit.take();
+        self.replace_current(DropEvent::AwaitCompletionMarker {
+            receipt: None,
+            trap_context: context,
+            live_call_permit,
+        });
+        Ok(function_type)
     }
 
     fn current_mut(&mut self) -> &mut DropEvent {
@@ -382,7 +443,26 @@ pub async fn drain_queued_dropped_call_events<Ctx: WorkerCtx>(
 ) -> Result<usize, TerminalCallError> {
     let mut recorded = 0;
     while let Some(event) = ctx.state.take_next_dropped_call_event() {
-        record_dropped_call_event(ctx, event).await?;
+        let sink = ctx
+            .state
+            .dropped_call_event_sender()
+            .expect("worker cleanup queue");
+        let mut drain = AccessDropEventDrainGuard::new(sink, vec![event]);
+        drain.start_next();
+        if let DropEvent::UnfinishedCancellable { call } = drain.current_mut()
+            && call.cancellation_recorder.is_some()
+        {
+            let context = call.trap_context();
+            let function_type = drain.record_cancellation(ctx.state.oplog.clone()).await?;
+            ctx.end_durable_function(&function_type, false)
+                .await
+                .map_err(|error| TerminalCallError::new(error, context))?;
+        } else {
+            let event = drain.current.take().expect("active cleanup event");
+            record_dropped_call_event(ctx, event).await?;
+        }
+        drain.finish_current();
+        drain.disarm();
         recorded += 1;
     }
     Ok(recorded)
@@ -659,23 +739,9 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
         match drain.current_mut() {
             DropEvent::UnfinishedCancellable { call } => {
                 let context = call.trap_context();
-                let function_type = call.function_type().clone();
-                let result = async {
-                    call.wait_request_upload().await?;
-                    call.append_cancelled_with_oplog(oplog.clone(), None).await
-                }
-                .await;
+                let result = drain.record_cancellation(oplog.clone()).await;
                 match result {
-                    Ok(()) => {
-                        // The `Cancelled` entry is durable, so neutralize the event before the remaining fallible
-                        // work: a torn drain from here re-queues only a permit-holding no-op
-                        // instead of re-appending a second `Cancelled`.
-                        let live_call_permit = call.live_call_permit.take();
-                        drain.replace_current(DropEvent::AwaitCompletionMarker {
-                            receipt: None,
-                            trap_context: context,
-                            live_call_permit,
-                        });
+                    Ok(function_type) => {
                         if let Err(err) =
                             end_durable_function_initiation(access, function_type, false).await
                             && first_error.is_none()
@@ -686,7 +752,7 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                     }
                     Err(err) => {
                         if first_error.is_none() {
-                            first_error = Some(TerminalCallError::new(err, context));
+                            first_error = Some(err);
                         }
                     }
                 }

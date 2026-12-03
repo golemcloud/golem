@@ -493,7 +493,16 @@ impl ReplayState {
         handle: ReplayCallHandle,
         activity: Option<&TailActivity>,
     ) -> Result<ResolutionOutcome, WorkerExecutorError> {
-        let (start_idx, mut receiver, mut historical_reconstruction) = handle.into_parts();
+        let (start_idx, resolution) = handle.into_parts();
+        let (mut receiver, mut historical_reconstruction) = match resolution {
+            crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+                receiver,
+                historical_reconstruction,
+            } => (receiver, historical_reconstruction),
+            crate::durable_host::concurrent::ReplayCallResolution::Retained(resolution) => {
+                return resolution.await;
+            }
+        };
         let validate = |outcome: ResolutionOutcome| self.validate_resolved_outcome(outcome);
 
         loop {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::HasOplogService;
 use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
 use golem_common::model::oplog::{
     AwaitedRpcBinding, AwaitedRpcSource, DroppedRpcCancelDisposition,
@@ -25,6 +26,10 @@ impl Fixture {
     }
 
     async fn with_mode(mode: AgentMode) -> Self {
+        Self::with_epoch(mode, None).await
+    }
+
+    async fn with_epoch(mode: AgentMode, epoch: Option<golem_common::model::ShardEpoch>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let service = Arc::new(
             PrimaryOplogService::new(
@@ -94,7 +99,7 @@ impl Fixture {
                 metadata,
                 default_last_known_status(),
                 default_execution_status(mode),
-                None,
+                epoch,
             )
             .await
             .unwrap();
@@ -171,6 +176,78 @@ impl Fixture {
             invocation,
             mode,
         }
+    }
+
+    async fn source() -> (Self, OplogIndex) {
+        use golem_common::model::oplog::{
+            DurableFunctionType, HostRequest, HostRequestGolemRpcInvoke,
+            host_functions::HostFunctionName,
+        };
+
+        let mut fixture =
+            Self::with_epoch(AgentMode::Durable, Some(golem_common::model::ShardEpoch(0))).await;
+        let owner = fixture.binding.target.clone();
+        let fingerprint = fixture.binding.target_fingerprint;
+        fixture.binding.target = fixture.binding.source.owner.clone();
+        fixture.binding.target_fingerprint = fixture.binding.source.fingerprint;
+        let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+            remote_agent_id: fixture.binding.target.agent_id,
+            request_key: fixture.binding.request_key.clone(),
+            method_name: fixture.binding.method_name.clone(),
+            input: SchemaValue::Tuple {
+                elements: vec![SchemaValue::U32(17)],
+            },
+            logical_streaming_origin: None,
+            remote_agent_type: None,
+            remote_agent_parameters: None,
+            scope_card: None,
+        });
+        let start_index = fixture
+            .oplog
+            .add(OplogEntry::Start {
+                timestamp: Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                invocation_id: None,
+                observational_owner: None,
+                request: Some(OplogPayload::Inline(Box::new(request.clone()))),
+                durable_function_type: DurableFunctionType::WriteRemote,
+                span_started: None,
+                denial: None,
+            })
+            .await
+            .unwrap();
+        fixture.binding.source = AwaitedRpcSource {
+            owner,
+            fingerprint,
+            start_index,
+        };
+        fixture.binding.source_request_digest =
+            AwaitedRpcBinding::request_digest(&request).unwrap();
+        let bound = fixture
+            .actor
+            .bind_awaited_rpc(fixture.binding.clone())
+            .await
+            .unwrap();
+        (fixture, bound)
+    }
+
+    async fn drop_source(&self, expected_binding: OplogIndex) -> Result<(), WorkerExecutorError> {
+        self.actor
+            .commit
+            .run_status_job(|done| StatusJob::RecordDroppedRpc {
+                entry: Box::new(OplogEntry::Cancelled {
+                    timestamp: Timestamp::now_utc(),
+                    start_index: self.binding.source.start_index,
+                    partial: None,
+                    span_finished: None,
+                    awaited_rpc_binding: None,
+                }),
+                expected_binding: Some(expected_binding),
+                _worker_keepalive: Arc::new(()),
+                done,
+            })
+            .await
     }
 
     async fn reserve(&self) -> Result<OplogIndex, WorkerExecutorError> {
@@ -356,6 +433,147 @@ impl Fixture {
             )
             .await
     }
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable() {
+    let (fixture, bound) = Fixture::source().await;
+    let before = fixture.oplog.current_oplog_index().await;
+    let mut receipt = Box::pin(fixture.drop_source(bound));
+    assert!(futures::poll!(receipt.as_mut()).is_pending());
+    drop(receipt);
+    let published = fixture.actor.repaired_status().await.unwrap();
+    let cancelled = OplogIndex::from_u64(before.as_u64() + 1);
+    assert_eq!(
+        published.awaited_rpc.pending_cancellations.get(&cancelled),
+        Some(&bound)
+    );
+    let source = &fixture.binding.source;
+    let fresh = crate::worker::status::read_awaited_rpc_state(
+        &fixture.deps,
+        &source.owner,
+        source.fingerprint,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fresh.pending_cancellations,
+        published.awaited_rpc.pending_cancellations
+    );
+    assert!(matches!(
+        fixture.deps.oplog_service().read_exact(
+            &source.owner, AgentMode::Durable, cancelled, 1,
+        ).await.unwrap().get(&cancelled),
+        Some(OplogEntry::Cancelled { start_index, awaited_rpc_binding: Some(binding), .. })
+            if *start_index == source.start_index && *binding == bound
+    ));
+    assert_eq!(
+        fixture
+            .deps
+            .worker_service()
+            .cancellation_recovery_index()
+            .members(
+                golem_common::model::ShardId::new(0),
+                golem_common::model::ShardEpoch(0)
+            )
+            .await
+            .unwrap(),
+        vec![(source.owner.clone(), source.fingerprint)],
+    );
+    assert!(
+        fixture.drop_source(bound).await.is_err(),
+        "a repeated operation cannot append a second terminal"
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, cancelled);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_drop_refuses_a_lost_binding_or_recovery_epoch() {
+    for newer_epoch in [false, true] {
+        let (fixture, bound) = Fixture::source().await;
+        let before = fixture.oplog.current_oplog_index().await;
+        let expected = if newer_epoch {
+            fixture
+                .deps
+                .worker_service()
+                .cancellation_recovery_index()
+                .claim(
+                    golem_common::model::ShardId::new(0),
+                    golem_common::model::ShardEpoch(1),
+                )
+                .await
+                .unwrap();
+            bound
+        } else {
+            OplogIndex::from_u64(bound.as_u64() + 1)
+        };
+        assert!(fixture.drop_source(expected).await.is_err());
+        assert_eq!(fixture.oplog.current_oplog_index().await, before);
+        assert!(
+            fixture
+                .actor
+                .repaired_status()
+                .await
+                .unwrap()
+                .awaited_rpc
+                .pending_cancellations
+                .is_empty()
+        );
+        fixture.close().await;
+    }
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_drop_does_not_replace_a_recorded_end() {
+    let (fixture, bound) = Fixture::source().await;
+    let end = fixture
+        .oplog
+        .add(OplogEntry::End {
+            timestamp: Timestamp::now_utc(),
+            start_index: fixture.binding.source.start_index,
+            response: None,
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .actor
+        .commit_and_update_state(CommitLevel::Always)
+        .await
+        .unwrap();
+    assert!(fixture.drop_source(bound).await.is_err());
+    assert_eq!(fixture.oplog.current_oplog_index().await, end);
+    assert!(
+        fixture
+            .actor
+            .repaired_status()
+            .await
+            .unwrap()
+            .awaited_rpc
+            .pending_cancellations
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .deps
+            .worker_service()
+            .cancellation_recovery_index()
+            .members(
+                golem_common::model::ShardId::new(0),
+                golem_common::model::ShardEpoch(0)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fixture.close().await;
 }
 
 #[test]

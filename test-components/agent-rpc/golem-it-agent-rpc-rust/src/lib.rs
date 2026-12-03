@@ -2909,6 +2909,8 @@ impl CancelTester for CancelTesterImpl {
             release.as_mut().poll(cx).map(|_| ())
         })
         .await;
+        drop(call);
+        golem_rust::wasip3::clocks::monotonic_clock::wait_until(0).await;
     }
 
     async fn drop_handle_await(&mut self, counter_name: String, promise_id: PromiseId) -> bool {

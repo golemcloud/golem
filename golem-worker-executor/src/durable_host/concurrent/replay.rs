@@ -69,7 +69,7 @@ pub enum Resolution {
 /// of the oplog without ever seeing the matching `End`/`Cancelled`, the call is reported as
 /// [`ResolutionOutcome::Incomplete`] so the caller can re-execute it live and complete the existing
 /// `Start`, instead of failing the whole replay.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ResolutionOutcome {
     /// The call's `End`/`Cancelled` was observed during replay.
     Resolved(Resolution),
@@ -302,8 +302,20 @@ impl Drop for HistoricalReconstructionInner {
 #[derive(Debug)]
 pub struct ReplayCallHandle {
     start_idx: OplogIndex,
-    receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
-    historical_reconstruction: Option<HistoricalReconstruction>,
+    resolution: ReplayCallResolution,
+}
+
+pub(crate) type RetainedReplayResolution = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<ResolutionOutcome, WorkerExecutorError>>,
+>;
+
+#[derive(Debug)]
+pub enum ReplayCallResolution {
+    Cursor {
+        receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
+        historical_reconstruction: Option<HistoricalReconstruction>,
+    },
+    Retained(RetainedReplayResolution),
 }
 
 impl ReplayCallHandle {
@@ -313,8 +325,10 @@ impl ReplayCallHandle {
     ) -> Self {
         Self {
             start_idx,
-            receiver,
-            historical_reconstruction: None,
+            resolution: ReplayCallResolution::Cursor {
+                receiver,
+                historical_reconstruction: None,
+            },
         }
     }
 
@@ -324,38 +338,67 @@ impl ReplayCallHandle {
 
     #[cfg(test)]
     pub(crate) fn resolution_ready(&self) -> bool {
-        !self.receiver.is_empty() || self.receiver.is_terminated()
+        match &self.resolution {
+            ReplayCallResolution::Cursor { receiver, .. } => {
+                !receiver.is_empty() || receiver.is_terminated()
+            }
+            ReplayCallResolution::Retained(resolution) => resolution.peek().is_some(),
+        }
     }
 
     pub(crate) fn attach_historical_reconstruction(
         &mut self,
         reconstruction: HistoricalReconstruction,
     ) {
+        let ReplayCallResolution::Cursor {
+            historical_reconstruction,
+            ..
+        } = &mut self.resolution
+        else {
+            panic!("historical reconstruction must precede resolver retention");
+        };
         assert!(
-            self.historical_reconstruction
-                .replace(reconstruction)
-                .is_none(),
+            historical_reconstruction.replace(reconstruction).is_none(),
             "replay call at {} received two historical reconstruction claims",
             self.start_idx
         );
     }
 
     pub(crate) fn take_historical_reconstruction(&mut self) -> Option<HistoricalReconstruction> {
-        self.historical_reconstruction.take()
+        match &mut self.resolution {
+            ReplayCallResolution::Cursor {
+                historical_reconstruction,
+                ..
+            } => historical_reconstruction.take(),
+            ReplayCallResolution::Retained(_) => None,
+        }
+    }
+
+    pub(crate) fn retain(
+        self,
+        replay: ReplayState,
+        activity: crate::durable_host::tail_work::TailActivity,
+    ) -> (Self, RetainedReplayResolution) {
+        use futures::FutureExt;
+        let start_idx = self.start_idx;
+        let resolution = async move {
+            replay
+                .await_resolution_outcome_for_drop(self, Some(&activity))
+                .await
+        }
+        .boxed()
+        .shared();
+        (
+            Self {
+                start_idx,
+                resolution: ReplayCallResolution::Retained(resolution.clone()),
+            },
+            resolution,
+        )
     }
 
     /// Consumes the handle into its parts (used by the replay-state driver).
-    pub fn into_parts(
-        self,
-    ) -> (
-        OplogIndex,
-        ReplayableOneshotReceiver<ResolutionOutcome>,
-        Option<HistoricalReconstruction>,
-    ) {
-        (
-            self.start_idx,
-            self.receiver,
-            self.historical_reconstruction,
-        )
+    pub fn into_parts(self) -> (OplogIndex, ReplayCallResolution) {
+        (self.start_idx, self.resolution)
     }
 }

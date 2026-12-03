@@ -131,6 +131,9 @@ impl RedisKeyValueStorage {
                 owned_agent_id.storage_key()
             )),
             KeyValueStorageNamespace::RunningWorkers => None,
+            KeyValueStorageNamespace::ShardRecovery { shard_id } => {
+                Some(format!("shard-recovery:{shard_id}"))
+            }
             KeyValueStorageNamespace::Promise {
                 owned_agent_id,
                 fingerprint,

@@ -249,9 +249,54 @@ pub struct AwaitedRpcReservation {
 pub struct AwaitedRpcState {
     pub reservations: BTreeMap<InvocationId, AwaitedRpcReservation>,
     pub bindings: BTreeMap<OplogIndex, (OplogIndex, Box<AwaitedRpcBinding>)>,
+    /// The terminal index of each bound source call, independently of guest replay skips.
+    pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
+    /// Intent-bearing Cancelled index to its immutable binding index.
+    pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
 }
 
 impl AwaitedRpcState {
+    pub fn apply_entry(
+        &mut self,
+        index: OplogIndex,
+        entry: &super::OplogEntry,
+    ) -> Result<(), String> {
+        match entry {
+            super::OplogEntry::AwaitedRpc { record, .. } => {
+                let super::OplogPayload::Inline(record) = record else {
+                    return Err(format!("awaited RPC payload at {index} was not hydrated"));
+                };
+                self.apply(index, record)
+            }
+            super::OplogEntry::End { start_index, .. }
+            | super::OplogEntry::Cancelled { start_index, .. } => {
+                if let super::OplogEntry::Cancelled {
+                    awaited_rpc_binding: Some(binding_index),
+                    ..
+                } = entry
+                {
+                    if !self
+                        .bindings
+                        .get(start_index)
+                        .is_some_and(|(bound_at, _)| bound_at == binding_index)
+                    {
+                        return Err(format!(
+                            "awaited RPC cancellation at {index} has no matching binding"
+                        ));
+                    }
+                    self.pending_cancellations.insert(index, *binding_index);
+                }
+                if self.bindings.contains_key(start_index)
+                    && self.source_terminals.insert(*start_index, index).is_some()
+                {
+                    return Err(format!("duplicate bound call terminal at {index}"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Fold only retained, non-reverted entries. Conflicting protocol facts fail recovery closed.
     pub fn apply(&mut self, index: OplogIndex, record: &AwaitedRpcRecord) -> Result<(), String> {
         match record {

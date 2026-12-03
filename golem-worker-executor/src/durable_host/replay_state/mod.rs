@@ -425,8 +425,6 @@ type CancelDeliveries =
 struct RecordedBoundary {
     kind: BoundaryKind,
     invocation_id: golem_common::model::InvocationId,
-    /// A terminal that closes the invocation: it awaits no `AgentInvocationSettled`.
-    settles: bool,
 }
 
 /// The kind of a [`RecordedBoundary`].

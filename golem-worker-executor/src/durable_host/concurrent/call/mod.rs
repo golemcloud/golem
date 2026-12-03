@@ -43,6 +43,7 @@ pub(crate) use access_start::import_invocation_id;
 pub(crate) use access_start::reserve_invocation_id_before_await;
 pub(crate) use access_start::resolve_current_observational_owner;
 pub(crate) use access_start::resolve_observational_owner;
+pub(crate) use cancel::ReplayDropRegistration;
 pub(crate) use claims::admission_refusal_before_start;
 pub(crate) use claims::finish_prepared_access_to_live;
 pub(crate) use claims::finish_prepared_access_to_live_at;
@@ -110,6 +111,7 @@ pub struct DurableCallSession<Pair: HostPayloadPair, P: DropPolicy> {
     /// Span closed by a guest cancellation of this call, including a dropped host future.
     pub(super) cancellation_span_id: Option<SpanId>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
+    pub(super) cancellation_recorder: Option<Arc<CancellationRecorder>>,
     /// Whether the call was started with [`AccessClaimOptions::host_internal_calls`], which
     /// [`Self::invoke_host_internal_access`] requires of the owner of a host-internal call.
     pub(super) host_internal_calls: bool,
@@ -382,6 +384,8 @@ pub(crate) struct BegunCall<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx
 /// by the invocation id the records carry (see [`InvocationIdSource`]).
 #[derive(Default)]
 pub(crate) struct AccessClaimOptions {
+    /// Installs deferred replay-drop ownership before an owned session can be handed over.
+    pub(crate) replay_drop: Option<ReplayDropRegistration>,
     /// The function of the `Start` a tool invocation records instead of its accepted entity
     /// invocation `Start` when it rejects the call before dispatch. Replay claims either one, as a
     /// historical reconstruction claim.
@@ -536,6 +540,7 @@ pub use tests::{live_unfinished_handle, live_unfinished_handle_with_counter};
 struct ExecutedAccessStart<Pair: HostPayloadPair, P: DropPolicy> {
     start_idx: OplogIndex,
     state: SessionState<P>,
+    replay_drop: Option<ReplayDropRegistration>,
     requires_agent_authority: bool,
     agent_auth_ctx: Option<AuthCtx>,
     execution_scope: CallExecutionScope,

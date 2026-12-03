@@ -1170,6 +1170,10 @@ struct ScriptedCoverage(std::sync::Mutex<std::collections::VecDeque<OplogIndex>>
 
 #[async_trait]
 impl WorkerService for ScriptedCoverage {
+    fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
+        unimplemented!()
+    }
+
     async fn lookup_durable_stream_control_metadata(
         &self,
         _owned_agent_id: &OwnedAgentId,

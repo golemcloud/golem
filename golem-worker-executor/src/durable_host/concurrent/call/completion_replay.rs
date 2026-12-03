@@ -639,7 +639,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             )
         });
         let (replay, pending_call) = self.take_replay_call()?.begin_resolution();
-        let outcome = replay_state.await_resolution_outcome(replay).await?;
+        let outcome = match replay_state.await_resolution_outcome(replay).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.state = pending_call.accept_terminal().into_session();
+                return Err(error);
+            }
+        };
         match classify_replay_resolution(outcome) {
             ReplayedResolution::Delivered(payload, disposition) => {
                 self.state = pending_call.accept_terminal().into_session();

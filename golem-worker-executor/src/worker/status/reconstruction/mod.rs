@@ -826,6 +826,79 @@ pub(crate) async fn skipped_regions_at(
     Ok(skipped_regions(&entries))
 }
 
+/// Fresh protocol state from committed history, without a Store or a derived status cache.
+pub(crate) async fn read_awaited_rpc_state(
+    this: &(impl HasOplogService + Sync),
+    owner: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> Result<Option<golem_common::model::oplog::AwaitedRpcState>, StatusError> {
+    let service = this.oplog_service();
+    let mode = AgentMode::Durable;
+    let initial = service
+        .read_exact(owner, mode, OplogIndex::INITIAL, 1)
+        .await?;
+    let exact = |entries: &BTreeMap<OplogIndex, OplogEntry>| {
+        matches!(
+            entries.get(&OplogIndex::INITIAL), Some(OplogEntry::Create { parameters, .. })
+                if parameters.agent_id == owner.agent_id
+                    && parameters.environment_id == owner.environment_id
+                    && parameters.instance_id == fingerprint.0
+                    && parameters.agent_mode == mode
+        )
+    };
+    if !exact(&initial) {
+        return Ok(None);
+    }
+    let retention = service.retention(owner, mode).await?;
+    let horizon = service.try_get_last_index(owner, mode).await?;
+    let reader = StatusOplogReader::new(this, owner, mode, None, horizon);
+    let regions = read_region_entries(&reader, retention.start(), 1024, false)
+        .await?
+        .ok_or("Missing retained awaited RPC history")?;
+    let deleted = deleted_regions(DeletedRegions::new(), &regions);
+    let mut state = golem_common::model::oplog::AwaitedRpcState::default();
+    let mut first = retention.start();
+    while first <= horizon {
+        let count = (horizon.as_u64() - first.as_u64() + 1).min(1024);
+        let mut entries = reader.read_exact(first, count).await?;
+        for (index, entry) in &mut entries {
+            if !deleted.is_in_deleted_region(*index)
+                && let OplogEntry::AwaitedRpc { record, .. } = entry
+            {
+                let decoded = service
+                    .download_payload(owner, mode, record.clone())
+                    .await
+                    .map_err(|error| {
+                        UnreadableOplog::of_payload(
+                            &owner.agent_id,
+                            "awaited RPC payload",
+                            *index,
+                            error,
+                        )
+                    })?;
+                *record = OplogPayload::Inline(Box::new(decoded));
+            }
+        }
+        for (index, entry) in entries {
+            if !deleted.is_in_deleted_region(index) {
+                state.apply_entry(index, &entry)?;
+            }
+        }
+        first = OplogIndex::from_u64(first.as_u64() + count);
+    }
+    if !exact(
+        &service
+            .read_exact(owner, mode, OplogIndex::INITIAL, 1)
+            .await?,
+    ) {
+        return Ok(None);
+    }
+    if service.retention(owner, mode).await?.start() != retention.start() {
+        return Err("Awaited RPC retention changed during recovery".into());
+    }
+    Ok(Some(state))
+}
+
 /// Reads selected entries from one committed prefix of an exact durable incarnation.
 /// `None` means the prefix does not prove retention; unreadable storage is an error.
 pub async fn read_retained_oplog_evidence(

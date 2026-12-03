@@ -88,6 +88,9 @@ impl MultiSqliteKeyValueStorage {
     fn namespace_to_db(namespace: &KeyValueStorageNamespace) -> String {
         match namespace {
             KeyValueStorageNamespace::RunningWorkers => "kv-running_workers".to_string(),
+            KeyValueStorageNamespace::ShardRecovery { shard_id } => {
+                format!("kv-shard-recovery-{shard_id}.db")
+            }
             KeyValueStorageNamespace::Worker { owned_agent_id }
             | KeyValueStorageNamespace::AgentStatus { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentInvocationResultIndex { owned_agent_id, .. }

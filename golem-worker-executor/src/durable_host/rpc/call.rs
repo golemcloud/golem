@@ -37,7 +37,7 @@ use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::ResolvedTarget;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::RetryProperties;
-use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
 use golem_common::model::invocation_context::SpanId;
@@ -88,7 +88,7 @@ impl RpcCallKind {
 /// Transient: the host function matches on it at once, so the size difference between the
 /// variants never outlives the opening.
 #[allow(clippy::large_enum_variant)]
-pub enum RpcCallOpening<Pair: HostPayloadPair, Armed> {
+pub enum RpcCallOpening<Pair: HostPayloadPair> {
     /// The request is invalid. The call has no `Start`.
     Rejected(RpcError),
     /// The live permission check refused the call. The guest gets the denial as the call's
@@ -103,8 +103,6 @@ pub enum RpcCallOpening<Pair: HostPayloadPair, Armed> {
     Open {
         handle: DurableCallSession<Pair, Cancellable>,
         call: RpcCall,
-        /// What the opening armed for a replayed call to a known target.
-        replayed: Option<Armed>,
     },
 }
 
@@ -136,21 +134,15 @@ struct RpcCallRequest<SpanBuilder> {
     streaming_origin: Option<StreamInvocationId>,
 }
 
-/// `arm_replayed` runs for a replayed call to a known target with the ID of the target's
-/// invocation, as soon as the call claimed its `Start` and before the opening awaits again, so
-/// that a guest drop during the rest of the replay finds what it armed.
-pub async fn open_rpc_call<U, Ctx, Pair, Armed>(
+/// Opens the call with replay-drop ownership installed before its Start is handed over.
+pub async fn open_rpc_call<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     this: &Resource<WasmRpcEntry>,
     kind: RpcCallKind,
     method_name: String,
     input: core_wire::SchemaValueTree,
     scope_card: Option<Resource<PermissionCardHandleRep>>,
-    arm_replayed: impl FnOnce(
-        &DurableCallSession<Pair, Cancellable>,
-        OwnedInvocationId,
-    ) -> anyhow::Result<Armed>,
-) -> anyhow::Result<RpcCallOpening<Pair, Armed>>
+) -> anyhow::Result<RpcCallOpening<Pair>>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
@@ -181,12 +173,25 @@ where
     let request_prepared = prepared.clone();
     let request_target = call_target.clone();
     let request_scope_card = scope_card.clone();
+    let replay_drop = if matches!(kind, RpcCallKind::Awaited)
+        && accessor.with(|mut access| access.get().agent_mode() == AgentMode::Durable)
+    {
+        Some(
+            DurableCallSession::<Pair, Cancellable>::prepare_replay_drop(
+                accessor,
+                accessor.getter(),
+            )?,
+        )
+    } else {
+        None
+    };
     let mut handle =
         DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority_and_indexed_request(
             accessor,
             accessor.getter(),
             DurableFunctionType::WriteRemote,
             AccessClaimOptions {
+                replay_drop,
                 permission_check: Some(permission_check),
                 host_internal_calls: prepared.is_ephemeral(),
                 abandon_incomplete_host_internal_calls: parks_incomplete_replay,
@@ -219,18 +224,6 @@ where
         .map_err(|error| handle.trap(error))?;
     let known_fingerprint =
         recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
-    let replayed = match known_fingerprint {
-        Some(fingerprint) if !started_live => {
-            let final_id = final_invocation_id(
-                &idempotency_key,
-                &remote_agent_id,
-                &prepared.method_name,
-                fingerprint,
-            );
-            Some(arm_replayed(&handle, final_id).map_err(|error| handle.trap(error))?)
-        }
-        _ => None,
-    };
     let decision = decision.await.ok().flatten();
     let span_id = restore_recorded_span(accessor, &mut handle, kind).await?;
 
@@ -255,7 +248,6 @@ where
                     known_fingerprint,
                     scope_card,
                 },
-                replayed,
             }
         }
     })

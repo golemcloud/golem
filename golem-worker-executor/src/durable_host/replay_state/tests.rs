@@ -5146,7 +5146,16 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(1));
     assert!(matches!(
@@ -5217,7 +5226,16 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     rs.cursor.state.lock().await.starts.unregister(start);
     drop(reconstruction);
@@ -7256,6 +7274,69 @@ async fn destructor_resolution_parks_only_after_owned_cursor_work() {
             "completion and cancellation restore activity"
         );
         drop(activity);
+        assert_eq!(tracker.active_count(), 0);
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn retained_resolution_survives_abandoning_its_ordinary_awaiter() {
+    use crate::durable_host::tail_work::TailWorkTracker;
+
+    for dropped_at in 0..3 {
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            remove_retry_policy(),
+            end_for(2, 73),
+        ])
+        .await;
+        let handle = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        let tracker = TailWorkTracker::new();
+        let (handle, mut cleanup) = handle.retain(rs.clone(), tracker.activity());
+        let lock = if dropped_at == 1 {
+            Some(rs.cursor.state.lock().await)
+        } else {
+            None
+        };
+        let mut ordinary = Box::pin(rs.await_resolution_outcome(handle));
+        if dropped_at != 0 {
+            assert!(futures::poll!(ordinary.as_mut()).is_pending());
+        }
+        drop(ordinary);
+        drop(lock);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut cleanup)
+                .await
+                .is_err()
+        );
+        assert_eq!(tracker.active_count(), 0, "sibling history stays passive");
+        let (_, entry) = rs.get_oplog_entry(None).await.unwrap();
+        assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+        let outcome = cleanup.await.unwrap();
+        let ResolutionOutcome::Resolved(Resolution::Completed {
+            end_idx,
+            response: Some(OplogPayload::Inline(response)),
+            ..
+        }) = outcome
+        else {
+            panic!("the retained resolver must preserve the original terminal");
+        };
+        assert_eq!(end_idx, OplogIndex::from_u64(4));
+        assert_eq!(
+            *response,
+            HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
+                nanos: 73
+            })
+        );
         assert_eq!(tracker.active_count(), 0);
     }
 }

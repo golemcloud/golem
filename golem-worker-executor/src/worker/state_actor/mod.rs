@@ -94,6 +94,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+mod dropped_rpc;
+
 /// The last owner releases actor accounting, including when a detached admission task ends.
 /// Its sender addresses only the actor generation that issued the grant.
 pub(crate) struct InvocationAdmission {
@@ -303,6 +305,12 @@ enum StatusJob {
     BindAwaitedRpc {
         binding: Box<AwaitedRpcBinding>,
         done: oneshot::Sender<Result<OplogIndex, WorkerExecutorError>>,
+    },
+    RecordDroppedRpc {
+        entry: Box<OplogEntry>,
+        expected_binding: Option<OplogIndex>,
+        _worker_keepalive: Arc<dyn Any + Send + Sync>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     CancelAwaitedRpc {
         evidence: VerifiedDroppedRpc,
@@ -818,6 +826,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             Ok((disposition, withdrawn))
                         }
                         .await;
+                        let _ = done.send(result);
+                    }
+                    StatusJob::RecordDroppedRpc {
+                        entry,
+                        expected_binding,
+                        _worker_keepalive,
+                        done,
+                    } => {
+                        let result = state.record_dropped_rpc(*entry, expected_binding).await;
                         let _ = done.send(result);
                     }
                     StatusJob::BindAwaitedRpc { binding, done } => {
@@ -1508,6 +1525,37 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         self.commit
             .run_status_job(|done| StatusJob::BindAwaitedRpc { binding, done })
             .await
+    }
+
+    pub(super) fn enqueue_dropped_rpc(
+        &self,
+        entry: OplogEntry,
+        expected_binding: Option<OplogIndex>,
+        worker: Arc<Worker<Ctx>>,
+    ) -> crate::durable_host::concurrent::CancellationReceipt {
+        let (done, receipt) = oneshot::channel();
+        let queued = self
+            .commit
+            .status_jobs
+            .send(StatusJob::RecordDroppedRpc {
+                entry: Box::new(entry),
+                expected_binding,
+                _worker_keepalive: worker,
+                done,
+            })
+            .is_ok();
+        async move {
+            if !queued {
+                return Err(WorkerExecutorError::runtime(
+                    "Source cancellation actor is stopped",
+                ));
+            }
+            receipt.await.map_err(|_| {
+                WorkerExecutorError::runtime("Source cancellation actor lost its receipt")
+            })?
+        }
+        .boxed()
+        .shared()
     }
 
     pub async fn status(&self) -> Arc<AgentStatusRecord> {

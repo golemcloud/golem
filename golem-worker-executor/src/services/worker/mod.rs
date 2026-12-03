@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod identity;
+pub mod recovery_index;
 mod running_workers;
 mod status;
 mod worker_service;
@@ -194,6 +195,9 @@ pub type OnStale<'a> = &'a (dyn Fn(&OwnedAgentId, AgentFingerprint) + Send + Syn
 /// Service for persisting the current set of Golem workers represented by their metadata
 #[async_trait]
 pub trait WorkerService: Send + Sync {
+    /// Persistent discovery and serialization for outbound cancellation obligations.
+    fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex>;
+
     /// Loads the worker's initial metadata and last known cached status.
     ///
     /// `Ok(None)` means the worker has no oplog (it does not exist). Oplog storage failures follow
@@ -528,6 +532,7 @@ pub struct DefaultWorkerService {
     config: Arc<GolemConfig>,
     lifecycle_gates: Arc<AgentLifecycleGates>,
     stream_session_index: Arc<StreamSessionIndexService>,
+    cancellation_recovery_index: Arc<recovery_index::RecoveryIndex>,
     invocation_result_index_locks: Arc<StdMutex<HashMap<OwnedAgentId, Weak<AsyncMutex<()>>>>>,
 }
 
@@ -610,6 +615,8 @@ impl DefaultWorkerService {
             oplog_service.set_stream_session_index(index.clone());
             index
         });
+        let cancellation_recovery_index =
+            recovery_index::RecoveryIndex::new(key_value_storage.clone());
         Self {
             key_value_storage,
             shard_service,
@@ -618,6 +625,7 @@ impl DefaultWorkerService {
             config,
             lifecycle_gates: Arc::new(AgentLifecycleGates::default()),
             stream_session_index,
+            cancellation_recovery_index,
             invocation_result_index_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
     }

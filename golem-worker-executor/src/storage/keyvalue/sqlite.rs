@@ -136,6 +136,9 @@ impl SqliteKeyValueStorage {
                 format!("user-defined:{environment_id}:{bucket}")
             }
             KeyValueStorageNamespace::RunningWorkers => "running-workers".to_string(),
+            KeyValueStorageNamespace::ShardRecovery { shard_id } => {
+                format!("shard-recovery:{shard_id}")
+            }
         }
     }
 }

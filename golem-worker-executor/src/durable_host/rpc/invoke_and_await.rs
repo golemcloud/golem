@@ -16,9 +16,8 @@
 //! subtask. The call's `End` records the result, so replay returns it without contacting the
 //! target. The guest can run several such calls at once; each completes on its own.
 //!
-//! Dropping the subtask records `Cancelled` and, once the call was dispatched or its replay armed
-//! it, sends a cancel to the target's invocation: the target withdraws it if it has not started
-//! yet, and records a cancel request otherwise.
+//! A dispatched durable call's drop commits `Cancelled` with its outbound cancellation intent.
+//! The worker relays that intent independently of the Store and the invocation's settlement.
 
 use super::{
     AwaitedRpc, CallResolution, CallerStreamsContext, CompletedReplay, DurableStreamingTaskParams,
@@ -29,24 +28,22 @@ use super::{
     rpc_wait_target, spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task,
     suspendable,
 };
+use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{
     Cancellable, CompletionDelivery, DurableCallSession, TeardownProbe,
 };
 use crate::durable_host::durable_session::{StreamSession, strip_streams};
 use crate::durable_host::durable_stream::SessionError;
-use crate::durable_host::replay_state::ReplayState;
 use crate::durable_host::with_import_access;
-use crate::durable_host::{DurableWorkerCtx, StoreReplayState};
 use crate::preview2::golem::agent::host::{InvocationResultWithMetadata, RpcError};
 use crate::services::HasWorker;
-use crate::services::rpc::{Rpc, RpcError as InternalRpcError};
+use crate::services::rpc::RpcError as InternalRpcError;
 use crate::workerctx::WorkerCtx;
 use golem_api_grpc::proto::golem::worker::{
     AwaitedRpcRelayRequest, awaited_rpc_relay_request, awaited_rpc_relay_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
-use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
 use golem_common::model::invocation_context::SpanId;
@@ -77,19 +74,13 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
     input: core_wire::SchemaValueTree,
     scope_card: Option<Resource<PermissionCardHandleRep>>,
 ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
-    match open_rpc_call::<_, _, GolemRpcWasmRpcInvokeAndAwaitResult, _>(
+    match open_rpc_call::<_, _, GolemRpcWasmRpcInvokeAndAwaitResult>(
         accessor,
         &this,
         RpcCallKind::Awaited,
         method_name,
         input,
         scope_card,
-        // A call that the recorded run dropped parks in its replay until the guest drops it
-        // again, which can happen before the opening finishes.
-        |handle, final_id| {
-            let auth_ctx = with_import_access(accessor, |mut access| access.get().agent_auth_ctx());
-            PendingWithdrawal::arm(accessor, handle, final_id, auth_ctx, None)
-        },
     )
     .await?
     {
@@ -102,12 +93,8 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
             let outcome = complete_denied(accessor, handle, span_id, denial).await?;
             deliver(accessor, outcome).await
         }
-        RpcCallOpening::Open {
-            handle,
-            call,
-            replayed,
-        } => {
-            let outcome = resolve(accessor, handle, call, replayed).await?;
+        RpcCallOpening::Open { handle, call } => {
+            let outcome = resolve(accessor, handle, call).await?;
             deliver(accessor, outcome).await
         }
     }
@@ -148,13 +135,9 @@ async fn resolve<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     mut handle: InvokeAndAwaitCall,
     call: RpcCall,
-    mut replayed_withdrawal: Option<PendingWithdrawal>,
 ) -> anyhow::Result<CallOutcome> {
     let (scope_card, streaming_origin) = call.lending(accessor, &mut handle).await?;
     let resolution = call.replay_deferred(accessor, handle).await?;
-    if let Some(withdrawal) = &mut replayed_withdrawal {
-        withdrawal.disarm();
-    }
     match resolution {
         CallResolution::Recorded((response, delivery, completed)) => {
             replay_completed(
@@ -238,20 +221,20 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
         .map_err(|error| handle.trap(error))?;
     let request_digest = AwaitedRpcBinding::request_digest(&request.into())
         .map_err(|error| handle.trap(anyhow::anyhow!(error)))?;
-    if let Some((_, binding)) = &existing {
-        if binding.source.owner != *worker.owned_agent_id()
+    if let Some((_, binding)) = &existing
+        && (binding.source.owner != *worker.owned_agent_id()
             || binding.source.fingerprint != worker.get_initial_worker_metadata().fingerprint
             || binding.source.start_index != handle.start_index()
             || binding.source_request_digest != request_digest
             || binding.target != *call.remote_agent_id()
-            || binding.request_key != InvocationRequestKey::Internal(call.idempotency_key().clone())
+            || binding.request_key
+                != InvocationRequestKey::Internal(call.idempotency_key().clone())
             || binding.method_name != call.prepared().method_name
-            || binding.logical_streaming_origin != streaming_origin
-        {
-            return Err(handle.trap(anyhow::anyhow!(
-                "awaited RPC repair differs from its committed binding"
-            )));
-        }
+            || binding.logical_streaming_origin != streaming_origin)
+    {
+        return Err(handle.trap(anyhow::anyhow!(
+            "awaited RPC repair differs from its committed binding"
+        )));
     }
     // A committed binding takes precedence over preparation, which may otherwise create an
     // ephemeral target. Repair must never replace that exact incarnation.
@@ -521,8 +504,12 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         final_id.clone(),
         auth_ctx.clone(),
         streams.clone(),
-    )
-    .map_err(|error| handle.trap(error))?;
+        proof.is_none(),
+    );
+    if let Some(proof) = &proof {
+        handle
+            .set_cancellation_recorder(worker.rpc_cancellation_recorder(Some(proof.binding_index)));
+    }
     let result = await_task(
         accessor,
         handle,
@@ -715,151 +702,52 @@ async fn materialize_input<U: Send + 'static, Ctx: WorkerCtx>(
         .map_err(SessionError::into_trap)
 }
 
-/// Sends a cancel to the target's invocation when the guest drops the awaiting subtask before
-/// the call's result arrived: the target withdraws a pending invocation and records a cancel
-/// request for a started one, which its code may honour or ignore. The send is not recorded: the
-/// dropped call's durable answer is its `Cancelled` entry.
-///
-/// A store task of the caller's invocation sends it. Its wait for the guest's drop is passive for
-/// suspension, so the caller can still suspend while it awaits the call. The invocation settles
-/// only after the target answered, and a crash before the answer leaves the invocation open. A
-/// drop that replays therefore sends again once the Store is live, when the recorded history
-/// leaves the invocation open. The wait for live is parked: when the replay goes live only at its
-/// tail, it settles the invocation first, the send counts on agent-level work, and a second crash
-/// before the target answered loses it; when the Store went live earlier, the send holds the
-/// settlement. The target records one request however often it is asked.
+/// Unbound input cleanup and ephemeral-source best effort. Neither owns a durable intent or
+/// keeps the invocation drain waiting for a target reply.
 struct PendingWithdrawal {
-    armed: Option<ArmedWithdrawal>,
-}
-
-struct ArmedWithdrawal {
-    dropped: tokio::sync::oneshot::Sender<DroppedCall>,
-    replay: ReplayState,
-    store_replay_state: StoreReplayState,
-    /// The `AgentInvocationStarted` index of the caller's invocation.
-    invocation_start: Option<OplogIndex>,
+    armed: Option<Box<dyn FnOnce() + Send>>,
     teardown: TeardownProbe,
 }
 
-/// A drop of an armed call that sends the cancel.
-struct DroppedCall {
-    /// The drop replayed: the send waits until the Store is live.
-    replayed: bool,
-}
-
-struct Withdrawal {
-    rpc: Arc<dyn Rpc>,
-    invocation_id: OwnedInvocationId,
-    caller: Caller,
-    auth_ctx: AuthCtx,
-    streams: Option<StreamSession>,
-}
-
-impl Withdrawal {
-    async fn send(self) {
-        if let Some(streams) = &self.streams
-            && let Err(error) = streams.cancel_unbound_rpc_inputs(&[]).await
-        {
-            tracing::info!(%error, "Best-effort cancellation of unbound RPC inputs failed");
-        }
-        if let Err(error) = self
-            .rpc
-            .invocation_handle(
-                &self.invocation_id,
-                &self.caller,
-                InvocationHandleOperation::Cancel,
-                &self.auth_ctx,
-            )
-            .await
-        {
-            tracing::info!(%error, "Best-effort cancellation of a dropped RPC call failed");
-        }
-    }
-}
-
 impl PendingWithdrawal {
-    /// Arms the withdrawal of `invocation_id`, the target's invocation of `handle`.
     fn arm<U: Send + 'static, Ctx: WorkerCtx>(
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         handle: &InvokeAndAwaitCall,
         invocation_id: OwnedInvocationId,
         auth_ctx: AuthCtx,
         streams: Option<StreamSession>,
-    ) -> anyhow::Result<Self> {
-        let (withdrawal, replay, store_replay_state, invocation_start, activity, captured) =
-            with_import_access(accessor, |mut access| {
-                let ctx = access.get();
-                (
-                    Withdrawal {
-                        rpc: ctx.rpc(),
-                        invocation_id,
-                        caller: ctx.outgoing_caller(),
-                        auth_ctx,
-                        streams,
-                    },
-                    ctx.state.replay_state.clone(),
-                    ctx.state.store_replay_state.clone(),
-                    ctx.state.invocation_state().start_index,
-                    ctx.tail_work_tracker().activity(),
-                    ctx.attribution.capture(),
-                )
-            });
-        let (dropped, on_drop) = tokio::sync::oneshot::channel::<DroppedCall>();
-        let live = replay.clone();
-        accessor
-            .spawn(async move |accessor| {
-                // Only a guest drop wakes the task, so its wait does not keep a durable agent
-                // from suspending; a suspension ends the task, and the call's replay arms again.
-                // An interrupt drops the Store and the task with it, so the wait takes none.
-                let suspension_wait = accessor.with(|mut access| {
-                    let ctx = access.get();
-                    (ctx.agent_mode() == AgentMode::Durable
-                        && !ctx.state.durability_is_suppressed())
-                    .then(|| ctx.runtime_suspension.clone())
-                    .flatten()
-                    .and_then(|runtime| {
-                        accessor
-                            .runtime_activity()
-                            .and_then(|activity| runtime.promise(activity))
-                    })
-                });
-                captured
-                    .run(async move {
-                        // A drop that sends nothing, and disarming, drop the sender.
-                        let dropped = match suspension_wait {
-                            Some(wait) => activity
-                                .park(wait.wait_result(on_drop, std::future::pending()))
-                                .await
-                                .ok()
-                                .and_then(Result::ok),
-                            None => activity.park(on_drop).await.ok(),
-                        };
-                        let Some(dropped) = dropped else {
-                            return;
-                        };
-                        // A replayed drop waits parked for the Store to go live, so the wait
-                        // cannot hold the invocation's drain at the replay tail, which may
-                        // itself precede going live.
-                        if dropped.replayed {
-                            activity.park(live.await_live_published()).await;
+        cancel_invocation: bool,
+    ) -> Self {
+        let (worker, rpc, caller) = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                Arc::downgrade(&ctx.public_state.worker()),
+                ctx.rpc(),
+                ctx.outgoing_caller(),
+            )
+        });
+        Self {
+            teardown: handle.teardown_probe(),
+            armed: Some(Box::new(move || {
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
+                if let Some(streams) = streams {
+                    worker.spawn_rpc_cleanup(async move {
+                        if let Err(error) = streams.cancel_unbound_rpc_inputs(&[]).await {
+                            tracing::info!(%error, "Best-effort cancellation of unbound RPC inputs failed");
                         }
-                        // The activity counts while it sends, so a live drop's invocation does
-                        // not settle before the target answered.
-                        withdrawal.send().await;
-                    })
-                    .await;
-                Ok(())
-            })
-            .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(Self {
-            armed: Some(ArmedWithdrawal {
-                dropped,
-                replay,
-                store_replay_state,
-                invocation_start,
-                teardown: handle.teardown_probe(),
-            }),
-        })
+                    });
+                }
+                if cancel_invocation {
+                    worker.spawn_rpc_cleanup(async move {
+                        if let Err(error) = rpc.invocation_handle(&invocation_id, &caller, InvocationHandleOperation::Cancel, &auth_ctx).await {
+                            tracing::info!(%error, "Best-effort cancellation of a dropped RPC call failed");
+                        }
+                    });
+                }
+            })),
+        }
     }
 
     fn disarm(&mut self) {
@@ -869,24 +757,10 @@ impl PendingWithdrawal {
 
 impl Drop for PendingWithdrawal {
     fn drop(&mut self) {
-        let Some(armed) = self.armed.take() else {
-            return;
-        };
-        // An executor or Store shutting down does not drop the call: its `Start` stays
-        // incomplete and recovery repairs it.
-        if armed.teardown.is_tearing_down() {
-            return;
-        }
-        let live = armed
-            .store_replay_state
-            .is_live(armed.replay.is_live_published());
-        // A replayed drop sends again only while the recorded history leaves the invocation open.
-        if live
-            || armed
-                .invocation_start
-                .is_some_and(|start| armed.replay.invocation_open_in_history(start))
+        if !self.teardown.is_tearing_down()
+            && let Some(send) = self.armed.take()
         {
-            let _ = armed.dropped.send(DroppedCall { replayed: !live });
+            send();
         }
     }
 }

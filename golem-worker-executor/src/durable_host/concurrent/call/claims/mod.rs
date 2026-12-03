@@ -654,6 +654,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let executed = ExecutedAccessStart {
                     start_idx,
                     state: SessionState::replaying(handle),
+                    replay_drop: prepared.claim_options.replay_drop,
                     requires_agent_authority: false,
                     agent_auth_ctx: None,
                     execution_scope: prepared.execution_scope.finish(start_idx),
