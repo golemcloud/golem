@@ -514,7 +514,7 @@ impl FakeComponentService {
                 environment_plugin_grant_id: Default::default(),
                 priority: golem_common::model::component::PluginPriority(0),
                 parameters: BTreeMap::new(),
-                plugin_registration_id: PluginRegistrationId::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
                 plugin_name: "test-oplog-plugin".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: Some(ComponentId::new()),

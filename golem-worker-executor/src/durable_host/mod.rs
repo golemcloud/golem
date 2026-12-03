@@ -30,7 +30,7 @@ mod invocation;
 mod recovery;
 mod replay_to_live;
 mod resources;
-mod snapshots;
+pub(crate) mod snapshots;
 mod wasi;
 pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{

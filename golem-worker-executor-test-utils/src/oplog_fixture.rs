@@ -310,7 +310,7 @@ impl OplogService for OplogFixtureService {
         count: u64,
         observation: Option<OplogReadObservation<'_>>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.deps.record_oplog_call(id, "service_read_exact");
+        self.deps.record_oplog_service_read(id, index, count);
         self.inner
             .read_exact(id, mode, index, count, observation)
             .await

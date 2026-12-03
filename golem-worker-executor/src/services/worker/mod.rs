@@ -48,6 +48,7 @@ use golem_common::base_model::durable_stream::StreamSessionKey;
 use golem_common::model::InvocationEnd;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::CardTransferIndex;
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
@@ -187,6 +188,7 @@ struct SplitStatusParts {
     resolved_names: golem_common::model::agent::ResolvedNameIndex,
     failed_updates: Vec<FailedUpdateRecord>,
     successful_updates: Vec<SuccessfulUpdateRecord>,
+    component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     skipped_regions: DeletedRegions,
     deleted_regions: DeletedRegions,
 }

@@ -24,7 +24,7 @@ use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition, ParsedAgentKey};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
-use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::durable_stream::*;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{
@@ -3518,10 +3518,13 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         .add_and_commit_oplog(OplogEntry::grow_memory(1))
         .await?;
     worker
-        .add_to_oplog(OplogEntry::revert(OplogRegion {
-            start: invalidated_prefix,
-            end: invalidated_prefix,
-        }))
+        .add_to_oplog(OplogEntry::revert(
+            OplogRegion {
+                start: invalidated_prefix,
+                end: invalidated_prefix,
+            },
+            ComponentRevision::INITIAL,
+        ))
         .await?;
     worker
         .add_to_oplog(OplogEntry::AgentInvocationStarted {
@@ -3722,10 +3725,13 @@ async fn revert_projection_finishes_without_its_producer(
         worker.add_to_oplog(OplogEntry::grow_memory(23)).await?;
         let revert_index = worker.oplog().current_oplog_index().await.next();
         worker
-            .add_to_oplog(OplogEntry::revert(OplogRegion {
-                start: discarded,
-                end: revert_index.previous(),
-            }))
+            .add_to_oplog(OplogEntry::revert(
+                OplogRegion {
+                    start: discarded,
+                    end: revert_index.previous(),
+                },
+                ComponentRevision::INITIAL,
+            ))
             .await?;
         // The checkpoint lookup is inside actor-owned reconstruction, after the commit receipt.
         let repair = faults.pause_next("read_cached_status");
@@ -3860,10 +3866,13 @@ async fn failure_handler_status_read_follows_concurrent_revert(
                 OplogEntry::Error { .. }
             ));
             let revert_index = worker
-                .add_to_oplog(OplogEntry::revert(OplogRegion {
-                    start: error_index,
-                    end: error_index,
-                }))
+                .add_to_oplog(OplogEntry::revert(
+                    OplogRegion {
+                        start: error_index,
+                        end: error_index,
+                    },
+                    ComponentRevision::INITIAL,
+                ))
                 .await?;
             // Polling enqueues this commit while the failure handler is still waiting on its
             // prior commit. Thus the Revert is ahead of the handler's second FIFO status read.
