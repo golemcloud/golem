@@ -1356,16 +1356,47 @@ impl WorkerService {
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
+        let (agent, _) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                auth_ctx,
+                false,
+                |_| access.clone(),
+                surface,
+            )
+            .await?;
+        Ok(agent)
+    }
+
+    async fn read_agent_with_access(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: &AuthCtx,
+        include_retained_start: bool,
+        access: impl FnOnce(Option<OplogIndex>) -> AgentAccess,
+        surface: Surface,
+    ) -> WorkerResult<(ManagedAgent, Option<OplogIndex>)> {
         match self
             .worker_client
             .get_metadata(
                 &agent_id.agent_id,
                 agent_id.environment_id,
+                include_retained_start,
                 auth_ctx.clone(),
             )
             .await
         {
             Ok(existing) => {
+                let retained_start = existing.retained_start;
+                if include_retained_start
+                    && !retained_start.is_some_and(|start| start >= OplogIndex::INITIAL)
+                {
+                    return Err(WorkerServiceError::Internal(
+                        "Missing or invalid retained start in agent metadata".to_string(),
+                    ));
+                }
                 let component = self
                     .component_service
                     .get_revision(existing.component_id, existing.metadata.component_revision)
@@ -1386,16 +1417,16 @@ impl WorkerService {
                         &self.audit.denials_only(),
                         &agent,
                         auth_ctx,
-                        access,
+                        &access(retained_start),
                         surface,
                     )
                     .await?;
                     return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
                 }
-                Ok(agent)
+                Ok((agent, retained_start))
             }
             Err(error) if is_agent_not_found(&error) => {
-                self.authorize_missing(agent_id, auth_ctx, access, surface)
+                self.authorize_missing(agent_id, auth_ctx, &access(None), surface)
                     .await?;
                 Err(WorkerServiceError::AgentNotFound(agent_id.agent_id))
             }
@@ -1599,7 +1630,7 @@ impl WorkerService {
             let expected = expected.map(|expected| AgentFingerprint(uuid::Uuid::from(expected)));
             return match self
                 .worker_client
-                .get_metadata(&target.agent_id, component.environment_id, auth_ctx)
+                .get_metadata(&target.agent_id, component.environment_id, false, auth_ctx)
                 .await
             {
                 Ok(existing)
@@ -2247,11 +2278,12 @@ impl WorkerService {
 
     /// Reads an oplog page. With `range`, the read is a range read: it reads no entry after
     /// `range.to`, and the response accounts its scan. `claims` asks for the users' verified
-    /// claims among the callers; it reaches the executor only after the oplog read check.
+    /// claims among the callers. With no start or cursor, the service uses the retained start.
+    /// It authorizes the page window before the executor reads the page or resolves its claims.
     pub async fn get_oplog(
         &self,
         agent_id: &OwnedAgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         expected_fingerprint: Option<AgentFingerprint>,
@@ -2263,33 +2295,43 @@ impl WorkerService {
         let start = cursor
             .as_ref()
             .map(|cursor| cursor.next_oplog_index)
-            .unwrap_or_else(|| from_oplog_index.into());
-        let end = start
-            .checked_add(count.saturating_sub(1))
-            .map(|end| match range {
-                Some(range) => end.min(range.to.into()),
-                None => end,
-            });
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
+            .or(from_oplog_index.map(|index| index.as_u64()));
+        let to = range.as_ref().map(|range| range.to.into());
+        let access = |retained_start: Option<OplogIndex>| {
+            AgentAccess::new(
                 CatalogOperation::ReadAgentOplog,
                 Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::range(
-                    Some(start),
-                    end,
+                [AgentPermission::Oplog(oplog_page_window(
+                    start
+                        .or(retained_start.map(|index| index.as_u64()))
+                        .unwrap_or(1)
+                        .max(1),
+                    count,
+                    to,
                 ))],
-            ),
-            surface,
-        )
-        .await?;
+            )
+        };
+        let (agent, retained_start) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                start.is_none(),
+                access,
+                surface,
+            )
+            .await?;
+        self.authorize_managed(&agent, &auth_ctx, &access(retained_start), surface)
+            .await?;
 
         self.worker_client
             .get_oplog(
                 &agent_id.agent_id,
-                from_oplog_index,
+                if start.is_none() {
+                    retained_start
+                } else {
+                    from_oplog_index
+                },
                 cursor,
                 count,
                 range,
@@ -5263,7 +5305,7 @@ impl WorkerService {
         let access = AgentAccess::unclassified([AgentPermission::Agent(verb, resource)]);
         match self
             .worker_client
-            .get_metadata(&id.agent_id, id.environment_id, auth.clone())
+            .get_metadata(&id.agent_id, id.environment_id, false, auth.clone())
             .await
         {
             Ok(existing) => {
@@ -5377,7 +5419,7 @@ impl WorkerService {
             );
             match self
                 .worker_client
-                .get_metadata(&owner, environment_id, auth.clone())
+                .get_metadata(&owner, environment_id, false, auth.clone())
                 .await
             {
                 Ok(existing) => {
@@ -5873,6 +5915,18 @@ fn native_tool_result(
     })
 }
 
+/// The window of an oplog page read that a grant must cover: `count` indexes from `start`, cut at
+/// `to` for a range read. The window has no end when its end is after the last index that a
+/// `u64` holds.
+fn oplog_page_window(start: u64, count: u64, to: Option<u64>) -> OplogResourcePattern {
+    OplogResourcePattern::range(
+        Some(start),
+        start
+            .checked_add(count.saturating_sub(1))
+            .map(|end| to.map_or(end, |to| end.min(to))),
+    )
+}
+
 mod invocations;
 
 pub use invocations::InvocationListQuery;
@@ -5902,7 +5956,8 @@ mod tests {
     use crate::service::limit::{LimitService, LimitServiceError};
     use crate::service::worker::FoundAgents;
     use crate::service::worker::{
-        ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
+        ExistingAgent, InvocationCallerRead, RoutedTarget, WorkerClient, WorkerResult,
+        WorkerServiceError, WorkerStream,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -6537,8 +6592,15 @@ mod tests {
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
+        invocation_caller: Mutex<Option<Caller>>,
+        invocation_request_indexes: Mutex<std::collections::VecDeque<u64>>,
+        invocation_caller_reads: Mutex<Vec<InvocationCallerRead>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
+        oplog_page_first_index: Mutex<u64>,
+        oplog_page_requests: Mutex<Vec<(Option<OplogIndex>, ClaimVisibility)>>,
+        oplog_page_error: Mutex<Option<WorkerExecutorError>>,
+        metadata_retention_requests: Mutex<Vec<bool>>,
     }
 
     impl RecordingWorkerClient {
@@ -6579,8 +6641,15 @@ mod tests {
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
+                invocation_caller: Mutex::new(None),
+                invocation_request_indexes: Mutex::new([6].into()),
+                invocation_caller_reads: Mutex::new(Vec::new()),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
+                oplog_page_first_index: Mutex::new(0),
+                oplog_page_requests: Mutex::new(Vec::new()),
+                oplog_page_error: Mutex::new(None),
+                metadata_retention_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -6775,9 +6844,14 @@ mod tests {
             &self,
             agent_id: &AgentId,
             environment_id: EnvironmentId,
+            include_retained_start: bool,
             _: AuthCtx,
         ) -> WorkerResult<ExistingAgent> {
             self.effects.lock().unwrap().push("metadata");
+            self.metadata_retention_requests
+                .lock()
+                .unwrap()
+                .push(include_retained_start);
             if self
                 .metadata_environment_id
                 .lock()
@@ -6794,6 +6868,9 @@ mod tests {
                 Some(component_revision) => Ok(ExistingAgent {
                     component_id: self.component_id,
                     state_oplog_index: OplogIndex::INITIAL,
+                    retained_start: include_retained_start.then(|| {
+                        OplogIndex::from_u64((*self.oplog_page_first_index.lock().unwrap()).max(1))
+                    }),
                     metadata: AgentMetadataDto {
                         agent_id: *agent_id,
                         environment_id,
@@ -6892,7 +6969,7 @@ mod tests {
         async fn get_oplog(
             &self,
             _: &AgentId,
-            _: OplogIndex,
+            from: Option<OplogIndex>,
             _: Option<OplogCursor>,
             _: u64,
             _: Option<super::OplogRangeRead>,
@@ -6905,10 +6982,17 @@ mod tests {
             } else {
                 "get-oplog"
             });
+            self.oplog_page_requests
+                .lock()
+                .unwrap()
+                .push((from, claims));
+            if let Some(error) = self.oplog_page_error.lock().unwrap().take() {
+                return Err(error.into());
+            }
             Ok(GetOplogResponse {
                 entries: Vec::new(),
                 next: None,
-                first_index_in_chunk: 0,
+                first_index_in_chunk: *self.oplog_page_first_index.lock().unwrap(),
                 last_index: 0,
                 scan: None,
             })
@@ -7106,19 +7190,50 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            caller_read: InvocationCallerRead,
             _: AuthCtx,
-        ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
             self.invocation_reads
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
-            Ok(self
+            self.invocation_caller_reads
+                .lock()
+                .unwrap()
+                .push(caller_read);
+            let invocation = self
                 .invocation_summary
                 .lock()
                 .unwrap()
                 .clone()
-                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into())))
+                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
+            let caller = self.invocation_caller.lock().unwrap();
+            // Each read takes the next request index; the last one stays, as a started
+            // invocation keeps its request entry.
+            let mut indexes = self.invocation_request_indexes.lock().unwrap();
+            let request_index = if indexes.len() > 1 {
+                indexes.pop_front()
+            } else {
+                indexes.front().copied()
+            }
+            .filter(|_| caller.is_some());
+            let claims = match caller_read {
+                InvocationCallerRead::Skip => None,
+                InvocationCallerRead::Hidden => Some(ClaimVisibility::Hidden),
+                InvocationCallerRead::Shown {
+                    request_index: authorized,
+                } => (Some(authorized) == request_index).then_some(ClaimVisibility::Shown),
+            };
+            Ok(
+                golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                    invocation,
+                    caller: caller.as_ref().zip(claims).map(|(caller, claims)| {
+                        golem_common::model::caller::PublicCaller::new(caller, claims).into()
+                    }),
+                    request_index,
+                },
+            )
         }
 
         async fn list_invocations(
@@ -7993,6 +8108,7 @@ mod tests {
             .get_metadata(
                 &reference.agent_id,
                 harness.environment_id,
+                false,
                 AuthCtx::system(),
             )
             .await
@@ -8066,7 +8182,12 @@ mod tests {
         let current_id = AgentId::from_parts(harness.type_id.get(), 1);
         let current = harness
             .worker_client
-            .get_metadata(&current_id, harness.environment_id, AuthCtx::system())
+            .get_metadata(
+                &current_id,
+                harness.environment_id,
+                false,
+                AuthCtx::system(),
+            )
             .await
             .unwrap();
         let current_component = harness
@@ -8141,7 +8262,12 @@ mod tests {
         let allowed_id = AgentId::from_parts(harness.type_id.get(), 1);
         let allowed = harness
             .worker_client
-            .get_metadata(&allowed_id, harness.environment_id, AuthCtx::system())
+            .get_metadata(
+                &allowed_id,
+                harness.environment_id,
+                false,
+                AuthCtx::system(),
+            )
             .await
             .unwrap();
         let current_component = harness
@@ -8218,6 +8344,7 @@ mod tests {
             .get_metadata(
                 &AgentId::from_parts(harness.type_id.get(), 1),
                 harness.environment_id,
+                false,
                 AuthCtx::system(),
             )
             .await
@@ -8635,7 +8762,7 @@ mod tests {
             .worker_service
             .get_oplog(
                 &owned,
-                OplogIndex::from_u64(5),
+                Some(OplogIndex::from_u64(5)),
                 None,
                 3,
                 None,
@@ -8694,6 +8821,9 @@ mod tests {
             ]
         );
     }
+
+    #[path = "retention/tests.rs"]
+    mod retention;
 
     #[test]
     async fn oplog_entry_reads_require_permission_for_the_exact_oplog_index() {
@@ -8785,7 +8915,7 @@ mod tests {
                 .worker_service
                 .get_oplog(
                     &owned,
-                    OplogIndex::INITIAL,
+                    Some(OplogIndex::INITIAL),
                     None,
                     10,
                     None,
@@ -8817,7 +8947,7 @@ mod tests {
                     .worker_service
                     .get_oplog(
                         &owned,
-                        OplogIndex::INITIAL,
+                        Some(OplogIndex::INITIAL),
                         None,
                         10,
                         None,
@@ -12167,6 +12297,7 @@ mod tests {
                     .get_invocation(
                         agent.environment_id,
                         &invocation,
+                        ClaimVisibility::Hidden,
                         auth.clone(),
                         Surface::Rest,
                     )
@@ -13112,7 +13243,13 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone(), Surface::Rest)
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -13262,6 +13399,188 @@ mod tests {
     }
 
     #[test]
+    async fn invocation_get_claims_require_permission_for_the_request_entry() {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::caller::{
+            Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
+        };
+        use golem_service_base::model::auth::denial::UnknownId;
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let id = golem_common::model::OwnedInvocationId::new(
+            agent_id,
+            golem_common::model::InvocationId(Uuid::from_u128(83)),
+        );
+        // A claims denial answers as the invocation that the request names, not as its agent.
+        let unknown_invocation = UnknownId::new(DesignatedKind::Invocation, &id);
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            id.id(),
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            Some("m".into()),
+        ));
+        let caller = Caller {
+            original: Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", "user-17"),
+                claims: Claims::from_json(
+                    r#"{"email":"private@example.com","groups":["support"]}"#.into(),
+                )
+                .unwrap(),
+                authenticated_at: Timestamp::from(1000),
+            }),
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(37),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            }],
+        };
+        *harness.worker_client.invocation_caller.lock().unwrap() = Some(caller.clone());
+        for oplog_index in [None, Some(5), Some(6), Some(7)] {
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            if let Some(index) = oplog_index {
+                permissions.push(oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                ));
+            }
+            let auth = auth_ctx_with_permissions(permissions);
+            let hidden = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden.caller,
+                Some(PublicCaller::new(&caller, ClaimVisibility::Hidden))
+            );
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth,
+                    Surface::Rest,
+                )
+                .await;
+            if oplog_index == Some(6) {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        // The invocation starts between the reads: its request entry moves from 6 to 9.
+        for (permitted, allowed) in [(vec![6, 9], true), (vec![6], false)] {
+            *harness
+                .worker_client
+                .invocation_request_indexes
+                .lock()
+                .unwrap() = [6, 9].into();
+            harness
+                .worker_client
+                .invocation_caller_reads
+                .lock()
+                .unwrap()
+                .clear();
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            permissions.extend(permitted.into_iter().map(|index| {
+                oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                )
+            }));
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth_ctx_with_permissions(permissions),
+                    Surface::Rest,
+                )
+                .await;
+            if allowed {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+                assert_eq!(
+                    *harness
+                        .worker_client
+                        .invocation_caller_reads
+                        .lock()
+                        .unwrap(),
+                    vec![
+                        InvocationCallerRead::Skip,
+                        InvocationCallerRead::Shown { request_index: 6 },
+                        InvocationCallerRead::Shown { request_index: 9 },
+                    ]
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        *harness.worker_client.invocation_caller.lock().unwrap() = None;
+        let unknown = harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Shown,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(unknown)
+                .unwrap()
+                .get("caller")
+                .is_none()
+        );
+    }
+
+    #[test]
     async fn invocation_get_preserves_final_owner_and_key() {
         let harness = RestHarness::new(AgentMode::Durable);
         harness
@@ -13281,7 +13600,13 @@ mod tests {
         ));
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::System, Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::System,
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -13468,6 +13793,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &id,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -13547,6 +13873,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &owned,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -13641,7 +13968,7 @@ mod tests {
                 .worker_service
                 .get_oplog(
                     owned,
-                    OplogIndex::from_u64(5),
+                    Some(OplogIndex::from_u64(5)),
                     None,
                     3,
                     expected,
@@ -14537,6 +14864,7 @@ mod tests {
                     .get_invocation(
                         harness.environment_id,
                         &id,
+                        ClaimVisibility::Hidden,
                         AuthCtx::system(),
                         Surface::Rest,
                     )

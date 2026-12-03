@@ -362,13 +362,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .instrument(record.span.clone())
             .await;
         match result {
-            Ok(result) => record.succeed(Ok(Response::new(
+            Ok((result, retained_start)) => record.succeed(Ok(Response::new(
                 golem::workerexecutor::v1::GetAgentMetadataResponse {
                     result: Some(
                         golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
                             result,
                         ),
                     ),
+                    retained_start: retained_start.map(|start| start.as_u64()),
                 },
             ))),
             Err(err @ WorkerExecutorError::AgentNotFound { .. }) => record.succeed(Ok(
@@ -378,6 +379,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             err.clone().into(),
                         ),
                     ),
+                    retained_start: None,
                 }),
             )),
             Err(mut err) => record.fail(
@@ -388,6 +390,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 err.clone().into(),
                             ),
                         ),
+                        retained_start: None,
                     },
                 )),
                 &mut err,
@@ -842,9 +845,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         request: Request<golem::workerexecutor::v1::GetInvocationRequest>,
     ) -> Result<Response<golem::workerexecutor::v1::GetInvocationResponse>, Status> {
-        use golem::workerexecutor::v1::{
-            GetInvocationResponse, GetInvocationSuccess, get_invocation_response,
-        };
+        use golem::workerexecutor::v1::{GetInvocationResponse, get_invocation_response};
         let request = request.into_inner();
         let record = recorded_grpc_api_request!(
             "get_invocation",
@@ -858,10 +859,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .instrument(record.span.clone())
             .await;
         match result {
-            Ok(invocation) => record.succeed(Ok(Response::new(GetInvocationResponse {
-                result: Some(get_invocation_response::Result::Success(
-                    GetInvocationSuccess { invocation },
-                )),
+            Ok(success) => record.succeed(Ok(Response::new(GetInvocationResponse {
+                result: Some(get_invocation_response::Result::Success(success)),
             }))),
             Err(mut err) => record.fail(
                 Ok(Response::new(GetInvocationResponse {

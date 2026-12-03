@@ -552,6 +552,10 @@ before (value) {}
         resource_start_index: params.resource_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         span_finished: raw_span_finished_from_wit(params.span_finished)?,
     } }
+    SecretStandInCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1010,5 +1014,9 @@ before (value) {}
         entity_parent_start_index: entity_parent_start_index.map(Into::into),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: raw_span_finished_to_wit(span_finished),
+    } }
+    SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
+        timestamp: timestamp.into(),
+        mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
     } }
 });

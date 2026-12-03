@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::InlineRetry;
+use super::count_oplog_errors_containing;
+use super::http_servers::start_gated_partial_response_http_server;
 use crate::Tracing;
-use golem_common::model::RetryConfig;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor::services::golem_config::{HttpClientConfig, HttpClientEnabledConfig};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
@@ -35,9 +38,6 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-use super::count_oplog_errors_containing;
-use super::http_servers::start_gated_partial_response_http_server;
-
 async fn run_response_body_pool_limit_control(
     max_connections: usize,
     last_unique_id: &LastUniqueId,
@@ -47,14 +47,14 @@ async fn run_response_body_pool_limit_control(
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
-            config.retry = RetryConfig {
+            InlineRetry {
                 max_attempts: 2,
                 min_delay: Duration::from_millis(1),
                 max_delay: Duration::from_millis(5),
                 multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
+                max_in_function_delay: Duration::from_secs(1),
+            }
+            .configure(config);
             config.http_client = HttpClientConfig::Enabled(HttpClientEnabledConfig {
                 connect_timeout: Duration::from_secs(30),
                 max_connections_per_host: max_connections,
@@ -89,9 +89,11 @@ async fn run_response_body_pool_limit_control(
         ready.notified().await;
         release.notify_one();
     };
-    let ((), result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(gate, invocation)
-    })
+    let ((), result) = within(
+        Duration::from_secs(10),
+        "the gate and the invocation",
+        async { tokio::join!(gate, invocation) },
+    )
     .await?;
     assert_eq!(result?.into_typed::<String>()?, "200 hi");
     assert_eq!(connections.load(Ordering::SeqCst), 2);

@@ -25,7 +25,7 @@ use super::{
     StreamConsumer, StreamReader, StreamResult, TaskContext, ToolBodyStdin, ToolCallStdin,
     ToolInvokeResponse, ToolOutputEntry, ToolOutputWriterEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamItem, ToolStdinStreamPumpTask, WorkerCtx,
-    WorkerExecutorError, attachment_pair, authorize_live_permissions_at_serialized_access,
+    WorkerExecutorError, attachment_pair, authorize_live_permissions_at_serialized_access_with,
     discard_producer, durability, input, mpsc, oneshot, secret_hold_targets_for_value,
 };
 
@@ -288,31 +288,23 @@ pub(super) async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
     parent_start_index: Option<golem_common::model::oplog::OplogIndex>,
 ) -> anyhow::Result<ToolInvokeResponse> {
-    let (value, targets) = accessor.with_tool(|mut access| {
-        let ctx = access.get();
-        let value = match &response {
-            Ok(result) => result.result.as_deref(),
-            Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
-                SerializableToolError::CustomError(value) => Some(&value.payload),
-                _ => None,
-            },
+    let value = match &response {
+        Ok(result) => result.result.as_deref(),
+        Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
+            SerializableToolError::CustomError(value) => Some(&value.payload),
             _ => None,
-        };
-        match value {
-            Some(value) => Ok::<_, WorkerExecutorError>((
-                Some(value.clone()),
-                secret_hold_targets_for_value(ctx, value.value())?,
-            )),
-            None => Ok((None, Vec::new())),
-        }
-    })?;
-    if targets.is_empty() {
+        },
+        _ => None,
+    };
+    let Some(value) = value else {
+        return Ok(response);
+    };
+    if crate::durable_host::secrets::secret_entries_for_value(value.value())?.is_empty() {
         return Ok(response);
     }
 
     let request = HostRequestGolemToolResponseSecretHoldAdmission {
-        value: value.expect("secret hold targets require a response value"),
-        targets: targets.clone(),
+        value: value.clone(),
     };
     let options = crate::durable_host::concurrent::AccessClaimOptions {
         invocation_id,
@@ -321,11 +313,32 @@ pub(super) async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
         ..Default::default()
     };
     let live_action = async || {
+        let (environments, environment_id) = accessor.with_tool(|mut access| {
+            let ctx = access.get();
+            (
+                ctx.state.environment_state_service.clone(),
+                ctx.owner_component_metadata().environment_id,
+            )
+        });
+        let (targets, bypass) = match secret_hold_targets_for_value(
+            environments.as_ref(),
+            environment_id,
+            value.value(),
+        )
+        .await
+        {
+            Ok(targets) => targets,
+            Err(WorkerExecutorError::PermissionDenied { .. }) => {
+                return Ok(HostResponseGolemToolResponseSecretHoldAdmission { admitted: false });
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok::<_, anyhow::Error>(HostResponseGolemToolResponseSecretHoldAdmission {
-            admitted: authorize_live_permissions_at_serialized_access(
+            admitted: authorize_live_permissions_at_serialized_access_with(
                 accessor,
                 accessor.getter(),
                 &targets,
+                bypass,
             )
             .await?
             .is_ok(),

@@ -47,6 +47,7 @@ use golem_common::schema::agent::{
 };
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_service_base::config::{BlobStorageConfig, InMemoryBlobStorageConfig};
+use golem_service_base::error::worker_executor::OplogFailure;
 use golem_service_base::model::component::Component;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use std::collections::HashMap;
@@ -842,7 +843,8 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     )));
     let result = worker.lookup_invocation_result(&old_key).await;
     let Err(WorkerExecutorError::OplogFailed {
-        agent_id, details, ..
+        agent_id,
+        failure: OplogFailure::Failed { details },
     }) = result
     else {
         panic!("expected permanent authoritative failure, got {result:?}");

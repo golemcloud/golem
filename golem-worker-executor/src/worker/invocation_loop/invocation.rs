@@ -109,9 +109,9 @@ pub enum AgentStart<Ctx: WorkerCtx> {
     Ended(CommandOutcome),
     /// The export of the invocation runs in the busy period of the agent.
     InFlight(BusyInvocation<Ctx>),
-    /// The invocation runs alone (an external tool or an oplog-processor batch), and other
-    /// invocations of the busy period are in flight, so it waits for the end of the busy
-    /// period. Nothing about it was recorded.
+    /// The invocation runs alone (such as an oplog-processor batch), and other invocations of the busy
+    /// period are in flight, so it waits for the end of the busy period. Nothing about it was
+    /// recorded.
     WaitsForIdle,
 }
 
@@ -401,7 +401,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         }
         let runs_alone = !matches!(
             invocation.invocation,
-            AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. }
+            AgentInvocation::AgentInitialization { .. }
+                | AgentInvocation::AgentMethod { .. }
+                | AgentInvocation::ExternalTool { .. }
         );
         if runs_alone
             && start_in

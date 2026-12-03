@@ -570,6 +570,7 @@ pub struct ExistingAgent {
     pub component_id: ComponentId,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
+    pub retained_start: Option<OplogIndex>,
 }
 
 impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAgent {
@@ -587,7 +588,36 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
             metadata: metadata.try_into()?,
             component_id,
             state_oplog_index,
+            retained_start: None,
         })
+    }
+}
+
+/// What an invocation read takes from the request entry of the invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationCallerRead {
+    /// No caller; the request entry is not read.
+    Skip,
+    /// The caller without claims.
+    Hidden,
+    /// The caller with claims, only when the request entry is still the one at `request_index`,
+    /// which the worker service authorized.
+    Shown { request_index: u64 },
+}
+
+impl InvocationCallerRead {
+    fn claims(self) -> ClaimVisibility {
+        match self {
+            Self::Shown { .. } => ClaimVisibility::Shown,
+            Self::Skip | Self::Hidden => ClaimVisibility::Hidden,
+        }
+    }
+
+    fn expected_request_index(self) -> Option<u64> {
+        match self {
+            Self::Shown { request_index } => Some(request_index),
+            Self::Skip | Self::Hidden => None,
+        }
     }
 }
 
@@ -666,6 +696,7 @@ pub trait WorkerClient: Send + Sync {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent>;
 
@@ -715,7 +746,7 @@ pub trait WorkerClient: Send + Sync {
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         range: Option<OplogRangeRead>,
@@ -834,14 +865,15 @@ pub trait WorkerClient: Send + Sync {
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
 
-    /// `None` when the agent has no invocation with this ID.
+    /// No summary when the agent has no invocation with this ID.
     async fn get_invocation(
         &self,
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>>;
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess>;
 
     /// Lists one page. The agent, environment and caller of `request` are filled in here.
     async fn list_invocations(
@@ -1553,6 +1585,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         let agent_id = *agent_id;
@@ -1565,7 +1598,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     workerexecutor::v1::GetAgentMetadataRequest {
                         agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId::from(agent_id)),
                         environment_id: Some(environment_id.into()),
-                        auth_ctx: Some(auth_ctx.clone().into())
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        include_retained_start,
                     }
                 ))
             },
@@ -1574,14 +1608,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Success(metadata)),
+                        retained_start,
                     } => {
-                        metadata
+                        let mut existing: ExistingAgent = metadata
                             .try_into()
-                            .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))
+                            .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
+                        existing.retained_start = retained_start.map(OplogIndex::from_u64);
+                        Ok(existing)
                     }
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Failure(err)),
+                        ..
                     } => {
                         Err(err.into())
                     }
@@ -1728,7 +1766,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         range: Option<OplogRangeRead>,
@@ -1749,7 +1787,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             move |worker_executor_client| {
                 let request = workerexecutor::v1::GetOplogRequest {
                     agent_id: Some(agent_id.into()),
-                    from_oplog_index: from_oplog_index.into(),
+                    from_oplog_index: from_oplog_index.map(Into::into),
                     cursor: cursor.clone().map(|c| c.into()),
                     count,
                     environment_id: Some(environment_id.into()),
@@ -2381,8 +2419,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>> {
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess> {
         let agent_id = *agent_id;
         let invocation_id = *invocation_id;
         self.call_worker_executor(
@@ -2395,12 +2434,15 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         invocation_id: Some(invocation_id.0.into()),
+                        claims: caller.claims().to_protobuf(),
+                        expected_request_index: caller.expected_request_index(),
+                        include_caller: caller != InvocationCallerRead::Skip,
                     },
                 ))
             },
             |response| match response.into_inner().result {
                 Some(workerexecutor::v1::get_invocation_response::Result::Success(success)) => {
-                    Ok(success.invocation)
+                    Ok(success)
                 }
                 Some(workerexecutor::v1::get_invocation_response::Result::Failure(err)) => {
                     Err(err.into())

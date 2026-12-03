@@ -1302,6 +1302,16 @@ interface oplog {
         delivery: option<list<u8>>,
     }
 
+    record raw-secret-stand-in-created-parameters {
+        timestamp: datetime,
+        mapping: list<u8>,
+    }
+
+    record secret-stand-in-created-parameters {
+        timestamp: datetime,
+        secret: string,
+    }
+
     variant oplog-entry {
         /// The initial agent oplog entry
         create(raw-create-parameters),
@@ -1413,7 +1423,8 @@ interface oplog {
         /// The agent released a host resource and its span closed; the release is not a durable call
         span-closed(raw-span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
-        filesystem-ordering-point(raw-filesystem-ordering-point-parameters)
+        filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
+        secret-stand-in-created(raw-secret-stand-in-created-parameters)
     }
 
     variant public-oplog-entry {
@@ -1527,7 +1538,8 @@ interface oplog {
         /// The agent released a host resource and its span closed; the release is not a durable call
         span-closed(span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
-        filesystem-ordering-point(filesystem-ordering-point-parameters)
+        filesystem-ordering-point(filesystem-ordering-point-parameters),
+        secret-stand-in-created(secret-stand-in-created-parameters)
     }
 
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads

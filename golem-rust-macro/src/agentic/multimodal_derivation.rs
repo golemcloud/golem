@@ -60,7 +60,7 @@ pub fn derive_multimodal(input: TokenStream) -> TokenStream {
 
                 serialize_match_arms.push(quote! {
                     #enum_name::#variant_ident(inner) => {
-                        (#variant_name.to_string(), <#field_type as golem_rust::agentic::Schema>::to_schema_value(inner)?)
+                        (#variant_name.to_string(), <#field_type as golem_rust::IntoSchema>::to_value(inner))
                     }
                 });
 
@@ -70,10 +70,8 @@ pub fn derive_multimodal(input: TokenStream) -> TokenStream {
 
                 from_schema_value_match_arms.push(quote! {
                     #variant_name => {
-                        let val = <#field_type as golem_rust::agentic::Schema>::from_schema_value(
-                            value,
-                            <#field_type as golem_rust::agentic::Schema>::get_type(),
-                        )?;
+                        let val = <#field_type as golem_rust::FromSchema>::from_value(value)
+                            .map_err(|err| err.to_string())?;
                         Ok(#enum_name::#variant_ident(val))
                     }
                 });
@@ -112,7 +110,7 @@ pub fn derive_multimodal(input: TokenStream) -> TokenStream {
                 ]
             }
 
-            fn to_schema_value(self) -> Result<(String, golem_rust::SchemaValue), String> {
+            fn to_schema_value(&self) -> Result<(String, golem_rust::SchemaValue), String> {
                 let result = match self {
                     #(#serialize_match_arms),*
                 };
@@ -125,8 +123,8 @@ pub fn derive_multimodal(input: TokenStream) -> TokenStream {
                 }
             }
 
-            fn from_schema_value(name: String, value: golem_rust::SchemaValue) -> Result<Self, String> {
-                 match name.as_str() {
+            fn from_schema_value(name: &str, value: &golem_rust::SchemaValue) -> Result<Self, String> {
+                 match name {
                     #(#from_schema_value_match_arms),*,
                     _ => return Err(format!("Unknown modality: {}", name))
                  }

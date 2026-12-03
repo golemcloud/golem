@@ -1,0 +1,1821 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::builtin_tools_and_generated_clients::NativePrimaryDisposalGate;
+use super::standalone_fixture::BaselineOwnerComponentService;
+use super::*;
+use golem_common::model::durable_stream::StreamConsumerObservation;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::OplogPayload;
+use golem_common::model::oplog::payload::types::{
+    SerializableHttpMethod, SerializableP3HttpRequestBodyFrame,
+};
+use golem_common::model::oplog::{
+    AgentError, DurableStreamEventSummary, DurableStreamOutcome,
+    HostRequestP3HttpClientRequestBodyFrame, HostRequestP3HttpClientSend, OplogErrorKind,
+};
+use golem_common::model::type_id::TypeId;
+use golem_common::schema::IntoSchema;
+use golem_test_framework::dsl::invocation_session::resume_attach;
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::{OplogRules, OplogView};
+use golem_worker_executor::services::oplog::OplogReadError;
+use golem_worker_executor_test_utils::StoredOplogView;
+use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::assert_worker_error;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
+use serde_json::{Value, json};
+use test_r::{test, timeout};
+
+const REFUSED_INPUT: &str = "missing oplog entries in range [901079..=901080]";
+const REFUSED_STATUS: &str = "missing oplog entries in range [901077..=901078]";
+
+#[derive(IntoSchema)]
+struct ScratchInput {
+    value: String,
+}
+
+#[derive(IntoSchema)]
+struct HeadInput {
+    uri: String,
+}
+
+#[derive(IntoSchema)]
+struct EmptyInput {}
+
+struct NativeReplayEvidence {
+    call: StandaloneToolCall,
+    result: InvocationSessionResult,
+    completed: InvocationSummary,
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_replays_committed_result_without_discovery_or_primary_load(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(last_unique_id, deps, provider, caller, false).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_repairs_an_ambiguous_call_with_the_same_durable_key(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(last_unique_id, deps, provider, caller, true).await
+}
+
+async fn standalone_imported_mcp_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    incomplete_call: bool,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(Value, String)>::new()));
+    let effects = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let first_effect = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let handler = post({
+        let requests = requests.clone();
+        let effects = effects.clone();
+        let first_effect = first_effect.clone();
+        let release_first = release_first.clone();
+        move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let requests = requests.clone();
+            let effects = effects.clone();
+            let first_effect = first_effect.clone();
+            let release_first = release_first.clone();
+            async move {
+                assert_eq!(body["method"], "tools/call");
+                assert_eq!(body["params"]["name"], "upstream-probe");
+                assert_eq!(
+                    body["params"]["arguments"],
+                    json!({"value": "standalone-17"})
+                );
+                let key = headers["idempotency-key"].to_str().unwrap().to_string();
+                assert!(!key.is_empty());
+                effects.lock().unwrap().insert(key.clone());
+                let first = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((body.clone(), key));
+                    requests.len() == 1
+                };
+                if first && incomplete_call {
+                    first_effect.notify_one();
+                    release_first.notified().await;
+                }
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "content": [],
+                        "structuredContent": {"evidence": "leaf(standalone-17)"}
+                    }
+                }))
+            }
+        }
+    });
+    let server = LocalHttpServer::serve(Router::new().route("/mcp", handler)).await?;
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let tool = ToolName::try_from("remote-probe").unwrap();
+    let type_id = TypeId::try_from(17_u32).unwrap();
+    let mut deployment = fixture.tools.deployment.clone();
+    deployment.deployment_revision = 2_u64.try_into().unwrap();
+    deployment.registered_tools.clear();
+    deployment.tool_bindings.clear();
+    deployment.tool_middleware_chains.clear();
+    deployment.mcp_imports = vec![McpImport {
+        url: server.url("/mcp"),
+        auth: None,
+        security_scheme: None,
+        prefix: None,
+        include: None,
+        exclude: None,
+        version: None,
+    }];
+    let source = McpImportSource {
+        environment_id: fixture.context.default_environment_id,
+        deployment_revision: deployment.deployment_revision,
+        import_index: 0,
+        upstream_tool_name: String::new(),
+    };
+    let projected = ProjectedTool::new(
+        &json!({
+            "name": "upstream-probe",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {"evidence": {"type": "string"}},
+                "required": ["evidence"],
+                "additionalProperties": false
+            }
+        }),
+        tool.as_str(),
+        Limits::default(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    fixture.environment.set_mcp_observation(
+        source.clone(),
+        Ok(McpImportObservation {
+            source: source.clone(),
+            protocol_version: golem_mcp_import::transport::PROTOCOL_VERSION.to_string(),
+            tools: vec![projected],
+            diagnostics: Vec::new(),
+        }),
+    );
+    let mut credential_source = source;
+    credential_source.upstream_tool_name = "upstream-probe".into();
+    fixture.environment.set_mcp_credential(
+        credential_source.clone(),
+        golem_service_base::clients::registry::McpRuntimeCredential {
+            credential: None,
+            oauth_grant_generation: None,
+        },
+    );
+    fixture
+        .environment
+        .set_tool_type_id(fixture.context.default_environment_id, tool, type_id);
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    let mut call = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "remote-probe",
+        "",
+        &IdempotencyKey::fresh(),
+        ToolValueInput {
+            value: "standalone-17".into(),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    call.request
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .command_path
+        .clear();
+    let mut success = (!incomplete_call)
+        .then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+    let session = call.attach(&executor).await?;
+    if let Some(success) = success.as_mut() {
+        within(
+            SETTLE_TIMEOUT,
+            "the imported result to reach the commit gate",
+            success.entered(),
+        )
+        .await?;
+    } else {
+        within(
+            SETTLE_TIMEOUT,
+            "the upstream MCP effect to commit",
+            first_effect.notified(),
+        )
+        .await?;
+    }
+    let stored = executor.stored_oplog(&call.owned.agent_id).await;
+    let OplogEntry::Create { parameters, .. } = &stored[0] else {
+        anyhow::bail!("missing canonical Create");
+    };
+    assert_eq!(parameters.owner_kind, OwnerKind::StandaloneTool);
+    let standalone = parameters.standalone_tool.as_ref().unwrap();
+    assert!(standalone.command_path.is_empty());
+    assert_eq!(standalone.invocation_id, call.invocation_id);
+    assert!(matches!(
+        standalone.activation.registered_tool.source,
+        ToolSource::Host { .. }
+    ));
+    let import = standalone.activation.mcp_import.as_ref().unwrap();
+    assert_eq!(import.source, credential_source);
+    assert!(!import.projected_tool.is_empty());
+    let pin = standalone_middleware::accepted_activation(&executor, &call.owned).await?;
+    assert_eq!(pin, standalone.activation);
+    let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    let starts = oplog.starts_of("golem::tool::mcp::call");
+    let start = starts.first().expect("the MCP call must be durable");
+    assert_eq!(
+        !oplog.call(start.oplog_index).ends.is_empty(),
+        !incomplete_call,
+        "the peer effect precedes the MCP End only in the ambiguous window"
+    );
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+        0
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
+    assert_eq!(fixture.environment.mcp_credential_requests().len(), 1);
+
+    let mut server = Some(server);
+    fixture.environment.clear_mcp_observations();
+    if !incomplete_call {
+        fixture.environment.clear_mcp_credentials();
+        drop(server.take());
+    }
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        None,
+    );
+    let stopped = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    if let Some(success) = success.as_mut() {
+        success.abort_as_restart();
+    }
+    stopped.await?;
+    release_first.notify_one();
+    let result = session.result().await?;
+    let Some(invocation_session_result::Result::ToolResult(value)) = result.result.clone() else {
+        anyhow::bail!("expected a tool result: {result:?}");
+    };
+    let value: PublicExternalToolResult = value.try_into().map_err(anyhow::Error::msg)?;
+    let PublicExternalToolResult::Success(value) = value else {
+        anyhow::bail!("imported MCP tool failed: {value:?}");
+    };
+    assert_eq!(
+        value.result.unwrap().value(),
+        &SchemaValue::Record {
+            fields: vec![
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::String("leaf(standalone-17)".into())],
+                },
+                SchemaValue::Variant(VariantValuePayload {
+                    case: 0,
+                    payload: None,
+                }),
+            ],
+        }
+    );
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(call.result(&executor).await?, result);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), if incomplete_call { 2 } else { 1 });
+        assert!(requests.iter().all(|(_, key)| key == &requests[0].1));
+    }
+    assert_eq!(effects.lock().unwrap().len(), 1);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
+    assert_eq!(
+        fixture.environment.mcp_credential_requests().len(),
+        if incomplete_call { 2 } else { 1 }
+    );
+    let entries = executor.stored_oplog(&call.owned.agent_id).await;
+    assert_eq!(entries.invocation_counts().pending, 1);
+    assert_eq!(entries.invocation_counts().started, 1);
+    let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    let loads = Arc::new(AtomicUsize::new(0));
+    let observed = loads.clone();
+    let mut streaming = native_streaming_tool_metadata();
+    streaming.commands.nodes[0].name = "native-streaming".into();
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(environment.clone()),
+        native_tool_metadata: Some(streaming.clone()),
+        configure: Some(Arc::new(|config| {
+            config.oplog.max_operations_before_commit = u64::MAX;
+            config.oplog.max_payload_size = 1024 * 1024;
+            config.retry.max_attempts = 1;
+        })),
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(BaselineOwnerComponentService {
+                inner,
+                owner_loads: observed.clone(),
+                http_port: 0,
+                extra_env: Default::default(),
+                plugins: Default::default(),
+            })
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let tools = BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        context.account_id,
+        "ToolStreamingCaller",
+        streaming,
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, tools.component.id);
+    let type_id =
+        deployment.registered_tools[&ToolName::try_from("native-streaming").unwrap()].type_id;
+    environment.set_tool_deployment(
+        context.default_environment_id,
+        tools.component.id,
+        tools.component.revision,
+        Some(deployment),
+    );
+    let mut call = executor.standalone_tool(
+        &tools.component,
+        type_id,
+        "native-streaming",
+        "run",
+        &IdempotencyKey::fresh(),
+        ToolModeInput {
+            mode: "echo".into(),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let request = call.request.external_tool.as_mut().unwrap();
+    request.stdin = true;
+    request.stdout = true;
+    let mut responses = executor.open_session(call.request).await?;
+    let accepted = responses.message().await?.expect("acceptance");
+    let Some(invocation_response::Response::Accepted(accepted)) = accepted.response else {
+        anyhow::bail!("native session was not accepted: {accepted:?}");
+    };
+    let input = accepted
+        .stream_mappings
+        .iter()
+        .find(|mapping| mapping.tool_byte_stream_role == Some(ToolByteStreamRole::Stdin as i32))
+        .expect("stdin mapping");
+    let started = responses.message().await?.expect("native body checkpoint");
+    assert!(matches!(started.response,
+        Some(invocation_response::Response::OutputItem(ref item)) if item.packed_u8 == b"native:"));
+
+    let host_input = |entry: &OplogEntry| {
+        let OplogEntry::StreamSession { record, .. } = entry else {
+            return false;
+        };
+        let record = match record {
+            OplogPayload::Inline(record) => Some(record.as_ref().clone()),
+            OplogPayload::SerializedInline { bytes, .. } => {
+                golem_common::serialization::deserialize::<StreamSessionRecord>(bytes).ok()
+            }
+            OplogPayload::External { .. } => None,
+        };
+        matches!(record, Some(StreamSessionRecord::ConsumerItemValue(record))
+            if record.observation == StreamConsumerObservation::Host
+                && record.consumer_read_ordinal == 0
+                && record.packed_u8 && record.value == [37])
+    };
+    let (release, receiver) = tokio::sync::oneshot::channel();
+    let disposal = Arc::new(NativePrimaryDisposalGate {
+        owner: call.owned.clone(),
+        entered: tokio::sync::Semaphore::new(0),
+        release: std::sync::Mutex::new(Some(receiver)),
+    });
+    executor.set_worker_deletion_hook(disposal.clone());
+    let mut commit = executor
+        .gate_before_next_oplog_commit(&call.owned.agent_id, host_input)
+        .await;
+    responses
+        .send_request(InvocationRequest {
+            request: Some(invocation_request::Request::InputItem(InputStreamItem {
+                transport_stream_id: input.transport_stream_id,
+                sequence: 0,
+                payload: Some(input_stream_item::Payload::PackedU8(vec![37])),
+                durable_stream_id: input.handle.as_ref().unwrap().stream_id,
+                epoch: accepted.epoch,
+            })),
+        })
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the native stdin journal to reach its commit gate",
+        commit.entered(),
+    )
+    .await?;
+    assert!(host_input(&commit.entry()));
+    let report_outage = commit.release_with_unreadable_commits(OplogReadError::Gap {
+        start: OplogIndex::from_u64(901079),
+        end: OplogIndex::from_u64(901080),
+    });
+    within(
+        SETTLE_TIMEOUT,
+        "the stdin refusal to enter primary disposal",
+        disposal.entered.acquire(),
+    )
+    .await??
+    .forget();
+    assert!(
+        report_outage.injections() >= 2,
+        "the report outage must outlast the producer's successful storage receipt"
+    );
+    drop(report_outage);
+    let recovery_error = |entry: &OplogEntry| {
+        matches!(entry,
+        OplogEntry::Error { kind: OplogErrorKind::Recovery, error: AgentError::InternalError(details), .. }
+            if details.contains(REFUSED_INPUT))
+    };
+    let entries = executor.stored_oplog(&call.owned.agent_id).await;
+    assert!(entries.iter().any(host_input));
+    assert!(!entries.iter().any(recovery_error));
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    assert_eq!(executor.native_test_effect_count(), 1);
+    let late = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    release.send(()).unwrap();
+    within(SETTLE_TIMEOUT, "the stdin late restart to retire", late).await??;
+    executor
+        .wait_for_status(&call.owned, AgentStatus::Failed, SETTLE_TIMEOUT)
+        .await?;
+    let entries = executor.stored_oplog(&call.owned.agent_id).await;
+    assert!(
+        entries.iter().any(recovery_error),
+        "original stdin failure must survive late Restart: {entries:?}"
+    );
+    assert_eq!(entries.invocation_counts().started, 1);
+    assert_eq!(entries.invocation_counts().finished, 0);
+    assert_eq!(executor.native_test_effect_count(), 1);
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    within(SETTLE_TIMEOUT, "the poisoned stdin attachment to report its infrastructure failure", async {
+        loop {
+            match responses.message().await {
+                Err(error) => {
+                    let error = error.downcast::<tonic::Status>()?;
+                    assert_eq!(error.code(), tonic::Code::Internal);
+                    let details: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError =
+                        prost::Message::decode(error.details())?;
+                    assert!(matches!(details.error, Some(
+                        golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::RuntimeError(ref failure)
+                    ) if failure.details.contains(REFUSED_INPUT)
+                        || failure.details.contains("durable stream recovery required")),
+                        "attachment must abort with a typed infrastructure failure: {error:?}, {details:?}");
+                    assert!(error.message().contains(REFUSED_INPUT)
+                        || error.message().contains("durable stream recovery required"));
+                    break;
+                }
+                Ok(Some(response)) => match response.response {
+                    Some(invocation_response::Response::InputAck(ack)) => {
+                        assert_eq!(ack.transport_stream_id, input.transport_stream_id);
+                        assert_eq!(ack.durable_stream_id, input.handle.as_ref().unwrap().stream_id);
+                        assert_eq!(ack.epoch, accepted.epoch);
+                        assert_eq!(ack.highest_contiguous_sequence, 0);
+                        assert_eq!(ack.logical_item_count, 1);
+                    }
+                    Some(invocation_response::Response::StreamEnd(_)) => {}
+                    other => anyhow::bail!("unexpected success or result: {other:?}"),
+                },
+                Ok(None) => anyhow::bail!("poisoned input attachment silently closed"),
+            }
+        }
+        anyhow::Ok(())
+    }).await??;
+    let control_component = executor
+        .component_dep(&context.default_environment_id, caller)
+        .name("ordinary-caller-after-input-refusal")
+        .store()
+        .await?;
+    executor
+        .start_agent(
+            &control_component.id,
+            agent_key!("ToolStreamingCaller", "after-input-refusal"),
+        )
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_interrupt_and_deadline_settle_without_a_primary_store(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_termination(last_unique_id, deps, provider, caller, false, false).await
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_native_deadline_settles_without_a_primary_store(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_termination(last_unique_id, deps, provider, caller, true, false).await
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_native_deadline_status_failure_survives_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_termination(last_unique_id, deps, provider, caller, true, true).await
+}
+
+async fn native_termination(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    deadline: bool,
+    refuse_status: bool,
+) -> anyhow::Result<()> {
+    let failed_session = |entry: &OplogEntry| {
+        matches!(
+            entry,
+            OplogEntry::StreamSession {
+                summary: Some(DurableStreamEventSummary::SessionFinished {
+                    outcome: DurableStreamOutcome::Error,
+                }),
+                ..
+            }
+        )
+    };
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    let loads = Arc::new(AtomicUsize::new(0));
+    let observed = loads.clone();
+    let mut streaming = native_streaming_tool_metadata();
+    streaming.commands.nodes[0].name = "native-streaming".to_string();
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(environment.clone()),
+        native_tool_metadata: Some(streaming.clone()),
+        configure: Some(Arc::new(move |config| {
+            config.limits.max_invocation_duration = deadline.then_some(Duration::from_secs(5));
+            config.retry.max_attempts = 1;
+            config.oplog.max_operations_before_commit = u64::MAX;
+        })),
+        wrap_component_service: Some(Arc::new(move |inner| {
+            Arc::new(BaselineOwnerComponentService {
+                inner,
+                owner_loads: observed.clone(),
+                http_port: 0,
+                extra_env: Default::default(),
+                plugins: Default::default(),
+            })
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let tools = BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        context.account_id,
+        "ToolStreamingCaller",
+        streaming,
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, tools.component.id);
+    let tool = ToolName::try_from("native-streaming").unwrap();
+    let type_id = deployment.registered_tools[&tool].type_id;
+    environment.set_tool_deployment(
+        context.default_environment_id,
+        tools.component.id,
+        tools.component.revision,
+        Some(deployment),
+    );
+    let mut call = executor.standalone_tool(
+        &tools.component,
+        type_id,
+        "native-streaming",
+        "run",
+        &IdempotencyKey::fresh(),
+        ToolModeInput {
+            mode: "wait-cancel".into(),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    call.request.external_tool.as_mut().unwrap().stdout = true;
+    let mut responses = executor.open_session(call.request.clone()).await?;
+    let accepted = responses.message().await?.expect("acceptance");
+    assert!(matches!(
+        accepted.response,
+        Some(invocation_response::Response::Accepted(_))
+    ));
+    let started = responses.message().await?.expect("native body checkpoint");
+    assert!(
+        matches!(started.response, Some(invocation_response::Response::OutputItem(ref item)) if item.packed_u8 == b"native:started")
+    );
+    assert_eq!(executor.native_test_effect_count(), 1);
+    if refuse_status {
+        let mut commit = executor
+            .gate_before_next_oplog_commit(&call.owned.agent_id, failed_session)
+            .await;
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let disposal = Arc::new(NativePrimaryDisposalGate {
+            owner: call.owned.clone(),
+            entered: tokio::sync::Semaphore::new(0),
+            release: std::sync::Mutex::new(Some(receiver)),
+        });
+        executor.set_worker_deletion_hook(disposal.clone());
+        within(
+            SETTLE_TIMEOUT,
+            "the failed native primary to enter disposal",
+            disposal.entered.acquire(),
+        )
+        .await??
+        .forget();
+        assert!(
+            !executor
+                .stored_oplog(&call.owned.agent_id)
+                .await
+                .iter()
+                .any(failed_session),
+            "stream failure settlement must follow bounded primary disposal"
+        );
+        release.send(()).unwrap();
+        within(
+            SETTLE_TIMEOUT,
+            "the failed native session to reach its commit gate",
+            commit.entered(),
+        )
+        .await?;
+        assert!(failed_session(&commit.entry()));
+        let entries = executor.stored_oplog(&call.owned.agent_id).await;
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                ..
+            }
+        )));
+        assert!(!entries.iter().any(failed_session));
+        commit.release_with_unreadable_commit(OplogReadError::Gap {
+            start: OplogIndex::from_u64(901077),
+            end: OplogIndex::from_u64(901078),
+        });
+    }
+    if !deadline {
+        within(
+            SETTLE_TIMEOUT,
+            "the native invocation to stop on interrupt",
+            executor.interrupt(&call.owned),
+        )
+        .await??;
+    }
+    let mut terminals = 0;
+    let mut finished = 0;
+    let mut aborted = false;
+    loop {
+        let response = match within(
+            SETTLE_TIMEOUT,
+            "the native termination frame",
+            responses.message(),
+        )
+        .await?
+        {
+            Ok(Some(response)) => response,
+            Ok(None) => break,
+            Err(error) if refuse_status => {
+                let error = error.downcast::<tonic::Status>()?;
+                let details: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError =
+                    prost::Message::decode(error.details())?;
+                assert_eq!(error.code(), tonic::Code::Internal);
+                let Some(
+                        golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::RuntimeError(failure)
+                    ) = details.error else {
+                        panic!("refused session must carry a typed runtime failure: {details:?}");
+                    };
+                assert!(
+                    failure.details.contains(REFUSED_STATUS)
+                        || failure.details == "durable stream recovery required",
+                    "unexpected refusal failure: {failure:?}"
+                );
+                assert!(error.message().contains(&failure.details), "{error:?}");
+                aborted = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        match response.response {
+            Some(invocation_response::Response::StreamEnd(end)) => {
+                let terminal = StreamTerminal::try_from(end.outcome.expect("terminal"))
+                    .map_err(anyhow::Error::msg)?;
+                assert!(!matches!(terminal, StreamTerminal::Finished));
+                terminals += 1;
+            }
+            Some(invocation_response::Response::Finished(completion)) => {
+                assert_eq!(terminals, 1, "the output terminal must precede completion");
+                assert_eq!(finished, 0);
+                let Some(invocation_session_completion::Outcome::Failure(failure)) =
+                    completion.outcome
+                else {
+                    anyhow::bail!("failed native invocation published success");
+                };
+                if deadline {
+                    assert!(
+                        failure
+                            .message
+                            .contains("configured maximum invocation duration"),
+                        "completion must retain the original deadline: {failure:?}"
+                    );
+                }
+                finished += 1;
+            }
+            Some(invocation_response::Response::Result(result)) => {
+                anyhow::bail!("failed native invocation published a result: {result:?}");
+            }
+            other => anyhow::bail!("unexpected terminal response: {other:?}"),
+        }
+    }
+    if aborted {
+        assert!(refuse_status);
+        assert_eq!(finished, 0);
+    } else {
+        assert_eq!(terminals, 1);
+        assert_eq!(finished, 1);
+    }
+    let expected = if deadline {
+        AgentStatus::Failed
+    } else {
+        AgentStatus::Interrupted
+    };
+    executor
+        .wait_for_status(&call.owned, expected, SETTLE_TIMEOUT)
+        .await?;
+    if refuse_status {
+        let entries = executor.stored_oplog(&call.owned.agent_id).await;
+        assert_eq!(
+            entries.iter().filter(|entry| failed_session(entry)).count(),
+            1
+        );
+        let control_component = executor
+            .component_dep(&context.default_environment_id, caller)
+            .name("ordinary-caller-after-status-refusal")
+            .store()
+            .await?;
+        let control = executor
+            .start_agent(
+                &control_component.id,
+                agent_key!("ToolStreamingCaller", "after-status-refusal"),
+            )
+            .await?;
+        assert_ne!(control, call.owned);
+    }
+    let entries = executor.stored_oplog(&call.owned.agent_id).await;
+    assert_eq!(entries.invocation_counts().started, 1);
+    assert_eq!(entries.invocation_counts().finished, 0);
+    if deadline {
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            OplogEntry::Error {
+                error: golem_common::model::oplog::AgentError::InternalError(_),
+                ..
+            }
+        )));
+    } else {
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::Interrupted { .. }))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    let summary = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await?
+        .expect("the standalone invocation is readable")
+        .expect("the accepted invocation has a summary");
+    assert_eq!(
+        summary.state,
+        if deadline {
+            InvocationLifecycleState::Failed
+        } else {
+            InvocationLifecycleState::Interrupted
+        } as i32
+    );
+    assert_eq!(executor.native_test_effect_count(), 1);
+    drop(responses);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let restored = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await?
+        .expect("the retained standalone invocation is readable")
+        .expect("the accepted invocation survives restart");
+    assert_eq!(restored, summary);
+    assert_eq!(executor.native_test_effect_count(), 0);
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    if refuse_status {
+        let Some(invocation_response::Response::Accepted(accepted)) = accepted.response else {
+            unreachable!();
+        };
+        let mut resume = resume_attach(&call.request, &accepted);
+        resume.expected_callee_fingerprint = accepted.callee_fingerprint;
+        let mut recovered = executor.resume_session(resume).await?;
+        let mut recovered_terminals = 0;
+        let mut recovered_finished = 0;
+        while let Some(response) = within(
+            SETTLE_TIMEOUT,
+            "the recovered native termination frame",
+            recovered.message(),
+        )
+        .await??
+        {
+            match response.response {
+                Some(invocation_response::Response::Accepted(_))
+                | Some(invocation_response::Response::OutputItem(_)) => {}
+                Some(invocation_response::Response::StreamEnd(end)) => {
+                    let terminal = StreamTerminal::try_from(end.outcome.expect("terminal"))
+                        .map_err(anyhow::Error::msg)?;
+                    assert!(!matches!(terminal, StreamTerminal::Finished));
+                    recovered_terminals += 1;
+                }
+                Some(invocation_response::Response::Finished(completion)) => {
+                    assert!(matches!(
+                        completion.outcome,
+                        Some(invocation_session_completion::Outcome::Failure(_))
+                    ));
+                    recovered_finished += 1;
+                }
+                other => anyhow::bail!("unexpected recovered failure response: {other:?}"),
+            }
+        }
+        assert_eq!(recovered_terminals, 1);
+        assert_eq!(recovered_finished, 1);
+        assert_eq!(executor.native_test_effect_count(), 0);
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        fixture.context.account_id,
+        "ToolStreamingCaller",
+        native_streaming_tool_metadata(),
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    let tool = ToolName::try_from("native-durable-helper").unwrap();
+    let type_id = deployment.registered_tools[&tool].type_id;
+    for bindings in deployment.tool_bindings.values_mut() {
+        bindings.get_mut(&tool).unwrap().filesystem_access = ToolFilesystemAccess::Allowed;
+    }
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    drop(executor);
+    let probe = Arc::new(golem_worker_executor_test_utils::NativeScratchProbe {
+        barrier: tokio::sync::Barrier::new(2),
+        reads: Default::default(),
+    });
+    fixture.overrides.native_scratch_probe = Some(probe.clone());
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let values = ["owner-A-short", "owner-B-distinct-long"];
+    let mut calls = Vec::new();
+    let mut gates = Vec::new();
+    let mut sessions = Vec::new();
+    for value in values {
+        let call = executor.standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "scratch",
+            &IdempotencyKey::fresh(),
+            ScratchInput {
+                value: value.into(),
+            }
+            .into_typed_schema_value()?,
+        )?;
+        gates.push(executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+        sessions.push(call.attach(&executor).await?);
+        calls.push(call);
+    }
+    assert_ne!(calls[0].owned.agent_id, calls[1].owned.agent_id);
+    within(
+        SETTLE_TIMEOUT,
+        "both native scratch results to reach their commit gates",
+        async {
+            for gate in &mut gates {
+                gate.entered().await;
+            }
+        },
+    )
+    .await?;
+    {
+        let reads = probe.reads.lock().unwrap();
+        assert_eq!(reads.len(), 2);
+        for value in values {
+            assert!(reads.contains(&(true, value.into(), value.into())));
+        }
+    }
+    for call in &calls {
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            history.count_of(|entry| matches!(
+                entry,
+                PublicOplogEntry::AgentInvocationFinished(_) | PublicOplogEntry::Snapshot(_)
+            )),
+            0
+        );
+        let starts = history.starts_of("golem::entity::invoke");
+        let start = starts.first().expect("native scratch entity Start");
+        let terminal = history
+            .call(start.oplog_index)
+            .end_response::<PublicToolOperationTerminal>()?;
+        assert_eq!(
+            terminal.body_execution,
+            SerializableEntityBodyExecution::Executed
+        );
+        assert!(terminal.result.is_ok());
+    }
+    let mut stopped = Vec::new();
+    for call in &calls {
+        stopped.push(
+            executor
+                .signal_simulated_crash(&call.owned.agent_id)
+                .await?,
+        );
+    }
+    for gate in &mut gates {
+        gate.abort_as_restart();
+    }
+    for receipt in stopped {
+        receipt.await?;
+    }
+    within(
+        SETTLE_TIMEOUT,
+        "both scratch owners to reconstruct their files",
+        async {
+            while probe.reads.lock().unwrap().len() < 4 {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    {
+        let reads = probe.reads.lock().unwrap();
+        assert_eq!(reads.len(), 4);
+        for value in values {
+            assert!(reads.contains(&(false, value.into(), value.into())));
+        }
+    }
+    for (session, value) in sessions.into_iter().zip(values) {
+        let result = session.result().await?;
+        let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+            anyhow::bail!("expected native scratch result");
+        };
+        let result: PublicExternalToolResult = result.try_into().map_err(anyhow::Error::msg)?;
+        let PublicExternalToolResult::Success(result) = result else {
+            anyhow::bail!("native scratch failed: {result:?}");
+        };
+        assert_eq!(
+            result.result.unwrap().value(),
+            &SchemaValue::String(value.into())
+        );
+    }
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    for call in &calls {
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+            1
+        );
+        assert!(history.snapshot_indexes().is_empty());
+        OplogShape::of(&history).assert_settled();
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_crash_windows_keep_one_effect_and_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_crash(last_unique_id, deps, provider, caller, "before-start").await
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_native_http_crash_after_effect_keeps_one_effect_and_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_crash(last_unique_id, deps, provider, caller, "after-effect").await
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_native_http_crash_after_end_keeps_one_effect_and_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_crash(last_unique_id, deps, provider, caller, "after-end").await
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_native_http_crash_after_finished_keeps_one_effect_and_result(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_crash(last_unique_id, deps, provider, caller, "after-finished").await
+}
+
+async fn native_http_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    window: &'static str,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let effects = Arc::new(std::sync::Mutex::new(BTreeSet::<String>::new()));
+    let effect_committed = Arc::new(tokio::sync::Notify::new());
+    let release_first = CancellationToken::new();
+    let handler = axum::routing::head({
+        let requests = requests.clone();
+        let effects = effects.clone();
+        let committed = effect_committed.clone();
+        let release = release_first.clone();
+        move |headers: axum::http::HeaderMap| {
+            let requests = requests.clone();
+            let effects = effects.clone();
+            let committed = committed.clone();
+            let release = release.clone();
+            async move {
+                let key = headers["idempotency-key"].to_str().unwrap().to_string();
+                assert!(!key.is_empty());
+                effects.lock().unwrap().insert(key.clone());
+                let first = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(key);
+                    requests.len() == 1
+                };
+                if first && window == "after-effect" {
+                    committed.notify_one();
+                    release.cancelled().await;
+                }
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    [("x-native-head", "asymmetric-207")],
+                )
+            }
+        }
+    });
+    let server = LocalHttpServer::serve(Router::new().route("/native-effect", handler)).await?;
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        fixture.context.account_id,
+        "ToolStreamingCaller",
+        native_streaming_tool_metadata(),
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    let type_id =
+        deployment.registered_tools[&ToolName::try_from("native-durable-helper").unwrap()].type_id;
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    drop(executor);
+    fixture.overrides.configure = Some(Arc::new(|config| {
+        config.oplog.max_operations_before_commit = u64::MAX;
+    }));
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "native-durable-helper",
+        "head",
+        &IdempotencyKey::fresh(),
+        HeadInput {
+            uri: server.url("/native-effect"),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let mut before_start = if window == "before-start" {
+        Some(
+            executor
+                .gate_before_next_oplog_commit(&call.owned.agent_id, |entry| {
+                    matches!(
+                        entry,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::P3HttpClientSend,
+                            ..
+                        }
+                    )
+                })
+                .await,
+        )
+    } else {
+        None
+    };
+    let mut after_end = (window == "after-end")
+        .then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+    let mut session = Some(call.attach(&executor).await?);
+    let mut finished_result = None;
+    if let Some(gate) = before_start.as_mut() {
+        within(
+            SETTLE_TIMEOUT,
+            "the native HTTP Start to reach its commit gate",
+            gate.entered(),
+        )
+        .await?;
+        assert!(
+            !executor
+                .stored_oplog(&call.owned.agent_id)
+                .await
+                .iter()
+                .any(|entry| matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3HttpClientSend,
+                        ..
+                    }
+                ))
+        );
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(effects.lock().unwrap().is_empty());
+        take_agent_oplog_over_at_epoch(deps, &fixture.context, &call.owned, 1).await?;
+        before_start.take().unwrap().release();
+    } else {
+        if let Some(gate) = after_end.as_mut() {
+            within(
+                SETTLE_TIMEOUT,
+                "the HTTP End to commit before the owner finishes",
+                gate.entered(),
+            )
+            .await?;
+        } else if window == "after-effect" {
+            within(
+                SETTLE_TIMEOUT,
+                "the peer HTTP effect to commit before its response",
+                effect_committed.notified(),
+            )
+            .await?;
+        } else {
+            finished_result = Some(session.take().unwrap().result().await?);
+        }
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        let sends = history.starts_of("http::client::send");
+        let send = sends.first().expect("native HTTP Start is committed");
+        assert_eq!(
+            !history.call(send.oplog_index).ends.is_empty(),
+            window != "after-effect"
+        );
+        assert_eq!(
+            history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                > 0,
+            window == "after-finished"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(effects.lock().unwrap().len(), 1);
+    }
+    {
+        let shutdown = executor.shutdown_and_wait_for_invocation_loops();
+        tokio::pin!(shutdown);
+        let result = match futures::poll!(shutdown.as_mut()) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        };
+        if let Some(gate) = after_end.as_mut() {
+            gate.abort_as_restart();
+        }
+        if let Some(result) = result {
+            result?;
+        } else {
+            shutdown.await?;
+        }
+    }
+    let stored = executor.stored_oplog(&call.owned.agent_id).await;
+    if window == "before-start" {
+        assert!(!stored.iter().any(|entry| matches!(
+            entry,
+            OplogEntry::Start {
+                function_name: HostFunctionName::P3HttpClientSend,
+                ..
+            }
+        )));
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(effects.lock().unwrap().is_empty());
+    } else if window == "after-end" {
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        let sends = history.starts_of("http::client::send");
+        let send = sends.first().expect("native HTTP Start survives shutdown");
+        assert!(!history.call(send.oplog_index).ends.is_empty());
+        assert_eq!(
+            history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+            0
+        );
+    }
+    drop(session);
+    drop(executor);
+    release_first.cancel();
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    if window == "before-start" {
+        let assigned = executor
+            .client
+            .clone()
+            .assign_shards(AssignShardsRequest {
+                shard_epochs: vec![ShardEpochEntry {
+                    shard_id: Some(ProtoShardId { value: 0 }),
+                    epoch: 1,
+                }],
+                number_of_shards: 1,
+                revision: 1,
+                incarnation_id: "5eed0000-0000-4000-8000-000000000002".into(),
+                executor_count: 1,
+            })
+            .await?
+            .into_inner();
+        assert!(matches!(
+            assigned.result,
+            Some(assign_shards_response::Result::Success(_))
+        ));
+    }
+    let result = call.result(&executor).await?;
+    if let Some(original) = finished_result {
+        assert_eq!(result, original);
+    }
+    let Some(invocation_session_result::Result::ToolResult(value)) = result.result.clone() else {
+        anyhow::bail!("expected native HEAD tool result: {result:?}");
+    };
+    let value: PublicExternalToolResult = value.try_into().map_err(anyhow::Error::msg)?;
+    let PublicExternalToolResult::Success(value) = value else {
+        anyhow::bail!("HEAD failed: {value:?}");
+    };
+    assert_eq!(value.result.unwrap().value(), &SchemaValue::U16(207));
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        if window == "after-effect" { 2 } else { 1 }
+    );
+    assert_eq!(effects.lock().unwrap().len(), 1);
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .windows(2)
+            .all(|pair| pair[0] == pair[1])
+    );
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    let sends = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
+                Some((entry.oplog_index, start))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sends.len(), 1);
+    let request =
+        HostRequestP3HttpClientSend::from_value(sends[0].1.request.as_ref().unwrap().value())?;
+    assert_eq!(request.request.method, SerializableHttpMethod::Head);
+    let frames = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::HostStreamFrame(frame) if frame.parent_start_index == sends[0].0 => {
+                Some(frame)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1);
+    let frame = HostRequestP3HttpClientRequestBodyFrame::from_value(frames[0].payload.value())?;
+    assert!(matches!(
+        frame.frame,
+        SerializableP3HttpRequestBodyFrame::End
+    ));
+    assert_eq!(
+        history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+        1
+    );
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_tool_replays_without_loading_a_primary_component(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        fixture.context.account_id,
+        "ToolStreamingCaller",
+        native_streaming_tool_metadata(),
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    let tool = ToolName::try_from("native-durable-helper").unwrap();
+    let type_id = deployment.registered_tools[&tool].type_id;
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    drop(executor);
+    fixture.overrides.configure = Some(Arc::new(|config| {
+        config.oplog.default_snapshotting =
+            golem_worker_executor::services::golem_config::SnapshotPolicy::EveryNInvocation {
+                count: 1,
+            };
+    }));
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "native-durable-helper",
+        "touch",
+        &IdempotencyKey::fresh(),
+        EmptyInput {}.into_typed_schema_value()?,
+    )?;
+    let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
+    let session = call.attach(&executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the native helper result to reach its commit gate",
+        success.entered(),
+    )
+    .await?;
+    assert_eq!(executor.native_test_helper_effect_count(), 1);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let original = executor.stored_oplog(&call.owned.agent_id).await;
+    assert!(
+        !original
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
+    );
+    let stopped = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    success.abort_as_restart();
+    stopped.await?;
+    let result = session.result().await?;
+    assert_eq!(
+        executor.native_test_helper_effect_count(),
+        1,
+        "reconstruction of the unfinished invocation must not repeat the native effect"
+    );
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let completed = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await?
+        .expect("completed native invocation lookup")
+        .expect("completed native invocation exists");
+    within(
+        SETTLE_TIMEOUT,
+        "the native helper to publish its retained terminal",
+        async {
+            while !executor.stop_worker_if_idle(&call.owned).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    executor.retire_unloaded_worker(&call.owned).await?;
+    assert!(!executor.worker_is_cached(&call.owned).await);
+    let before_read = executor.stored_oplog(&call.owned.agent_id).await;
+    let evicted = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await?
+        .expect("evicted native invocation lookup")
+        .expect("evicted native invocation exists");
+    assert_eq!(evicted, completed);
+    assert!(!executor.worker_is_loaded(&call.owned).await);
+    assert_eq!(
+        before_read,
+        executor.stored_oplog(&call.owned.agent_id).await
+    );
+    for error in [
+        executor
+            .fork_worker(&call.owned, REJECTED_OPERATION_CUT)
+            .await
+            .unwrap_err(),
+        executor
+            .auto_update_worker(&call.owned, fixture.tools.component.revision, false)
+            .await
+            .unwrap_err(),
+        executor
+            .manual_update_worker(&call.owned, fixture.tools.component.revision, false)
+            .await
+            .unwrap_err(),
+        executor
+            .snapshot_assisted_update_worker(&call.owned, fixture.tools.component.revision, false)
+            .await
+            .unwrap_err(),
+        executor
+            .revert(
+                &call.owned,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: REJECTED_OPERATION_CUT,
+                }),
+            )
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::NotAnAgent { .. })
+            ),
+            "administrative operations must reject the standalone owner: {error:#}"
+        );
+    }
+    assert_eq!(
+        before_read,
+        executor.stored_oplog(&call.owned.agent_id).await
+    );
+    assert_eq!(executor.native_test_helper_effect_count(), 1);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let executor = executor.restart(Teardown::Drop).await?;
+    verify_native_replay_and_cancellation(
+        executor,
+        fixture,
+        type_id,
+        NativeReplayEvidence {
+            call,
+            result,
+            completed,
+        },
+        deps,
+    )
+    .await
+}
+
+async fn verify_native_replay_and_cancellation(
+    executor: TestWorkerExecutor,
+    fixture: StandaloneFixture,
+    type_id: TypeId,
+    evidence: NativeReplayEvidence,
+    deps: &WorkerExecutorTestDependencies,
+) -> anyhow::Result<()> {
+    let NativeReplayEvidence {
+        call,
+        result,
+        completed,
+    } = evidence;
+    let cold = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await?
+        .expect("cold native invocation lookup")
+        .expect("cold native invocation exists");
+    assert_eq!(cold, completed);
+    assert!(!executor.worker_is_loaded(&call.owned).await);
+    assert_eq!(call.attach(&executor).await?.result().await?, result);
+    assert_eq!(
+        executor.native_test_helper_effect_count(),
+        0,
+        "replay must not repeat the native effect"
+    );
+    assert_eq!(
+        fixture.owner_loads.load(Ordering::SeqCst),
+        0,
+        "Host reconstruction must not fetch a compiled primary component"
+    );
+    let replayed = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        replayed.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
+        1
+    );
+    assert_eq!(
+        replayed.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
+        1
+    );
+    assert!(replayed.snapshot_indexes().is_empty());
+    OplogShape::of(&replayed).assert_settled();
+
+    let mut pending = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "native-durable-helper",
+        "touch",
+        &IdempotencyKey::fresh(),
+        EmptyInput {}.into_typed_schema_value()?,
+    )?;
+    pending.request.mode = ProtoInvocationMode::Schedule as i32;
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    pending.request.schedule_at = Some(prost_types::Timestamp {
+        seconds: due.as_second(),
+        nanos: due.subsec_nanosecond(),
+    });
+    executor
+        .invoke_agent_session(pending.request.clone())
+        .await?;
+    assert!(
+        executor
+            .cancel_invocation(&pending.owned, &pending.invocation_id)
+            .await?
+    );
+    let cancelled = executor
+        .get_invocation(
+            &pending.owned.agent_id,
+            pending.owned.environment_id,
+            pending.invocation_id,
+        )
+        .await?
+        .expect("cancelled native invocation lookup")
+        .expect("cancelled native invocation exists");
+    assert_eq!(cancelled.state, InvocationLifecycleState::Cancelled as i32);
+    assert!(
+        !executor
+            .stored_oplog(&pending.owned.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
+    );
+    assert_eq!(executor.native_test_helper_effect_count(), 0);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let restored_cancelled = executor
+        .get_invocation(
+            &pending.owned.agent_id,
+            pending.owned.environment_id,
+            pending.invocation_id,
+        )
+        .await?
+        .expect("cold cancelled native invocation lookup")
+        .expect("cold cancelled native invocation exists");
+    assert_eq!(restored_cancelled, cancelled);
+    fixture.release_wakes.cancel();
+    let mut retry = pending.request;
+    retry.mode = ProtoInvocationMode::Await as i32;
+    retry.schedule_at = None;
+    let error = executor.invoke_agent_session(retry).await.unwrap_err();
+    assert_worker_error!(error, WorkerExecutorError::InvocationCancelled);
+    let cancelled_history = executor
+        .get_oplog(&pending.owned, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        cancelled_history
+            .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
+        0
+    );
+    OplogRules::of(&cancelled_history).calls_pair_up().check();
+    assert_eq!(executor.native_test_helper_effect_count(), 0);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    verify_native_retention_after_restart(executor, fixture, call, result, deps).await
+}
+
+async fn verify_native_retention_after_restart(
+    executor: TestWorkerExecutor,
+    fixture: StandaloneFixture,
+    call: StandaloneToolCall,
+    result: InvocationSessionResult,
+    deps: &WorkerExecutorTestDependencies,
+) -> anyhow::Result<()> {
+    let original_fingerprint = executor.get_worker_metadata(&call.owned).await?.fingerprint;
+    let storage = fixture.storage.lock().unwrap().clone().unwrap();
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    storage
+        .cancel(&ScheduleId::for_finished_invocation(&call.owned))
+        .await?;
+    assert!(
+        storage
+            .get_action(&ScheduleId::for_finished_invocation(&call.owned))
+            .await?
+            .is_none()
+    );
+
+    let mut expired = fixture.overrides.clone();
+    expired.configure = Some(Arc::new(|config| {
+        config.standalone_tool_invocation_retention = Duration::ZERO;
+        config.oplog.default_snapshotting =
+            golem_worker_executor::services::golem_config::SnapshotPolicy::EveryNInvocation {
+                count: 1,
+            };
+    }));
+    let executor = start_with_overrides(deps, &fixture.context, expired).await?;
+    let _ = executor
+        .get_invocation(
+            &call.owned.agent_id,
+            call.owned.environment_id,
+            call.invocation_id,
+        )
+        .await;
+    wait_for_retention_deletion(&executor, &call.owned).await?;
+    assert!(executor.stored_oplog(&call.owned.agent_id).await.is_empty());
+    assert!(!executor.worker_is_loaded(&call.owned).await);
+    assert_eq!(executor.native_test_helper_effect_count(), 0);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    drop(executor);
+
+    let release_deletion = CancellationToken::new();
+    let mut replacement_overrides = fixture.overrides.clone();
+    replacement_overrides.wrap_scheduler_storage = Some(Arc::new({
+        let release = release_deletion.clone();
+        let storage = fixture.storage.clone();
+        move |inner| {
+            *storage.lock().unwrap() = Some(inner.clone());
+            Arc::new(PausedScheduler {
+                release: release.clone(),
+                invocation_wake: Default::default(),
+                acknowledged: Default::default(),
+            })
+            .wrap_scheduler_storage()(inner)
+        }
+    }));
+    let executor = start_with_overrides(deps, &fixture.context, replacement_overrides).await?;
+    let replacement_result = call.result(&executor).await?;
+    assert_eq!(replacement_result.result, result.result);
+    assert_eq!(replacement_result.agent_id, result.agent_id);
+    assert_eq!(replacement_result.idempotency_key, result.idempotency_key);
+    let replacement = executor.get_worker_metadata(&call.owned).await?;
+    assert_ne!(replacement.fingerprint, original_fingerprint);
+    let storage = fixture.storage.lock().unwrap().clone().unwrap();
+    let schedule_id = ScheduleId::for_finished_invocation(&call.owned);
+    let current_action = serialize(&ScheduledAction::DeleteFinishedInvocation {
+        owned_agent_id: call.owned.clone(),
+        fingerprint: replacement.fingerprint,
+    })
+    .map_err(anyhow::Error::msg)?;
+    within(
+        SETTLE_TIMEOUT,
+        "the replacement owner to schedule its retention and become idle",
+        async {
+            while storage.get_action(&schedule_id).await.unwrap().as_ref() != Some(&current_action)
+            {
+                tokio::task::yield_now().await;
+            }
+            while !executor.stop_worker_if_idle(&call.owned).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    storage.cancel(&schedule_id).await?;
+    let stale_action = serialize(&ScheduledAction::DeleteFinishedInvocation {
+        owned_agent_id: call.owned.clone(),
+        fingerprint: original_fingerprint,
+    })
+    .map_err(anyhow::Error::msg)?;
+    storage
+        .insert(
+            schedule_id,
+            jiff::Timestamp::now(),
+            ShardId::new(0),
+            &stale_action,
+        )
+        .await?;
+    assert_eq!(storage.get_action(&schedule_id).await?, Some(stale_action));
+    release_deletion.cancel();
+    within(
+        SETTLE_TIMEOUT,
+        "the stale deletion timer to be consumed",
+        async {
+            while storage.get_action(&schedule_id).await.unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    assert_eq!(
+        executor.get_worker_metadata(&call.owned).await?.fingerprint,
+        replacement.fingerprint
+    );
+    assert_eq!(executor.native_test_helper_effect_count(), 1);
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    Ok(())
+}

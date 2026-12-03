@@ -18,6 +18,7 @@ pub(crate) mod native_head_test_support;
 mod rebuild;
 mod replay;
 mod request_body;
+mod request_write;
 mod response_body;
 mod send;
 mod serialization;

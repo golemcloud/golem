@@ -27,7 +27,7 @@ use golem_common::model::error::ErrorsBody;
 use golem_common::model::error::ForbiddenErrorBody;
 use golem_common::model::security_scheme::SecuritySchemeId;
 use golem_service_base::clients::registry::RegistryServiceError;
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
 use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::model::auth::denial::{DenialRenderer, FORBIDDEN_MESSAGE, UnknownId};
 use poem_openapi::ApiResponse;
@@ -368,6 +368,10 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::StaleCursor { .. } => {
                 Self::bad_request(api::error_code::STALE_CURSOR, error)
             }
+            WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Expired { .. },
+                ..
+            } => Self::bad_request(api::error_code::OPLOG_EXPIRED, error),
             WorkerExecutorError::AgentNotFound { agent_id } => {
                 RestDenials.unknown(&UnknownId::new(DesignatedKind::Agent, agent_id))
             }
@@ -862,6 +866,9 @@ mod tests {
             }
         }
     }
+
+    #[path = "retention/tests.rs"]
+    mod retention;
 
     #[test]
     fn internal_worker_executor_error_still_maps_to_internal_error() {

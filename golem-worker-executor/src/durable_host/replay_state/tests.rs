@@ -3370,6 +3370,52 @@ async fn start_claim_reports_matching_deleted_region_while_replay_continues() {
     ));
 }
 
+/// The skipped region of a snapshot starts at index 2 and can hold the retained start. A claim
+/// that misses reads the region from the retained start, so it finds the matching `Start` in the
+/// retained part of the region. The replay recovers from the snapshot at the end of the region,
+/// so its metadata scan starts after the region.
+#[test]
+async fn start_claim_reads_a_skipped_region_from_the_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, idx};
+
+    let retained = RetainedOplog::new().await;
+    retained
+        .add([
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            start_with_parent(1),
+        ])
+        .await;
+    retained.advance(3).await;
+    let skipped = DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]);
+    let rs = test_replay_state(
+        retained.owned_agent_id.clone(),
+        retained.open().await,
+        skipped,
+        Some(idx(3)),
+    )
+    .await
+    .unwrap();
+
+    let outcome = rs
+        .claim_start_or_replay_end(StartClaim::unowned(
+            &HostFunctionName::MonotonicClockNow,
+            &DurableFunctionType::ReadLocal,
+        ))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        outcome,
+        ReplayStartClaimOutcome::DeletedRegion { start_index } if start_index == idx(3)
+    ));
+}
+
 #[test]
 async fn identity_claim_includes_replay_target_after_full_scan_chunk() {
     let mut entries = Vec::with_capacity(CHUNK_SIZE as usize + 2);
@@ -7258,6 +7304,123 @@ fn unpinned_wallet_pin() -> InvocationWalletPin {
 
 fn unpinned_invocation_started() -> OplogEntry {
     invocation_started(unpinned_wallet_pin())
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn deferred_observation_missing_contents_does_not_claim_distinct_id_trailers() {
+    let id = test_invocation_id(7);
+    let trailers_id = test_invocation_id(8);
+    let mut start = start_named(HostFunctionName::P3HttpRequestTrailersWrite);
+    let OplogEntry::Start { invocation_id, .. } = &mut start else {
+        unreachable!()
+    };
+    *invocation_id = Some(trailers_id);
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        unpinned_invocation_started(),
+        start,
+        end_for(3, 23),
+    ])
+    .await;
+    enter_invocation(&rs).await;
+    let mut contents = Box::pin(
+        rs.claim_start_for_store_with_observation(
+            StartClaim::unowned(
+                &HostFunctionName::P3HttpRequestContentsWrite,
+                &DurableFunctionType::ReadLocal,
+            )
+            .with_invocation_id(Some(id)),
+            false,
+            |_, _| {},
+            None,
+            true,
+        ),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), contents.as_mut())
+            .await
+            .is_err()
+    );
+    let ReplayStartClaimOutcome::Claimed { handle, .. } = rs
+        .claim_start_or_replay_end(
+            StartClaim::unowned(
+                &HostFunctionName::P3HttpRequestTrailersWrite,
+                &DurableFunctionType::ReadLocal,
+            )
+            .with_invocation_id(Some(trailers_id)),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the missing contents observation must leave the trailers Start unclaimed");
+    };
+    assert_eq!(handle.start_idx(), OplogIndex::from_u64(3));
+    rs.await_resolution(handle).await.unwrap();
+    assert!(matches!(
+        contents.await.unwrap(),
+        ReplayStartClaimOutcome::ReplayEnded
+    ));
+
+    for (function, parent, mismatched) in [
+        (
+            HostFunctionName::P3HttpRequestContentsWrite,
+            Some(OplogIndex::from_u64(2)),
+            StartIdentityField::Parent,
+        ),
+        (
+            HostFunctionName::P3HttpRequestTrailersWrite,
+            None,
+            StartIdentityField::FunctionName,
+        ),
+    ] {
+        let mut start = start_named(function.clone());
+        let OplogEntry::Start {
+            invocation_id,
+            parent_start_index,
+            ..
+        } = &mut start
+        else {
+            unreachable!()
+        };
+        *invocation_id = Some(id);
+        *parent_start_index = parent;
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            unpinned_invocation_started(),
+            start,
+            end_for(3, 23),
+        ])
+        .await;
+        enter_invocation(&rs).await;
+        let result = rs
+            .claim_start_for_store_with_observation(
+                StartClaim::unowned(
+                    &HostFunctionName::P3HttpRequestContentsWrite,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .with_invocation_id(Some(id)),
+                false,
+                |_, _| {},
+                None,
+                true,
+            )
+            .await;
+        match result {
+            Err(error) => assert_start_divergence(
+                &error,
+                3,
+                function,
+                HostFunctionName::P3HttpRequestContentsWrite,
+                &[mismatched],
+            ),
+            _ => panic!("a different function or parent with the same identity must diverge"),
+        }
+    }
 }
 
 #[test]
@@ -19380,4 +19543,37 @@ async fn a_filesystem_ordering_point_of_an_abandoned_operation_is_inert() {
     let (index, entry) = rs.get_oplog_entry(None).await.unwrap();
     assert_eq!(index, OplogIndex::from_u64(4));
     assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_scan_that_ends_at_index_0_reads_nothing() {
+    let (rs, oplog) = replay_state_and_oplog_over(vec![start_now()]).await;
+    let reads = oplog.reads.lock().unwrap().clone();
+
+    let result = rs
+        .cursor
+        .scan_oplog(
+            OplogIndex::INITIAL,
+            OplogIndex::NONE,
+            &DeletedRegions::default(),
+            None,
+            OplogIndex::INITIAL,
+            |_, _, _| true,
+            |_, _, _| true,
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        OplogEntryLookupResult::NotFound {
+            violates_for_all: false
+        }
+    ));
+    assert_eq!(
+        *oplog.reads.lock().unwrap(),
+        reads,
+        "a scan with no index before its end reads no entry"
+    );
 }

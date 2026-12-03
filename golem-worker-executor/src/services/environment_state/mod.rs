@@ -19,6 +19,7 @@ use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
     CanonicalAgentSecretPath,
 };
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
@@ -437,6 +438,17 @@ pub fn get_accessible_tool_from_deployment(
 
 #[async_trait]
 pub trait EnvironmentStateService: Send + Sync {
+    /// Resolve current ownership without the deployment cache or an environment View grant.
+    /// The caller must subsequently authorize the concrete resource, before reading its value.
+    async fn get_environment_owner(
+        &self,
+        _environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        Err(WorkerExecutorError::unknown(
+            "environment owner lookup is unavailable",
+        ))
+    }
+
     /// Get the current deployment of the agent.
     /// Will return None if there is no current deployment.
     async fn get_agent_deployment(
@@ -724,6 +736,19 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
             .resolve_tool_type_id(environment_id, name)
             .await
             .map_err(ToolDiscoveryError::Mcp)
+    }
+
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        match self.client.get_environment_owner(environment_id).await {
+            Ok(owner) => Ok(Some(owner)),
+            Err(RegistryServiceError::NotFound(_)) => Ok(None),
+            Err(error) => Err(WorkerExecutorError::runtime(format!(
+                "Failed to get environment owner: {error}"
+            ))),
+        }
     }
 
     async fn get_mcp_runtime_credential(

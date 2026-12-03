@@ -292,7 +292,10 @@ stderr while draining both outputs concurrently with stdin.
 
 `worker/invocation.rs` drives `invoke_external_tool` through a registered `NativeToolTask` under
 the same invocation start, deadline, principal/scope, tail settlement and committed completion as
-methods. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
+methods. On an agent that is not serial, `spawn_export` spawns a Store task of the busy period,
+scoped to the tool invocation's own key, that runs the same task inline
+(`ExternalToolCall::run_in_task`), so its body overlaps the agent's methods and other tool
+invocations, and a host error of the body names the tool invocation in the `Error` entry. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
 idle-store deadlock. Native dispatch uses the same entity boundary without an outer call-tool
 `Start`; its root result is delivered directly, with no guest completion marker. Replay runs the
 dispatcher again using the activation pinned when the invocation was accepted and reconstructs
@@ -808,6 +811,6 @@ active_stream_crash_replays_pinned_activation_with_fresh_attachments,
 deterministic_stream_crash_checkpoint_matrix,
 capable_terminal_lane_return_and_delayed_publication_survive_crash}` and
 `tests/tool_discovery.rs`. These use an in-process tokio crash-checkpoint server
-(`start_crash_checkpoint_server`), so they stay within the no-external-process rule.
+(`CrashCheckpointServer` from `golem-worker-executor-test-utils`), so they stay within the no-external-process rule.
 Middleware tests in `tests/tool_streaming.rs` additionally cover pinned multilayer traversal,
 overlapping calls, detached observers, typed input/output projections and restart between items.

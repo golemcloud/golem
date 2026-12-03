@@ -20,6 +20,7 @@ use crate::services::agent_filesystem::{
 use golem_common::model::component::ComponentId;
 use golem_common::model::oplog::{FilesystemSnapshotName, ReplayStep, StartIdentityField};
 use golem_common::model::{AssistedSelection, UsableAutomaticSnapshot};
+use golem_service_base::error::worker_executor::OplogFailure;
 use std::path::Path;
 use test_r::test;
 
@@ -2620,8 +2621,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
         .for_each(|(index, error)| {
             let WorkerExecutorError::OplogFailed {
                 agent_id: failed,
-                details,
-                ..
+                failure: OplogFailure::Failed { details },
             } = &error
             else {
                 panic!("expected the read error of entry {index}, got {error:?}");

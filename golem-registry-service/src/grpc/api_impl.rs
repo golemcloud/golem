@@ -22,6 +22,7 @@ use crate::services::component_resolver::ComponentResolverService;
 use crate::services::deployment::{
     DeployedMcpService, DeployedRoutesService, DeploymentError, DeploymentService,
 };
+use crate::services::environment::EnvironmentService;
 use crate::services::environment_state::EnvironmentStateService;
 use crate::services::mcp_import::{McpImportResolver, McpImportResolverError};
 use crate::services::mcp_oauth::McpOAuthService;
@@ -88,6 +89,10 @@ use golem_api_grpc::proto::golem::registry::v1::{
     revoke_card_response, update_worker_connection_limit_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
+    GetEnvironmentOwnerRequest, GetEnvironmentOwnerResponse, GetEnvironmentOwnerSuccessResponse,
+    get_environment_owner_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
     GetMcpRuntimeCredentialRequest, GetMcpRuntimeCredentialResponse, McpRuntimeBasicCredential,
     McpRuntimeCredential, ReportMcpResourceUnauthorizedRequest,
     ReportMcpResourceUnauthorizedResponse, ResolveMcpImportRequest, ResolveMcpImportResponse,
@@ -106,6 +111,7 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
@@ -143,6 +149,7 @@ pub struct RegistryServiceGrpcApi {
     deployment_service: Arc<DeploymentService>,
     deployed_routes_service: Arc<DeployedRoutesService>,
     deployed_mcp_service: Arc<DeployedMcpService>,
+    environment_service: Arc<EnvironmentService>,
     environment_state_service: Arc<EnvironmentStateService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     registry_change_repo: Arc<dyn RegistryChangeRepo>,
@@ -163,6 +170,7 @@ impl RegistryServiceGrpcApi {
         deployment_service: Arc<DeploymentService>,
         deployed_routes_service: Arc<DeployedRoutesService>,
         deployed_mcp_service: Arc<DeployedMcpService>,
+        environment_service: Arc<EnvironmentService>,
         environment_state_service: Arc<EnvironmentStateService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         registry_change_repo: Arc<dyn RegistryChangeRepo>,
@@ -181,6 +189,7 @@ impl RegistryServiceGrpcApi {
             deployment_service,
             deployed_routes_service,
             deployed_mcp_service,
+            environment_service,
             environment_state_service,
             registry_change_notifier,
             registry_change_repo,
@@ -956,6 +965,32 @@ impl RegistryServiceGrpcApi {
 
         Ok(GetCurrentEnvironmentStateSuccessResponse {
             environment_state: Some(environment_state.try_into()?),
+        })
+    }
+
+    async fn get_environment_owner_internal(
+        &self,
+        request: GetEnvironmentOwnerRequest,
+    ) -> Result<GetEnvironmentOwnerSuccessResponse, GrpcApiError> {
+        let environment_id = request
+            .environment_id
+            .ok_or("missing environment_id field")?
+            .try_into()?;
+        let EnvironmentOwnerPattern::Environment {
+            account,
+            application,
+            environment,
+        } = self
+            .environment_service
+            .get_owner_unchecked(environment_id)
+            .await?
+        else {
+            return Err("expected concrete environment owner".into());
+        };
+        Ok(GetEnvironmentOwnerSuccessResponse {
+            account: account.to_string(),
+            application: application.to_string(),
+            environment: environment.to_string(),
         })
     }
 
@@ -2001,6 +2036,29 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         };
 
         Ok(Response::new(GetCurrentEnvironmentStateResponse {
+            result: Some(response),
+        }))
+    }
+
+    async fn get_environment_owner(
+        &self,
+        request: Request<GetEnvironmentOwnerRequest>,
+    ) -> Result<Response<GetEnvironmentOwnerResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "get_environment_owner",
+            environment_id = EnvironmentId::render_proto(request.environment_id),
+        );
+        let response = match self
+            .get_environment_owner_internal(request)
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r))
+        {
+            Ok(result) => get_environment_owner_response::Result::Success(result),
+            Err(error) => get_environment_owner_response::Result::Error(error.into()),
+        };
+        Ok(Response::new(GetEnvironmentOwnerResponse {
             result: Some(response),
         }))
     }

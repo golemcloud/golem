@@ -391,6 +391,8 @@ pub(crate) struct AccessClaimOptions {
     /// Ownership propagated from a resource created by an earlier observational call. When absent,
     /// initiation captures the current custom-invocation task context.
     pub(crate) observational_owner: Option<OplogIndex>,
+    /// A background observation whose Start is recorded only when its input is ready.
+    pub(crate) deferred_observation: bool,
     pub(crate) scope_replay_recovery: ScopeReplayRecovery,
     /// Set by a durable scope owner that re-executes its effect call-locally (see
     /// [`ScopeReplayRecovery::Reexecute`]) on the children it records inside that scope: a child
@@ -620,36 +622,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = ctx.state.oplog.read(self.start_idx).await?;
-        let OplogEntry::Start {
-            request: Some(request),
-            ..
-        } = entry
-        else {
-            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                format!("{entry:?}"),
-                format!("Start with request at {}", self.start_idx),
-            ));
-        };
-        let request = download_recorded_request(
-            &*ctx.state.oplog,
-            &ctx.state.owned_agent_id.agent_id,
-            self.start_idx,
-            request,
-        )
-        .await?;
-        Pair::Req::try_from(request).map_err(|actual| {
-            WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                Pair::FQFN.to_string(),
-                actual,
-            )
-        })
+        self.load_recorded_request(ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
+            .await
     }
 
-    /// The request recorded in the claimed `Start`, read through an accessor.
-    pub async fn recorded_request_access<T, D, Ctx>(
+    pub(crate) async fn recorded_request_access<T, D, Ctx>(
         &self,
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -664,6 +641,17 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             let ctx = get_ctx(access.data_mut());
             (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
         });
+        self.load_recorded_request(oplog, agent_id).await
+    }
+
+    async fn load_recorded_request(
+        &self,
+        oplog: Arc<dyn crate::services::oplog::Oplog>,
+        agent_id: golem_common::model::AgentId,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
         let entry = oplog.read(self.start_idx).await?;
         let OplogEntry::Start {
             request: Some(request),

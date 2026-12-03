@@ -23,12 +23,15 @@ use crate::api::invocation::{
     InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
     InvocationToolResult,
 };
+use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_common::SafeDisplay;
 use golem_common::model::authority::{CatalogOperation, Resource};
-use golem_common::model::caller::Caller;
-use golem_common::model::card::{AgentInvocationIdPattern, AgentResourcePattern, AgentVerb};
+use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
+use golem_common::model::card::{
+    AgentInvocationIdPattern, AgentResourcePattern, AgentVerb, OplogResourcePattern,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::{
@@ -41,6 +44,10 @@ use golem_service_base::model::auth::surface::Surface;
 use jiff::Timestamp;
 use std::time::SystemTime;
 use tracing::warn;
+
+/// The most request entries that one shown-claims read authorizes. The request entry of an
+/// invocation changes once, when a pending invocation starts.
+const MAX_CLAIMS_READS: usize = 3;
 
 /// The filters and page of an invocation listing.
 #[derive(Debug, Clone, Default)]
@@ -59,28 +66,111 @@ impl WorkerService {
         &self,
         environment_id: EnvironmentId,
         invocation_id: &OwnedInvocationId,
+        claims: ClaimVisibility,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<Invocation> {
+        self.read_invocation(
+            environment_id,
+            invocation_id,
+            Some(claims),
+            auth_ctx,
+            surface,
+        )
+        .await
+    }
+
+    /// The invocation, with its caller unless `caller_claims` is `None`.
+    async fn read_invocation(
+        &self,
+        environment_id: EnvironmentId,
+        invocation_id: &OwnedInvocationId,
+        caller_claims: Option<ClaimVisibility>,
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<Invocation> {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
             .await?;
+        let read = AgentAccess::on_named_invocation(
+            CatalogOperation::ReadInvocation,
+            invocation_id,
+            AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
+        );
         let agent = self
-            .agent_for_invocation_read(
-                environment_id,
+            .agent_for_invocation_read(environment_id, &agent_id, &auth_ctx, &read, surface)
+            .await?;
+        let mut details = self
+            .worker_client
+            .get_invocation(
                 &agent_id,
+                &invocation_id.id(),
+                environment_id,
+                // A shown-claims read takes its caller from the authorized reads below.
+                match caller_claims {
+                    Some(ClaimVisibility::Hidden) => InvocationCallerRead::Hidden,
+                    Some(ClaimVisibility::Shown) | None => InvocationCallerRead::Skip,
+                },
+                auth_ctx.clone(),
+            )
+            .await?;
+        // A pending invocation's request entry changes when it starts. A shown-claims read of a
+        // changed entry gets no caller, so the new entry is authorized and read again.
+        let mut authorized = Vec::new();
+        while caller_claims.is_some_and(|claims| claims.is_shown())
+            && let Some(index) = details.request_index
+            && !authorized.contains(&index)
+        {
+            if authorized.len() == MAX_CLAIMS_READS {
+                return Err(WorkerServiceError::Internal(format!(
+                    "the request entry of invocation {invocation_id} kept changing"
+                )));
+            }
+            self.managed_agent(
+                &agent.agent_id,
+                Some(agent.metadata.fingerprint),
                 &auth_ctx,
-                &AgentAccess::on_named_invocation(
-                    CatalogOperation::ReadInvocation,
-                    invocation_id,
-                    AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
+                &AgentAccess::new(
+                    CatalogOperation::ReadAgentOplog,
+                    Resource::None,
+                    [AgentPermission::Oplog(OplogResourcePattern::range(
+                        Some(index),
+                        Some(index),
+                    ))],
                 ),
                 surface,
             )
-            .await?;
-        let summary = self
-            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
-            .await?;
+            .await
+            // The oplog read is decided on the agent, but the request names the invocation, so a
+            // denial answers as an unknown invocation, as a denial of the read itself does.
+            .map_err(|error| match error {
+                WorkerServiceError::AgentAccessDenied { agent_id, .. } => read.denied(agent_id),
+                error => error,
+            })?;
+            authorized.push(index);
+            details = self
+                .worker_client
+                .get_invocation(
+                    &agent_id,
+                    &invocation_id.id(),
+                    environment_id,
+                    InvocationCallerRead::Shown {
+                        request_index: index,
+                    },
+                    auth_ctx.clone(),
+                )
+                .await?;
+        }
+        let proto_summary = details
+            .invocation
+            .ok_or_else(|| WorkerServiceError::InvocationNotFound(invocation_id.to_string()))?;
+        let caller = details
+            .caller
+            .map(PublicCaller::try_from)
+            .transpose()
+            .map_err(WorkerServiceError::Internal)?;
+        let mut summary = summary_from_proto(&agent_id, environment_id, proto_summary)?;
+        summary.invocation_id = invocation_id.to_string();
         let result = match summary.state {
             InvocationState::Completed
             | InvocationState::BackgroundFailed
@@ -90,7 +180,11 @@ impl WorkerService {
             }
             _ => None,
         };
-        Ok(Invocation { summary, result })
+        Ok(Invocation {
+            summary,
+            result,
+            caller,
+        })
     }
 
     pub async fn list_invocations(
@@ -313,7 +407,7 @@ impl WorkerService {
                     let id =
                         OwnedInvocationId::new(InvocationOwner::Tool(tool_name.clone()), unique);
                     match self
-                        .get_invocation(environment_id, &id, auth_ctx.clone(), surface)
+                        .read_invocation(environment_id, &id, None, auth_ctx.clone(), surface)
                         .await
                     {
                         Ok(found) => matches.push(found.summary),
@@ -521,8 +615,15 @@ impl WorkerService {
     ) -> WorkerResult<InvocationSummary> {
         let summary = self
             .worker_client
-            .get_invocation(agent_id, &invocation_id.id(), environment_id, auth_ctx)
+            .get_invocation(
+                agent_id,
+                &invocation_id.id(),
+                environment_id,
+                InvocationCallerRead::Skip,
+                auth_ctx,
+            )
             .await?
+            .invocation
             .ok_or_else(|| WorkerServiceError::InvocationNotFound(invocation_id.to_string()))?;
         let mut summary = summary_from_proto(agent_id, environment_id, summary)?;
         summary.invocation_id = invocation_id.to_string();

@@ -324,7 +324,7 @@ mod provisional_dynamic_retry_tests {
                 .set_metadata_component_revision(harness.component_revision);
             let mut metadata = harness
                 .worker_client
-                .get_metadata(&owner, harness.environment_id, auth.clone())
+                .get_metadata(&owner, harness.environment_id, false, auth.clone())
                 .await
                 .unwrap();
             *harness
@@ -642,7 +642,7 @@ mod provisional_dynamic_retry_tests {
             .set_metadata_component_revision(harness.component_revision);
         let mut metadata = harness
             .worker_client
-            .get_metadata(&original.0, harness.environment_id, auth.clone())
+            .get_metadata(&original.0, harness.environment_id, false, auth.clone())
             .await
             .unwrap();
         *harness
@@ -792,7 +792,7 @@ mod provisional_dynamic_retry_tests {
             .set_metadata_component_revision(harness.component_revision);
         let mut metadata = harness
             .worker_client
-            .get_metadata(&owner, harness.environment_id, auth.clone())
+            .get_metadata(&owner, harness.environment_id, false, auth.clone())
             .await
             .unwrap();
         *harness

@@ -6624,6 +6624,7 @@
         }
       }
     },
+    "serial": true,
     "snapshotting": {
       "type": "Disabled"
     },
@@ -13180,6 +13181,7 @@
         }
       }
     },
+    "serial": true,
     "snapshotting": {
       "type": "Disabled"
     },

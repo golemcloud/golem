@@ -25,6 +25,7 @@
 /// the host checks the card at every use of its handle. Host traps (for example
 /// an unknown handle, or a revoked or expired card, passed to `id`, `parents`
 /// or `expires_at`) are not represented here; they stop the invocation.
+#derive(Eq, Debug)
 pub(all) suberror PermissionError {
   NotPermitted(String)
   LowerBoundTooBroad(String)
@@ -38,7 +39,7 @@ pub(all) suberror PermissionError {
   InvalidVerb(String)
   InvalidOwner(String)
   InvalidRecipient(String)
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend PermissionError with Eq::{equal, not_equal}
@@ -125,13 +126,14 @@ fn[T] lift_result(
 ///|
 /// One grant pattern: a resource class, owner and recipient paths, a verb and a
 /// resource-id pattern. A grant is a request; the host validates it.
+#derive(Eq, Hash, Debug)
 pub(all) struct PatternGrant {
   class : String
   owner : String
   recipient : String
   verb : String
   resource_id : String
-} derive(Eq, Hash, Debug)
+}
 
 ///|
 pub extend PatternGrant with Eq::{equal, not_equal}
@@ -176,12 +178,13 @@ fn grants_from_raw(grants : Array[@raw.PatternGrant]) -> Array[PatternGrant] {
 
 ///|
 /// The four grant lists of a card's lattice, as returned by `inspect`.
+#derive(Eq, Debug)
 pub(all) struct CardView {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend CardView with Eq::{equal, not_equal}
@@ -196,12 +199,13 @@ pub extend CardView with Debug::{to_repr}
 /// to retain and the negative lists name the denials to add. For
 /// `derive_from_wallet` and `derive_scope` the four lists are the complete
 /// requested lattice.
+#derive(Eq, Debug)
 pub(all) struct Bounds {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend Bounds with Eq::{equal, not_equal}
@@ -226,9 +230,10 @@ pub fn Bounds::new(
 /// The host accepts only the `PnDTnHnMnS` form: days, hours, minutes and
 /// seconds, for example `"P1DT2H"` or `"PT30S"`. It rejects year, month and
 /// week units and malformed values with `PermissionError::InvalidPattern`.
+#derive(Eq, Debug)
 pub struct Lifespan {
   priv iso_8601 : String
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend Lifespan with Eq::{equal, not_equal}
@@ -325,10 +330,11 @@ fn duration_to_iso8601(magnitude : UInt64) -> String {
 
 ///|
 /// A point in time as seconds and nanoseconds since the Unix epoch.
+#derive(Eq, Compare, Debug)
 pub(all) struct Timestamp {
   seconds : Int64
   nanoseconds : UInt32
-} derive(Eq, Compare, Debug)
+}
 
 ///|
 pub extend Timestamp with Eq::{equal, not_equal}
@@ -341,10 +347,11 @@ pub extend Timestamp with Debug::{to_repr}
 
 ///|
 /// A token that changes whenever the set of cards in the wallet changes.
+#derive(Eq, Debug)
 pub(all) struct WalletVersionToken {
   wallet_id_hash : Bytes
   generation : UInt64
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend WalletVersionToken with Eq::{equal, not_equal}
@@ -354,10 +361,11 @@ pub extend WalletVersionToken with Debug::{to_repr}
 
 ///|
 /// A resource class known to the permission kernel, with its verbs.
+#derive(Eq, Debug)
 pub(all) struct KernelModule {
   class_name : String
   verbs : Array[String]
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend KernelModule with Eq::{equal, not_equal}
@@ -370,11 +378,12 @@ pub extend KernelModule with Debug::{to_repr}
 ///
 /// The host currently accepts only `Agent` targets. `Account` and `App`
 /// targets fail with `PermissionError::NotPermitted`.
+#derive(Eq, Debug)
 pub(all) enum Holder {
   Account(@schema.Uuid)
   App(@schema.Uuid)
   Agent(@schema.AgentId)
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend Holder with Eq::{equal, not_equal}

@@ -28,9 +28,9 @@ pub(crate) use conversion::with_expected_request;
 use invocation::{agent_invocation_result_to_public, agent_invocation_to_public};
 pub use reading::{
     PublicOplogRangePage, check_oplog_cursor_query, find_component_revision_at,
-    get_public_oplog_chunk, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
-    search_public_oplog, search_public_oplog_page,
+    get_guest_oplog_chunk, get_public_oplog_chunk, get_public_oplog_entry, get_public_oplog_page,
+    get_public_oplog_range_page, guest_search_start, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, search_guest_oplog, search_public_oplog, search_public_oplog_page,
 };
 use snapshots::raw_snapshot_to_public;
 
@@ -64,9 +64,10 @@ use golem_common::model::oplog::public_oplog_entry::{
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
     RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
-    StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
+    RolledBackRemoteTransactionParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
+    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
+    SuspendParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,

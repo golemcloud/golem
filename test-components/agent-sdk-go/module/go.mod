@@ -28,9 +28,9 @@ tool github.com/bytecodealliance/componentize-go
 //
 // The SDK depends on core, and a `replace` in a dependency's go.mod is ignored,
 // so this module has to name core itself.
-replace github.com/golemcloud/golem/sdks/go/golem => /home/user/workspace/repo/sdks/go/golem
+replace github.com/golemcloud/golem/sdks/go/golem => ../../../sdks/go/golem
 
-replace github.com/golemcloud/golem/sdks/go/core => /home/user/workspace/repo/sdks/go/core
+replace github.com/golemcloud/golem/sdks/go/core => ../../../sdks/go/core
 
 // Golem's fork of the bindings' async runtime, as in every Go component.
 replace go.bytecodealliance.org/pkg => github.com/golemcloud/go-pkg v0.2.3-golem.2

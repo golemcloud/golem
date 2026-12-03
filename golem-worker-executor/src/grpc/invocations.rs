@@ -25,9 +25,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    GetInvocationRequest, InvocationLifecycleState, InvocationSummary, ListInvocationsRequest,
-    ListInvocationsSuccess, LookupInvocationsRequest,
+    GetInvocationRequest, GetInvocationSuccess, InvocationLifecycleState, InvocationSummary,
+    ListInvocationsRequest, ListInvocationsSuccess, LookupInvocationsRequest,
 };
+use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::{
     AgentFingerprint, IdempotencyKey, IdempotencyScope, InvocationId, InvocationRequestKey,
     OplogIndex, Timestamp,
@@ -230,7 +231,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_invocation_internal(
         &self,
         request: GetInvocationRequest,
-    ) -> Result<Option<InvocationSummary>, WorkerExecutorError> {
+    ) -> Result<GetInvocationSuccess, WorkerExecutorError> {
+        let claims = ClaimVisibility::from_protobuf(request.claims)
+            .map_err(WorkerExecutorError::invalid_request)?;
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         let invocation_id: InvocationId = request
@@ -245,7 +248,32 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let entry =
             Self::not_found_if_deleting(&worker, worker.get_invocation(&invocation_id).await)
                 .await?;
-        Ok(entry.map(summary))
+        let Some(entry) = entry else {
+            return Ok(GetInvocationSuccess::default());
+        };
+        let request_index = entry.request_index.map(|index| index.as_u64());
+        if claims.is_shown()
+            && (!request.include_caller || request.expected_request_index.is_none())
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "a shown-claims read must include the caller of an authorized request entry",
+            ));
+        }
+        // A pending invocation's request entry changes when it starts, so a shown-claims read
+        // can name an older entry; it then gets no caller and the current entry.
+        let caller = if request.include_caller
+            && (!claims.is_shown() || request.expected_request_index == request_index)
+        {
+            Self::not_found_if_deleting(&worker, worker.invocation_caller(&entry, claims).await)
+                .await?
+        } else {
+            None
+        };
+        Ok(GetInvocationSuccess {
+            invocation: Some(summary(entry)),
+            caller: caller.map(Into::into),
+            request_index,
+        })
     }
 
     pub async fn invocation_handle_internal(

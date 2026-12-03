@@ -14,9 +14,10 @@
 
 ///|
 /// The rich `path` kind: a path in the agent's file system.
+#derive(Debug, Eq, Hash)
 pub(all) struct Path {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Path with Debug::{to_repr}
@@ -34,9 +35,10 @@ pub fn Path::new(value : String) -> Path {
 
 ///|
 /// The rich `url` kind.
+#derive(Debug, Eq, Hash)
 pub(all) struct Url {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Url with Debug::{to_repr}
@@ -54,9 +56,10 @@ pub fn Url::new(value : String) -> Url {
 
 ///|
 /// The rich `duration` kind: a signed number of nanoseconds.
+#derive(Debug, Eq, Hash)
 pub(all) struct Duration {
   nanoseconds : Int64
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Duration with Debug::{to_repr}
@@ -86,10 +89,11 @@ pub(open) trait TextSpec {
 /// The rich `text` kind: a string with an optional BCP-47 language code. The
 /// schema restrictions are checked when the value is encoded or decoded.
 #warnings("-unused_type_variable")
+#derive(Debug, Eq)
 pub struct Text[S] {
   value : String
   language : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend Text with Debug::{to_repr}
@@ -125,11 +129,12 @@ pub(open) trait QuantityUnit {
 /// `unit`. The unit is one of the allowed suffixes of `U`, or its base unit
 /// when `U` allows no suffix.
 #warnings("-unused_type_variable")
+#derive(Debug, Eq)
 pub struct Quantity[U] {
   mantissa : Int64
   scale : Int
   unit : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend Quantity with Debug::{to_repr}
