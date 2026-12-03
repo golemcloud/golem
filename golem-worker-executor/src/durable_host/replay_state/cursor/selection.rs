@@ -73,6 +73,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::InvocationCancelRequested { .. }
         | OplogEntry::InvocationCancelDelivered { .. }
+        | OplogEntry::AwaitedRpc { .. }
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::PeriodicSnapshotRejections { .. }
@@ -194,6 +195,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::StreamRegistered { .. }
         | OplogEntry::StreamItems { .. }
         | OplogEntry::StreamTerminal { .. }
+        | OplogEntry::AwaitedRpc { .. }
         | OplogEntry::StreamSession { .. } => None,
     }
 }

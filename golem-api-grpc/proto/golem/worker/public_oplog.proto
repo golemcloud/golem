@@ -98,6 +98,7 @@ message OplogEntry {
     WebhookGateParameters WebhookGate = 86;
     InvocationCancelRequestedParameters InvocationCancelRequested = 87;
     InvocationCancelDeliveredParameters InvocationCancelDelivered = 88;
+    AwaitedRpcParameters AwaitedRpc = 89;
   }
 }
 
@@ -163,6 +164,12 @@ message PublicWebhookDeliveryInvocation {
   repeated WebhookHeader headers = 5;
   bytes body = 6;
   golem.component.PublicCaller caller = 7;
+}
+
+message AwaitedRpcParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  string record_kind = 3;
 }
 
 message SecretStandInCreatedParameters {

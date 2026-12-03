@@ -4163,6 +4163,11 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
         }),
+        PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(7)),
+            record_kind: "bound".to_string(),
+        }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
         }),

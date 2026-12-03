@@ -511,6 +511,7 @@ mod tests {
                 start_index: idx(2),
                 partial: None,
                 span_finished: None,
+                awaited_rpc_binding: None,
             },
         ]);
         let progress = fold(&entries);

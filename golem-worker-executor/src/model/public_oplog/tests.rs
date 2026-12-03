@@ -3137,6 +3137,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             cancelled_start_index,
             Some(partial_payload),
             None,
+            None,
         ))
         .await
         .unwrap();

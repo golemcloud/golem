@@ -870,6 +870,15 @@ sealed trait JsInvocationCancelParameters extends js.Object {
   def invocationId: JsUuid  = js.native
 }
 
+// --- AwaitedRpcParameters ---
+
+@js.native
+sealed trait JsAwaitedRpcParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def invocationId: JsUuid  = js.native
+  def recordKind: String    = js.native
+}
+
 // --- OplogProcessorCheckpointParameters ---
 
 @js.native

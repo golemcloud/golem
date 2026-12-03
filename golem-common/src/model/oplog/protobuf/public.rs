@@ -613,6 +613,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .into(),
                 }),
             ),
+            oplog_entry::Entry::AwaitedRpc(value) => Ok(PublicOplogEntry::AwaitedRpc(
+                crate::model::oplog::public_oplog_entry::AwaitedRpcParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    invocation_id: value
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
+                    record_kind: value.record_kind,
+                },
+            )),
             oplog_entry::Entry::CancelInvocation(cancel) => Ok(
                 PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                     timestamp: cancel.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1504,6 +1514,17 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::InvocationCancelDeliveredParameters {
                             timestamp: Some(params.timestamp.into()),
                             invocation_id: Some(params.invocation_id.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::AwaitedRpc(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::AwaitedRpc(
+                        golem_api_grpc::proto::golem::worker::AwaitedRpcParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            invocation_id: Some(params.invocation_id.into()),
+                            record_kind: params.record_kind,
                         },
                     )),
                 }
@@ -2420,6 +2441,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     start_index: cancelled.start_index,
                     partial,
                     span_finished: cancelled.span_finished.map(public_span_finished_to_raw),
+                    awaited_rpc_binding: None,
                 })
             }
             PublicOplogEntry::CompletionDiscarded(completion_discarded) => {
@@ -2633,6 +2655,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     entity_parent_start_index: None,
                 })
             }
+            PublicOplogEntry::AwaitedRpc(_) => Err(
+                "Cannot reconstruct awaited RPC proof from a public oplog entry".to_string(),
+            ),
             PublicOplogEntry::CancelPendingInvocation(p) if p.requester.is_none() => {
                 Ok(OplogEntry::CancelPendingInvocation {
                     timestamp: p.timestamp,

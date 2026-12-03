@@ -51,6 +51,19 @@ pub trait RoutingTablePersistence: Send + Sync {
     /// on a transient decoding bug.
     async fn read(&self) -> Result<(ShardLeaseState, ExternalRevision), ShardManagerError>;
 
+    /// Confirms the manager can use the cached revision for an authority decision.
+    async fn validate_authoritative_revision(
+        &self,
+        revision: ExternalRevision,
+    ) -> Result<(), ShardManagerError> {
+        let (_, stored_revision) = self.read().await?;
+        if stored_revision == revision {
+            Ok(())
+        } else {
+            Err(ShardManagerError::ConcurrentModification)
+        }
+    }
+
     /// Stores `shard_state`, but only if the currently stored revision is exactly
     /// `prev_revision`. Returns the revision it was stored at.
     ///

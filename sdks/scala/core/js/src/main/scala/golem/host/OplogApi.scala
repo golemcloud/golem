@@ -747,6 +747,9 @@ object OplogApi {
     final case class InvocationCancelDelivered(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class AwaitedRpc(ts: ContextApi.DateTime, invocationId: UUID, recordKind: String) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -971,6 +974,13 @@ object OplogApi {
         case "invocation-cancel-delivered" =>
           val ic = v.asInstanceOf[JsInvocationCancelParameters]
           InvocationCancelDelivered(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
+        case "awaited-rpc" =>
+          val ar = v.asInstanceOf[JsAwaitedRpcParameters]
+          AwaitedRpc(
+            ts = parseDateTime(ar.timestamp),
+            invocationId = JsUuid.toUuid(ar.invocationId),
+            recordKind = ar.recordKind
+          )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(

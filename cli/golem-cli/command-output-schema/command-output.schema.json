@@ -8786,6 +8786,7 @@
         { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
         { "$ref": "#/definitions/PublicOplogEntryInvocationCancelRequested" },
         { "$ref": "#/definitions/PublicOplogEntryInvocationCancelDelivered" },
+        { "$ref": "#/definitions/PublicOplogEntryAwaitedRpc" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -9210,6 +9211,12 @@
       "type": "object",
       "required": ["type", "timestamp", "invocationId"],
       "properties": { "type": { "const": "InvocationCancelDelivered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryAwaitedRpc": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "recordKind"],
+      "properties": { "type": { "const": "AwaitedRpc" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "recordKind": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {

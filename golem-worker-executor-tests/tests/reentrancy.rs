@@ -17,6 +17,7 @@
 //! `agent_sdk_rust` component, which report a refused call as `err:reentrant-call`.
 
 use crate::Tracing;
+use crate::fork::{RemoteStreamingRpc, start_with_remote_streaming_rpc};
 use crate::invocation_reads::handle_operation;
 use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -39,6 +40,7 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -1210,6 +1212,62 @@ async fn a_constructor_self_await_is_refused_and_its_self_call_runs_after_it(
         };
         eventually("the bump runs after the constructor", read, |n| *n == 1).await?;
     }
+
+    drop(executor);
+    Ok(())
+}
+
+/// Serial A awaits non-serial B, and B awaits `peek` on A, with each awaited call sent as an
+/// invocation session through the worker service. The session that comes back to A carries A's
+/// call tree, so A refuses it with `reentrant-call` at once. Without the call tree, A would queue
+/// the read behind the invocation that waits for B, and the call tree would wait for itself.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_awaited_call_back_through_the_worker_service_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let RemoteStreamingRpc { executor, evidence } =
+        start_with_remote_streaming_rpc(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", false).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", true).await?;
+
+    let via: String = within(
+        SETTLE_TIMEOUT,
+        "the awaited call back into A",
+        invoke(
+            &executor,
+            &component,
+            &a,
+            "peek_via",
+            data_value!(b.name.clone(), Option::<PromiseId>::None),
+        ),
+    )
+    .await??;
+
+    assert_eq!(via, "err:reentrant-call");
+    assert!(
+        evidence.session_requests.load(Ordering::SeqCst) >= 2,
+        "both awaited calls must travel through the worker service"
+    );
+    assert_eq!(
+        started(&executor, &a, "peek").await?,
+        0,
+        "the refused read never runs on A"
+    );
+    assert_eq!(
+        total(&executor, &component, &a).await?,
+        0,
+        "A accepts a new invocation after the refusal"
+    );
 
     drop(executor);
     Ok(())

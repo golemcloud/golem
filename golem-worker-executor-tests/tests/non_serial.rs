@@ -9157,6 +9157,13 @@ struct FixedQuotaPeer {
 
 #[async_trait]
 impl ShardManager for FixedQuotaPeer {
+    async fn get_live_shard_epoch(
+        &self,
+        _: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        unreachable!("only quota calls use this peer")
+    }
+
     async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
         unreachable!("only quota calls use this peer")
     }

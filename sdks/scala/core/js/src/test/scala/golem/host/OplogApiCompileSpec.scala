@@ -162,6 +162,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case e: OplogEntry.RpcWaitersWoken               => s"rpc-waiters-woken(${e.invocationId})"
     case OplogEntry.InvocationCancelRequested(_, id) => s"cancel-requested($id)"
     case OplogEntry.InvocationCancelDelivered(_, id) => s"cancel-delivered($id)"
+    case OplogEntry.AwaitedRpc(_, id, kind)          => s"awaited-rpc($id,$kind)"
     case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -234,6 +235,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.InvocationCancelRequested(ts, invocationUuid),
       OplogEntry.InvocationCancelDelivered(ts, invocationUuid),
+      OplogEntry.AwaitedRpc(ts, invocationUuid, "bound"),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
       ),
@@ -321,7 +323,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 54)
+      assertTrue(distinctTags.size == 55)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(

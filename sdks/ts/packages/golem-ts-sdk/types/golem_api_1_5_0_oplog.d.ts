@@ -296,6 +296,11 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     invocationId: Uuid;
   };
+  export type AwaitedRpcParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    recordKind: string;
+  };
   /**
    * Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
    * invocation `invocation-id` was delivered to the agent at this point in the recorded
@@ -1263,6 +1268,7 @@ declare module 'golem:api/oplog@1.5.0' {
     startIndex: OplogIndex;
     partial?: OplogPayload;
     spanFinished?: SpanFinished;
+    awaitedRpcBinding?: OplogIndex;
   };
   export type RawCompletionDiscardedParameters = {
     timestamp: Datetime;
@@ -1281,6 +1287,10 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     invocationId: Uuid;
     entityParentStartIndex?: OplogIndex;
+  };
+  export type RawAwaitedRpcParameters = {
+    timestamp: Datetime;
+    record: OplogPayload;
   };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -2102,6 +2112,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'invocation-cancel-delivered'
     val: RawInvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: RawAwaitedRpcParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2452,6 +2466,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'invocation-cancel-delivered'
     val: InvocationCancelDeliveredParameters
+  } |
+  {
+    tag: 'awaited-rpc'
+    val: AwaitedRpcParameters
   };
   /**
    * The kind of an entity that runs inside an agent
