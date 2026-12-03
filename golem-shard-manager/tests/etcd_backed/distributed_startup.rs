@@ -639,8 +639,9 @@ async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<
     wipe_state(etcd).await;
     await_election_idle(etcd).await;
 
-    // Holds the leadership without writing state, so a replica that checked only after being
-    // elected would still be campaigning when the refusal timeout fires.
+    // Holds the leadership without writing state. The keepalive below renews the lease for the
+    // whole refusal window, so a replica that checks only after it is elected is still
+    // campaigning when the refusal timeout fires.
     let elected = timeout(
         STARTUP_TIMEOUT,
         LeaderElection::connect(
@@ -666,6 +667,8 @@ async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<
         .write(&stored, NO_REVISION)
         .await
         .expect("Cannot store the shard lease state");
+    let lease_id = elected.lease_id;
+    let keepalive = tokio::spawn(elected.keepalive.run());
 
     let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
     let result = timeout(
@@ -681,14 +684,22 @@ async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<
     )
     .await;
     join_set.abort_all();
+    let held_throughout = !keepalive.is_finished();
+    keepalive.abort();
     etcd_client::Client::connect([etcd.client_url()], None)
         .await
         .expect("Cannot connect to etcd")
         .lease_client()
-        .revoke(elected.lease_id)
+        .revoke(lease_id)
         .await
         .expect("Cannot release the held leadership");
     wipe_state(etcd).await;
+
+    assert!(
+        held_throughout,
+        "The held leadership was lost during the test, so the refusal above may have been \
+         uncontested."
+    );
 
     let result = result.expect(
         "The replica neither started nor failed within the refusal timeout, which means it \
