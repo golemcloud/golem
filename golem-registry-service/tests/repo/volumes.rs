@@ -602,6 +602,22 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
     let updated = change(updated, "region", json!("eu-west-2")).await;
     let updated = change(updated, "auth", json!(["scalar"])).await;
     let current_revision = updated["revision"].as_u64().unwrap();
+    let stale_delete = delete_at(&put, current_revision - 1);
+    assert_eq!(
+        value_free_body(
+            request(
+                &endpoint,
+                Method::DELETE,
+                &stale_delete,
+                outsider,
+                Value::Null
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+        )
+        .await,
+        forbidden
+    );
     let valid_update = json!({"currentRevision": current_revision, "config": updated["config"]});
     grant(
         "volume-create",
@@ -704,6 +720,13 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
             }),
     )
     .await;
+    services
+        .environment_service
+        .delete(other.id, other.revision, &system)
+        .await
+        .unwrap();
+    let other_id = other_entry["id"].as_str().unwrap();
+    assert_writes_hidden(&format!("/v1/volumes/{other_id}"), token, update.clone()).await;
     services
         .permission_share_service
         .delete(update_grant.id, update_grant.revision, &system)
