@@ -922,10 +922,11 @@ async fn a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds(
     agent.retried_update_succeeds().await
 }
 
-/// A save hook that throws traps the guest (the SDK turns the uncaught error into a panic), and
-/// it throws on every save: a restart would not heal it. So the agent keeps its instance after the
-/// failed update, and a second update requested right after it fails without running the hook
-/// again, as before the out-of-memory restart. The server counts each save that reached the hook.
+/// A save hook that throws declines the snapshot: the SDK returns the error as the declined save,
+/// not as a trap. The manual update fails with the decline message, and the agent keeps its
+/// instance and its state. A decline does not break the instance, so a second update requested
+/// right after it runs the hook again and fails with the same decline. The server counts each save
+/// that reached the hook.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
@@ -943,12 +944,8 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         &["throw", "throw"],
     )
     .await?;
-    let failure = agent.failed_update().await?;
-    assert!(
-        failure.starts_with("failed to get a snapshot for manual update: ")
-            && failure.contains("save fault"),
-        "{failure}"
-    );
+    let declined = "snapshot save declined: save fault";
+    assert_eq!(agent.failed_update().await?, declined);
 
     agent
         .executor
@@ -959,10 +956,24 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         .wait_for_update_counts(&agent.worker_id, UpdateCounts::new(0, 0, 2), SETTLE_TIMEOUT)
         .await?;
 
-    // The second update failed without running the save hook again.
+    // The second update ran the save hook again, and the hook declined again.
     let saves = agent.saves.load(Ordering::SeqCst);
-    assert_eq!(saves, 1, "{:?}", settled.updates);
+    assert_eq!(saves, 2, "{:?}", settled.updates);
+    assert!(
+        failed_updates(&settled).all(|update| update.details.as_deref() == Some(declined)),
+        "both updates must fail with the decline: {:?}",
+        settled.updates
+    );
     assert_ne!(settled.component_revision, agent.target_revision);
+    let count = agent
+        .executor
+        .invoke_and_await_agent(&agent.component, &agent.agent_id, "get", data_value!())
+        .await?;
+    assert_eq!(
+        count.into_typed::<f64>()?,
+        2.0,
+        "the instance keeps its state"
+    );
     drop(agent.fault_server);
     Ok(())
 }
