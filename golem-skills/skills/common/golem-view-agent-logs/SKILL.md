@@ -1,6 +1,6 @@
 ---
 name: golem-view-agent-logs
-description: "Viewing agent logs and output. Use when streaming agent stdout/stderr/log channels or understanding how to observe agent output at runtime."
+description: "Viewing agent logs and output. Use when streaming agent stdout/stderr/log channels, reading the recorded output of an unloaded or failed agent, or understanding how to observe agent output."
 ---
 
 # Viewing Agent Logs
@@ -93,4 +93,42 @@ golem agent stream <AGENT_ID>
 Stream only agent logs without decorations:
 ```shell
 golem agent stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs-only
+```
+
+## `agent log` — Read an Agent's Recorded Output
+
+The oplog records the agent's stdout, stderr, and log channels. `agent log` reads this recorded output from the start of the oplog that the server still keeps, in the order the agent wrote it, and exits. The read does not load the agent, so it also works for an agent that is unloaded or failed, and it shows the output from before an unload, which `agent stream` no longer has.
+
+```shell
+golem agent log <AGENT_ID>
+```
+
+The read stops at the end of the oplog when it started; use `agent stream` to follow new output.
+
+### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--page` | Read one page of the recorded output and print it as one `agent.log-page` document, with the `cursor` of the next page. |
+| `--cursor <CURSOR>` | With `--page`: read the page after the page that gave this cursor. Pass the cursor back unchanged. |
+
+A page can end early when the server's scan budget ends the read, so a page with a `cursor` can have fewer entries, or none. Keep reading until a page has no `cursor`.
+
+### Structured Output
+
+Without `--page`, the command emits one `agent.log` document per recorded write or log record. Each document has `oplogIndex`, `timestamp`, `kind` (`stdout`, `stderr`, `log`, or `omitted`), `level`, `context`, `message`, and `invocationId` when an invocation wrote the entry. With `--page`, it emits one `agent.log-page` document with `entries` (the `agent.log` documents of the page) and, when more output follows, `cursor`.
+
+An entry that is too large for a page has `kind: "omitted"`, its `oplogIndex` and its `size`. Read it in full with `golem agent oplog <AGENT_ID> --from <oplogIndex>`, which needs the permission to read the oplog.
+
+### Examples
+
+Read all recorded output of a failed agent:
+```shell
+golem agent log <AGENT_ID>
+```
+
+Read the recorded output page by page as JSON:
+```shell
+golem --format json agent log <AGENT_ID> --page
+golem --format json agent log <AGENT_ID> --page --cursor '<cursor-of-previous-page>'
 ```
