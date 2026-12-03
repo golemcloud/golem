@@ -16,18 +16,19 @@
 //! `GetOplog` and `SearchOplog`, with the request of each host call when it is
 //! present and none when it is absent.
 
+use super::go_agent;
 use crate::Tracing;
+use golem_common::data_value;
 use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
     OplogEntry, OplogIndex, PublicOplogEntry, ReplayDivergence, ReplayHostCall, ReplayStep,
     StartIdentityField, UpdateFailureClass,
 };
 use golem_common::schema::{FromSchema, IntoTypedSchemaValue};
-use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -65,6 +66,7 @@ struct Divergence {
     actual: Step,
     mismatched: Vec<u8>,
     requests_differ: bool,
+    attribution: u8,
 }
 
 #[derive(Debug, FromSchema)]
@@ -80,6 +82,8 @@ const HOST_CALL: u8 = 0;
 const CLASS_DIVERGENCE: u8 = 0;
 const FIELD_FUNCTION_NAME: u8 = 0;
 const FIELD_REQUEST_PRESENCE: u8 = 4;
+/// The case tag of `public-oplog-entry-attribution.agent`.
+const ATTRIBUTION_AGENT: u8 = 0;
 
 fn host_call(
     recorded: &StartParams,
@@ -113,24 +117,26 @@ async fn go_reads_the_requests_of_a_failed_update_divergence(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("DivergenceReaderAgent", "go-divergence-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let reader = go_agent(
+        &test,
+        "DivergenceReaderAgent",
+        "go-divergence-1",
+        HashMap::new(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // The first read records the `Start` of the search, whose request holds the search text.
     let before = executor
-        .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
-        .await?
-        .into_typed::<Report>()?;
+        .invoke_and_await_typed::<Report>(&component, &reader.key, "read", data_value!())
+        .await?;
     assert!(before.from_get.is_empty() && before.from_search.is_empty());
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = executor.get_oplog(&reader.id, OplogIndex::INITIAL).await?;
     let (recorded_index, recorded) = oplog
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -161,7 +167,7 @@ async fn go_reads_the_requests_of_a_failed_update_divergence(
         replay_start: None,
     };
     let worker_oplog = executor
-        .active_agent(&worker_id)
+        .active_agent(&reader.id)
         .await
         .expect("the agent is active")
         .primary()
@@ -182,21 +188,28 @@ async fn go_reads_the_requests_of_a_failed_update_divergence(
                 .await?,
         );
     }
+    let [both_entry_index, neither_entry_index] = entry_indexes[..] else {
+        unreachable!("one failed update per divergence")
+    };
 
     let report = executor
-        .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
-        .await?
-        .into_typed::<Report>()?;
+        .invoke_and_await_typed::<Report>(&component, &reader.key, "read", data_value!())
+        .await?;
 
     assert_eq!(report.from_get, report.from_search);
     let [both, neither] = report.from_get.as_slice() else {
         panic!("the agent reads both failed updates: {report:?}");
     };
-    assert_eq!(both.entry_index, entry_indexes[0].as_u64());
+    assert_eq!(both.entry_index, both_entry_index.as_u64());
     assert_eq!(both.failure_class, CLASS_DIVERGENCE);
     assert_eq!(both.oplog_index, recorded_index.as_u64());
     assert_eq!(both.mismatched, vec![FIELD_FUNCTION_NAME]);
     assert!(both.requests_differ);
+    assert_eq!(
+        (both.attribution, neither.attribution),
+        (ATTRIBUTION_AGENT, ATTRIBUTION_AGENT),
+        "the agent itself recorded both failed updates"
+    );
     let expected = both.expected.call.as_ref().expect("a host call");
     let actual = both.actual.call.as_ref().expect("a host call");
     assert_eq!(
@@ -216,7 +229,7 @@ async fn go_reads_the_requests_of_a_failed_update_divergence(
         "{actual_request}"
     );
 
-    assert_eq!(neither.entry_index, entry_indexes[1].as_u64());
+    assert_eq!(neither.entry_index, neither_entry_index.as_u64());
     assert_eq!(neither.mismatched, vec![FIELD_REQUEST_PRESENCE]);
     assert!(!neither.requests_differ);
     assert_eq!(

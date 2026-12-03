@@ -15,18 +15,22 @@
 //! Tool bodies that drop a pending wait. Whatever the oplog holds of the dropped wait, the
 //! agent's next rebuild replays the body.
 
+use super::support::{CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustProviderFixture};
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::schema::NamedFieldType;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
+
+/// How long the test waits for the body to reach a held replay admission gate.
+const ADMISSION_GATE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An agent that has the `clock-race` tool, on its own executor.
 struct ClockToolOwner {
-    context: TestContext,
-    environment_state: Arc<TestEnvironmentStateService>,
-    executor: TestWorkerExecutor,
-    caller_component: golem_common::model::component::ComponentDto,
-    agent: golem_common::model::agent::ParsedAgentKey,
-    worker_id: golem_common::model::OwnedAgentId,
+    fixture: RustProviderFixture,
+    agent: ParsedAgentKey,
+    worker_id: OwnedAgentId,
 }
 
 impl ClockToolOwner {
@@ -37,55 +41,17 @@ impl ClockToolOwner {
         caller: &PrecompiledComponent,
         name: &str,
     ) -> anyhow::Result<Self> {
-        let context = TestContext::new(last_unique_id);
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment_state.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let provider_component = executor
-            .component_dep(&context.default_environment_id, provider)
-            .store()
-            .await?;
-        let caller_component = executor
-            .component_dep(&context.default_environment_id, caller)
-            .store()
-            .await?;
-        let metadata = extract_component_metadata(
-            &deps
-                .component_directory
-                .join(format!("{}.wasm", provider.wasm_name)),
-            false,
-            true,
-        )
-        .await?;
-        environment_state.set_tool_deployment(
-            context.default_environment_id,
-            caller_component.id,
-            caller_component.revision,
-            Some(deployment_state(
-                context.account_id,
-                provider_component.id,
-                provider_component.revision,
-                "golem-it:tool-streaming-rust-provider",
-                "ToolStreamingCaller",
-                metadata.tools,
-            )),
-        );
-        let agent = agent_key!("ToolStreamingCaller", name);
-        let worker_id = executor
-            .start_agent(&caller_component.id, agent.clone())
+        let fixture =
+            RustProviderFixture::start(deps, last_unique_id, provider, caller, Default::default())
+                .await?;
+        fixture.deploy(fixture.provider_deployment());
+        let agent = agent_key!(CALLER_AGENT_TYPE, name);
+        let worker_id = fixture
+            .executor
+            .start_agent(&fixture.caller.id, agent.clone())
             .await?;
         Ok(Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
+            fixture,
             agent,
             worker_id,
         })
@@ -98,8 +64,8 @@ impl ClockToolOwner {
         command: &str,
         input: &[(&str, SchemaValue)],
     ) -> anyhow::Result<u64> {
-        let fingerprint = self
-            .executor
+        let executor = &self.fixture.executor;
+        let fingerprint = executor
             .get_worker_metadata(&self.worker_id)
             .await?
             .fingerprint;
@@ -111,7 +77,7 @@ impl ClockToolOwner {
             SchemaGraph::anonymous(SchemaType::record(
                 input
                     .iter()
-                    .map(|(name, value)| golem_common::schema::NamedFieldType {
+                    .map(|(name, value)| NamedFieldType {
                         name: name.to_string(),
                         body: schema_of(value),
                         metadata: Default::default(),
@@ -122,8 +88,7 @@ impl ClockToolOwner {
                 fields: input.iter().map(|(_, value)| value.clone()).collect(),
             },
         );
-        let output = self
-            .executor
+        let output = executor
             .invoke_external_tool(
                 &self.worker_id.agent_id,
                 fingerprint,
@@ -132,7 +97,7 @@ impl ClockToolOwner {
                 vec![command.to_string()],
                 input,
                 InvocationContextStack::fresh(),
-                callers::account(self.context.account_id),
+                callers::account(self.fixture.context.account_id),
                 None,
             )
             .await?;
@@ -146,75 +111,43 @@ impl ClockToolOwner {
     }
 
     /// Replaces the executor by a new one that has no agent in memory.
-    async fn restart_the_executor(
-        self,
-        deps: &WorkerExecutorTestDependencies,
-    ) -> anyhow::Result<Self> {
-        let Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
-            agent,
-            worker_id,
-        } = self;
-        drop(executor);
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                environment_state_service: Some(environment_state.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(Self {
-            context,
-            environment_state,
-            executor,
-            caller_component,
-            agent,
-            worker_id,
-        })
+    async fn restart_the_executor(mut self) -> anyhow::Result<Self> {
+        self.fixture.executor = self.fixture.executor.restart(Teardown::Drop).await?;
+        Ok(self)
     }
 
     /// The agent's next call loads the agent, and the load replays every earlier call. The
     /// replay must not fail, and the next call must run.
     async fn the_next_call_runs_after_the_replay(&self) -> anyhow::Result<()> {
-        let next_call = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.executor.invoke_and_await_agent(
-                &self.caller_component,
+        let executor = &self.fixture.executor;
+        let next_call = within(
+            RESTART_CALL_TIMEOUT,
+            "the call after the restart",
+            executor.invoke_and_await_agent(
+                &self.fixture.caller,
                 &self.agent,
                 "replay_probe",
                 data_value!(),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("waited 60 s for the call after the restart"));
+        .await;
         // A replay that failed shows in the agent before it shows in the next call.
-        let status = self
-            .executor
-            .get_worker_metadata(&self.worker_id)
-            .await?
-            .status;
+        let status = executor.get_worker_metadata(&self.worker_id).await?.status;
         anyhow::ensure!(
             status != AgentStatus::Failed,
             "the agent failed after the restart: {:?}",
             next_call
         );
-        let oplog = self
-            .executor
+        let oplog = executor
             .get_oplog(&self.worker_id, OplogIndex::INITIAL)
             .await?;
+        let is_error = |entry: &PublicOplogEntry| matches!(entry, PublicOplogEntry::Error(_));
         anyhow::ensure!(
-            oplog
-                .iter()
-                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Error(_))),
+            oplog.count_of(is_error) == 0,
             "the replay of the earlier call must not fail: {:?}",
             oplog
                 .iter()
-                .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+                .filter(|entry| is_error(&entry.entry))
                 .collect::<Vec<_>>()
         );
         assert_eq!(next_call??.into_typed::<String>()?, "replayed");
@@ -242,19 +175,23 @@ struct RecordedWait {
 impl ClockToolOwner {
     /// The agent's calls of the wait named `function` in oplog order.
     async fn recorded_waits(&self, function: &str) -> anyhow::Result<Vec<RecordedWait>> {
-        self.executor.commit_oplog(&self.worker_id.agent_id).await?;
-        let oplog = self
-            .executor
+        let executor = &self.fixture.executor;
+        executor.commit_oplog(&self.worker_id.agent_id).await?;
+        let oplog = executor
             .get_oplog(&self.worker_id, OplogIndex::INITIAL)
             .await?;
+        // The first terminal of the call in oplog order.
         let terminal_of = |start: OplogIndex| {
-            oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) if end.start_index == start => Some("End"),
-                PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start => {
-                    Some("Cancelled")
-                }
-                _ => None,
-            })
+            let call = oplog.call(start);
+            let end = call.ends.first().map(|end| (end.oplog_index, "End"));
+            let cancelled = call
+                .cancellations
+                .first()
+                .map(|cancelled| (cancelled.oplog_index, "Cancelled"));
+            end.into_iter()
+                .chain(cancelled)
+                .min_by_key(|(index, _)| *index)
+                .map(|(_, kind)| kind)
         };
         Ok(oplog
             .iter()
@@ -305,7 +242,7 @@ async fn a_body_that_dropped_a_wait_after_its_clock_read_is_replayed_after_a_res
         "the 60 s wait must be cancelled after its clock read: {waits:?}"
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await
 }
 
@@ -320,12 +257,10 @@ impl ClockToolOwner {
         stage: ReplayAdmissionStage,
         checkpoint: &str,
     ) -> anyhow::Result<()> {
-        let mut gate = self.executor.gate_next_replay_access_admission(
-            &self.worker_id.agent_id,
-            function,
-            stage,
-        );
-        let mut checkpoint_gate = self.executor.gate_next_replay_access_admission(
+        let executor = &self.fixture.executor;
+        let mut gate =
+            executor.gate_next_replay_access_admission(&self.worker_id.agent_id, function, stage);
+        let mut checkpoint_gate = executor.gate_next_replay_access_admission(
             &self.worker_id.agent_id,
             checkpoint,
             ReplayAdmissionStage::BeforeLiveStart,
@@ -339,12 +274,18 @@ impl ClockToolOwner {
         // The body makes its checkpoint call only after it dropped the wait, so the host work held
         // at the gate continues after the drop.
         let hold = async {
-            tokio::time::timeout(Duration::from_secs(60), gate.entered())
-                .await
-                .map_err(|_| anyhow::anyhow!("the wait did not reach {function} {stage:?}"))?;
-            tokio::time::timeout(Duration::from_secs(60), checkpoint_gate.entered())
-                .await
-                .map_err(|_| anyhow::anyhow!("the body did not reach its {checkpoint} call"))?;
+            within(
+                ADMISSION_GATE_TIMEOUT,
+                format!("the wait to reach {function} {stage:?}"),
+                gate.entered(),
+            )
+            .await?;
+            within(
+                ADMISSION_GATE_TIMEOUT,
+                format!("the body to reach its {checkpoint} call"),
+                checkpoint_gate.entered(),
+            )
+            .await?;
             gate.release();
             checkpoint_gate.release();
             Ok::<_, anyhow::Error>(())
@@ -392,7 +333,7 @@ async fn a_body_that_dropped_a_wait_before_its_start_is_replayed_after_a_restart
         }]
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await
 }
 
@@ -432,7 +373,7 @@ async fn a_body_that_dropped_a_wait_during_its_clock_read_is_replayed_after_a_re
         }]
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await
 }
 
@@ -473,7 +414,7 @@ async fn a_body_that_dropped_a_wait_until_before_its_start_is_replayed_after_a_r
         }]
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await
 }
 
@@ -515,6 +456,6 @@ async fn a_body_that_dropped_a_wait_until_in_its_call_is_replayed_after_a_restar
         }]
     );
 
-    let owner = owner.restart_the_executor(deps).await?;
+    let owner = owner.restart_the_executor().await?;
     owner.the_next_call_runs_after_the_replay().await
 }

@@ -26,7 +26,6 @@ use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
 use golem_common::{IntoAnyhow, SafeDisplay};
 use golem_service_base::model::quota_lease::PendingReservation;
 use golem_service_base::repo::Blob;
-use jiff::Timestamp;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -228,7 +227,7 @@ impl QuotaService {
                         pod,
                         epoch: result.epoch,
                         allocated_amount: result.allocated_amount,
-                        expires_at: result.expires_at,
+                        lease_ttl: self.lease_duration,
                         resource_limit: state.definition.limit.clone(),
                         enforcement_action: state.definition.enforcement_action,
                         total_available_amount: result.total_available_amount,
@@ -280,7 +279,7 @@ impl QuotaService {
                 pod,
                 epoch: result.new_epoch,
                 allocated_amount: result.allocated_amount,
-                expires_at: result.expires_at,
+                lease_ttl: self.lease_duration,
                 resource_limit: state.definition.limit.clone(),
                 enforcement_action: state.definition.enforcement_action,
                 total_available_amount: result.total_available_amount,
@@ -369,7 +368,7 @@ impl QuotaService {
     fn unlimited_lease(&self, pod: Pod) -> QuotaLease {
         QuotaLease::Unlimited {
             pod,
-            expires_at: Timestamp::now() + self.lease_duration,
+            lease_ttl: self.lease_duration,
         }
     }
 

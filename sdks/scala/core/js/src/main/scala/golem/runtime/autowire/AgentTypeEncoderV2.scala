@@ -93,7 +93,8 @@ object AgentTypeEncoderV2 {
     snapshotting: JsSnapshotting,
     config: List[ConfigDecl] = Nil,
     httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined,
-    sourceLanguage: String = "scala"
+    sourceLanguage: String = "scala",
+    a2a: js.UndefOr[JsA2aDetails] = js.undefined
   )
 
   // --- Encoder --------------------------------------------------------------
@@ -169,7 +170,8 @@ object AgentTypeEncoderV2 {
       serial = true,
       snapshotting = req.snapshotting,
       config = configJs,
-      httpMount = req.httpMount
+      httpMount = req.httpMount,
+      a2a = req.a2a
     )
   }
 

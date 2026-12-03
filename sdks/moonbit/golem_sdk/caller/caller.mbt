@@ -15,10 +15,11 @@
 /// exactly when both strings are equal, byte for byte. Its text form is
 /// `("<issuer>","<subject>")`, and `PrincipalRef::parse` refuses every other spelling. As method
 /// data it is the named record `principal-ref { issuer, subject }`.
+#derive(Eq, Hash, Debug)
 pub(all) struct PrincipalRef {
   issuer : String
   subject : String
-} derive(Eq, Hash, Debug)
+}
 
 ///|
 pub fn PrincipalRef::new(issuer : String, subject : String) -> PrincipalRef {
@@ -32,9 +33,10 @@ pub fn PrincipalRef::equals(self : PrincipalRef, other : PrincipalRef) -> Bool {
 }
 
 ///|
+#derive(Debug)
 pub suberror PrincipalRefParseError {
   PrincipalRefParseError(String)
-} derive(Debug)
+}
 
 ///|
 fn hex4(code : Int32) -> String {
@@ -272,13 +274,14 @@ pub impl @schema.FromSchema for PrincipalRef with fn from_value(v) {
 
 ///|
 /// The kind of a `Principal`.
+#derive(Eq, Debug)
 pub(all) enum PrincipalKind {
   User
   Account
   Agent
   Tool
   Anonymous
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn PrincipalKind::to_string(self : PrincipalKind) -> String {
@@ -302,11 +305,12 @@ pub(all) struct UserPrincipal {
 
 ///|
 /// How an account principal proved itself.
+#derive(Eq, Debug)
 pub(all) enum AccountAuthentication {
   ApiToken
   BootstrapToken
   SignIn
-} derive(Eq, Debug)
+}
 
 ///|
 /// A Golem account, as seen through the CLI, the REST API or a token.

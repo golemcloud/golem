@@ -16,6 +16,7 @@ mod agent_http_principal_ts;
 mod agent_http_routes_rust;
 mod agent_http_routes_ts;
 mod durable_streams;
+mod http_routes;
 mod http_test_context;
 mod live_files;
 mod mcp;
@@ -24,8 +25,11 @@ mod openapi_generation;
 mod phantom_selection;
 mod raw_http_router;
 mod readonly_http;
+mod stream_requests;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
+use reqwest::header::{HeaderMap, VARY};
+use std::fmt::Display;
 use test_r::inherit_test_dep;
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -38,6 +42,56 @@ inherit_test_dep!(
     EnvBasedTestDependencies
 );
 
+/// A mount whose routes select an existing agent by its ID.
+pub struct SelectorRoute {
+    prefix: &'static str,
+    binding: SelectorBinding,
+}
+
+/// Where a [`SelectorRoute`] takes the agent ID from.
+pub enum SelectorBinding {
+    /// The `instance` query parameter.
+    Query,
+    /// The path segment after the prefix.
+    Path,
+}
+
+impl SelectorRoute {
+    /// A mount at `/{prefix}` that takes the agent ID from the `instance` query parameter.
+    pub fn query(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            binding: SelectorBinding::Query,
+        }
+    }
+
+    /// A mount at `/{prefix}` that takes the agent ID from the path segment after the prefix.
+    pub fn path(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            binding: SelectorBinding::Path,
+        }
+    }
+
+    /// The path of the route `suffix` of the agent `id`.
+    pub fn url(&self, id: impl Display, suffix: &str) -> String {
+        let prefix = self.prefix;
+        match self.binding {
+            SelectorBinding::Query => format!("/{prefix}/{suffix}?instance={id}"),
+            SelectorBinding::Path => format!("/{prefix}/{id}/{suffix}"),
+        }
+    }
+
+    /// The path of the mount root of the agent `id`.
+    pub fn root(&self, id: impl Display) -> String {
+        let prefix = self.prefix;
+        match self.binding {
+            SelectorBinding::Query => format!("/{prefix}?instance={id}"),
+            SelectorBinding::Path => format!("/{prefix}/{id}"),
+        }
+    }
+}
+
 fn assert_json_content_type(response: &reqwest::Response) {
     let content_type = response
         .headers()
@@ -48,6 +102,47 @@ fn assert_json_content_type(response: &reqwest::Response) {
         content_type.starts_with("application/json"),
         "expected Content-Type: application/json, got: {content_type:?}"
     );
+}
+
+/// Checks the status and the JSON content type of `response`, then decodes its body.
+async fn json_body(
+    response: reqwest::Response,
+    status: reqwest::StatusCode,
+) -> anyhow::Result<serde_json::Value> {
+    pretty_assertions::assert_eq!(response.status(), status);
+    assert_json_content_type(&response);
+    Ok(response.json().await?)
+}
+
+/// The request headers that carry a credential. A response whose content can depend on the caller
+/// must vary on all of them.
+pub const CREDENTIAL_HEADERS: [&str; 3] = ["Authorization", "Cookie", "Golem-Token"];
+
+/// Asserts that the `Vary` headers of the response `what` name every [`CREDENTIAL_HEADERS`] entry.
+///
+/// Several `Vary` headers form one comma-separated list. Each credential must match a whole
+/// entry of that list, case-insensitive, so an entry like `X-Authorization-Mode` does not
+/// satisfy `Authorization`. A `Vary` value that is not UTF-8 panics.
+pub fn assert_varies_on_credentials(headers: &HeaderMap, what: &str) {
+    let values: Vec<&str> = headers
+        .get_all(VARY)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert!(!values.is_empty(), "{what}: missing Vary header");
+    let tokens: Vec<&str> = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    for credential in CREDENTIAL_HEADERS {
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case(credential)),
+            "{what}: Vary does not name {credential}: {tokens:?}"
+        );
+    }
 }
 
 fn assert_no_invocation_receipt(response: &reqwest::Response) {
@@ -75,7 +170,7 @@ async fn assert_invocation_receipt(
         .worker_service()
         .invocation_http_client(&agent.user.token)
         .await;
-    let receipt = client.get_invocation(&agent.env_id.0, id).await?;
+    let receipt = client.get_invocation(&agent.env_id.0, id, None).await?;
     assert_eq!(receipt.summary.invocation_id, id);
     assert_eq!(receipt.summary.environment_id, agent.env_id.0);
     Ok(parsed)

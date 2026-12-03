@@ -489,17 +489,17 @@ test "HTTP report authoring matches shared declarations" {
       match command.http {
         Some(@lib.ToolHttpInfo::Prefix(path)) =>
           result.push({
-            "command": names.join(".").to_json(),
-            "prefix": path.to_json(),
+            "command": ToJson::to_json(names.join(".")),
+            "prefix": ToJson::to_json(path),
           })
         Some(@lib.ToolHttpInfo::Endpoint(endpoint, _, _)) => {
           guard endpoint.http_method is @lib.HttpMethodMatcher::Concrete(method) else {
             abort("expected concrete method")
           }
           result.push({
-            "command": names.join(".").to_json(),
-            "method": method.to_upper().to_json(),
-            "suffix": endpoint.path.to_json(),
+            "command": ToJson::to_json(names.join(".")),
+            "method": ToJson::to_json(method.to_upper()),
+            "suffix": ToJson::to_json(endpoint.path),
           })
         }
         None => ()
@@ -517,8 +517,8 @@ test "HTTP report authoring matches shared declarations" {
     result
   }
   let actual : Json = {
-    "mount": report.http_mount.unwrap().to_json(),
-    "commands": walk(report, []).to_json(),
+    "mount": ToJson::to_json(report.http_mount.unwrap()),
+    "commands": ToJson::to_json(walk(report, [])),
   }
   let expected = @json.parse(
     @fs.read_file_to_string("../../../test-data/tool-http-report.json"),
