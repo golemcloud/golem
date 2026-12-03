@@ -489,6 +489,14 @@ test "metadata examples reject malformed JSON and preserve valid values" {
             target.get("examples"),
             Some(Json::array([@json.parse(text)])),
           )
+        } else {
+          try SchemaRef::new(graph).to_json_schema() catch {
+            Schema(message) =>
+              assert_true(message.contains("invalid schema example"))
+            error => fail("unexpected render error: \{repr(error)}")
+          } noraise {
+            _ => fail("expected malformed schema example rejection")
+          }
         }
       }
     }
