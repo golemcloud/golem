@@ -386,6 +386,11 @@ fn supported_settings_refuse_suite_policy_overrides() {
                 oplog_archive_interval: Some(std::time::Duration::from_secs(43)),
                 ..EnvBasedTestDependenciesConfig::default()
             },
+            EnvBasedTestDependenciesConfig {
+                service_inputs: TestServiceInputs::SupportedSettings,
+                shard_manager_rebalance_threshold: Some(0.5),
+                ..EnvBasedTestDependenciesConfig::default()
+            },
         ]
         .into_iter()
         .for_each(|config| {
