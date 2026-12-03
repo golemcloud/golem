@@ -14,13 +14,8 @@ lto = true
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
-[features]
-# Exports a core `_initialize` that runs the constructors at instantiation.
-start-function = ["dep:wit-bindgen"]
-
 [dependencies]
 ctor = "0.4.3"
 golem-rust = { path = "../../sdks/rust/golem-rust", features = ["export_golem_agentic"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wit-bindgen = { git = "https://github.com/golemcloud/wit-bindgen", rev = "d3b26c17256b958ef02094ef2a2e90f9fcec46e2", version = "=0.63.0", optional = true }

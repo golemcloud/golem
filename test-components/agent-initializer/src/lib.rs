@@ -21,15 +21,6 @@ fn initialize() {
     }
 }
 
-/// The core `_initialize` of the `start-function` feature: it runs the constructors, and with
-/// them the initializer's environment read, in the start function of the component, at
-/// instantiation. Without it, the constructors run at the first export call.
-#[cfg(feature = "start-function")]
-#[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {
-    wit_bindgen::rt::run_ctors_once();
-}
-
 /// Reads the key `key` of the bucket `snapshot-load` with a synchronous key-value call.
 fn read_key(key: &str) {
     use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, get};
