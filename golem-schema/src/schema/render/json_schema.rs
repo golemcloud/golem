@@ -1543,7 +1543,7 @@ fn attach_metadata(target: &mut Value, metadata: &MetadataEnvelope) {
                 metadata
                     .examples
                     .iter()
-                    .map(|e| Value::String(e.clone()))
+                    .map(|e| serde_json::from_str(e).unwrap_or_else(|_| Value::String(e.clone())))
                     .collect(),
             )
         });

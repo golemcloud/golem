@@ -354,6 +354,24 @@ Custom MoonBit records and enums use `#derive.golem_schema`. Case names are pres
 | `Coordinates(x~ : Double, y~ : Double)` case | `{"Coordinates":{"x":12.5,"y":7}}`                  |
 | Payloadless `Empty` case in a mixed enum     | `"Empty"`                                           |
 
+All-unit sums infer Enum; payload sums infer Variant. Select the kind explicitly with `#derive.golem_schema(kind="enum")` or `#derive.golem_schema(kind="variant")`. Positional constructor arguments give scalar or tuple payloads; labelled arguments give record payloads.
+
+An explicit Union needs a rule on each named case:
+
+```moonbit
+#derive.golem_schema(kind="union")
+enum Destination {
+  #derive.case("mail")
+  #derive.union_case(prefix="mail:")
+  Mail(String)
+  #derive.case("queue")
+  #derive.union_case(prefix="queue:")
+  Queue(String)
+} derive(Eq, Debug)
+```
+
+`Mail("mail:ops")` has canonical JSON `"mail:ops"`. There is no extra Union wrapper.
+
 | Rich MoonBit type                                    | Category            |
 | ---------------------------------------------------- | ------------------- |
 | `@schema.Datetime`, `@schema.Uuid`                   | Datetime, UUID      |
@@ -422,6 +440,23 @@ const (
 )
 var _ = golem.DefineEnum[Status]("active", "closed")
 ```
+
+Use `DefineUnion` with a named rule for each branch when canonical JSON must retain the complete branch body. `Branch` keeps a record; `WrappedBranch` uses the sole exported field as the body:
+
+```go
+type Destination interface{ isDestination() }
+type Mail struct{ Value string }
+type Queue struct{ Value string }
+func (Mail) isDestination() {}
+func (Queue) isDestination() {}
+
+var _ = golem.DefineUnion[Destination](
+    golem.WrappedBranch[Mail]("mail", golem.ByPrefix("mail:")),
+    golem.WrappedBranch[Queue]("queue", golem.ByPrefix("queue:")),
+)
+```
+
+`Mail{Value: "mail:ops"}` has canonical JSON `"mail:ops"`, not `{"mail":"mail:ops"}`. Exactly one rule must match. Variant cases keep their named envelopes for payloads.
 
 | Rich Go type                                   | Category                 |
 | ---------------------------------------------- | ------------------------ |
