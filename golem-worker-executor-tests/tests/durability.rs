@@ -1853,7 +1853,36 @@ async fn automatic_snapshot_counts_across_residency_and_executor_restart(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    executor.interrupt(&worker_id).await?;
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            STATUS_TIMEOUT,
+            "the constructor to complete",
+            |oplog| {
+                oplog
+                    .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                    == 1
+            },
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    executor
+        .interrupt_loaded_worker(
+            &worker_id.agent_id,
+            golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT)
+        .await?;
+    within(STATUS_TIMEOUT, "the suspended agent to unload", async {
+        while executor.worker_is_loaded(&worker_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     executor.resume(&worker_id, false).await?;
     assert_eq!(
         executor
