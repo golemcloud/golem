@@ -1,6 +1,7 @@
 ///|
 /// Failure reported while discovering, packing, or invoking an agent through
 /// the reflection APIs.
+#derive(Debug, Eq)
 pub(all) suberror ReflectError {
   Discovery(String)
   Identity(String)
@@ -11,11 +12,12 @@ pub(all) suberror ReflectError {
   /// map entry adds `0` for its key or `1` for its value.
   Json(String, path~ : Array[String])
   Remote(AgentRpcError)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Structured RPC and remote-agent failures retained by every reflected,
 /// caller-defined static, and fully dynamic agent client.
+#derive(Debug, Eq)
 pub(all) enum AgentRpcError {
   Protocol(String)
   Denied(String)
@@ -32,28 +34,31 @@ pub(all) enum AgentRpcError {
   Cancelled(String)
   /// A cancellation found the invocation already running.
   CannotCancelRunning(String)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Debug, Eq)
+}
 
 ///|
 /// The final identity of one invocation. For an ephemeral agent type,
 /// `agent_id` is the ID of the one-shot instance that ran it.
+#derive(Debug, Eq)
 pub(all) struct InvocationMetadata {
   agent_id : @schema.AgentId
   invocation_id : @rpc.InvocationId
-} derive(Debug, Eq)
+}
 
 ///|
 /// The result of an awaited invocation together with its final identity.
+#derive(Debug, Eq)
 pub(all) struct InvocationOutput[T] {
   metadata : InvocationMetadata
   value : T
-} derive(Debug, Eq)
+}
 
 ///|
 fn agent_error_message(error : @common.AgentError) -> String {

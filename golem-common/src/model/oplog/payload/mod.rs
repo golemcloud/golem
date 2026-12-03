@@ -23,37 +23,39 @@ mod tests;
 use crate::base_model::oplog::attachment::{
     ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentId,
 };
+use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
 use crate::model::agent::AgentTypeName;
 use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
-use crate::model::card::PermissionTarget;
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
 use crate::model::durable_stream::StreamInvocationId;
 use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::payload::external_durable_stream::{
-    DurableStreamAppendPayload, DurableStreamAppendReceipt, DurableStreamBatch,
+    DurableStreamAppendPayload, DurableStreamAppendReceipt, DurableStreamAuth, DurableStreamBatch,
     DurableStreamCheckpoint, DurableStreamError, DurableStreamReaderOptions,
     DurableStreamTransport, DurableStreamWriterOptions,
 };
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
-    SecretRevealAudit, SecretRevealError, SerializableDateTime, SerializableDnsError,
-    SerializableDnsRecord, SerializableDnsRecordType, SerializableFileLockError,
-    SerializableFileStat, SerializableP3FileSystemError, SerializableP3IpSocketAddress,
-    SerializableP3SocketErrorCode, SerializableP3UdpDatagram, SerializableP3UdpEndpoint,
-    SerializablePermissionCardLiveness, SerializablePermissionError, SerializableSocketError,
-    SerializableTcpStreamError, SerializableToolDiscoverySnapshot, SerializableWebsocketError,
-    SerializableWebsocketMessage, SerializableWebsocketReconstructionPolicy,
+    SecretEgressError, SecretRevealAudit, SecretRevealError, SerializableDateTime,
+    SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
+    SerializableFileLockError, SerializableFileStat, SerializableP3FileSystemError,
+    SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
+    SerializableP3UdpEndpoint, SerializablePermissionCardLiveness, SerializablePermissionError,
+    SerializableSocketError, SerializableTcpStreamError, SerializableToolDiscoverySnapshot,
+    SerializableWebsocketError, SerializableWebsocketMessage,
+    SerializableWebsocketReconstructionPolicy,
 };
 use crate::model::oplog::types::{
     AgentMetadataForGuests, SerializableDbColumn, SerializableDbResult, SerializableDbValue,
     SerializableHttpErrorCode, SerializableInvocationStatus, SerializableIpAddresses,
     SerializableP3HttpBodyChunk, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
-    SerializableP3IpNameLookupError, SerializableP3TcpChunk, SerializableRdbmsError,
-    SerializableRdbmsRequest, SerializableRpcError, SerializableToolInvocationResult,
-    SerializableToolRpcError,
+    SerializableP3HttpWriteOutcome, SerializableP3IpNameLookupError, SerializableP3TcpChunk,
+    SerializableRdbmsError, SerializableRdbmsRequest, SerializableRpcError,
+    SerializableToolInvocationResult, SerializableToolRpcError,
 };
 use crate::model::oplog::{CardInstallFailure, PayloadId};
 use crate::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryPolicy};
@@ -62,7 +64,6 @@ use crate::model::{
     OplogIndex, OwnedInvocationId, PromiseId, ScanCursor,
 };
 use crate::oplog_payload;
-use crate::schema::schema_value::SecretValuePayload;
 use crate::schema::{RegisteredAgentTypeSchema, SchemaGraph, SchemaValue, TypedSchemaValue};
 use crate::serialization::serialize;
 use desert_rust::{
@@ -147,20 +148,24 @@ oplog_payload! {
         },
         DurableStreamReaderNew {
             options: DurableStreamReaderOptions,
-            auth: Option<SecretValuePayload>,
+            auth: Option<DurableStreamAuth>,
         },
         DurableStreamWriterNew {
             options: DurableStreamWriterOptions,
-            auth: Option<SecretValuePayload>,
+            auth: Option<DurableStreamAuth>,
         },
         DurableStreamRead {
             resource_id: String,
+            options: DurableStreamReaderOptions,
+            auth: Option<DurableStreamAuth>,
             checkpoint: DurableStreamCheckpoint,
             transport: DurableStreamTransport,
             content_type: Option<String>,
         },
         DurableStreamAppend {
             resource_id: String,
+            options: DurableStreamWriterOptions,
+            auth: Option<DurableStreamAuth>,
             payload: DurableStreamAppendPayload,
             sequence: u64,
             close: bool,
@@ -353,6 +358,11 @@ oplog_payload! {
         P3HttpClientSend {
             request: SerializableP3HttpClientSend
         },
+        P3HttpRequestBodyWrite {
+            sequence: u64,
+            offered: u64,
+            outcome: SerializableP3HttpWriteOutcome,
+        },
         /// Payload of a `HostStreamFrame` hint oplog entry recording one frame of a
         /// P3 HTTP outgoing request body. Not a host-call request: these frames are
         /// persisted as standalone hint entries under the send's `Start`, never as a
@@ -364,8 +374,12 @@ oplog_payload! {
             card_id: Uuid
         },
         SecretReveal {
-            secret_id: Uuid,
+            identity: SecretStandInIdentity,
             expected_type: SchemaGraph
+        },
+        SecretDisguise {
+            identity: SecretStandInIdentity,
+            config_key: Option<Vec<String>>,
         },
         GolemToolGetTool {
             name: String
@@ -435,8 +449,6 @@ oplog_payload! {
         },
         GolemToolResponseSecretHoldAdmission {
             value: TypedSchemaValue,
-            #[schema(skip)]
-            targets: Vec<PermissionTarget>,
         },
         GolemToolAwaitInvokeResults {
             /// The entity invocation `Start` of each accepted call whose result the guest awaits.
@@ -771,12 +783,15 @@ oplog_payload! {
         P3HttpClientRequestBodyTransmission {
             result: Result<(), SerializableHttpErrorCode>
         },
+        P3HttpRequestBodyWrite {},
         SecretRevealed {
             secret_id: Uuid,
-            pinned_revision: u64,
             resolved_at: SerializableDateTime,
-            result: Result<(), SecretRevealError>,
+            result: Result<AgentSecretRevision, SecretRevealError>,
             audit: SecretRevealAudit,
+        },
+        SecretDisguised {
+            result: Result<SecretStandInRef, SecretEgressError>,
         },
         GolemApiCard {
             result: Result<Uuid, String>
@@ -1115,7 +1130,10 @@ pub mod host_functions {
         (P3HttpClientConsumeBody => "http::types::response", "consume-body", NoInput, P3HttpClientConsumeBodyResult),
         (P3HttpClientConsumeBodyChunk => "http::types::response", "consume-body-chunk", NoInput, P3HttpClientConsumeBodyChunk),
         (P3HttpClientRequestBodyTransmission => "http::types::request", "body-transmission", NoInput, P3HttpClientRequestBodyTransmission),
+        (P3HttpRequestContentsWrite => "http::types::request", "contents-write", P3HttpRequestBodyWrite, P3HttpRequestBodyWrite),
+        (P3HttpRequestTrailersWrite => "http::types::request", "trailers-write", P3HttpRequestBodyWrite, P3HttpRequestBodyWrite),
         (GolemSecretsReveal => "golem::secrets::reveal", "reveal", SecretReveal, SecretRevealed),
+        (GolemSecretsDisguise => "golem::secrets::disguise", "disguise", SecretDisguise, SecretDisguised),
         (GolemApiDeriveCard => "golem::api", "derive-card", GolemApiCard, GolemApiCard),
         (GolemApiInstallCard => "golem::api", "install-card", GolemApiCard, GolemApiInstallCard),
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),

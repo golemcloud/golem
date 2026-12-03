@@ -1,11 +1,12 @@
 ///|
+#derive(Eq)
 priv enum RawCarrierState {
   Available
   TransferredLocal
   TransferredUnderlying
   TransferredFinal
   Dropped
-} derive(Eq)
+}
 
 ///|
 priv struct RawTypedSchemaValueState {

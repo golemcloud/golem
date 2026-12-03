@@ -5722,7 +5722,8 @@ mod tests {
     use crate::service::limit::{LimitService, LimitServiceError};
     use crate::service::worker::FoundAgents;
     use crate::service::worker::{
-        ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
+        ExistingAgent, InvocationCallerRead, RoutedTarget, WorkerClient, WorkerResult,
+        WorkerServiceError, WorkerStream,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -6356,6 +6357,9 @@ mod tests {
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
+        invocation_caller: Mutex<Option<Caller>>,
+        invocation_request_indexes: Mutex<std::collections::VecDeque<u64>>,
+        invocation_caller_reads: Mutex<Vec<InvocationCallerRead>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
         oplog_page_first_index: Mutex<u64>,
@@ -6401,6 +6405,9 @@ mod tests {
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
+                invocation_caller: Mutex::new(None),
+                invocation_request_indexes: Mutex::new([6].into()),
+                invocation_caller_reads: Mutex::new(Vec::new()),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
                 oplog_page_first_index: Mutex::new(0),
@@ -6948,19 +6955,50 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            caller_read: InvocationCallerRead,
             _: AuthCtx,
-        ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
             self.invocation_reads
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
-            Ok(self
+            self.invocation_caller_reads
+                .lock()
+                .unwrap()
+                .push(caller_read);
+            let invocation = self
                 .invocation_summary
                 .lock()
                 .unwrap()
                 .clone()
-                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into())))
+                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
+            let caller = self.invocation_caller.lock().unwrap();
+            // Each read takes the next request index; the last one stays, as a started
+            // invocation keeps its request entry.
+            let mut indexes = self.invocation_request_indexes.lock().unwrap();
+            let request_index = if indexes.len() > 1 {
+                indexes.pop_front()
+            } else {
+                indexes.front().copied()
+            }
+            .filter(|_| caller.is_some());
+            let claims = match caller_read {
+                InvocationCallerRead::Skip => None,
+                InvocationCallerRead::Hidden => Some(ClaimVisibility::Hidden),
+                InvocationCallerRead::Shown {
+                    request_index: authorized,
+                } => (Some(authorized) == request_index).then_some(ClaimVisibility::Shown),
+            };
+            Ok(
+                golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                    invocation,
+                    caller: caller.as_ref().zip(claims).map(|(caller, claims)| {
+                        golem_common::model::caller::PublicCaller::new(caller, claims).into()
+                    }),
+                    request_index,
+                },
+            )
         }
 
         async fn list_invocations(
@@ -7654,10 +7692,10 @@ mod tests {
             plugins: vec![InstalledPlugin {
                 installation_id: Default::default(),
                 installation_name: "test-installation".to_string(),
-                environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+                environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
                 priority: PluginPriority(7),
                 parameters: BTreeMap::new(),
-                plugin_registration_id: PluginRegistrationId::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
                 plugin_name: "audit-plugin".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: None,
@@ -12024,6 +12062,7 @@ mod tests {
                     .get_invocation(
                         agent.environment_id,
                         &invocation,
+                        ClaimVisibility::Hidden,
                         auth.clone(),
                         Surface::Rest,
                     )
@@ -12512,7 +12551,13 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone(), Surface::Rest)
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -12662,6 +12707,188 @@ mod tests {
     }
 
     #[test]
+    async fn invocation_get_claims_require_permission_for_the_request_entry() {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::caller::{
+            Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
+        };
+        use golem_service_base::model::auth::denial::UnknownId;
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let id = golem_common::model::OwnedInvocationId::new(
+            agent_id,
+            golem_common::model::InvocationId(Uuid::from_u128(83)),
+        );
+        // A claims denial answers as the invocation that the request names, not as its agent.
+        let unknown_invocation = UnknownId::new(DesignatedKind::Invocation, &id);
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            id.id(),
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            Some("m".into()),
+        ));
+        let caller = Caller {
+            original: Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", "user-17"),
+                claims: Claims::from_json(
+                    r#"{"email":"private@example.com","groups":["support"]}"#.into(),
+                )
+                .unwrap(),
+                authenticated_at: Timestamp::from(1000),
+            }),
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(37),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            }],
+        };
+        *harness.worker_client.invocation_caller.lock().unwrap() = Some(caller.clone());
+        for oplog_index in [None, Some(5), Some(6), Some(7)] {
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            if let Some(index) = oplog_index {
+                permissions.push(oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                ));
+            }
+            let auth = auth_ctx_with_permissions(permissions);
+            let hidden = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden.caller,
+                Some(PublicCaller::new(&caller, ClaimVisibility::Hidden))
+            );
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth,
+                    Surface::Rest,
+                )
+                .await;
+            if oplog_index == Some(6) {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        // The invocation starts between the reads: its request entry moves from 6 to 9.
+        for (permitted, allowed) in [(vec![6, 9], true), (vec![6], false)] {
+            *harness
+                .worker_client
+                .invocation_request_indexes
+                .lock()
+                .unwrap() = [6, 9].into();
+            harness
+                .worker_client
+                .invocation_caller_reads
+                .lock()
+                .unwrap()
+                .clear();
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            permissions.extend(permitted.into_iter().map(|index| {
+                oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                )
+            }));
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth_ctx_with_permissions(permissions),
+                    Surface::Rest,
+                )
+                .await;
+            if allowed {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+                assert_eq!(
+                    *harness
+                        .worker_client
+                        .invocation_caller_reads
+                        .lock()
+                        .unwrap(),
+                    vec![
+                        InvocationCallerRead::Skip,
+                        InvocationCallerRead::Shown { request_index: 6 },
+                        InvocationCallerRead::Shown { request_index: 9 },
+                    ]
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        *harness.worker_client.invocation_caller.lock().unwrap() = None;
+        let unknown = harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Shown,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(unknown)
+                .unwrap()
+                .get("caller")
+                .is_none()
+        );
+    }
+
+    #[test]
     async fn invocation_get_preserves_final_virtual_owner_and_key() {
         let harness = RestHarness::new(AgentMode::Durable);
         harness
@@ -12685,7 +12912,13 @@ mod tests {
         ));
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::System, Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::System,
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -12876,6 +13109,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &id,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -12955,6 +13189,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &owned,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -13945,6 +14180,7 @@ mod tests {
                     .get_invocation(
                         harness.environment_id,
                         &id,
+                        ClaimVisibility::Hidden,
                         AuthCtx::system(),
                         Surface::Rest,
                     )

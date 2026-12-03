@@ -3,10 +3,11 @@
 // generates for a `#derive.multimodal` enum.
 
 ///|
+#derive(Eq, Debug)
 enum TextOrImage {
   Text(String)
   Image(Bytes)
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl MultimodalModality for TextOrImage with fn multimodal_type_id() {

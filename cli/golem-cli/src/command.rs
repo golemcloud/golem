@@ -2042,37 +2042,39 @@ pub mod worker {
             #[arg(long)]
             output: Option<String>,
         },
-        /// Activate a plugin for a specific agent instance.
+        /// Activate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PLUGIN)]
-        ActivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. Delivery starts again at the activation: the processor
+        /// receives the entries that the agent records from now on. It does not receive the
+        /// entries that the agent recorded while the installation was deactivated, unless a batch
+        /// was still outstanding at the deactivation and the installation is activated before the
+        /// processor confirms it: delivery then continues after that batch and includes those
+        /// entries. Use `golem component get` to list the installations.
+        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PROCESSOR)]
+        ActivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to activate
+            /// Installation name of the processor to activate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to activate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
-        /// Deactivate a plugin for a specific agent instance.
+        /// Deactivate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PLUGIN)]
-        DeactivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. The processor stops receiving this agent's entries; the
+        /// entries that the agent records until the next activation are not delivered to it,
+        /// except when a batch is still outstanding at the deactivation and the installation is
+        /// activated before the processor confirms it. Other agents of the type keep their
+        /// delivery. Use `golem component get` to list the
+        /// installations.
+        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PROCESSOR)]
+        DeactivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to deactivate
+            /// Installation name of the processor to deactivate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to deactivate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
     }
 }
@@ -2732,6 +2734,9 @@ pub mod invocation {
         Get {
             #[command(flatten)]
             selector: InvocationSelector,
+            /// Show verified caller claims; requires oplog read permission for the request entry
+            #[arg(long)]
+            show_claims: bool,
         },
         /// List the invocations of an agent, newest change first
         #[command(after_help = crate::command_examples::INVOCATION_LIST)]
@@ -3672,6 +3677,21 @@ mod test {
         ] {
             assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
         }
+    }
+
+    #[test]
+    fn invocation_get_accepts_claims_but_not_obfuscation() {
+        let args = [
+            "golem",
+            "invocation",
+            "get",
+            "report.00000000-0000-0000-0000-000000000001",
+            "--show-claims",
+        ];
+        assert!(GolemCliCommand::try_parse_from(args).is_ok());
+        let error =
+            GolemCliCommand::try_parse_from(args.into_iter().chain(["--obfuscate"])).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
