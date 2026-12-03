@@ -13005,6 +13005,20 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/Volume'
+              example:
+                id: 00000000-0000-0000-0000-000000000001
+                environmentId: 00000000-0000-0000-0000-000000000002
+                name: corpus
+                revision: 1
+                config:
+                  kind: s3
+                  endpoint: null
+                  bucket: archive-bucket
+                  prefix: corpus/
+                  region: us-east-1
+                  auth:
+                  - aws
+                  - corpus-reader
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:

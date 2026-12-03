@@ -34,6 +34,7 @@ use poem_openapi::{
     payload::Json,
 };
 use std::sync::Arc;
+use tracing::Instrument;
 
 pub struct VolumesApi {
     volumes: Arc<VolumeService>,
@@ -159,6 +160,7 @@ impl VolumesApi {
                 self.volumes.create(environment_id.0, data.0, &auth).await?,
             ))
         }
+        .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }
@@ -180,6 +182,7 @@ impl VolumesApi {
             let auth = self.auth.authenticate_token(token.secret()).await?;
             Ok(Json(self.volumes.list(environment_id.0, &auth).await?))
         }
+        .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }
@@ -204,6 +207,7 @@ impl VolumesApi {
                 self.volumes.get(environment_id.0, &name.0, &auth).await?,
             ))
         }
+        .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }
@@ -234,6 +238,7 @@ impl VolumesApi {
                     .await?,
             ))
         }
+        .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }
@@ -268,6 +273,7 @@ impl VolumesApi {
                 .await?;
             Ok(NoContentResponse::NoContent)
         }
+        .instrument(record.span.clone())
         .await;
         record_response(record, response)
     }

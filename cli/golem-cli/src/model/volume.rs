@@ -34,15 +34,27 @@ impl MessageWithFields for VolumeEntryView {
 
     fn fields(&self) -> Vec<(String, String)> {
         let entry = &self.0;
-        vec![
-            ("Revision".to_owned(), entry.revision.to_string()),
-            ("Bucket".to_owned(), entry.config.bucket.clone()),
-            ("Prefix".to_owned(), entry.config.prefix.clone()),
-            (
-                "Auth reference".to_owned(),
-                render_config_path(entry.config.auth.segments()),
-            ),
-        ]
+        let mut fields = FieldsBuilder::new();
+        fields
+            .field("Revision", &entry.revision)
+            .field("Bucket", &entry.config.bucket)
+            .field("Prefix", &entry.config.prefix)
+            .fmt_field("Region", &entry.config.region, |region| {
+                region.escape_debug().to_string()
+            })
+            .field(
+                "Endpoint",
+                &entry
+                    .config
+                    .endpoint
+                    .as_deref()
+                    .unwrap_or("AWS SDK default"),
+            )
+            .field(
+                "Auth reference",
+                &render_config_path(entry.config.auth.segments()),
+            );
+        fields.build()
     }
 }
 

@@ -19,6 +19,8 @@ use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{LabelledPoolApi, Pool, PoolApi};
 use golem_service_base::repo::{RepoError, ResultExt, SqlDateTime};
+use indoc::indoc;
+use tracing::{Instrument, info_span};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +65,72 @@ pub trait VolumeRepo: Send + Sync {
     ) -> Result<(), VolumeRepoError>;
     async fn get(&self, env: EnvironmentId, name: &str) -> Result<Option<Volume>, VolumeRepoError>;
     async fn list(&self, env: EnvironmentId) -> Result<Vec<Volume>, VolumeRepoError>;
+}
+
+pub struct LoggedVolumeRepo<Repo: VolumeRepo>(Repo);
+
+impl<Repo: VolumeRepo> LoggedVolumeRepo<Repo> {
+    pub fn new(repo: Repo) -> Self {
+        Self(repo)
+    }
+}
+
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl<Repo: VolumeRepo> VolumeRepo for LoggedVolumeRepo<Repo> {
+    async fn create(
+        &self,
+        env: EnvironmentId,
+        name: &str,
+        config: &VolumeConfig,
+        actor: AccountId,
+    ) -> Result<Volume, VolumeRepoError> {
+        self.0
+            .create(env, name, config, actor)
+            .instrument(info_span!("volume repository", environment_id = %env))
+            .await
+    }
+
+    async fn update(
+        &self,
+        env: EnvironmentId,
+        id: VolumeId,
+        expected: VolumeRevision,
+        config: &VolumeConfig,
+        actor: AccountId,
+    ) -> Result<Volume, VolumeRepoError> {
+        self.0
+            .update(env, id, expected, config, actor)
+            .instrument(info_span!("volume repository", environment_id = %env, volume_id = %id))
+            .await
+    }
+
+    async fn delete(
+        &self,
+        env: EnvironmentId,
+        id: VolumeId,
+        expected: VolumeRevision,
+        actor: AccountId,
+    ) -> Result<(), VolumeRepoError> {
+        self.0
+            .delete(env, id, expected, actor)
+            .instrument(info_span!("volume repository", environment_id = %env, volume_id = %id))
+            .await
+    }
+
+    async fn get(&self, env: EnvironmentId, name: &str) -> Result<Option<Volume>, VolumeRepoError> {
+        self.0
+            .get(env, name)
+            .instrument(info_span!("volume repository", environment_id = %env))
+            .await
+    }
+
+    async fn list(&self, env: EnvironmentId) -> Result<Vec<Volume>, VolumeRepoError> {
+        self.0
+            .list(env)
+            .instrument(info_span!("volume repository", environment_id = %env))
+            .await
+    }
 }
 
 pub struct DbVolumeRepo<P: Pool>(P);
@@ -197,8 +265,16 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
     ) -> Result<Volume, VolumeRepoError> {
         let config = config.clone();
         self.0.with_tx_err("volume", "update", |tx| async move {
-            let row: VolumeRow = tx.fetch_optional_as(sqlx::query_as("SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config FROM volumes v JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id WHERE v.environment_id = $1 AND v.volume_id = $2 AND v.deleted_at IS NULL")
-                .bind(env.0).bind(id.0)).await?.ok_or(VolumeRepoError::RevisionConflict)?;
+            let row: VolumeRow = tx.fetch_optional_as(
+                sqlx::query_as(indoc!("
+                    SELECT v.volume_id, v.environment_id, v.name, v.current_revision_id, r.config
+                    FROM volumes v
+                    JOIN volume_revisions r ON r.volume_id = v.volume_id AND r.revision_id = v.current_revision_id
+                    WHERE v.environment_id = $1 AND v.volume_id = $2 AND v.deleted_at IS NULL
+                "))
+                .bind(env.0)
+                .bind(id.0),
+            ).await?.ok_or(VolumeRepoError::RevisionConflict)?;
             let current = Volume::try_from(row)?;
             let VolumePhase::Active(revision) = transition(
                 VolumePhase::Active(current.revision),
@@ -210,11 +286,32 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
                 return Ok(current);
             }
             let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
-            let (name,): (String,) = tx.fetch_optional_as(sqlx::query_as("UPDATE volumes SET current_revision_id = $1, modified_by = $2 WHERE volume_id = $3 AND environment_id = $4 AND current_revision_id = $5 AND deleted_at IS NULL RETURNING name")
-                .bind(i64::from(revision)).bind(actor.0).bind(id.0).bind(env.0).bind(i64::from(expected)))
+            let (name,): (String,) = tx.fetch_optional_as(
+                sqlx::query_as(indoc!("
+                    UPDATE volumes
+                    SET current_revision_id = $1, modified_by = $2
+                    WHERE volume_id = $3 AND environment_id = $4
+                      AND current_revision_id = $5 AND deleted_at IS NULL
+                    RETURNING name
+                "))
+                .bind(i64::from(revision))
+                .bind(actor.0)
+                .bind(id.0)
+                .bind(env.0)
+                .bind(i64::from(expected)),
+            )
                 .await?.ok_or(VolumeRepoError::RevisionConflict)?;
-            tx.execute(sqlx::query("INSERT INTO volume_revisions (volume_id, revision_id, config, created_at, created_by) VALUES ($1, $2, $3, $4, $5)")
-                .bind(id.0).bind(i64::from(revision)).bind(config_json).bind(SqlDateTime::now()).bind(actor.0)).await?;
+            tx.execute(
+                sqlx::query(indoc!("
+                    INSERT INTO volume_revisions (volume_id, revision_id, config, created_at, created_by)
+                    VALUES ($1, $2, $3, $4, $5)
+                "))
+                .bind(id.0)
+                .bind(i64::from(revision))
+                .bind(config_json)
+                .bind(SqlDateTime::now())
+                .bind(actor.0),
+            ).await?;
             Ok(Volume { id, environment_id: env, name, revision, config })
         }.boxed()).await
     }
@@ -226,16 +323,38 @@ impl VolumeRepo for DbVolumeRepo<PostgresPool> {
         expected: VolumeRevision,
         actor: AccountId,
     ) -> Result<(), VolumeRepoError> {
-        self.0.with_tx_err("volume", "delete", |tx| async move {
-            let phase = Self::phase(tx, env, id).await?;
-            let VolumePhase::Retired(revision) = transition(phase, VolumeChange::Retire(expected))? else {
-                unreachable!("retire transitions to retired");
-            };
-            tx.fetch_optional_as::<(Uuid,), _>(sqlx::query_as("UPDATE volumes SET deleted_at = $1, modified_by = $2 WHERE volume_id = $3 AND environment_id = $4 AND current_revision_id = $5 AND deleted_at IS NULL RETURNING volume_id")
-                .bind(SqlDateTime::now()).bind(actor.0).bind(id.0).bind(env.0).bind(i64::from(revision)))
-                .await?.ok_or(VolumeRepoError::RevisionConflict)?;
-            Ok::<_, VolumeRepoError>(())
-        }.boxed()).await
+        self.0
+            .with_tx_err("volume", "delete", |tx| {
+                async move {
+                    let phase = Self::phase(tx, env, id).await?;
+                    let VolumePhase::Retired(revision) =
+                        transition(phase, VolumeChange::Retire(expected))?
+                    else {
+                        unreachable!("retire transitions to retired");
+                    };
+                    tx.fetch_optional_as::<(Uuid,), _>(
+                        sqlx::query_as(indoc!(
+                            "
+                    UPDATE volumes
+                    SET deleted_at = $1, modified_by = $2
+                    WHERE volume_id = $3 AND environment_id = $4
+                      AND current_revision_id = $5 AND deleted_at IS NULL
+                    RETURNING volume_id
+                "
+                        ))
+                        .bind(SqlDateTime::now())
+                        .bind(actor.0)
+                        .bind(id.0)
+                        .bind(env.0)
+                        .bind(i64::from(revision)),
+                    )
+                    .await?
+                    .ok_or(VolumeRepoError::RevisionConflict)?;
+                    Ok::<_, VolumeRepoError>(())
+                }
+                .boxed()
+            })
+            .await
     }
 
     async fn get(&self, env: EnvironmentId, name: &str) -> Result<Option<Volume>, VolumeRepoError> {

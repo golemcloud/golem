@@ -18,6 +18,7 @@ use self::retry_policy::RetryPolicyCommandHandler;
 use self::secret::SecretCommandHandler;
 use self::ssh::SshCommandHandler;
 use self::tool::ToolCommandHandler;
+use self::volume::VolumeCommandHandler;
 use crate::command::agent_type::AgentTypeSubcommand;
 use crate::command::mcp::McpSubcommand;
 #[cfg(feature = "server-commands")]
@@ -603,7 +604,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .await
                 }
                 GolemCliSubcommand::Volume { subcommand } => {
-                    volume::handle_command(&ctx.get_or_init().await?, subcommand).await
+                    ctx.get_or_init()
+                        .await?
+                        .volume_handler()
+                        .handle_command(subcommand)
+                        .await
                 }
                 GolemCliSubcommand::Resource { subcommand } => {
                     ctx.get_or_init()
@@ -757,6 +762,7 @@ pub trait Handlers {
     fn account_usage_handler(&self) -> AccountUsageCommandHandler;
     fn secret_handler(&self) -> SecretCommandHandler;
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler;
+    fn volume_handler(&self) -> VolumeCommandHandler;
     fn invocation_handler(&self) -> InvocationCommandHandler;
     fn resource_definition_handler(&self) -> ResourceDefinitionCommandHandler;
     fn api_domain_handler(&self) -> ApiDomainCommandHandler;
@@ -804,6 +810,10 @@ impl Handlers for Arc<Context> {
 
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler {
         RetryPolicyCommandHandler::new(self.clone())
+    }
+
+    fn volume_handler(&self) -> VolumeCommandHandler {
+        VolumeCommandHandler::new(self.clone())
     }
 
     fn invocation_handler(&self) -> InvocationCommandHandler {

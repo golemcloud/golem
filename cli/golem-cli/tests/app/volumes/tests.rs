@@ -16,8 +16,7 @@ use super::super::remote_releases::{
 use super::super::{Output, TestContext};
 use crate::Tracing;
 use anyhow::Context;
-use futures_util::{StreamExt, TryStreamExt, stream};
-use golem_cli::command::VolumeTargetArgs;
+use golem_cli::command::volume::VolumeTargetArgs;
 use golem_cli::fs;
 use golem_cli::versions::sdk::MANIFEST;
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
@@ -27,7 +26,7 @@ use golem_common::model::application::Application;
 use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue};
 use serde_json::{Value, json};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test};
+use test_r::{inherit_test_dep, test, timeout};
 use url::Url;
 
 inherit_test_dep!(Tracing);
@@ -54,6 +53,7 @@ fn single_json(output: Output) -> Value {
 }
 
 #[test]
+#[timeout("6m")]
 async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()> {
     let mut ctx = TestContext::new();
     ctx.start_server().await;
@@ -67,40 +67,37 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
             ("corpus-reader", "corpusReader"),
             ("archive-r-a", "archiveRA"),
         ];
-        stream::iter(paths.map(Ok))
-            .try_for_each(|(path, stored_segment)| async {
-                let created = client
-                    .create_agent_secret(
-                        &environment.id.0,
-                        &AgentSecretCreation {
-                            path: AgentSecretPath(vec!["aws".into(), path.to_string()]),
-                            secret_type: SchemaGraph::anonymous(SchemaType::record(
-                                KEYS.iter()
-                                    .map(|(name, _)| NamedFieldType {
-                                        name: (*name).into(),
-                                        body: SchemaType::string(),
-                                        metadata: Default::default(),
-                                    })
+        for (path, stored_segment) in paths {
+            let created = client
+                .create_agent_secret(
+                    &environment.id.0,
+                    &AgentSecretCreation {
+                        path: AgentSecretPath(vec!["aws".into(), path.to_string()]),
+                        secret_type: SchemaGraph::anonymous(SchemaType::record(
+                            KEYS.iter()
+                                .map(|(name, _)| NamedFieldType {
+                                    name: (*name).into(),
+                                    body: SchemaType::string(),
+                                    metadata: Default::default(),
+                                })
+                                .collect(),
+                        )),
+                        secret_value: Some(
+                            SchemaValue::Record {
+                                fields: KEYS
+                                    .iter()
+                                    .map(|(_, value)| SchemaValue::String((*value).into()))
                                     .collect(),
-                            )),
-                            secret_value: Some(
-                                SchemaValue::Record {
-                                    fields: KEYS
-                                        .iter()
-                                        .map(|(_, value)| SchemaValue::String((*value).into()))
-                                        .collect(),
-                                }
-                                .try_into()
-                                .unwrap(),
-                            ),
-                            destinations: Vec::new(),
-                        },
-                    )
-                    .await?;
-                assert_eq!(created.path.0, ["aws", stored_segment]);
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
+                            }
+                            .try_into()
+                            .unwrap(),
+                        ),
+                        destinations: Vec::new(),
+                    },
+                )
+                .await?;
+            assert_eq!(created.path.0, ["aws", stored_segment]);
+        }
         Ok::<_, anyhow::Error>((user, app, environment, client))
     })
     .await
@@ -152,75 +149,61 @@ async fn exercise_catalog(
             auth,
         ]
     };
-    stream::iter(
-        [
-            (
-                missing_app,
-                missing_env,
-                format!("Application {missing_app} not found"),
-            ),
-            (
-                app.name.0.as_str(),
-                missing_env,
-                format!("Environment {missing_env} not found"),
-            ),
+    for (app_name, env_name, expected) in [
+        (
+            missing_app,
+            missing_env,
+            format!("Application {missing_app} not found"),
+        ),
+        (
+            app.name.0.as_str(),
+            missing_env,
+            format!("Environment {missing_env} not found"),
+        ),
+    ] {
+        write_manifest(app_name, env_name)?;
+        let list = ["volume", "list"].as_slice();
+        let update = [
+            "volume",
+            "update",
+            "corpus",
+            "--bucket",
+            "next-bucket",
+            "--region",
+            "eu-west-2",
+            "--auth",
+            "aws.corpus-reader",
         ]
-        .map(Ok),
-    )
-    .try_for_each(|(app_name, env_name, expected)| {
-        let write_manifest = &write_manifest;
-        async move {
-            write_manifest(app_name, env_name)?;
-            let list = ["volume", "list"].as_slice();
-            let update = [
-                "volume",
-                "update",
-                "corpus",
-                "--bucket",
-                "next-bucket",
-                "--region",
-                "eu-west-2",
-                "--auth",
-                "aws.corpus-reader",
-            ]
-            .as_slice();
-            let delete = ["volume", "delete", "corpus"].as_slice();
-            stream::iter([list, update, delete])
-                .for_each(|args| {
-                    let expected = &expected;
-                    async move {
-                        let failure = ctx
-                            .cli(["-E", env_name].into_iter().chain(args.iter().copied()))
-                            .await;
-                        assert!(!failure.success());
-                        assert!(failure.stdout_contains(expected.as_str()));
-                    }
-                })
+        .as_slice();
+        let delete = ["volume", "delete", "corpus"].as_slice();
+        for args in [list, update, delete] {
+            let failure = ctx
+                .cli(["-E", env_name].into_iter().chain(args.iter().copied()))
                 .await;
-            let failure = ctx.cli(create_args(env_name, invalid_path)).await;
             assert!(!failure.success());
-            assert!(!failure.stdout_contains("fixture-auth"));
-            assert!(!failure.stderr_contains("fixture-auth"));
-            assert!(failure.stdout_contains(message) || failure.stderr_contains(message));
-
-            let applications = client.list_account_applications(&app.account_id.0).await?;
-            assert!(
-                applications
-                    .values
-                    .iter()
-                    .all(|app| app.name.0 != missing_app)
-            );
-            let environments = client.list_application_environments(&app.id.0).await?;
-            assert!(
-                environments
-                    .values
-                    .iter()
-                    .all(|env| env.name.0 != missing_env)
-            );
-            Ok::<_, anyhow::Error>(())
+            assert!(failure.stdout_contains(expected.as_str()));
         }
-    })
-    .await?;
+        let failure = ctx.cli(create_args(env_name, invalid_path)).await;
+        assert!(!failure.success());
+        assert!(!failure.stdout_contains("fixture-auth"));
+        assert!(!failure.stderr_contains("fixture-auth"));
+        assert!(failure.stdout_contains(message) || failure.stderr_contains(message));
+
+        let applications = client.list_account_applications(&app.account_id.0).await?;
+        assert!(
+            applications
+                .values
+                .iter()
+                .all(|app| app.name.0 != missing_app)
+        );
+        let environments = client.list_application_environments(&app.id.0).await?;
+        assert!(
+            environments
+                .values
+                .iter()
+                .all(|env| env.name.0 != missing_env)
+        );
+    }
 
     write_manifest(missing_app, missing_env)?;
     let created = ctx.cli(create_args(missing_env, "aws.corpusReader")).await;
@@ -395,13 +378,38 @@ async fn exercise_catalog(
             "--bucket",
             "next-bucket",
             "--region",
-            "eu-west-2",
+            "eu-west-2\n\x1b[31m",
+            "--endpoint",
+            "http://custom.s3.example.test:9123",
             "--auth",
             "aws.archiveRA",
         ])
         .await;
     assert!(text.success_or_dump());
     assert!(text.stdout_contains("aws.archiveRA"));
+    assert!(text.stdout_contains(r"eu-west-2\n\u{1b}[31m"));
+    assert!(text.stdout_contains("http://custom.s3.example.test:9123"));
+    assert_value_free(&text);
+
+    let text = ctx
+        .cli([
+            "-E",
+            env,
+            "volume",
+            "update",
+            "corpus",
+            "--bucket",
+            "next-bucket",
+            "--region",
+            "ap-southeast-2",
+            "--auth",
+            "aws.archiveRA",
+        ])
+        .await;
+    assert!(text.success_or_dump());
+    assert!(text.stdout_contains("ap-southeast-2"));
+    assert!(text.stdout_contains("AWS SDK default"));
+    assert!(!text.stdout_contains("custom.s3.example.test"));
     assert_value_free(&text);
     Ok(())
 }

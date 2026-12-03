@@ -115,7 +115,15 @@ impl EnvironmentCommandHandler {
             .await
     }
 
-    pub async fn resolve_environment_with_manifest_creation(
+    pub async fn resolve_existing_environment(
+        &self,
+        mode: EnvironmentResolveMode,
+    ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
+        self.resolve_environment_with_manifest_creation(mode, false)
+            .await
+    }
+
+    async fn resolve_environment_with_manifest_creation(
         &self,
         mode: EnvironmentResolveMode,
         allow_create: bool,

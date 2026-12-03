@@ -1009,7 +1009,7 @@ pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) 
             .map(|_| Uuid::new_v4().simple().to_string())
             .collect::<String>()
     );
-    stream::iter(["v".repeat(256), long_name]).for_each(async |name| {
+    for name in ["v".repeat(256), long_name] {
         let response = post(&name).await;
         assert_eq!(
             response.status(),
@@ -1028,7 +1028,7 @@ pub(super) async fn volume_catalog_rest_name_length(db: DbConfig, rows: TestDb) 
             json!({"code": "INVALID_VOLUME", "errors": ["A volume name must be at most 255 ASCII bytes, start with a letter or underscore, and contain only letters, digits, hyphens or underscores"]})
         );
         assert!(EnvironmentVolumeResourcePattern::parse_resource(&name).is_err());
-    }).await;
+    }
 
     let sql = "SELECT name FROM volumes WHERE environment_id = $1";
     let names: Vec<(String,)> = match rows {

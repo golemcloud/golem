@@ -55,7 +55,7 @@ use crate::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepo,
 };
 use crate::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepo};
-use crate::repo::volume::{DbVolumeRepo, VolumeRepo};
+use crate::repo::volume::{DbVolumeRepo, LoggedVolumeRepo, VolumeRepo};
 use crate::services::account::AccountService;
 use crate::services::account_resource_override::AccountResourceOverrideService;
 use crate::services::account_usage::AccountUsageService;
@@ -807,7 +807,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
-                volume_repo: Arc::new(DbVolumeRepo::new(db_pool.clone())),
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,
@@ -891,7 +891,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
-                volume_repo: Arc::new(DbVolumeRepo::new(db_pool.clone())),
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,
