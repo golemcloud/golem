@@ -1415,7 +1415,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.build[*].assemblePython",
   }}>
-    ***Python source directory***, which contains the application's modules. Requires `modules` (the entry modules that pre-initialization imports), `pyproject` (the `pyproject.toml`, whose `project.dependencies` may list only the exact `golem-py-sdk` version of the CLI) and `into` (the output WASM path). All paths resolve against the effective component directory. The CLI assembles the component from the modules and the `golem-py-sdk` wheel that `GOLEM_PYTHON_SDK_WHEEL` names; it runs no Python on the host. A failed assembly keeps the previous output.
+    ***Python source directory***, which contains the application's modules. Requires `modules` (the entry modules that pre-initialization imports), `pyproject` (the `pyproject.toml`, whose `project.dependencies` may list only the exact `golem-py-sdk` version of the CLI) and `into` (the output WASM path, which must be outside the source directory, because the next build would read it as a source). All paths resolve against the effective component directory. The CLI assembles the component from the modules and the `golem-py-sdk` wheel that `GOLEM_PYTHON_SDK_WHEEL` names; it runs no Python on the host. A failed assembly keeps the previous output.
 
     ```yaml
     build:

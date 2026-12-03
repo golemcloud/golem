@@ -499,7 +499,8 @@ async fn test_python_build_rejects_an_output_inside_the_sources() {
         .unwrap();
     };
 
-    configure(r#"into: "{{ componentDir }}/src/out/main.wasm""#);
+    // The path reaches the source directory only after `..` is resolved.
+    configure(r#"into: "{{ componentDir }}/out/../src/out/main.wasm""#);
     let rejected = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
     let text = format!("{}\n{}", rejected.stdout_text(), rejected.stderr_text());
     assert!(!rejected.success(), "{text}");
