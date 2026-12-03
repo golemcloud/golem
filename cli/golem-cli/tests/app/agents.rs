@@ -2350,9 +2350,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
           "{moonbit_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_driver = formatdoc! {r#"
         fn uint_input(values : Array[UInt]) -> @runtime.AgentStream[UInt] {{
@@ -2511,9 +2509,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
           "{moonbit_config_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_config_driver = formatdoc! {r#"
         async fn main {{

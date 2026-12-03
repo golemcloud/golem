@@ -151,7 +151,7 @@ impl ComponentService for BaselineOwnerComponentService {
     }
 }
 
-pub(super) struct BaselineToolDeployment {
+pub struct BaselineToolDeployment {
     pub provider: ComponentDto,
     pub component: ComponentDto,
     pub deployment: ToolDeploymentState,
@@ -236,22 +236,22 @@ pub(super) fn rebind_to_baseline(deployment: &mut ToolDeploymentState, component
     }
 }
 
-pub(super) struct StandaloneFixture {
+pub struct StandaloneFixture {
     pub context: TestContext,
     pub environment: Arc<TestEnvironmentStateService>,
-    pub effect_gate: Arc<NativeOrderEffectGate>,
+    pub(super) effect_gate: Arc<NativeOrderEffectGate>,
     pub effects: Arc<AtomicUsize>,
     pub checkpoints: CrashCheckpointServer,
     pub promises: PromiseCheckpointServer,
     pub release_wakes: CancellationToken,
     pub storage: Arc<std::sync::Mutex<Option<Arc<dyn SchedulerStorage + Send + Sync>>>>,
-    pub retention_insert: Arc<retention_storage::RetentionInsertGate>,
+    pub(super) retention_insert: Arc<retention_storage::RetentionInsertGate>,
     pub overrides: TestExecutorOverrides,
     pub tools: BaselineToolDeployment,
     _http: LocalHttpServer,
 }
 
-pub(super) struct StandaloneSetup {
+pub struct StandaloneSetup {
     pub fixture: StandaloneFixture,
     pub executor: TestWorkerExecutor,
 }

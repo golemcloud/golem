@@ -30,9 +30,12 @@
 //! the operation under test to be reachable directly rather than only through a
 //! spawned background loop.
 
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 use golem_common::tracing::{TracingConfig, init_tracing};
+use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::DefaultGuard;
 use tracing::{Dispatch, Event, Metadata, Subscriber, subscriber};
@@ -101,6 +104,18 @@ struct RecordedSpan {
     /// Whether the span had closed by the time it was inspected. A span that is
     /// still open cannot have been exported.
     closed: bool,
+    /// The fields recorded on the span, at its creation or later.
+    fields: BTreeMap<&'static str, String>,
+}
+
+impl Visit for RecordedSpan {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.fields.insert(field.name(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.fields.insert(field.name(), format!("{value:?}"));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -113,13 +128,20 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: Context<'_, S>) {
-        self.spans.lock().unwrap().push((
-            id.clone(),
-            RecordedSpan {
-                name: attrs.metadata().name(),
-                closed: false,
-            },
-        ));
+        let mut span = RecordedSpan {
+            name: attrs.metadata().name(),
+            closed: false,
+            fields: BTreeMap::new(),
+        };
+        attrs.record(&mut span);
+        self.spans.lock().unwrap().push((id.clone(), span));
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, _ctx: Context<'_, S>) {
+        let mut spans = self.spans.lock().unwrap();
+        if let Some((_, span)) = spans.iter_mut().find(|(sid, _)| sid == id) {
+            values.record(span);
+        }
     }
 
     fn on_close(&self, id: Id, _ctx: Context<'_, S>) {
@@ -176,6 +198,19 @@ impl SpanRecorder {
             "span {name:?} was still open when the operation returned; a span that never \
              closes is never exported and retains every event recorded inside it"
         );
+    }
+
+    /// The fields of the one span named `name`, as `Display` or `Debug` renders them.
+    pub fn fields(&self, name: &str) -> BTreeMap<&'static str, String> {
+        let mut matching = self.spans().into_iter().filter(|s| s.name == name);
+        let span = matching
+            .next()
+            .unwrap_or_else(|| panic!("no span named {name:?}"));
+        assert!(
+            matching.next().is_none(),
+            "more than one span named {name:?}"
+        );
+        span.fields
     }
 
     /// Asserts every recorded span has closed.

@@ -38,7 +38,8 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::{
     AgentFileOptions, AgentFilePath, AgentFilePermissions, AgentTypeInitialPermissions,
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate, ArchiveFilePath,
-    ComponentName, ComponentProvisionConfigCreation, PluginInstallation, PluginInstallationAction,
+    ComponentName, ComponentProvisionConfigCreation, InstalledPlugin, PluginComponentSource,
+    PluginGrantSource, PluginInstallation, PluginInstallationAction, PluginInstallationSource,
     PluginInstallationUpdate, PluginPriority, PluginUninstallation, ToolDeploymentConfigCreation,
     ToolDeploymentConfigUpdate, ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
@@ -48,6 +49,7 @@ use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_common::schema::tool::{Tool, ToolMiddleware};
+use golem_package::PluginSource;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::fs::File;
@@ -179,6 +181,31 @@ impl ComponentDiff {
         }
     }
 
+    /// Whether the installation of a processor component in a middleware must refresh its pinned
+    /// revision. An unchanged middleware keeps it. A middleware that changed keeps it when the
+    /// diff shows the installed version. A middleware without a value diff refreshes.
+    fn middleware_plugin_changed(
+        &self,
+        middleware: &str,
+        installation: &str,
+        installed_version: &str,
+    ) -> bool {
+        let ComponentDiff::Diff { diff } = self else {
+            return true;
+        };
+        match diff
+            .tool_middleware_deployment_config_changes
+            .get(middleware)
+        {
+            None => false,
+            Some(diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff })) => diff
+                .plugins_by_installation_name
+                .get(installation)
+                .is_none_or(|plugin| plugin.version != installed_version),
+            Some(_) => true,
+        }
+    }
+
     pub fn tool_middlewares_changed(&self) -> bool {
         match self {
             ComponentDiff::All => true,
@@ -275,6 +302,153 @@ impl ChangedComponentFiles {
             None => Ok(None),
         }
     }
+}
+
+/// Whether the requested installation installs the plugin or processor component that the
+/// current installation already installs.
+fn installs_same_source(current: &InstalledPlugin, requested: &PluginInstallation) -> bool {
+    match &requested.source {
+        PluginInstallationSource::Grant(source) => {
+            current.environment_plugin_grant_id == Some(source.environment_plugin_grant_id)
+        }
+        PluginInstallationSource::Component(source) => {
+            current.environment_plugin_grant_id.is_none()
+                && current.plugin_name == source.component_name.0
+        }
+    }
+}
+
+/// The plugin actions that bring the installations of a tool middleware to the resolved ones.
+/// `plugin_changed` tells whether an installation from a processor component refreshes its
+/// pinned revision, given the installation name and the installed version. A refresh needs the
+/// right to view the processor component, which a change that leaves the processor alone must
+/// not need.
+fn middleware_plugin_updates(
+    current_plugins: &BTreeMap<&str, &InstalledPlugin>,
+    resolved_plugins: Vec<PluginInstallation>,
+    plugin_changed: impl Fn(&str, &str) -> bool,
+) -> Vec<PluginInstallationAction> {
+    let mut plugin_updates = Vec::new();
+    for (name, current) in current_plugins {
+        if !resolved_plugins.iter().any(|plugin| {
+            plugin.installation_name == *name && installs_same_source(current, plugin)
+        }) {
+            plugin_updates.push(PluginInstallationAction::Uninstall(PluginUninstallation {
+                installation_name: (*name).to_string(),
+            }));
+        }
+    }
+    for plugin in resolved_plugins {
+        match current_plugins.get(plugin.installation_name.as_str()) {
+            Some(current) if installs_same_source(current, &plugin) => {
+                let new_priority = (current.priority != plugin.priority).then_some(plugin.priority);
+                let new_parameters =
+                    (current.parameters != plugin.parameters).then_some(plugin.parameters);
+                let refresh_component =
+                    matches!(plugin.source, PluginInstallationSource::Component(_))
+                        && plugin_changed(&plugin.installation_name, &current.plugin_version);
+                if new_priority.is_some() || new_parameters.is_some() || refresh_component {
+                    plugin_updates.push(PluginInstallationAction::Update(
+                        PluginInstallationUpdate {
+                            installation_name: plugin.installation_name,
+                            new_priority,
+                            new_parameters,
+                            refresh_component,
+                        },
+                    ));
+                }
+            }
+            _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
+        }
+    }
+    plugin_updates
+}
+
+/// The creation request for the installation at `index` of an installation list, which sets its priority.
+pub fn resolve_plugin_installation(
+    plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
+    index: usize,
+    plugin: &app_raw::PluginInstallation,
+) -> anyhow::Result<PluginInstallation> {
+    let source = match plugin.source()? {
+        PluginSource::Grant {
+            account,
+            name,
+            version,
+        } => {
+            let grant = PluginGrantKey::resolve(plugin_grants, account, name, version)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Plugin {name}/{version} is not available in this environment. \
+                         Use 'golem plugin list' to see available plugins, \
+                         or grant the plugin to this environment first."
+                    )
+                })?;
+            PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: grant.id,
+            })
+        }
+        PluginSource::Component(component_name) => {
+            PluginInstallationSource::Component(PluginComponentSource {
+                component_name: component_name.clone(),
+            })
+        }
+    };
+    Ok(PluginInstallation {
+        installation_name: plugin.installation_name.clone(),
+        source,
+        priority: PluginPriority(index as i32),
+        parameters: plugin
+            .parameters
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    })
+}
+
+/// The deployment diff entry for the installation at `index` of an installation list.
+/// `processor_versions` holds the deployment hash of each component of the application that an
+/// installation can name. It covers the whole component, not only its Wasm, so a change of the
+/// environment, the files, the configuration or the permissions of a processor component changes
+/// the installation too.
+pub fn plugin_installation_diff(
+    plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
+    processor_versions: &BTreeMap<ComponentName, diff::Hash>,
+    index: usize,
+    plugin: &app_raw::PluginInstallation,
+) -> anyhow::Result<(String, diff::PluginInstallation)> {
+    let (name, version, grant_id) = match plugin.source()? {
+        PluginSource::Grant {
+            account,
+            name,
+            version,
+        } => {
+            let grant = PluginGrantKey::resolve(plugin_grants, account, name, version)?
+                .ok_or_else(|| anyhow!("Plugin {name}/{version} is not available"))?;
+            (name.to_string(), version.to_string(), Some(grant.id.0))
+        }
+        PluginSource::Component(component_name) => {
+            let hash = processor_versions.get(component_name).ok_or_else(|| {
+                anyhow!(
+                    "Processor component {} of installation {} is not a component of this application",
+                    component_name,
+                    plugin.installation_name
+                )
+            })?;
+            (component_name.0.clone(), hash.to_string(), None)
+        }
+    };
+    Ok((
+        plugin.installation_name.clone(),
+        diff::PluginInstallation {
+            installation_name: plugin.installation_name.clone(),
+            priority: index as i32,
+            name,
+            version,
+            grant_id,
+            parameters: plugin.parameters.clone().into_iter().collect(),
+        },
+    ))
 }
 
 pub struct ComponentStager<'a> {
@@ -891,42 +1065,17 @@ impl<'a> ComponentStager<'a> {
                 .flat_map(|provision| &provision.plugins)
                 .map(|plugin| (plugin.installation_name.as_str(), plugin))
                 .collect::<BTreeMap<_, _>>();
-            let mut plugin_updates = Vec::new();
-            for (name, current) in &current_plugins {
-                if !resolved_plugins.iter().any(|plugin| {
-                    plugin.installation_name == *name
-                        && plugin.environment_plugin_grant_id == current.environment_plugin_grant_id
-                }) {
-                    plugin_updates.push(PluginInstallationAction::Uninstall(
-                        PluginUninstallation {
-                            installation_name: (*name).to_string(),
-                        },
-                    ));
-                }
-            }
-            for plugin in resolved_plugins {
-                match current_plugins.get(plugin.installation_name.as_str()) {
-                    Some(current)
-                        if current.environment_plugin_grant_id
-                            == plugin.environment_plugin_grant_id =>
-                    {
-                        let new_priority =
-                            (current.priority != plugin.priority).then_some(plugin.priority);
-                        let new_parameters =
-                            (current.parameters != plugin.parameters).then_some(plugin.parameters);
-                        if new_priority.is_some() || new_parameters.is_some() {
-                            plugin_updates.push(PluginInstallationAction::Update(
-                                PluginInstallationUpdate {
-                                    installation_name: plugin.installation_name,
-                                    new_priority,
-                                    new_parameters,
-                                },
-                            ));
-                        }
-                    }
-                    _ => plugin_updates.push(PluginInstallationAction::Install(plugin)),
-                }
-            }
+            let plugin_updates = middleware_plugin_updates(
+                &current_plugins,
+                resolved_plugins,
+                |installation, installed_version| {
+                    self.diff.middleware_plugin_changed(
+                        name.as_str(),
+                        installation,
+                        installed_version,
+                    )
+                },
+            );
             let files_to_remove = changed_files
                 .removed_per_tool_middleware
                 .get(name)
@@ -1104,33 +1253,7 @@ impl<'a> ComponentStager<'a> {
         plugins
             .iter()
             .enumerate()
-            .map(|(idx, p)| {
-                let grant = PluginGrantKey::resolve(
-                    &self.plugin_grants,
-                    p.account.as_deref(),
-                    &p.name,
-                    &p.version,
-                )?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Plugin {}/{} is not available in this environment. \
-                             Use 'golem plugin list' to see available plugins, \
-                             or grant the plugin to this environment first.",
-                        p.name,
-                        p.version
-                    )
-                })?;
-                Ok(PluginInstallation {
-                    installation_name: p.installation_name.clone(),
-                    environment_plugin_grant_id: grant.id,
-                    priority: PluginPriority(idx as i32),
-                    parameters: p
-                        .parameters
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                })
-            })
+            .map(|(idx, plugin)| resolve_plugin_installation(&self.plugin_grants, idx, plugin))
             .collect()
     }
 
@@ -1536,11 +1659,12 @@ impl<'a> ComponentStager<'a> {
                     anyhow!("Missing resolved plugin installation {name} for {owner_name}")
                 })?;
             if let diff::BTreeMapDiffValue::Update(diff) = change {
-                if !diff.grant_changed {
+                if !diff.source_changed {
                     updates.push(PluginInstallationAction::Update(PluginInstallationUpdate {
                         installation_name: name.clone(),
                         new_priority: diff.priority_changed.then_some(plugin.priority),
                         new_parameters: diff.parameters_changed.then(|| plugin.parameters.clone()),
+                        refresh_component: diff.version_changed,
                     }));
                     continue;
                 }
@@ -1723,10 +1847,151 @@ mod tests {
     fn plugin_installation(grant_id: uuid::Uuid) -> PluginInstallation {
         PluginInstallation {
             installation_name: grant_id.to_string(),
-            environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id),
+            source: PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id),
+            }),
             priority: PluginPriority(10),
             parameters: BTreeMap::from([("key".to_string(), "value".to_string())]),
         }
+    }
+
+    #[test]
+    fn processor_components_install_in_list_order_under_distinct_names() {
+        let installation = |name: &str, component: &str| app_raw::PluginInstallation {
+            installation_name: name.to_string(),
+            account: None,
+            name: None,
+            version: None,
+            component: Some(ComponentName(component.to_string())),
+            parameters: Default::default(),
+        };
+        let manifest = [
+            installation("metrics", "pkg:exporter"),
+            installation("audit", "pkg:exporter"),
+            installation("trace", "pkg:tracer"),
+        ];
+
+        let resolved = manifest
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| resolve_plugin_installation(&HashMap::new(), index, plugin))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(
+            resolved
+                .iter()
+                .map(|plugin| (plugin.installation_name.as_str(), plugin.priority))
+                .collect::<Vec<_>>(),
+            [
+                ("metrics", PluginPriority(0)),
+                ("audit", PluginPriority(1)),
+                ("trace", PluginPriority(2))
+            ]
+        );
+        assert!(matches!(
+            &resolved[1].source,
+            PluginInstallationSource::Component(source) if source.component_name.0 == "pkg:exporter"
+        ));
+    }
+
+    #[test]
+    fn middleware_refreshes_a_processor_component_only_when_its_version_changed() {
+        let middleware = |name: &str, version: &str| {
+            let plugin = diff::PluginInstallation {
+                installation_name: "audit".to_string(),
+                priority: 0,
+                name: "pkg:processor".to_string(),
+                version: version.to_string(),
+                grant_id: None,
+                parameters: BTreeMap::new(),
+            };
+            (
+                name.to_string(),
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: diff::ToolMiddlewareDeploymentConfig {
+                        definition: golem_common::schema::tool::ToolMiddleware {
+                            name: name.to_string(),
+                            version: "1.0.0".to_string(),
+                            aliases: vec![],
+                            doc: Default::default(),
+                            scope: golem_common::schema::tool::ToolMiddlewareScope::Universal,
+                            parameter_schema: golem_common::schema::SchemaGraph::empty(),
+                        },
+                        config: golem_common::model::json::NormalizedJsonValue::new(
+                            serde_json::json!({}),
+                        ),
+                        env: BTreeMap::new(),
+                        files_by_path: BTreeMap::new(),
+                        plugins_by_installation_name: BTreeMap::from([(
+                            "audit".to_string(),
+                            plugin,
+                        )]),
+                    },
+                }),
+            )
+        };
+        // `env-only` keeps the installed processor version, `repinned` has a newer one, and
+        // `untouched` is not in the diff at all.
+        let diff = ComponentDiff::Diff {
+            diff: diff::ComponentDiff {
+                wasm_changed: false,
+                package_metadata_changed: false,
+                agent_type_changes: BTreeMap::new(),
+                component_config_changed: false,
+                agent_type_provision_config_changes: BTreeMap::new(),
+                tool_deployment_config_changes: BTreeMap::new(),
+                tool_middleware_deployment_config_changes: BTreeMap::from([
+                    middleware("env-only", "v1"),
+                    middleware("repinned", "v2"),
+                ]),
+            },
+        };
+
+        assert!(!diff.middleware_plugin_changed("env-only", "audit", "v1"));
+        assert!(diff.middleware_plugin_changed("repinned", "audit", "v1"));
+        assert!(!diff.middleware_plugin_changed("untouched", "audit", "v1"));
+        assert!(ComponentDiff::All.middleware_plugin_changed("untouched", "audit", "v1"));
+    }
+
+    #[test]
+    fn middleware_plugin_updates_refresh_a_processor_component_only_when_told() {
+        let installed = InstalledPlugin {
+            installation_id: Default::default(),
+            installation_name: "audit".to_string(),
+            environment_plugin_grant_id: None,
+            priority: PluginPriority(0),
+            parameters: BTreeMap::new(),
+            plugin_registration_id: None,
+            plugin_name: "pkg:processor".to_string(),
+            plugin_version: "v1".to_string(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by: golem_common::model::account::AccountId(uuid::Uuid::nil()),
+        };
+        let current = BTreeMap::from([("audit", &installed)]);
+        let requested = || {
+            vec![PluginInstallation {
+                installation_name: "audit".to_string(),
+                source: PluginInstallationSource::Component(PluginComponentSource {
+                    component_name: ComponentName("pkg:processor".to_string()),
+                }),
+                priority: PluginPriority(0),
+                parameters: BTreeMap::new(),
+            }]
+        };
+
+        let kept = middleware_plugin_updates(&current, requested(), |_, version| {
+            assert_eq!(version, "v1");
+            false
+        });
+        let refreshed = middleware_plugin_updates(&current, requested(), |_, _| true);
+
+        assert!(kept.is_empty());
+        assert!(matches!(
+            refreshed.as_slice(),
+            [PluginInstallationAction::Update(update)] if update.refresh_component
+        ));
     }
 
     #[test]
@@ -1922,7 +2187,10 @@ mod tests {
         assert!(matches!(
             &updates[0],
             PluginInstallationAction::Install(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(grant_id)
+                if plugin.source
+                    == PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: EnvironmentPluginGrantId(grant_id)
+                    })
         ));
     }
 
@@ -1964,7 +2232,8 @@ mod tests {
         agent_diff.plugin_changes.insert(
             update_grant_id.to_string(),
             diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
-                grant_changed: false,
+                source_changed: false,
+                version_changed: false,
                 priority_changed: true,
                 parameters_changed: true,
             }),
@@ -1987,7 +2256,10 @@ mod tests {
         assert!(matches!(
             &updates[0],
             PluginInstallationAction::Install(plugin)
-                if plugin.environment_plugin_grant_id == EnvironmentPluginGrantId(install_grant_id)
+                if plugin.source
+                    == PluginInstallationSource::Grant(PluginGrantSource {
+                        environment_plugin_grant_id: EnvironmentPluginGrantId(install_grant_id)
+                    })
         ));
         assert!(matches!(
             &updates[1],
@@ -2000,6 +2272,59 @@ mod tests {
                 if plugin.installation_name == update_grant_id.to_string()
                     && plugin.new_priority == Some(PluginPriority(10))
                     && plugin.new_parameters == Some(BTreeMap::from([("key".to_string(), "value".to_string())]))
+        ));
+    }
+
+    #[test]
+    fn rebuilt_processor_component_refreshes_the_installation_in_place() {
+        let agent_id = agent_id();
+        let mut agent_diff = empty_agent_diff();
+        agent_diff.plugin_changes.insert(
+            "audit".to_string(),
+            diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                source_changed: false,
+                version_changed: true,
+                priority_changed: false,
+                parameters_changed: false,
+            }),
+        );
+        agent_diff.plugin_changes.insert(
+            "metrics".to_string(),
+            diff::BTreeMapDiffValue::Update(diff::PluginInstallationDiff {
+                source_changed: true,
+                version_changed: true,
+                priority_changed: false,
+                parameters_changed: false,
+            }),
+        );
+        let agent_change =
+            diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff: agent_diff });
+        let processor = |name: &str| PluginInstallation {
+            installation_name: name.to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: ComponentName(format!("{name}-processor")),
+            }),
+            priority: PluginPriority(0),
+            parameters: BTreeMap::new(),
+        };
+
+        let updates = ComponentStager::plugin_updates_for_agent_change(
+            &agent_id,
+            Some(&agent_change),
+            &[processor("audit"), processor("metrics")],
+        )
+        .unwrap();
+
+        assert!(matches!(
+            updates.as_slice(),
+            [
+                PluginInstallationAction::Update(refresh),
+                PluginInstallationAction::Uninstall(_),
+                PluginInstallationAction::Install(_),
+            ] if refresh.installation_name == "audit"
+                && refresh.refresh_component
+                && refresh.new_priority.is_none()
+                && refresh.new_parameters.is_none()
         ));
     }
 

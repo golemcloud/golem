@@ -1048,9 +1048,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
               "{moonbit_module}/runtime" @runtime,
             }}
 
-            options(
-              "is-main": true,
-            )
+            pkgtype(kind: "executable")
         "#},
     )
     .unwrap();
