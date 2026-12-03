@@ -85,6 +85,13 @@ async fn scheduled_invocation_and_promise_completion_keep_wire_error_evidence() 
                 _ => InvocationErrorClass::Failure,
             };
             assert_eq!(classify_client_error(&error, route), expected);
+            if status == 409 {
+                let failure = BenchmarkError::from_error(route, error);
+                assert!(failure.message.contains("monthly compute exhausted"));
+                if !promise {
+                    assert!(failure.message.contains("Agent invocation failed"));
+                }
+            }
         }
     }
 }

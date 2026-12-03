@@ -141,8 +141,10 @@ impl McpClient {
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
             .map(Box::from);
-        let body = response.text().await?;
+        let body = response.text().await;
         if !status.is_success() {
+            let body =
+                body.unwrap_or_else(|error| format!("failed to read response body: {error}"));
             if let Some(error) = status_error {
                 return Err(anyhow::Error::new(error).context(format!(
                     "MCP HTTP request failed with status {status}: {body}"
@@ -150,6 +152,7 @@ impl McpClient {
             }
             anyhow::bail!("MCP HTTP request failed with status {status}: {body}");
         }
+        let body = body?;
         Ok(McpResponse {
             session_id,
             message: first_message(&body)?,
@@ -220,4 +223,49 @@ fn first_message(body: &str) -> anyhow::Result<Option<Value>> {
         .find(|data| !data.is_empty())
         .map(|data| serde_json::from_str(data).map_err(Into::into))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_test_framework::benchmark::{BenchmarkError, InvalidReason};
+    use test_r::test;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    async fn truncated_mcp_body_preserves_auth_status_but_not_success() {
+        for status in [401, 403, 200] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let client = McpClient {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/mcp").into(),
+                host: "fixture".into(),
+                revision: None,
+                next_id: Arc::new(AtomicU64::new(1)),
+            };
+            let error = client.post(&json!({})).await.err().unwrap();
+            server.await.unwrap();
+            let error = BenchmarkError::from_error("/mcp", error);
+            if status == 200 {
+                assert!(error.invalid_reason.is_none());
+                assert!(error.message.contains("body"), "{}", error.message);
+            } else {
+                assert_eq!(
+                    error.invalid_reason,
+                    Some(InvalidReason::Authentication {
+                        route: "/mcp".into(),
+                        status,
+                    })
+                );
+            }
+        }
+    }
 }

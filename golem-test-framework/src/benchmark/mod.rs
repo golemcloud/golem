@@ -183,7 +183,7 @@ impl BenchmarkError {
         }
         match classify_client_error(&error, phase.as_ref()) {
             InvocationErrorClass::Invalid(reason) => Self::invalid(phase, reason),
-            _ => Self::new(phase, error),
+            _ => Self::new(phase, format!("{error:#}")),
         }
     }
 }
