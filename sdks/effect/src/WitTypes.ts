@@ -1,7 +1,7 @@
 /**
  * @since 1.5.0
  */
-import { Effect, Option, Schema, SchemaAST, SchemaIssue, Stream } from "effect"
+import { Effect, Option, Schema, SchemaAST, SchemaIssue, SchemaParser, Stream } from "effect"
 import type {
   BinaryRestrictions,
   Datetime as DatetimeValue,
@@ -24,6 +24,7 @@ import { GuestSecretHandle, isGuestSecretHandle } from "./internal/schema-model/
 import type { StreamError } from "./internal/schema-model/errors.js"
 import type { JsonValue } from "./SchemaRef.js"
 import { assertJsonValue } from "./internal/schema-model/json.js"
+import { hasDeclaredField, readDeclaredField } from "./internal/schema-model/fields.js"
 import { isStandardMultimodal, isTaskUpdate } from "./internal/schema-model/multimodalShape.js"
 
 /**
@@ -379,13 +380,40 @@ export interface DiscriminatedUnionBranch<S extends Schema.Top = Schema.Top> {
 export const Variant = <const Cases extends Record<string, Schema.Top | undefined>>(
   cases: Cases,
 ) => {
-  const members = Object.entries(cases).map(([name, schema]) =>
+  const entries = Object.entries(cases)
+  const members = entries.map(([name, schema]) =>
     schema === undefined
       ? Schema.Struct({ _tag: Schema.Literal(name) })
       : Schema.Struct({ _tag: Schema.Literal(name), value: schema }),
   )
   if (members.length === 0) throw new TypeError("A variant requires named cases")
-  return Schema.Union(members as unknown as [Schema.Top, ...Schema.Top[]]).annotate({
+  return Schema.declareConstructor<unknown>()(
+    [Schema.Union(members as unknown as [Schema.Top, ...Schema.Top[]])],
+    ([member]) => {
+      const parse = SchemaParser.decodeUnknownEffect(member)
+      return (input, ast, options) => {
+        if (Array.isArray(input))
+          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
+        const tag = readDeclaredField(input, "_tag")
+        const entry = entries.find(([name]) => name === tag)
+        if (!entry || (entry[1] === undefined && hasDeclaredField(input, "value")))
+          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
+        // Normalize before Struct parsing can promote ambient prototype fields.
+        const carrier = Object.create(null) as Record<string, unknown>
+        for (const key of Reflect.ownKeys(input as object)) {
+          if (key === "_tag" || key === "value") continue
+          Object.defineProperty(
+            carrier,
+            key,
+            Object.assign(Object.create(null), Object.getOwnPropertyDescriptor(input, key)),
+          )
+        }
+        carrier._tag = tag
+        if (hasDeclaredField(input, "value")) carrier.value = readDeclaredField(input, "value")
+        return parse(carrier, options)
+      }
+    },
+  ).annotate({
     [witSchemaNodeAnnotationKey]: { tag: "variant", cases },
   }) as unknown as Schema.Codec<
     {
