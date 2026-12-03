@@ -214,3 +214,45 @@ fn only_an_interrupt_replaces_only_a_pending_suspension() {
     assert!(state.queue(interrupt(InterruptKind::Interrupt(at(3)))));
     assert_eq!(pending_kind(&state), Some(InterruptKind::Interrupt(at(3))));
 }
+
+/// `accepts` is the decision of `queue`: a caller that holds the guard can record a request only
+/// when `queue` takes it, as the simulated crash does before it records its `Control`.
+#[test]
+fn accepts_agrees_with_queue_in_every_state() {
+    let at = Timestamp::from(1_u64);
+    let kinds = [
+        InterruptKind::Restart,
+        InterruptKind::Interrupt(at),
+        InterruptKind::Suspend(at),
+        InterruptKind::ShardLost,
+    ];
+    type NamedState = (&'static str, fn() -> WorkerInterruptState);
+    let states: Vec<NamedState> = vec![
+        ("idle", || WorkerInterruptState::Idle),
+        ("pending restart", || {
+            WorkerInterruptState::Pending(interrupt(InterruptKind::Restart))
+        }),
+        ("pending suspension", || {
+            WorkerInterruptState::Pending(interrupt(InterruptKind::Suspend(Timestamp::from(0_u64))))
+        }),
+        ("pending interrupt", || {
+            WorkerInterruptState::Pending(interrupt(InterruptKind::Interrupt(Timestamp::from(
+                0_u64,
+            ))))
+        }),
+        ("pending lost shard", || {
+            WorkerInterruptState::Pending(interrupt(InterruptKind::ShardLost))
+        }),
+        ("claimed terminal", || WorkerInterruptState::TerminalClaimed),
+    ];
+    for (name, state) in &states {
+        for kind in kinds {
+            let accepts = state().accepts(kind);
+            assert_eq!(accepts, state().queue(interrupt(kind)), "{name}, {kind:?}");
+        }
+    }
+    // The refusals of a simulated crash that the management guard must not record.
+    assert!(!states[2].1().accepts(InterruptKind::Restart));
+    assert!(!states[5].1().accepts(InterruptKind::Restart));
+    assert!(states[0].1().accepts(InterruptKind::Restart));
+}

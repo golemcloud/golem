@@ -378,6 +378,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         tokio::task::yield_now().await;
                         continue;
                     };
+                    // A pending terminal, or one this generation already claimed, refuses the
+                    // restart. A refused request records nothing and has no effect.
+                    if !interrupts.accepts(InterruptKind::Restart) {
+                        warn!("Attempted simulating a crash of a worker that is already stopping");
+                        return Ok(());
+                    }
                     worker
                         .add_and_commit_oplog_internal(
                             &instance_guard,
