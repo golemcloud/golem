@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import type { SchemaCodec } from '../../schema/codec';
-import { compileSchema, SchemaCompilationError } from '../../schema/adapter';
 import { Uuid } from '../../uuid';
 import { parseJsonValue } from '../schema-model/json';
 import {
@@ -54,18 +53,6 @@ import {
 interface ValueScopeEntry {
   readonly codec?: SchemaCodec;
   readonly mode?: ValueIsMode;
-}
-
-export function compileToolSchema(schema: unknown, position: string): SchemaCodec {
-  try {
-    return compileSchema(schema);
-  } catch (error) {
-    if (error instanceof SchemaCompilationError) {
-      const first = error.errors[0];
-      toolBuildError(schemaErrorCode(first), `schema at ${position}: ${first.message}`);
-    }
-    throw error;
-  }
 }
 
 /** Validate all producer-owned invariants of a normalized extended tool tree. */
@@ -578,7 +565,7 @@ function validateCodec(codec: SchemaCodec, position: string): void {
   toolBuildError(schemaErrorCode(error), `schema at ${position}: ${error.message}`);
 }
 
-function schemaErrorCode(
+export function schemaErrorCode(
   error: SchemaValidationError,
 ): 'unresolved-type-ref' | 'ill-formed-schema' {
   return error.code === 'dangling-ref' ? 'unresolved-type-ref' : 'ill-formed-schema';
