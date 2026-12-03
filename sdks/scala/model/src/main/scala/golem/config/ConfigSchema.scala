@@ -17,7 +17,7 @@
 package golem.config
 
 import golem.reflection.SchemaRef
-import golem.schema.{DiscriminatorRule, SchemaGraph, SchemaType, SchemaTypeBody, SchemaValue}
+import golem.schema.{DiscriminatorRule, MetadataEnvelope, SchemaGraph, SchemaType, SchemaTypeBody, SchemaValue}
 import scala.collection.immutable.ListMap
 import zio.blocks.schema.Schema
 import zio.blocks.schema.json.Json
@@ -34,9 +34,15 @@ object ConfigSchema {
   final val DefaultKey = "golem.config.default"
 
   private[golem] def canonicalName(name: String): String = {
-    require(!name.startsWith("$") && !name.contains("."), s"Invalid config field $name")
-    val joined = "[_-]+([a-zA-Z0-9])".r.replaceAllIn(name, m => m.group(1).toUpperCase)
-    if (joined.isEmpty) joined else joined.head.toLower + joined.tail
+    require(name.matches("[A-Za-z_-][A-Za-z0-9_-]*"), s"Invalid config field $name")
+    val words = name
+      .replaceAll("([a-z][0-9]*)([A-Z])", "$1_$2")
+      .replaceAll("([A-Z0-9])([A-Z][a-z])", "$1_$2")
+      .split("[_-]+")
+      .filter(_.nonEmpty)
+      .map(_.toLowerCase(java.util.Locale.ROOT))
+    require(words.nonEmpty, s"Invalid config field $name")
+    words.head + words.tail.map(word => word.head.toUpper + word.tail).mkString
   }
 
   /**
@@ -45,15 +51,46 @@ object ConfigSchema {
    */
   private[golem] def canonicalGraph(graph: SchemaGraph): SchemaGraph = {
     import SchemaTypeBody.*
-    def visit(node: SchemaType, namespace: Boolean): SchemaType = {
-      def child(value: SchemaType): SchemaType = visit(value, namespace)
-      val body                                 = node.body match {
+    def visit(node: SchemaType, namespace: Boolean, targetGraph: Option[SchemaGraph] = None): SchemaType = {
+      def child(value: SchemaType): SchemaType                                                           = visit(value, namespace, targetGraph)
+      def metadata(original: MetadataEnvelope, source: SchemaType, target: SchemaType): MetadataEnvelope =
+        targetGraph.fold(original) { projected =>
+          original.copy(examples = original.examples.map { text =>
+            val result = for {
+              json  <- Json.parse(text).left.map(_.toString)
+              value <- SchemaRef(graph, source).validateJson(json).left.map(_.map(_.message).mkString("; "))
+              json  <- SchemaRef(projected, target).unpackJson(value).left.map(_.message)
+              _     <- SchemaRef(projected, target).validateJson(json).left.map(_.map(_.message).mkString("; "))
+            } yield json.toString
+            result.fold(error => throw new IllegalArgumentException(s"Invalid config example: $error"), identity)
+          })
+        }
+      val body = node.body match {
         case RefType(id)        => RefType(if (namespace) s"$id/config" else id)
         case RecordType(fields) =>
           val names = fields.map(field => canonicalName(field.name))
           require(names.distinct.size == names.size, "Duplicate canonical config fields")
-          RecordType(fields.zip(names).map { case (field, name) => field.copy(name = name, body = child(field.body)) })
-        case VariantType(cases)  => VariantType(cases.map(c => c.copy(payload = c.payload.map(child))))
+          RecordType(fields.zip(names).map { case (field, name) =>
+            val body = child(field.body)
+            field.copy(name = name, body = body, metadata = metadata(field.metadata, field.body, body))
+          })
+        case EnumType(cases) =>
+          val names = cases.map(canonicalName)
+          require(names.distinct.size == names.size, "Duplicate canonical config cases")
+          EnumType(names)
+        case VariantType(cases) =>
+          val names = cases.map(c => canonicalName(c.name))
+          require(names.distinct.size == names.size, "Duplicate canonical config cases")
+          VariantType(cases.zip(names).map { case (c, name) =>
+            val payload = c.payload.map(child)
+            c.copy(
+              name = name,
+              payload = payload,
+              metadata = c.payload.zip(payload).fold(c.metadata) { case (source, target) =>
+                metadata(c.metadata, source, target)
+              }
+            )
+          })
         case UnionType(branches) =>
           UnionType(branches.map { branch =>
             val discriminator = branch.discriminator match {
@@ -62,7 +99,12 @@ object ConfigSchema {
               case DiscriminatorRule.FieldAbsent(name) => DiscriminatorRule.FieldAbsent(canonicalName(name))
               case other                               => other
             }
-            branch.copy(body = child(branch.body), discriminator = discriminator)
+            val body = child(branch.body)
+            branch.copy(
+              body = body,
+              discriminator = discriminator,
+              metadata = metadata(branch.metadata, branch.body, body)
+            )
           })
         case TupleType(elements)            => TupleType(elements.map(child))
         case ListType(element)              => ListType(child(element))
@@ -75,7 +117,8 @@ object ConfigSchema {
         case StreamType(element)            => StreamType(element.map(child))
         case other                          => other
       }
-      node.copy(body = body)
+      val target = node.copy(body = body)
+      target.copy(metadata = metadata(node.metadata, node, target))
     }
     val projected = SchemaGraph(
       ListMap.from(graph.defs.map { case (id, definition) =>
@@ -83,14 +126,24 @@ object ConfigSchema {
       }),
       visit(graph.root, false)
     )
-    if (projected == graph) graph
-    else
-      SchemaGraph(
-        ListMap.from(graph.defs.map { case (id, definition) =>
-          s"$id/config" -> definition.copy(body = visit(definition.body, true))
-        }),
-        visit(graph.root, true)
-      )
+    val namespace = projected != graph
+    val shapes    =
+      if (!namespace) graph
+      else
+        SchemaGraph(
+          ListMap.from(graph.defs.map { case (id, definition) =>
+            s"$id/config" -> definition.copy(body = visit(definition.body, true))
+          }),
+          visit(graph.root, true)
+        )
+    SchemaGraph(
+      ListMap.from(graph.defs.map { case (id, definition) =>
+        (if (namespace) s"$id/config" else id) -> definition.copy(body =
+          visit(definition.body, namespace, Some(shapes))
+        )
+      }),
+      visit(graph.root, namespace, Some(shapes))
+    )
   }
 
   private[golem] def defaultValue(graph: SchemaGraph, json: String): SchemaValue = {

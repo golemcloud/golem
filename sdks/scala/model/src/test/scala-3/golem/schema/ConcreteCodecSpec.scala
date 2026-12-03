@@ -78,6 +78,37 @@ object ConcreteCodecSpec extends ZIOSpecDefault {
   final case class Captioned(caption: Text, note: Option[Text], lines: List[Text])
   object Captioned { implicit val schema: Schema[Captioned] = Schema.derived }
 
+  final case class Checked(value: String)
+  object Checked {
+    given mapping: WrapperMapping[Checked, String] with {
+      def wrap(value: String): Checked = {
+        require(value.startsWith("valid:"), "Expected a valid prefix")
+        Checked(value)
+      }
+      def unwrap(value: Checked): String = value.value
+    }
+    implicit lazy val schema: Schema[Checked] = Schema[String].transform(mapping.wrap, mapping.unwrap)
+  }
+  final case class Plain(value: String) derives Schema
+  final case class MappedRecord(value: Plain)
+  object MappedRecord {
+    given mapping: WrapperMapping[MappedRecord, Plain] with {
+      def wrap(value: Plain): MappedRecord   = MappedRecord(value)
+      def unwrap(value: MappedRecord): Plain = value.value
+    }
+    implicit lazy val schema: Schema[MappedRecord] = Schema[Plain].transform(mapping.wrap, mapping.unwrap)
+  }
+  final case class Nested(checked: Checked, optional: Option[Checked], many: List[MappedRecord]) derives Schema
+
+  final case class NoReflection(value: String)
+  object NoReflection {
+    given mapping: WrapperMapping[NoReflection, String] with {
+      def wrap(value: String): NoReflection   = throw new AssertionError("No conversion requested")
+      def unwrap(value: NoReflection): String = throw new AssertionError("No conversion requested")
+    }
+    implicit lazy val schema: Schema[NoReflection] = throw new AssertionError("No reflection requested")
+  }
+
   private def decodeFailure[A](result: Try[A]): Boolean =
     result.failed.toOption.exists(_.isInstanceOf[SchemaDecodeError])
   private def encodeFailure[A](result: Try[A]): Boolean =
@@ -88,6 +119,64 @@ object ConcreteCodecSpec extends ZIOSpecDefault {
     Try(new URI(text)).fold(_.isInstanceOf[java.net.URISyntaxException], uri => encodeFailure(Try(encode(uri))))
 
   override def spec = suite("ConcreteCodecSpec")(
+    test("explicit wrapper mappings compose and preserve native validation and ordinary records") {
+      val codec   = ConcreteCodec.derived[Nested]
+      val value   = Nested(Checked("valid:root"), Some(Checked("valid:optional")), List(MappedRecord(Plain("record"))))
+      val encoded = codec.encode(value)
+      val checked = ConcreteCodec.derived[Checked]
+      assertTrue(
+        codec.decode(encoded.value) == value,
+        SchemaWire.schemaGraphFromWit(encoded.graph) == IntoSchema[Nested].graph,
+        SchemaWire.schemaValueFromWit(encoded.value) == IntoSchema[Nested].toValue(value),
+        Try(checked.decode(ConcreteCodec.string.encodeValue("invalid"))).isFailure,
+        FromSchema[Checked].fromValue(SchemaValue.StringValue("invalid")).isLeft,
+        SchemaWire.schemaGraphFromWit(ConcreteCodec.derived[Plain].graph) == IntoSchema[Plain].graph,
+        SchemaWire.schemaValueFromWit(ConcreteCodec.derived[Plain].encodeValue(Plain("record"))) ==
+          SchemaValue.RecordValue(List(SchemaValue.StringValue("record")))
+      )
+    },
+    test("mapping conversions are not executed to compile a codec or its descriptor") {
+      val codec = ConcreteCodec.derived[NoReflection]
+      assertTrue(codec.graph == ConcreteCodec.string.graph)
+    },
+    test("local and cyclic wrapper mappings fail with explicit diagnostics") {
+      val local: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.schema.*
+        case class Local(value: String)
+        given WrapperMapping[Local, String] with {
+          def wrap(value: String): Local = Local(value)
+          def unwrap(value: Local): String = value.value
+        }
+        golem.schema.wire.ConcreteCodec.derived[Local]
+      """)
+      val cyclic: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.schema.*
+        case class Loop(value: String)
+        object Loop {
+          given WrapperMapping[Loop, Loop] with {
+            def wrap(value: Loop): Loop = value
+            def unwrap(value: Loop): Loop = value
+          }
+        }
+        golem.schema.wire.ConcreteCodec.derived[Loop]
+      """)
+      val containerCycle: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors("""
+        import golem.schema.*
+        case class Loop(value: String)
+        object Loop {
+          given WrapperMapping[Loop, Option[Loop]] with {
+            def wrap(value: Option[Loop]): Loop = value.get
+            def unwrap(value: Loop): Option[Loop] = Some(value)
+          }
+        }
+        golem.schema.wire.ConcreteCodec.derived[Loop]
+      """)
+      assertTrue(
+        local.exists(_.message.contains("wrapper companion")),
+        cyclic.exists(_.message.contains("Cyclic WrapperMapping")),
+        containerCycle.exists(_.message.contains("Cyclic WrapperMapping"))
+      )
+    },
     test("recursive concrete values and named descriptors match the wire contract") {
       val codec   = ConcreteCodec.derived[Item]
       val value   = Item("first", List(Right(17), Left("bad")), Some(Item("last", Nil, None)))

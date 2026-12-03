@@ -53,18 +53,40 @@ object StaticConfigSpec extends ZIOSpecDefault {
     @Modifier.config("golem.config.default", "[\"1.25\",\"-0.5\"]") decimals: List[BigDecimal]
   ) derives Schema
   final case class CheckedValue(value: String)
-  given Schema[CheckedValue] = Schema[String].transform[CheckedValue](
-    value => {
-      require(value.startsWith("valid:"), "Expected a valid prefix")
-      CheckedValue(value)
-    },
-    _.value
-  )
+  object CheckedValue {
+    given mapping: WrapperMapping[CheckedValue, String] with {
+      def wrap(value: String): CheckedValue = {
+        require(value.startsWith("valid:"), "Expected a valid prefix")
+        CheckedValue(value)
+      }
+      def unwrap(value: CheckedValue): String = value.value
+    }
+    implicit lazy val schema: Schema[CheckedValue] = Schema[String].transform(mapping.wrap, mapping.unwrap)
+  }
   final case class BadWrapped(@Modifier.config("golem.config.default", "\"bad\"") value: CheckedValue) derives Schema
   final case class GoodWrapped(@Modifier.config("golem.config.default", "\"valid:value\"") value: CheckedValue)
       derives Schema
   final case class WrappedValues(value: Values)
-  given Schema[WrappedValues] = Schema[Values].transform[WrappedValues](WrappedValues.apply, _.value)
+  object WrappedValues {
+    given mapping: WrapperMapping[WrappedValues, Values] with {
+      def wrap(value: Values): WrappedValues   = WrappedValues(value)
+      def unwrap(value: WrappedValues): Values = value.value
+    }
+    implicit lazy val schema: Schema[WrappedValues] = Schema[Values].transform(mapping.wrap, mapping.unwrap)
+  }
+  enum NativeMode derives Schema {
+    case SEND_MAIL, NO_TOKEN
+  }
+  enum NativeDelivery derives Schema {
+    case SEND_MAIL(HTTPServer: String)
+    case NO_TOKEN
+  }
+  enum CollidingMode derives Schema {
+    case API_KEY, apiKey
+  }
+  final case class CaseNames(HTTP2Server: NativeMode, delivery: NativeDelivery) derives Schema
+  final case class CaseCollision(mode: CollidingMode) derives Schema
+  final case class ValueField(value: String) derives Schema
 
   private val supplied = Values(
     Settings("creation", UInt(0L)),
@@ -212,6 +234,34 @@ object StaticConfigSpec extends ZIOSpecDefault {
           )
         ),
         FromSchema[Node].fromValue(recursive.value.value) == Right(supplied.recursive)
+      )
+    },
+    test("normalizes config cases and acronym paths without changing native method values") {
+      val delivery: NativeDelivery = NativeDelivery.SEND_MAIL("API_KEY")
+      val declaration              = ConfigSchema[CaseNames].describe(Nil)
+      val overrideValue            = ConfigOverride[NativeDelivery](List("HTTP2Server"), delivery)
+      val json                     = golem.reflection.SchemaRef(overrideValue.value.graph).unpackJson(overrideValue.value.value)
+      val native                   = golem.reflection
+        .SchemaRef(IntoSchema[NativeDelivery].graph)
+        .unpackJson(IntoSchema[NativeDelivery].toValue(delivery))
+      assertTrue(
+        declaration.map(_.path) == List(List("http2Server"), List("delivery")),
+        overrideValue.path == List("http2Server"),
+        json == Right(Json.parseUnsafe("{\"sendMail\":{\"httpServer\":\"API_KEY\"}}")),
+        native == Right(Json.parseUnsafe("{\"SEND_MAIL\":{\"HTTPServer\":\"API_KEY\"}}")),
+        scala.util.Try(ConfigSchema[CaseCollision].describe(Nil)).isFailure
+      )
+    },
+    test("field syntax preserves eager and callback-backed lifetimes and the whole-value escape hatch") {
+      var current           = ValueField("first")
+      val eager             = Config.eager(current)
+      val callback          = Config(() => current)
+      val whole: ValueField = eager.value
+      current = ValueField("second")
+      assertTrue(
+        whole.value == "first",
+        eager.value.value == "first",
+        callback.value.value == "second"
       )
     },
     test("a failed capture read never falls back to a code default") {

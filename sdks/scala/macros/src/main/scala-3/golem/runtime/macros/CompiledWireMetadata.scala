@@ -48,6 +48,10 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
 
     def body(tpe: TypeRepr): SchemaType = {
       val ty = tpe.dealias
+      WrapperMappingMacro.representation(using q)(ty) match {
+        case Some(representation) => return body(representation)
+        case None                 => ()
+      }
       if (ty.typeSymbol.fullName == "golem.schema.GuestSecretHandle")
         return t.secret(t.string)
       if (

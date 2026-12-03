@@ -17,6 +17,7 @@
 package golem.runtime.macros
 
 import golem.config.ConfigSchema
+import golem.schema.WrapperMappingMacro
 import scala.quoted.*
 
 private[macros] object ConfigMacro {
@@ -28,9 +29,13 @@ private[macros] object ConfigMacro {
     else if (seen(id)) false
     else {
       val next = seen + id
-      ty.typeArgs.exists(containsSecret(_, next)) ||
-      ty.typeSymbol.caseFields.exists(f => containsSecret(ty.memberType(f), next)) ||
-      ty.typeSymbol.children.exists(c => containsSecret(if (c.isTerm) c.termRef else c.typeRef, next))
+      WrapperMappingMacro.representation(ty) match {
+        case Some(representation) => containsSecret(representation, next)
+        case None                 =>
+          ty.typeArgs.exists(containsSecret(_, next)) ||
+          ty.typeSymbol.caseFields.exists(f => containsSecret(ty.memberType(f), next)) ||
+          ty.typeSymbol.children.exists(c => containsSecret(if (c.isTerm) c.termRef else c.typeRef, next))
+      }
     }
   }
 
@@ -57,6 +62,12 @@ private[macros] object ConfigMacro {
     val ty = tpe.dealias
     if (!seen(ty.show)) {
       val next = seen + ty.show
+      WrapperMappingMacro.representation(ty) match {
+        case Some(representation) =>
+          checkStaticFields(representation, path, next)
+          return
+        case None => ()
+      }
       ty.typeSymbol.caseFields.foreach { field =>
         if (field.name.startsWith("$") || field.name.contains("."))
           report.errorAndAbort(s"Invalid config field ${field.name}")

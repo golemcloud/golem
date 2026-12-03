@@ -2,10 +2,13 @@
 
 An agent declares one config record with `AgentConfig[C]`. Its implementation
 receives `Config[C]` and reads typed fields with `config.<field>`. `config.value`
-returns the complete record. Each access reads the host captures for the current
-owner revision. Values saved by application code, such as a constructor field,
-remain application state; they do not become live config accessors. Secret
-handles retain their own read behavior.
+returns the complete record. Fresh construction retains an eagerly loaded record.
+Snapshot restoration uses a callback-backed record and rebuilds the complete
+config on each access, as before. Direct field syntax delegates to that same
+whole-record accessor; it does not change the loading lifetime. A field named
+`value`, or another member of `Config`, remains available through
+`config.value.<field>`. Values saved by application code remain application state.
+Secret handles read their values separately and are not cached by `Config`.
 
 ```scala
 import golem.config.{AgentConfig, Config}
@@ -48,8 +51,10 @@ that groups Secret handles is expanded into its independent fields. Put a
 record default on its owning static field; annotations inside that static value
 are rejected rather than discarded. Config field names must not start with `$`
 or contain literal dots. Metadata, host reads and creation overrides project native
-config fields to lowerCamelCase, for example `max_chars` to `maxChars`, and reject
-collisions. Native accessors and ordinary method schemas retain their names.
+config fields and Enum/Variant cases to lowerCamelCase, for example `max_chars`
+to `maxChars`, `HTTP2Server` to `http2Server` and `SEND_MAIL` to `sendMail`.
+Exported examples follow the same schema projection. Collisions are rejected.
+Native accessors, ordinary method schemas, map keys and string values retain their names.
 Catalog paths such as `limits.support_default` remain exact values; runtime lookup
 does not recase them.
 
@@ -57,6 +62,52 @@ Options and lists retain their schema shape. `[null,7,"retained"]` has three
 tuple positions, not two. An absent default is different from the explicit JSON
 default `"null"`. Metadata export validates defaults against both the config
 schema and the native Scala type, including numeric values inside containers.
+
+## Wrapper types
+
+Declare a wrapper's representation once with `golem.schema.WrapperMapping[A, Representation]`
+in its companion. Use those same conversions for its native ZIO Schema:
+
+```scala
+import golem.schema.WrapperMapping
+import zio.blocks.schema.Schema
+
+final case class Checked(value: String)
+object Checked {
+  given mapping: WrapperMapping[Checked, String] with {
+    def wrap(value: String): Checked = {
+      require(value.startsWith("valid:"), "Expected a valid prefix")
+      Checked(value)
+    }
+    def unwrap(value: Checked): String = value.value
+  }
+  implicit lazy val schema: Schema[Checked] =
+    Schema[String].transform(mapping.wrap, mapping.unwrap)
+}
+```
+
+Compiled codecs and metadata use `String` here, including inside records, options
+and lists. Decoding calls `wrap`, so rejected values also fail native config
+default validation. A static `Checked` field takes a canonical JSON string
+default, such as `"valid:example"`, and its typed creation override takes a
+`Checked`, not a `String`. An ordinary one-field case class without a mapping
+remains a record.
+
+A mapped config root exposes the representation's fields at the same paths. A
+mapped required group containing Secrets also exposes the representation's
+fields. Other mapped static values remain whole declarations. These rules do
+not change config loading or Secret access.
+
+Source discovery requires one explicitly typed mapping given in the wrapper's
+source-visible companion. Config roots and expanded groups also need their
+representation records in the scanned sources. Imported/local mappings,
+dependency-only config roots/groups and cyclic mappings are unsupported.
+Unresolved roots/groups and misplaced, duplicate or cyclic source mappings
+produce discovery errors instead of incomplete creation overrides.
+Arbitrary `Schema.transform` calls do not declare a compiled representation:
+use `WrapperMapping` for custom wrappers. The compiler reads only mapping types;
+it does not execute conversions or fall back to reflective codecs. Keep native
+schemas lazy so direct-wire use need not initialize their reflective machinery.
 
 ## sbt and Mill
 

@@ -510,11 +510,83 @@ class SourceDiscoverySpec extends munit.FunSuite {
     )
   }
 
+  test("companion wrapper mappings expand roots and secret groups but retain static override types") {
+    val models = """package data
+                   |import golem.schema.WrapperMapping
+                   |case class Checked(value: String)
+                   |object Checked {
+                   |  given mapping: WrapperMapping[Checked, String] with {
+                   |    def wrap(value: String): Checked = Checked(value)
+                   |    def unwrap(value: Checked): String = value.value
+                   |  }
+                   |}
+                   |case class Group(password: golem.config.Secret[String], label: Checked)
+                   |case class WrappedGroup(value: Group)
+                   |object WrappedGroup {
+                   |  given mapping: WrapperMapping[WrappedGroup, Group] = supplied
+                   |}
+                   |case class Plain(value: String)
+                   |case class Values(group: WrappedGroup, checked: Checked, plain: Plain)
+                   |case class WrappedValues(value: Values)
+                   |object WrappedValues {
+                   |  given mapping: WrapperMapping[WrappedValues, Values] = supplied
+                   |}
+                   |""".stripMargin
+    val agent = """package demo
+                  |@agentDefinition() trait ConfigAgent extends AgentConfig[data.WrappedValues] { class Id() }
+                  |""".stripMargin
+    val result = SourceDiscovery.discover(Seq(src("Models.scala", models), src("Agent.scala", agent)))
+    assertEquals(result.errors, Nil)
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("group", "label"), "_root_.data.Checked"),
+        SourceDiscovery.ConfigField(List("checked"), "_root_.data.Checked"),
+        SourceDiscovery.ConfigField(List("plain"), "_root_.data.Plain")
+      )
+    )
+  }
+
+  test("config discovery rejects misplaced duplicate cyclic and missing source mappings") {
+    val variants = List(
+      "object Elsewhere { given mapping: WrapperMapping[Wrapped, Values] = supplied }"                                                       -> "source-visible wrapper companion",
+      "object Wrapped { given first: WrapperMapping[Wrapped, Values] = supplied; given second: WrapperMapping[Wrapped, Values] = supplied }" -> "source-visible wrapper companion",
+      "object Wrapped { given mapping: WrapperMapping[Wrapped, Wrapped] = supplied }"                                                        -> "Cyclic",
+      "object Wrapped { given mapping: WrapperMapping[Wrapped, dependency.Values] = supplied }"                                              -> "dependency-defined mappings"
+    )
+    variants.foreach { case (mapping, message) =>
+      val code = s"""package demo
+                    |import golem.schema.WrapperMapping
+                    |case class Values(label: String)
+                    |case class Wrapped(value: Values)
+                    |$mapping
+                    |@agentDefinition() trait ConfigAgent extends AgentConfig[Wrapped] { class Id() }
+                    |""".stripMargin
+      val result = SourceDiscovery.discover(Seq(src("Invalid.scala", code)))
+      assert(result.errors.exists(_.message.contains(message)), result.errors)
+    }
+    val missing = SourceDiscovery.discover(
+      Seq(
+        src(
+          "Missing.scala",
+          "package demo; @agentDefinition() trait ConfigAgent extends AgentConfig[dependency.Wrapped] { class Id() }"
+        )
+      )
+    )
+    assert(missing.errors.exists(_.message.contains("source-visible")), missing.errors)
+  }
+
   test("static record overrides retain the config class package despite agent name collisions") {
     val configCode =
       """package settings
         |case class Detail(count: Int)
-        |case class Values(detail: Detail)
+        |case class Values(
+        |  detail: Detail,
+        |  optional: Option[Detail],
+        |  many: List[Detail],
+        |  pair: (Detail, Option[Detail]),
+        |  nested: Option[List[(Detail, List[Option[Detail]])]]
+        |)
         |""".stripMargin
     val agentCode =
       """package demo
@@ -530,8 +602,126 @@ class SourceDiscoverySpec extends munit.FunSuite {
     )
     assertEquals(
       result.traits.head.configFields,
-      List(SourceDiscovery.ConfigField(List("detail"), "_root_.settings.Detail"))
+      List(
+        SourceDiscovery.ConfigField(List("detail"), "_root_.settings.Detail"),
+        SourceDiscovery.ConfigField(List("optional"), "Option[_root_.settings.Detail]"),
+        SourceDiscovery.ConfigField(List("many"), "List[_root_.settings.Detail]"),
+        SourceDiscovery.ConfigField(List("pair"), "(_root_.settings.Detail, Option[_root_.settings.Detail])"),
+        SourceDiscovery.ConfigField(
+          List("nested"),
+          "Option[List[(_root_.settings.Detail, List[Option[_root_.settings.Detail]])]]"
+        )
+      )
     )
+  }
+
+  test("config type qualification uses declaring imports and preserves type aliases") {
+    val models =
+      """package data
+        |object Shapes {
+        |  case class Detail(count: Int)
+        |}
+        |""".stripMargin
+    val config =
+      """package settings
+        |import data.{Shapes => Model}
+        |import data.Shapes.{Detail => ImportedDetail}
+        |type DetailAlias = ImportedDetail
+        |type Container[A] = List[A]
+        |case class Values(
+        |  direct: ImportedDetail,
+        |  aliased: DetailAlias,
+        |  many: Container[Option[DetailAlias]],
+        |  pair: (ImportedDetail, Model.Detail)
+        |)
+        |""".stripMargin
+    val agent =
+      """package demo
+        |import settings.{Values => ConfigValues}
+        |case class Detail(label: String)
+        |case class DetailAlias(label: String)
+        |@agentDefinition()
+        |trait ConfigAgent extends AgentConfig[ConfigValues] { class Id() }
+        |""".stripMargin
+    val result = SourceDiscovery.discover(
+      Seq(src("Models.scala", models), src("Config.scala", config), src("Agent.scala", agent))
+    )
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("direct"), "_root_.data.Shapes.Detail"),
+        SourceDiscovery.ConfigField(List("aliased"), "_root_.settings.DetailAlias"),
+        SourceDiscovery.ConfigField(List("many"), "_root_.settings.Container[Option[_root_.settings.DetailAlias]]"),
+        SourceDiscovery.ConfigField(List("pair"), "(_root_.data.Shapes.Detail, _root_.data.Shapes.Detail)")
+      )
+    )
+  }
+
+  test("nested secret groups qualify static composites in each group's declaring scope") {
+    val models =
+      """package data
+        |case class Detail(count: Int)
+        |case class Group(password: golem.config.Secret[String], payload: List[Option[Detail]])
+        |""".stripMargin
+    val config =
+      """package settings
+        |import data.*
+        |case class Detail(label: String)
+        |case class Values(group: Group, own: Option[Detail])
+        |""".stripMargin
+    val agent =
+      """package demo
+        |import settings.*
+        |case class Detail(flag: Boolean)
+        |@agentDefinition()
+        |trait ConfigAgent extends AgentConfig[Values] { class Id() }
+        |""".stripMargin
+    val result = SourceDiscovery.discover(
+      Seq(src("Models.scala", models), src("Config.scala", config), src("Agent.scala", agent))
+    )
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("group", "payload"), "List[Option[_root_.data.Detail]]"),
+        SourceDiscovery.ConfigField(List("own"), "Option[_root_.settings.Detail]")
+      )
+    )
+  }
+
+  test("config discovery does not select unrelated or ambiguous global simple names") {
+    val first  = src("First.scala", "package first; case class Detail(count: Int); case class Values(detail: Detail)")
+    val second =
+      src("Second.scala", "package second; case class Detail(label: String); case class Values(detail: Detail)")
+    val config = src(
+      "Config.scala",
+      """package settings
+        |case class Values(direct: Detail, optional: Option[Detail])
+        |""".stripMargin
+    )
+    val agent = src(
+      "Agent.scala",
+      """package demo
+        |@agentDefinition()
+        |trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+        |@agentDefinition()
+        |trait UnresolvedAgent extends AgentConfig[Values] { class Id() }
+        |""".stripMargin
+    )
+    List(List(first, second), List(second, first)).foreach { models =>
+      List("", "import first.*\nimport second.*\n").foreach { imports =>
+        val scopedConfig =
+          config.copy(content = config.content.replace("case class Values", imports + "case class Values"))
+        val result = SourceDiscovery.discover(models ++ List(scopedConfig, agent))
+        assertEquals(
+          result.traits.find(_.name == "ConfigAgent").get.configFields,
+          List(
+            SourceDiscovery.ConfigField(List("direct"), "Detail"),
+            SourceDiscovery.ConfigField(List("optional"), "Option[Detail]")
+          )
+        )
+        assertEquals(result.traits.find(_.name == "UnresolvedAgent").get.configFields, Nil)
+      }
+    }
   }
 
   test("agent without AgentConfig has no config fields") {

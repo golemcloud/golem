@@ -19,31 +19,59 @@ package staticconfig
 import golem.BaseAgent
 import golem.config.{AgentConfig, Config}
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.schema.WrapperMapping
 import zio.blocks.schema.{Modifier, Schema}
 import scala.concurrent.Future
 
 final case class Settings(label: String, count: golem.UInt) derives Schema
 final case class Node(display_name: String, next: Option[Node]) derives Schema
+final case class Limit(value: Int)
+object Limit {
+  given mapping: WrapperMapping[Limit, Int] with {
+    def wrap(value: Int): Limit = {
+      require(value >= 0, "Expected a nonnegative limit")
+      Limit(value)
+    }
+    def unwrap(value: Limit): Int = value.value
+  }
+  implicit lazy val schema: Schema[Limit] = Schema[Int].transform(mapping.wrap, mapping.unwrap)
+}
 final case class Values(
   @Modifier.config("golem.config.default", "{\"label\":\"code-default\",\"count\":31}") settings: Settings,
   @Modifier.config("golem.config.default", "[null,7,\"retained\"]") slots: (Option[Int], Option[Int], String),
-  @Modifier.config("golem.config.default", "4000") max_chars: Int,
+  @Modifier.config("golem.config.default", "4000") max_chars: Limit,
   @Modifier.config("golem.config.default", "null") recursive: Option[Node],
   @Modifier.config("golem.config.default", "true") enabled: Boolean
 ) derives Schema
 
+final case class WrappedValues(value: Values)
+object WrappedValues {
+  given mapping: WrapperMapping[WrappedValues, Values] with {
+    def wrap(value: Values): WrappedValues   = WrappedValues(value)
+    def unwrap(value: WrappedValues): Values = value.value
+  }
+  implicit lazy val schema: Schema[WrappedValues] = Schema[Values].transform(mapping.wrap, mapping.unwrap)
+}
+
 @agentDefinition()
-trait StaticConfigAgent extends BaseAgent with AgentConfig[Values] {
+trait StaticConfigAgent extends BaseAgent with AgentConfig[WrappedValues] {
   class Id(val name: String)
   def read(): Future[String]
+  def echo(value: List[Option[Limit]]): Future[List[Option[Limit]]]
 }
 
 @agentImplementation()
-final class StaticConfigAgentImpl(name: String, config: Config[Values]) extends StaticConfigAgent {
+final class StaticConfigAgentImpl(name: String, config: Config[WrappedValues]) extends StaticConfigAgent {
   private val captured = render()
 
   private def render(): String =
-    s"$name|${config.settings.label}|${config.settings.count}|${config.slots}|${config.max_chars}|${config.recursive}|${config.enabled}"
+    s"$name|${config.value.value.settings.label}|${config.value.value.settings.count}|${config.value.value.slots}|${config.value.value.max_chars.value}|${config.value.value.recursive}|${config.value.value.enabled}"
 
-  def read(): Future[String] = Future.successful(s"$captured;${render()}")
+  def read(): Future[String]                                        = Future.successful(s"$captured;${render()}")
+  def echo(value: List[Option[Limit]]): Future[List[Option[Limit]]] = Future.successful(value)
+}
+
+object TypedCreationOverrides {
+  def create(name: String): Future[StaticConfigAgentClient.StaticConfigAgentRemote] =
+    StaticConfigAgentClient.create(name, max_chars = Some(Limit(123)))
 }

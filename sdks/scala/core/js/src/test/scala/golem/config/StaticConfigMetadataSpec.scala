@@ -56,10 +56,78 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
   @agentDefinition() trait BadDecimalsAgent   extends AgentConfig[BadDecimals]   { class Id() }
   @agentDefinition() trait NativeNumbersAgent extends AgentConfig[NativeNumbers] { class Id() }
 
+  final case class Checked(value: String)
+  object Checked {
+    given mapping: WrapperMapping[Checked, String] with {
+      def wrap(value: String): Checked = {
+        require(value.startsWith("valid:"), "Expected a valid prefix")
+        Checked(value)
+      }
+      def unwrap(value: Checked): String = value.value
+    }
+    implicit lazy val schema: Schema[Checked] = Schema[String].transform(mapping.wrap, mapping.unwrap)
+  }
+  final case class WrappedValues(value: Values)
+  object WrappedValues {
+    given mapping: WrapperMapping[WrappedValues, Values] with {
+      def wrap(value: Values): WrappedValues   = WrappedValues(value)
+      def unwrap(value: WrappedValues): Values = value.value
+    }
+    implicit lazy val schema: Schema[WrappedValues] = Schema[Values].transform(mapping.wrap, mapping.unwrap)
+  }
+  @agentDefinition() trait WrappedAgent extends AgentConfig[WrappedValues] {
+    class Id()
+    def checked(): Future[Checked]
+  }
+  final class WrappedImpl(config: Config[WrappedValues]) extends WrappedAgent {
+    def checked(): Future[Checked] = Future.successful(Checked("valid:" + config.value.value.settings.label))
+  }
+  final case class Plain(value: String) derives Schema
+  final case class Group(
+    key: Secret[String],
+    @Modifier.config("golem.config.default", "\"valid:group\"") label: Checked
+  ) derives Schema
+  final case class WrappedGroup(value: Group)
+  object WrappedGroup {
+    given mapping: WrapperMapping[WrappedGroup, Group] with {
+      def wrap(value: Group): WrappedGroup   = WrappedGroup(value)
+      def unwrap(value: WrappedGroup): Group = value.value
+    }
+    implicit lazy val schema: Schema[WrappedGroup] = Schema[Group].transform(mapping.wrap, mapping.unwrap)
+  }
+  final case class GroupValues(
+    group: WrappedGroup,
+    @Modifier.config("golem.config.default", "\"valid:scalar\"") scalar: Checked,
+    @Modifier.config("golem.config.default", "[\"valid:list\"]") many: List[Checked],
+    plain: Plain
+  ) derives Schema
+  @agentDefinition() trait GroupAgent                extends AgentConfig[GroupValues] { class Id(); def read(): Future[String] }
+  final class GroupImpl(config: Config[GroupValues]) extends GroupAgent               {
+    def read(): Future[String] = Future.successful(config.value.group.value.label.value)
+  }
+  final case class InvalidWrapper(@Modifier.config("golem.config.default", "[\"invalid\"]") many: List[Checked])
+      derives Schema
+  @agentDefinition() trait InvalidWrapperAgent extends AgentConfig[InvalidWrapper] { class Id() }
+
   private val model = AgentDefinitionMacro.generate[StaticAgent].config
   private val wire  = AgentDefinitionMacro.generateWire[StaticAgent].reflected.config
 
   override def spec = suite("StaticConfigMetadataSpec")(
+    test("mapped config roots and method wrappers match native schemas") {
+      val native     = AgentDefinitionMacro.generate[WrappedAgent]
+      val direct     = AgentDefinitionMacro.generateWire[WrappedAgent].reflected
+      val sameOutput = (direct.methods.head.output, native.methods.head.output) match {
+        case (golem.runtime.OutputMetadata.Single(d), golem.runtime.OutputMetadata.Single(n)) =>
+          d.root.body == SchemaTypeBody.StringType && SchemaFingerprintV1.compute(d, Some(d.root)) ==
+            SchemaFingerprintV1.compute(n, Some(n.root))
+        case _ => false
+      }
+      assertTrue(
+        direct.config.map(_.path) == native.config.map(_.path),
+        direct.config.map(_.defaultValue) == native.config.map(_.defaultValue),
+        sameOutput
+      )
+    },
     test("compiled config builder decodes whole static captures without consulting defaults") {
       val supplied =
         Values(Settings("creation", golem.UInt(0)), (Some(-4), None, ""), None, Some("set"), Node("head", None))
@@ -88,7 +156,81 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
           throw new AssertionError("Static data must not read secrets")
       }
       val implementation = AgentImplementationMacro.wireImplementationTypeFromClass[StaticAgent, StaticImpl]
-      assertTrue(implementation.configBuilder.get.asInstanceOf[ConfigBuilder[Values]].build(Nil, loader) == supplied)
+      val wrapped        = AgentImplementationMacro.wireImplementationTypeFromClass[WrappedAgent, WrappedImpl]
+      assertTrue(
+        implementation.configBuilder.get.asInstanceOf[ConfigBuilder[Values]].build(Nil, loader) == supplied,
+        wrapped.configBuilder.get.asInstanceOf[ConfigBuilder[WrappedValues]].build(Nil, loader) == WrappedValues(
+          supplied
+        )
+      )
+    },
+    test("mapped secret groups and static wrapper defaults match native declarations and construction") {
+      val native  = AgentDefinitionMacro.generate[GroupAgent].config
+      val direct  = AgentDefinitionMacro.generateWire[GroupAgent].reflected.config
+      val reads   = scala.collection.mutable.ListBuffer.empty[List[String]]
+      var reveals = 0
+      val loader  = new ConfigFieldLoader {
+        def loadLocal[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): A =
+          throw new AssertionError("Compiled builder must use wire captures")
+        def loadSecret[A](path: List[String])(implicit into: IntoSchema[A], from: FromSchema[A]): Secret[A] =
+          throw new AssertionError("Compiled builder must use wire secrets")
+        def loadLocalWire[A](path: List[String], graph: WitSchemaGraph, codec: ConcreteCodec[A]): A = {
+          reads += path
+          val value = path match {
+            case List("group", "label") => ConcreteCodec.string.encodeValue("valid:loaded-group")
+            case List("scalar")         => ConcreteCodec.string.encodeValue("valid:loaded-scalar")
+            case List("many")           => ConcreteCodec.list(ConcreteCodec.string).encodeValue(List("valid:loaded-list"))
+            case List("plain")          => ConcreteCodec.derived[Plain].encodeValue(Plain("record"))
+            case other                  => throw new AssertionError(other.mkString("."))
+          }
+          codec.decode(value)
+        }
+        def loadSecretWire[A](
+          path: List[String],
+          graph: WitSchemaGraph,
+          handleGraph: WitSchemaGraph,
+          codec: ConcreteCodec[A]
+        ): Secret[A] = {
+          reads += path
+          new Secret[A](
+            path,
+            () => { reveals += 1; codec.decode(ConcreteCodec.string.encodeValue(s"secret:$reveals")) },
+            () => throw new AssertionError("No handle requested")
+          )
+        }
+      }
+      val implementation = AgentImplementationMacro.wireImplementationTypeFromClass[GroupAgent, GroupImpl]
+      val built          = implementation.configBuilder.get.asInstanceOf[ConfigBuilder[GroupValues]].build(Nil, loader)
+      assertTrue(
+        direct.map(d => (d.source, d.path, d.defaultValue)) == native.map(d => (d.source, d.path, d.defaultValue)),
+        direct.zip(native).forall { (d, n) =>
+          SchemaFingerprintV1.compute(d.valueType, Some(d.valueType.root)) ==
+            SchemaFingerprintV1.compute(n.valueType, Some(n.valueType.root))
+        },
+        direct.map(_.path) == List(
+          List("group", "key"),
+          List("group", "label"),
+          List("scalar"),
+          List("many"),
+          List("plain")
+        ),
+        reads.toList == direct.map(_.path),
+        built.group.value.label == Checked("valid:loaded-group"),
+        built.scalar == Checked("valid:loaded-scalar"),
+        built.many == List(Checked("valid:loaded-list")),
+        built.plain == Plain("record"),
+        reveals == 0,
+        built.group.value.key.get == "secret:1",
+        built.group.value.key.get == "secret:2"
+      )
+    },
+    test("native and compiled defaults both run nested wrapper validation") {
+      val native = scala.util.Try(AgentDefinitionMacro.generate[InvalidWrapperAgent])
+      val direct = scala.util.Try(AgentDefinitionMacro.generateWire[InvalidWrapperAgent])
+      assertTrue(
+        native.failed.get.getMessage.contains("Invalid config default"),
+        direct.failed.get.getMessage.contains("Invalid config default")
+      )
     },
     test("compiler metadata preserves static shapes and canonical defaults like reflection") {
       assertTrue(

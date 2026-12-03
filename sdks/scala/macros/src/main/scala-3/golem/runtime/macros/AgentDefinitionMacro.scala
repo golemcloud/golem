@@ -184,6 +184,10 @@ object AgentDefinitionMacro {
       root: Boolean = false,
       default: Option[String] = None
     ): List[AgentConfigDeclaration] = tpe.dealias.asType match {
+      case _
+          if (root || ConfigMacro
+            .containsSecret(tpe)) && golem.schema.WrapperMappingMacro.representation(tpe).nonEmpty =>
+        config(golem.schema.WrapperMappingMacro.representation(tpe).get, path, root, default)
       case '[Secret[a]] =>
         if (default.nonEmpty) report.errorAndAbort(s"Code default on managed config ${path.mkString(".")}")
         val inner = ConfigSchema.canonicalGraph(graph(TypeRepr.of[a]))

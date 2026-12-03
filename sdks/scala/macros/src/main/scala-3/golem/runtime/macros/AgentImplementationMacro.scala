@@ -839,6 +839,16 @@ object AgentImplementationMacro {
       root: Boolean = false
     ): Expr[T] = {
       val tpe = TypeRepr.of[T].dealias
+      if (root || ConfigMacro.containsSecret(tpe))
+        golem.schema.WrapperMappingMacro.representation(tpe) match {
+          case Some(representation) =>
+            return representation.asType match {
+              case '[r] =>
+                val mapping = Expr.summon[golem.schema.WrapperMapping[T, r]].get
+                '{ $mapping.wrap(${ load[r](path, loader, root) }) }
+            }
+          case None => ()
+        }
       Type.of[T] match {
         case '[golem.config.Secret[a]] =>
           val graph  = golem.config.ConfigSchema.canonicalGraph(compiled.graph(core.q.reflect.TypeRepr.of[a]))

@@ -130,6 +130,71 @@ class CodegenPipelineSpec extends munit.FunSuite {
     assert(result.rpc.files.head.content.contains("CounterAgentClient"))
   }
 
+  test("creation overrides retain config-package types throughout composite type expressions") {
+    val config = SourceDiscovery.SourceInput(
+      "Settings.scala",
+      """package settings
+        |import golem.schema.WrapperMapping
+        |case class Detail(count: Int)
+        |case class WrappedDetail(value: Detail)
+        |object WrappedDetail { given mapping: WrapperMapping[WrappedDetail, Detail] = supplied }
+        |type DetailAlias = Detail
+        |case class Values(
+        |  detail: Detail,
+        |  optional: Option[Detail],
+        |  many: List[Detail],
+        |  pair: (Detail, Option[Detail]),
+        |  nested: Option[List[(Detail, List[Option[Detail]])]],
+        |  aliased: List[DetailAlias],
+        |  wrapped: WrappedDetail
+        |)
+        |case class WrappedValues(value: Values)
+        |object WrappedValues { given mapping: WrapperMapping[WrappedValues, Values] = supplied }
+        |""".stripMargin
+    )
+    val agent = SourceDiscovery.SourceInput(
+      "Agent.scala",
+      """package demo
+        |case class Detail(label: String)
+        |case class DetailAlias(label: String)
+        |@agentDefinition()
+        |trait ConfigAgent extends AgentConfig[settings.WrappedValues] {
+        |  class Id()
+        |  def read(): String
+        |}
+        |""".stripMargin
+    )
+    val generated = CodegenPipeline.run(discover(config, agent), None, rpcEnabled = true)
+    assertEquals(generated.rpc.files.map(_.relativePath), Seq("demo/ConfigAgentClient.scala"))
+    val content = generated.rpc.files.head.content
+    List(
+      "detail"   -> "_root_.settings.Detail",
+      "optional" -> "Option[_root_.settings.Detail]",
+      "many"     -> "List[_root_.settings.Detail]",
+      "pair"     -> "(_root_.settings.Detail, Option[_root_.settings.Detail])",
+      "nested"   -> "Option[List[(_root_.settings.Detail, List[Option[_root_.settings.Detail]])]]",
+      "aliased"  -> "List[_root_.settings.DetailAlias]",
+      "wrapped"  -> "_root_.settings.WrappedDetail"
+    ).foreach { case (name, tpe) =>
+      assert(content.contains(s"$name: _root_.scala.Option[$tpe] = _root_.scala.None"), content)
+      assert(content.contains(s"""ConfigOverride[$tpe](_root_.scala.List("$name"), v)"""), content)
+    }
+    assert(!content.contains("_root_.demo.Detail"), content)
+    assert(!content.contains("List[Detail]"), content)
+    assert(!content.contains("Option[Detail]"), content)
+  }
+
+  test("unsupported config mapping discovery stops the pipeline before emitting files") {
+    val source = SourceDiscovery.SourceInput(
+      "Dependency.scala",
+      "package demo; @agentDefinition() trait ConfigAgent extends AgentConfig[dependency.Wrapped] { class Id() }"
+    )
+    val error = intercept[CodegenPipeline.PipelineException] {
+      CodegenPipeline.run(discover(source), None, rpcEnabled = true)
+    }
+    assert(error.getMessage.contains("source-visible"), error.getMessage)
+  }
+
   test("auto-register includes tool implementations") {
     val discovered = discover(toolSource)
     val result     = CodegenPipeline.run(discovered, Some("example"), rpcEnabled = false)
