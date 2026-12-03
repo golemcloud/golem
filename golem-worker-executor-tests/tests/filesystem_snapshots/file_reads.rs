@@ -1,0 +1,281 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Management reads of the files of unloaded and failed agents: a read without `latest` gives the
+//! file of the newest filesystem snapshot without a start, and a failed agent without a snapshot
+//! has no readable files.
+
+use super::*;
+use golem_common::model::AgentStatus;
+use golem_common::model::RetryConfig;
+use golem_common::model::filesystem::FileReadSource;
+use pretty_assertions::assert_eq;
+use test_r::{inherit_test_dep, test, timeout};
+
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("initial_file_system")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("constructor_parameter_echo")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("snapshot_sqlite_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(Tracing);
+
+/// How long a test waits for an agent to fail.
+const FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `overrides`, with an executor that fails an agent at its first failed invocation.
+fn failing_without_retries(overrides: TestExecutorOverrides) -> TestExecutorOverrides {
+    let configure = overrides.configure.clone();
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            if let Some(configure) = &configure {
+                configure(config);
+            }
+            config.retry = RetryConfig {
+                max_attempts: 0,
+                min_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(10),
+                multiplier: 1.0,
+                max_jitter_factor: None,
+            };
+        })),
+        ..overrides
+    }
+}
+
+/// The overrides of an executor that keeps filesystem snapshots in `store` but takes no
+/// snapshots, and fails an agent at its first failed invocation.
+fn without_snapshot_records(store: &TestFilesystemSnapshotStore) -> TestExecutorOverrides {
+    failing_without_retries(TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        })),
+        filesystem_snapshot_store: Some((store.clone(), uploads(CONFIRMATION_WAIT))),
+        ..TestExecutorOverrides::default()
+    })
+}
+
+impl Agent {
+    /// Writes `content` to `path` in an invocation that then fails, and waits until the agent is
+    /// failed.
+    async fn fail_after_write(
+        &self,
+        executor: &TestWorkerExecutor,
+        path: &'static str,
+        content: &'static str,
+    ) -> anyhow::Result<()> {
+        let failed = self
+            .invoke(
+                executor,
+                None,
+                "apply",
+                data_value!("fail".to_string(), path.to_string(), content.to_string()),
+            )
+            .await;
+        anyhow::ensure!(failed.is_err(), "the failing invocation gave {failed:?}");
+        executor
+            .wait_for_status(&self.worker_id, AgentStatus::Failed, FAILURE_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_failed_agent_gives_the_file_of_its_newest_snapshot_without_a_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(&executor, &context, initial_file_system, "failed", &[]).await?;
+        agent
+            .apply_all(&executor, &[Operation::Mkdir { path: "logs" }])
+            .await?;
+        let (index, name) = agent
+            .apply_and_confirm(
+                &executor,
+                Operation::Write {
+                    path: "logs/a.txt",
+                    content: "saved",
+                },
+            )
+            .await?;
+        agent
+            .fail_after_write(&executor, "logs/a.txt", "after the snapshot")
+            .await?;
+
+        for latest in [false, true] {
+            let (source, bytes) = executor
+                .read_file(&agent.worker_id, "/logs/a.txt", latest)
+                .await?;
+            assert_eq!(
+                (source, bytes.as_ref()),
+                (FileReadSource::Snapshot { index }, b"saved".as_slice()),
+                "latest: {latest}"
+            );
+        }
+        // Each read restores the record of the capture and the file, and no read starts the
+        // agent, which restores the whole tree.
+        assert_eq!(store.file_read_names(), vec![name; 4]);
+        assert_eq!(store.restored_names(), Vec::<String>::new());
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Failed
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_failed_agent_without_a_snapshot_has_no_readable_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "failed-without-snapshot",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        agent
+            .fail_after_write(&executor, "a.txt", "after the write")
+            .await?;
+
+        for latest in [false, true] {
+            let error = executor
+                .read_file(&agent.worker_id, "/a.txt", latest)
+                .await
+                .expect_err("a failed agent without a snapshot has no readable files");
+            assert!(
+                error
+                    .to_string()
+                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+                "latest: {latest}: {error:#}"
+            );
+        }
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Failed
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn an_unloaded_agent_without_a_snapshot_is_loaded_and_read_live(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "unloaded-without-snapshot",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        agent.stop(&executor, &context).await?;
+
+        let (source, bytes) = executor
+            .read_file(&agent.worker_id, "/a.txt", false)
+            .await?;
+        assert_eq!(
+            (source, bytes.as_ref()),
+            (FileReadSource::Live, b"a.txt".as_slice())
+        );
+        assert_eq!(store.file_read_names(), Vec::<String>::new());
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn latest_loads_an_unloaded_agent_that_has_a_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "unloaded-with-snapshot",
+            &[],
+        )
+        .await?;
+        let (index, name) = agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        agent.stop(&executor, &context).await?;
+
+        let (source, bytes) = executor
+            .read_file(&agent.worker_id, "/a.txt", false)
+            .await?;
+        assert_eq!(
+            (source, bytes.as_ref()),
+            (FileReadSource::Snapshot { index }, b"a.txt".as_slice())
+        );
+        assert_eq!(store.restored_names(), Vec::<String>::new());
+
+        let (source, bytes) = executor.read_file(&agent.worker_id, "/a.txt", true).await?;
+        assert_eq!(
+            (source, bytes.as_ref()),
+            (FileReadSource::Live, b"a.txt".as_slice())
+        );
+        // The start of the read with `latest` restores the snapshot.
+        assert_eq!(store.restored_names(), vec![name]);
+        Ok(())
+    })
+    .await
+}

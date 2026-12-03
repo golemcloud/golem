@@ -62,6 +62,29 @@ message FileReadHead {
     golem.common.Empty symlink = 4;
     golem.common.Empty permission_denied = 5;
   }
+  FileReadSource source = 6;
+}
+
+// Where the read found the file: the live filesystem of the agent, or the filesystem snapshot
+// whose record is at an oplog index.
+message FileReadSource {
+  oneof source {
+    golem.common.Empty live = 1;
+    uint64 snapshot_index = 2;
+  }
+}
+
+// Which files a read gives.
+enum FileReadMode {
+  FILE_READ_MODE_UNSPECIFIED = 0;
+  // The live files of a loaded agent; the newest filesystem snapshot of an unloaded or failed
+  // agent; else the live files of an unloaded agent, which the read loads.
+  FILE_READ_MODE_NEWEST_SNAPSHOT = 1;
+  // The live files of an agent that can run, which the read loads; the newest filesystem
+  // snapshot of a failed agent.
+  FILE_READ_MODE_LATEST = 2;
+  // The live files, as a file route reads them.
+  FILE_READ_MODE_LIVE = 3;
 }
 
 enum FileReadError {
@@ -72,4 +95,5 @@ enum FileReadError {
   FILE_READ_ERROR_LIFECYCLE = 5;
   FILE_READ_ERROR_STORAGE = 6;
   FILE_READ_ERROR_INVALID_RESPONSE = 7;
+  FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE = 8;
 }

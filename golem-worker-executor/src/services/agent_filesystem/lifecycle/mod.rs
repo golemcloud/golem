@@ -170,6 +170,10 @@ pub(crate) use inspection::{FileInspection, open_file_for_inspection};
 
 mod inspection_stream;
 
+mod snapshot_read;
+
+pub(crate) use snapshot_read::{RestoreFile, read_snapshot_file};
+
 pub(crate) use inspection_stream::produce_file_read;
 
 mod lifecycle_stage {

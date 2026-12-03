@@ -115,7 +115,8 @@ async fn prepare(
     }
 }
 
-/// A request for the full contents of `path`, read anonymously with the executor's auth context.
+/// A management request for the full contents of `path`, read anonymously with the executor's
+/// auth context.
 fn file_contents_request(
     executor: &TestWorkerExecutor,
     target: AgentTarget,
@@ -133,6 +134,7 @@ fn file_contents_request(
         auth_ctx: Some(executor.auth_ctx().into()),
         caller: Some(callers::anonymous().into()),
         selection: Some(FileByteSelection::Full.into()),
+        mode: golem_api_grpc::proto::golem::worker::FileReadMode::NewestSnapshot as i32,
     }
 }
 

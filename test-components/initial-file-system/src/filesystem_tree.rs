@@ -43,6 +43,10 @@ fn apply_operation(operation: &str, path: &str, argument: &str) -> String {
             root.symlink_at(argument, path)
                 .map_or_else(|error| format!("err:{error:?}"), |()| "ok".to_string())
         }
+        "fail" => {
+            let written = outcome(fs::write(path, argument));
+            panic!("the agent fails after the write gave {written}")
+        }
         other => format!("err:unknown operation {other}"),
     }
 }
@@ -119,7 +123,8 @@ impl FilesystemTree for FilesystemTreeImpl {
 pub trait SnapshotTree {
     fn new(name: String) -> Self;
     /// Applies one filesystem operation (`remove`, `write`, `rename`, `link`, `mkdir`, `rmdir` or
-    /// `symlink`) and gives `ok` or the error.
+    /// `symlink`) and gives `ok` or the error. `fail` writes the file and then fails the
+    /// invocation.
     fn apply(&mut self, operation: String, path: String, argument: String) -> String;
     /// Lists every path below the root in path order.
     fn describe(&self) -> Vec<String>;

@@ -53,7 +53,9 @@ use golem_common::model::component::{
     InitialAgentFile,
 };
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
+use golem_common::model::filesystem::{
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMode, FileReadSource,
+};
 use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, IdempotencyKey, InvocationRequestKey, ScanCursor};
@@ -1357,12 +1359,18 @@ impl TestDsl for TestWorkerExecutor {
         }
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_contents(
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, latest))]
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
         let mut stream = self
             .client
             .clone()
@@ -1377,12 +1385,14 @@ impl TestDsl for TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
                 selection: Some(FileByteSelection::Full.into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
             })
             .await?
             .into_inner();
 
         let mut bytes = Vec::new();
         let mut expected = None;
+        let mut source = None;
         while let Some(chunk) = stream.message().await? {
             match chunk.result {
                 Some(workerexecutor::v1::get_file_contents_response::Result::Success(data)) => {
@@ -1395,6 +1405,14 @@ impl TestDsl for TestWorkerExecutor {
                     if expected.is_some() {
                         return Err(anyhow!("Duplicate header from get_file_contents"));
                     }
+                    source = Some(
+                        header
+                            .source
+                            .clone()
+                            .ok_or(FileReadError::InvalidResponse)
+                            .and_then(FileReadSource::try_from)
+                            .map_err(|error| anyhow!("Invalid file read source: {error}"))?,
+                    );
                     let head = FileReadHead::try_from(header)
                         .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
                     match head {
@@ -1425,14 +1443,16 @@ impl TestDsl for TestWorkerExecutor {
                 }
             }
         }
-        let expected = expected.ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
+        let (expected, source) = expected
+            .zip(source)
+            .ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
         if bytes.len() as u64 != expected {
             return Err(anyhow!(
                 "Wrong file body length: expected {expected}, got {}",
                 bytes.len()
             ));
         }
-        Ok(Bytes::from(bytes))
+        Ok((source, Bytes::from(bytes)))
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]

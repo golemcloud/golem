@@ -59,7 +59,7 @@ use golem_common::model::component::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
-    validate_file_read_path,
+    FileReadMode, FileReadSource, validate_file_read_path,
 };
 use golem_common::model::oplog::{
     OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
@@ -130,7 +130,7 @@ async fn decode_file_read_response(
     let first = first
         .ok_or(WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
         .map_err(|_| WorkerServiceError::FileRead(FileReadError::Lifecycle))?;
-    let head = match first.result {
+    let (head, source) = match first.result {
         Some(Frame::Failure(error)) => {
             return Err(WorkerExecutorError::try_from(error)
                 .map_err(|_| WorkerServiceError::FileRead(FileReadError::InvalidResponse))?
@@ -140,7 +140,16 @@ async fn decode_file_read_response(
             return Err(WorkerServiceError::FileRead(decode_file_read_error(error)));
         }
         Some(Frame::Header(head)) => {
-            FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?
+            let source = head
+                .source
+                .clone()
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(WorkerServiceError::FileRead)?;
+            (
+                FileReadHead::try_from(head).map_err(WorkerServiceError::FileRead)?,
+                source,
+            )
         }
         _ => return Err(WorkerServiceError::FileRead(FileReadError::InvalidResponse)),
     };
@@ -184,6 +193,7 @@ async fn decode_file_read_response(
     });
     Ok(FileReadResponse {
         head,
+        source,
         body: Box::pin(body),
     })
 }
@@ -809,6 +819,7 @@ pub trait WorkerClient: Send + Sync {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -2305,6 +2316,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
@@ -2328,6 +2340,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             auth_ctx: Some(auth_ctx.clone().into()),
                             caller: Some(Caller::anonymous().into()),
                             selection: Some(selection.into()),
+                            mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
                         };
                     Box::pin(async move {
                         let mut stream = worker_executor_client.get_file_contents(request).await?.into_inner();

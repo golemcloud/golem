@@ -41,8 +41,8 @@ use crate::log::{
     log_failed_to, log_warn, log_warn_action, logln, message_for_output, try_print_bytes,
 };
 use crate::model::agent::action_result::{
-    AgentDeleteView, AgentFileContentsResult, AgentInterruptResult, AgentProcessorToggleResult,
-    AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
+    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentInterruptResult,
+    AgentProcessorToggleResult, AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
 use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
@@ -63,6 +63,7 @@ use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::invocation_session_public::PublicErrorCode;
 use jiff::Timestamp as JiffTimestamp;
 
@@ -317,7 +318,8 @@ impl AgentCommandHandler {
                     agent_id,
                     path,
                     output,
-                } => self.cmd_file_contents(agent_id, path, output).await,
+                    latest,
+                } => self.cmd_file_contents(agent_id, path, output, latest).await,
                 AgentSubcommand::ActivateProcessor {
                     agent_id,
                     processor_name,
@@ -2236,12 +2238,13 @@ impl AgentCommandHandler {
         agent_id: AgentIdArgs,
         path: String,
         output: Option<String>,
+        latest: bool,
     ) -> anyhow::Result<()> {
         let stream_to_stdout = output.as_deref() == Some("-");
         // Keep progress and errors separate from the raw byte stream so this
         // mode is safe to pipe into another process or redirect to a file.
         let _stderr_logs = stream_to_stdout.then(|| LogOutput::new(LogOutputTarget::Stderr));
-        self.cmd_file_contents_inner(agent_id, path, output, stream_to_stdout)
+        self.cmd_file_contents_inner(agent_id, path, output, latest, stream_to_stdout)
             .await
     }
 
@@ -2250,6 +2253,7 @@ impl AgentCommandHandler {
         agent_id: AgentIdArgs,
         path: String,
         output: Option<String>,
+        latest: bool,
         stream_to_stdout: bool,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
@@ -2266,13 +2270,14 @@ impl AgentCommandHandler {
         );
 
         let clients = self.ctx.golem_clients().await?;
-        let file_contents = match clients
+        let (file_contents, headers) = match clients
             .worker
             .get_file_content(
                 &agent_id_match.environment.environment_id.0,
                 &agent_id.0,
                 &path,
                 None,
+                Some(latest),
             )
             .await
             .map_service_error()
@@ -2290,6 +2295,17 @@ impl AgentCommandHandler {
                 return Err(e.into());
             }
         };
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        log_action(
+            "Downloaded file",
+            format!("from the {}", source.to_string().log_color_highlight()),
+        );
+        let source = AgentFileSource::from(source);
 
         let output_path = if let Some(ref output) = output {
             output.clone()
@@ -2319,6 +2335,7 @@ impl AgentCommandHandler {
                     path,
                     output_path: output_path.into(),
                     bytes: 0,
+                    source,
                 })?;
                 return Ok(());
             }
@@ -2336,6 +2353,7 @@ impl AgentCommandHandler {
                     path,
                     output_path: output_path.into(),
                     bytes: file_contents.len(),
+                    source,
                 })?;
                 Ok(())
             }

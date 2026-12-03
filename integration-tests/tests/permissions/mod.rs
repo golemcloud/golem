@@ -16,6 +16,7 @@ mod audit;
 mod management;
 
 use crate::Tracing;
+use golem_client::api::WorkerError;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceClientLive, WorkerClient, WorkerClientLive,
 };
@@ -35,6 +36,7 @@ use golem_schema::model::{AgentId as SchemaAgentId, CardId as SchemaCardId};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::registry::share_permissions;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -604,6 +606,93 @@ async fn filesystem_permissions_enforce_recipient_isolation_across_recovery(
         .await?
         .into_typed::<Result<(), String>>()?;
     assert!(denied_after_recovery.is_err());
+
+    Ok(())
+}
+
+/// Whether `error` is the answer of an unknown agent: the answer of a denied agent read.
+fn is_unknown_agent(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<golem_client::Error<WorkerError>>(),
+        Some(golem_client::Error::Item(WorkerError::Error404(_)))
+    )
+}
+
+#[test]
+#[timeout("8m")]
+#[tracing::instrument]
+async fn file_reads_need_a_filesystem_read_permission_for_the_path(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let viewer = deps.user().await?;
+    let reader = deps.user().await?;
+    let (app, env) = owner.app_and_env().await?;
+    let component = owner
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("permissions-file-reads")
+        .store()
+        .await?;
+    let agent = agent_key!("FileSystem", "file-reads");
+    let worker = owner.start_agent(&component.id, agent.clone()).await?;
+    let created = owner
+        .invoke_and_await_agent(&component, &agent, "create_directory", data_value!("/logs"))
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(created, Ok(()));
+    for (path, contents) in [("/logs/a.txt", "log"), ("/secret.txt", "secret")] {
+        let written = owner
+            .invoke_and_await_agent(
+                &component,
+                &agent,
+                "write_file",
+                data_value!(path, contents),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(written, Ok(()));
+    }
+    let agent_path = format!(
+        "{}/{}/{}/{}/{}",
+        owner.account_email.as_str(),
+        app.name.0,
+        env.name.0,
+        component.component_name.0,
+        worker.agent_id
+    );
+    let view_and_oplog = |grantee: &TestUserContext<EnvBasedTestDependencies>| {
+        let grantee = grantee.account_email.as_str();
+        vec![
+            format!("agent({agent_path}) @ {grantee} : view : *"),
+            format!("oplog({agent_path}) @ {grantee} : read : *"),
+        ]
+    };
+    share_permissions(&owner, &viewer, "view-and-oplog", view_and_oplog(&viewer)).await?;
+    let mut logs = view_and_oplog(&reader);
+    logs.push(format!(
+        "filesystem({agent_path}) @ {} : read : /logs/**",
+        reader.account_email.as_str()
+    ));
+    share_permissions(&owner, &reader, "view-oplog-and-logs", logs).await?;
+
+    // No filesystem grant reads no file.
+    let denied = viewer
+        .get_file_contents(&worker, "/logs/a.txt")
+        .await
+        .expect_err("a share without a filesystem grant must not read a file");
+    assert!(is_unknown_agent(&denied), "{denied:#}");
+
+    // A filesystem grant reads only the paths that it names.
+    assert_eq!(
+        reader.get_file_contents(&worker, "/logs/a.txt").await?,
+        "log".as_bytes()
+    );
+    let outside = reader
+        .get_file_contents(&worker, "/secret.txt")
+        .await
+        .expect_err("a filesystem grant must not read a path outside its pattern");
+    assert!(is_unknown_agent(&outside), "{outside:#}");
 
     Ok(())
 }
