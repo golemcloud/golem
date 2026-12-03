@@ -27,8 +27,8 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
-    ComponentUpdate, ConfigBindingDto, PluginInstallation, PluginInstallationAction,
-    PluginInstallationUpdate, PluginPriority, PluginUninstallation,
+    ComponentUpdate, PluginInstallation, PluginInstallationAction, PluginInstallationUpdate,
+    PluginPriority, PluginUninstallation,
 };
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
 use golem_common::model::environment::Environment;
@@ -51,7 +51,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::{assert_api_error, assert_api_status};
-use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
+use integration_tests::registry::{ManualDeployEnv, config_binding, config_entry, grpc_registry};
 use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -357,14 +357,6 @@ fn provision<'a>(component: &'a ComponentDto, agent: &str) -> Option<&'a AgentTy
         .metadata
         .agent_type_provision_configs
         .get(&AgentTypeName(agent.to_string()))
-}
-
-fn config_binding(path: &[&str], value: serde_json::Value) -> ConfigBindingDto {
-    ConfigBindingDto {
-        path: path.iter().map(|segment| segment.to_string()).collect(),
-        value: value.into(),
-        origins: None,
-    }
 }
 
 /// The config entries of the agent type `agent` in `component`, as paths and values.
