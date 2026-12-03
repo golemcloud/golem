@@ -146,7 +146,7 @@ async fn a_read_applies_the_initial_file_rule_of_a_start_to_its_path() {
     let restore = CaptureRestore::new(
         &[
             ("replaced.txt", b"old"),
-            ("changed.txt", b"agent"),
+            ("changed.txt", b"bad"),
             ("writable.txt", b"old"),
             ("dropped.txt", b"old"),
             ("occupied.txt", b"agent"),
@@ -200,8 +200,9 @@ async fn a_read_applies_the_initial_file_rule_of_a_start_to_its_path() {
             // The start replaces the old initial file.
             ("/replaced.txt", Ok(b"new".to_vec())),
             ("/left-out.txt", Ok(b"new".to_vec())),
-            // The agent changed the file, so the install has a conflict.
-            ("/changed.txt", Ok(b"agent".to_vec())),
+            // The agent changed the file to other content of the same size, so the install has a
+            // conflict.
+            ("/changed.txt", Ok(b"bad".to_vec())),
             // A read-only declaration does not match a file with write permission.
             ("/writable.txt", Ok(b"old".to_vec())),
             // The start removes the old initial file that the new revision does not declare.
