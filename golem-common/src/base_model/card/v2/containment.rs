@@ -946,6 +946,25 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
     resolve_for_holder(grant, holder, Recipient::Set(vec![recipient]))
 }
 
+/// The recipient with each placeholder of its selectors replaced by the holder's value, or
+/// `None` when a placeholder has no value for the holder.
+fn resolve_recipient(recipient: &Recipient, holder: &Holder) -> Option<Recipient> {
+    Some(match recipient {
+        Recipient::Any => Recipient::Any,
+        Recipient::Set(patterns) => Recipient::Set(
+            patterns
+                .iter()
+                .map(|pattern| match pattern {
+                    PrincipalPattern::Selector(selector) => {
+                        resolve_owner(selector, holder).map(PrincipalPattern::Selector)
+                    }
+                    pair => Some(pair.clone()),
+                })
+                .collect::<Option<_>>()?,
+        ),
+    })
+}
+
 /// The grant with each placeholder of its owner replaced by the holder's value, and with
 /// `recipient` as its recipient.
 fn resolve_for_holder(
@@ -1090,8 +1109,10 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal: with its placeholders resolved for the principal, and with its recipient
-/// unchanged or, when the recipient admits the principal, narrowed to the principal.
+/// that principal: with the placeholders of its owner and recipient resolved for the
+/// principal, or, when the recipient admits the principal, with the recipient narrowed to the
+/// principal. The child grant admits only that principal, and a recipient placeholder takes
+/// the requesting principal's value, so each form gives the principal the same answer.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1111,11 +1132,11 @@ fn except_kept(
     single_holder(child_grant, directory).is_some_and(|holder| {
         let form_kept =
             |form: Result<Grant, ContainmentError>| form.is_ok_and(|form| kept_in_child(&form));
-        form_kept(resolve_for_holder(
-            except,
-            &holder,
-            except.recipient().clone(),
-        )) || (recipient_admits(except, &holder, directory)
+        form_kept(
+            resolve_recipient(except.recipient(), &holder)
+                .ok_or(ContainmentError::PlaceholderHasNoValue)
+                .and_then(|recipient| resolve_for_holder(except, &holder, recipient)),
+        ) || (recipient_admits(except, &holder, directory)
             && form_kept(narrow_for_holder(except, &holder)))
     })
 }

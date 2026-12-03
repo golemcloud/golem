@@ -776,6 +776,29 @@ fn exceptions_apply_before_containment() {
         ),
         Err(ContainmentError::ExceptNotKept { .. })
     ));
+    for (recipient, resolved) in [("?env", shop.to_string()), ("?agent", k.clone())] {
+        let kept = secret(&k, &resolved);
+        assert!(kept.admits(&w.agent_pair(1), &w));
+        assert!(check("?agent", recipient, &only_k, kept).is_ok());
+        for kept in [
+            secret(&k, recipient),
+            secret(&k, "/acme/customer-1/-/shop/staging"),
+        ] {
+            assert!(matches!(
+                check("?agent", recipient, &only_k, kept),
+                Err(ContainmentError::ExceptNotKept { .. })
+            ));
+        }
+    }
+    assert!(matches!(
+        check(
+            shop,
+            "?env",
+            &format!("filesystem({shop}) @ {PERSON} : read : /data/**"),
+            secret(shop, shop)
+        ),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
 
     let unrecorded: Grant = format!("filesystem({k}) @ * : read : /data/secret/**")
         .parse()
@@ -1289,6 +1312,8 @@ mod generated {
         "golem",
         "[@0, person]",
         "@0~",
+        "?agent",
+        "?env",
     ];
     /// The recorded fingerprint of agent 0 in a grant whose recipient is `@0~`: an earlier
     /// lifetime of agent 0. Such a grant also reads its owner `@0` at that lifetime.
@@ -1443,6 +1468,10 @@ mod generated {
             ("golem", Who::Agent(_) | Who::Account) => true,
             ("/acme/**", Who::Account) => true,
             ("[@0, person]", who) => admits("@0", who, earlier) || admits("person", who, earlier),
+            // A recipient placeholder takes the value of the requesting principal, so it admits
+            // every principal for which it has a value.
+            ("?agent" | "?env", Who::Agent(_)) => true,
+            ("?agent" | "?env", _) => false,
             (selector, Who::Agent(agent)) => selects(selector, agent, earlier),
             _ => false,
         }
@@ -1709,8 +1738,8 @@ mod generated {
     /// gives each source grant and exception to one principal, the shape that `narrow_for`
     /// gives a held card. For agent 0 at the earlier lifetime, the child's copy of the
     /// exception names the earlier lifetime and does not keep the source exception. For
-    /// agent 0 or 1, the child can instead keep each exception's recipient and resolve its
-    /// placeholders for the agent.
+    /// agent 0 or 1, the child can instead keep each exception's recipient and resolve the
+    /// placeholders of its owner and recipient for the agent.
     fn for_one_principal() -> BoxedStrategy<(CardSpec, CardSpec)> {
         let position = |list: &[&str], text: &str| list.iter().position(|x| *x == text).unwrap();
         (
@@ -1731,6 +1760,11 @@ mod generated {
                         "?agent" => position(OWNERS, holder),
                         "?env" => position(OWNERS, "/acme/customer-1/-/shop/prod"),
                         _ => g.owner,
+                    },
+                    recipient: match RECIPIENTS[g.recipient] {
+                        "?agent" => position(RECIPIENTS, holder),
+                        "?env" => position(RECIPIENTS, "/acme/customer-1/-/shop/prod"),
+                        _ => g.recipient,
                     },
                     ..*g
                 };
