@@ -485,13 +485,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
 
         match outcome {
             CommandOutcome::Continue => {
-                if invoked
+                if (invoked
                     || !matches!(
                         self.parent.snapshot_policy(),
                         SnapshotPolicy::EveryNInvocation { .. }
-                    )
+                    ))
+                    && self.on_external_invocation_completed().await
                 {
-                    self.on_external_invocation_completed().await;
+                    return CommandOutcome::Continue;
                 }
                 // Fairness: after completing one external durable
                 // invocation, yield to the scheduler so other same-account
