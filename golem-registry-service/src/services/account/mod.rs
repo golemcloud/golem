@@ -284,6 +284,18 @@ impl AccountService {
 
         authorize_deletion_hold_permission(auth, &account.email, holder_account_id)?;
 
+        // Only `override-deletion-hold` names a holder other than the caller, so only that path can
+        // name an account that does not exist.
+        if holder_account_id != auth.access_account_id()
+            && self
+                .account_repo
+                .get_by_id(holder_account_id.0)
+                .await?
+                .is_none()
+        {
+            return Err(AccountError::AccountNotFound(holder_account_id));
+        }
+
         let reason = validate_deletion_hold_reason(creation.reason)?;
 
         info!(

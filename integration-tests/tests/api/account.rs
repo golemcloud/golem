@@ -414,6 +414,34 @@ async fn deletion_hold_refuses_account_delete_until_removed(
     Ok(())
 }
 
+#[test]
+#[tracing::instrument]
+async fn deletion_hold_of_a_holder_that_is_no_account_is_not_found(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let admin = deps.admin().await;
+    let owner = deps.user().await?;
+    let admin_client = admin.registry_service_client().await;
+
+    let result = admin_client
+        .place_account_deletion_hold(
+            &owner.account_id.0,
+            &Uuid::new_v4(),
+            &AccountDeletionHoldCreation {
+                reason: "a typo in the holder ID".to_string(),
+            },
+        )
+        .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
+
+    let holds = admin_client
+        .list_account_deletion_holds(&owner.account_id.0)
+        .await?;
+    assert_eq!(holds.values, vec![]);
+
+    Ok(())
+}
+
 fn let_assert_conflict_with_reason(
     result: Result<
         golem_client::model::Empty,
