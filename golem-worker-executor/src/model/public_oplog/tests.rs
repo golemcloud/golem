@@ -7796,8 +7796,7 @@ async fn a_guest_batch_reads_no_rpc_start_below_the_retained_start() {
             .await
             .map(|chunk| chunk.entries)
         }
-        .err()
-        .expect("the `Start` of the call is expired");
+        .expect_err("the `Start` of the call is expired");
         assert!(
             error.contains(&format!("expired: it starts at index {session}")),
             "search {search}: {error}"
