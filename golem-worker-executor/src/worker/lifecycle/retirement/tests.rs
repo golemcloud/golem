@@ -37,13 +37,15 @@ fn a_deleted_environment_retirement_is_tried_again_only_while_a_retry_can_succee
         ((false, false, true, true), false),
     ];
 
-    for ((failed, lost, cached, cleanup_failed), expected) in cases {
-        assert_eq!(
-            must_retry(failed, lost, cached, cleanup_failed),
-            expected,
-            "failed {failed}, lost {lost}, cached {cached}, cleanup failed {cleanup_failed}"
-        );
-    }
+    cases
+        .into_iter()
+        .for_each(|((failed, lost, cached, cleanup_failed), expected)| {
+            assert_eq!(
+                must_retry(failed, lost, cached, cleanup_failed),
+                expected,
+                "failed {failed}, lost {lost}, cached {cached}, cleanup failed {cleanup_failed}"
+            )
+        });
 }
 
 #[test]
