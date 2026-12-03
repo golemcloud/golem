@@ -1205,6 +1205,21 @@ impl BenchmarkSuiteResult {
             }
             Ok(())
         })?;
+        ensure!(stores.contains_key("cache"), "missing ceiling.stores.cache");
+        [
+            "executor_disk_read_bytes_per_second",
+            "executor_disk_write_bytes_per_second",
+            "executor_disk_read_iops",
+            "executor_disk_write_iops",
+        ]
+        .into_iter()
+        .try_for_each(|key| {
+            ensure!(
+                capacity.get(key).is_some_and(|value| *value > 0.0),
+                "ceiling.capacity.{key} must be positive"
+            );
+            Ok(())
+        })?;
         Ok(ceiling)
     }
 

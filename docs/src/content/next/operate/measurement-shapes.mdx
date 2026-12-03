@@ -17,9 +17,11 @@ When a run scales out, its shape is the starting layout, including the node size
 
 For a published 7.2 ceiling, the run must record the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
 
-The shape does not specify the distribution, shard manager mode, or stores. For a published 7.2 ceiling, the run must record the state stores, the blob store, whether the run used the cache, and the applicable capacities. For Aurora, it must record the capacity in Aurora Capacity Units (ACU) for each store role that uses Aurora. It must also record the executor disk bandwidth and IOPS. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+The shape does not specify the distribution, shard manager mode, or stores. For a published 7.2 ceiling, the run must record the state stores and blob store it used, and the applicable capacities. In `stores`, the `cache` entry names the cache store or is `none` if the run had no cache. For each store role that uses Aurora, the run records the capacity in Aurora Capacity Units (ACU) as `aurora_acu_{role}` in `capacity`.
 
-Ordinary benchmark records can omit ceiling evidence. The validator checks a result only when it is selected as a ceiling. It checks the store and capacity entries and requires a positive ACU value for each declared Aurora role. A pass does not confirm that the record contains every store, the cache state, or the executor disk bandwidth and IOPS.
+In `capacity`, `executor_disk_read_bytes_per_second` and `executor_disk_write_bytes_per_second` record the executor disk bandwidth. `executor_disk_read_iops` and `executor_disk_write_iops` record the executor disk input and output operations per second. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+
+Ordinary benchmark records can omit ceiling evidence. The validator checks a result only when it is selected as a ceiling. It requires the `cache` entry and positive values for the four executor disk capacities and for each declared Aurora role's ACU. Both maps can contain other entries. A pass does not confirm that the record contains every state store or the blob store.
 
 ## Workloads and bounds
 

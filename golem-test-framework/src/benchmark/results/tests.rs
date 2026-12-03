@@ -58,8 +58,16 @@ fn selected_ceiling_json() -> serde_json::Value {
         "architecture": "aarch64",
         "shard_manager_mode": "etcd",
         "rpc_route": "direct_between_executors",
-        "stores": {"main": "aurora", "indexed": "aurora", "blob": "s3", "cache": "off"},
-        "capacity": {"aurora_acu_main": 8.0, "aurora_acu_indexed": 4.0, "cache_bytes": 0.0},
+        "stores": {"main": "aurora", "indexed": "aurora", "blob": "s3", "cache": "none"},
+        "capacity": {
+            "aurora_acu_main": 8.0,
+            "aurora_acu_indexed": 4.0,
+            "cache_bytes": 0.0,
+            "executor_disk_read_bytes_per_second": 500_000_000.0,
+            "executor_disk_write_bytes_per_second": 250_000_000.0,
+            "executor_disk_read_iops": 20_000.0,
+            "executor_disk_write_iops": 10_000.0
+        },
         "per_agent_memory_bytes": 1073741824,
         "per_agent_disk_bytes": 1073741824,
         "running_bound": 16,
@@ -118,6 +126,32 @@ fn selected_ceiling_names_missing_evidence() {
             .unwrap();
         assert_ceiling_error(json, &format!("ceiling.{field}"));
     });
+
+    let failures: Vec<_> = [
+        ("stores", "cache"),
+        ("capacity", "executor_disk_read_bytes_per_second"),
+        ("capacity", "executor_disk_write_bytes_per_second"),
+        ("capacity", "executor_disk_read_iops"),
+        ("capacity", "executor_disk_write_iops"),
+    ]
+    .into_iter()
+    .filter_map(|(map, key)| {
+        let mut json = valid.clone();
+        json["results"][0]["ceiling"][map]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        let suite: BenchmarkSuiteResult = serde_json::from_value(json).unwrap();
+        let path = format!("ceiling.{map}.{key}");
+        match suite.validate_ceiling(0) {
+            Err(error) if error.to_string().contains(&path) => None,
+            Err(error) => Some(format!("expected {path}, got {error}")),
+            Ok(_) => Some(format!("accepted a ceiling without {path}")),
+        }
+    })
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 
     let mut json = valid.clone();
     json["version"] = " ".into();
