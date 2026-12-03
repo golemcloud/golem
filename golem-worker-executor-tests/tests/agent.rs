@@ -2739,6 +2739,7 @@ async fn create_oplog_entry_persists_durable_agent_mode(
         Some("CounterAgent")
     );
     assert_eq!(identity.canonical_key, Some(agent_id.to_string()));
+    assert_eq!(create_entry.timestamp, identity.created_at);
 
     let unkeyed_worker_id = create_unkeyed_agent(
         &executor,
@@ -2757,11 +2758,14 @@ async fn create_oplog_entry_persists_durable_agent_mode(
     assert_eq!(unkeyed_metadata.agent_mode, AgentMode::Durable);
     assert_eq!(unkeyed_metadata.canonical_key, None);
     let unkeyed_oplog = golem_worker_executor::services::HasOplog::oplog(unkeyed_worker.as_ref());
-    let golem_common::model::oplog::OplogEntry::Create { parameters, .. } =
-        unkeyed_oplog.read(OplogIndex::INITIAL).await?
+    let golem_common::model::oplog::OplogEntry::Create {
+        timestamp,
+        parameters,
+    } = unkeyed_oplog.read(OplogIndex::INITIAL).await?
     else {
         panic!("expected stored Create");
     };
+    assert_eq!(timestamp, unkeyed_metadata.created_at);
     assert_eq!(parameters.component_id, component.id);
     assert_eq!(parameters.agent_type_name, unkeyed_metadata.agent_type_name);
     assert_eq!(parameters.canonical_key, None);
@@ -2805,12 +2809,19 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
     let component_id = component.id;
     let identity_checked = executor.probe_next_primary_context(&worker_id.agent_id, move |ctx| {
         Box::pin(async move {
-            let identity = identity_executor
+            let worker = identity_executor
                 .active_agents()
                 .try_get(ctx.owned_agent_id())
                 .await
-                .expect("ephemeral agent is cached during context construction")
-                .get_initial_worker_metadata();
+                .expect("ephemeral agent is cached during context construction");
+            let identity = worker.get_initial_worker_metadata();
+            let oplog = golem_worker_executor::services::HasOplog::oplog(worker.as_ref());
+            let golem_common::model::oplog::OplogEntry::Create { timestamp, .. } =
+                oplog.read(OplogIndex::INITIAL).await?
+            else {
+                panic!("expected stored Create");
+            };
+            assert_eq!(timestamp, identity.created_at);
             assert_eq!(identity.component_id, component_id);
             assert_eq!(
                 identity

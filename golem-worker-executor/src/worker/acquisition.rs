@@ -2230,7 +2230,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // Store only the per-worker env overrides. Agent-type defaults are applied
                 // at runtime in get_environment
                 let worker_env: Vec<(String, String)> = worker_env.unwrap_or_default();
-                let created_at = Timestamp::now_utc();
+                let created_at = Timestamp::now_utc().rounded();
                 let instance_id = Uuid::now_v7();
 
                 let active_plugins = if let Some(tool) = &new_owner.standalone_tool {
@@ -2311,8 +2311,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .collect::<Result<_, _>>()
                         .map_err(|err: String| WorkerExecutorError::runtime(err))?;
 
-                let initial_oplog_entry =
-                    OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+                let initial_oplog_entry = OplogEntry::Create {
+                    timestamp: created_at,
+                    parameters: Box::new(golem_common::model::oplog::CreateParameters {
                         agent_id: initial_worker_metadata.agent_id,
                         component_id: initial_worker_metadata.component_id,
                         agent_type_name: initial_worker_metadata.agent_type_name.clone(),
@@ -2342,7 +2343,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         create_request: initial_worker_metadata.create_request.clone(),
                         standalone_tool: new_owner.standalone_tool.clone(),
                         never_live: false,
-                    }));
+                    }),
+                };
 
                 let initial_status = Arc::new(arc_swap::ArcSwap::from_pointee(initial_status));
                 let execution_status = Arc::new(std::sync::RwLock::new(execution_status));
