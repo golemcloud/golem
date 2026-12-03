@@ -7,6 +7,7 @@ import {
   "golemcloud/golem_sdk/internal/permission_card",
   "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -46,7 +47,7 @@ pub fn into_wire_record(Array[&IntoWire]) -> @types.SchemaValueTree raise WireEr
 
 pub async fn into_wire_record_async(Array[&IntoWire]) -> @types.SchemaValueTree
 
-pub fn parse_json_value(String) -> Json raise FromSchemaError
+pub fn parse_json_value(String) -> @json.Json raise FromSchemaError
 
 pub fn record_field(Array[@schema_model.SchemaValue], Int32, String) -> @schema_model.SchemaValue raise FromSchemaError
 
@@ -68,7 +69,7 @@ pub fn[T] type_tag() -> TypeTag[T]
 
 pub fn[U : QuantityUnit] unit_allowed(TypeTag[U], String) -> Bool
 
-pub fn validate_json_depth(Json) -> Unit raise FromSchemaError
+pub fn validate_json_depth(@json.Json) -> Unit raise FromSchemaError
 
 pub fn value_kind(@schema_model.SchemaValue) -> String
 
@@ -87,30 +88,33 @@ pub fn wire_union(WireReader, Int32) -> @types.UnionValuePayload raise WireError
 pub fn wire_variant(WireReader, Int32, Int32, String) -> @types.VariantValuePayload raise WireError
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub suberror AgentStreamReadError {
   Ownership(String)
   Transport(String)
   WireDecode(@schema_model.SchemaModelError)
   ItemDecode(FromSchemaError)
   DirectDecode(WireError)
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentStreamReadError::equal(Self, Self) -> Bool
 pub fn AgentStreamReadError::not_equal(Self, Self) -> Bool
 pub fn AgentStreamReadError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub suberror DatetimeError {
   DatetimeError(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn DatetimeError::equal(Self, Self) -> Bool
 pub fn DatetimeError::not_equal(Self, Self) -> Bool
 pub fn DatetimeError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub suberror FromSchemaError {
   ShapeMismatch(expected~ : String, actual~ : String, context~ : String)
   OutOfRange(index~ : UInt32, len~ : UInt32, context~ : String)
   UnknownUnionTag(String)
   Custom(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn FromSchemaError::custom(String) -> Self
 pub fn FromSchemaError::equal(Self, Self) -> Bool
 pub fn FromSchemaError::not_equal(Self, Self) -> Bool
@@ -118,6 +122,7 @@ pub fn FromSchemaError::out_of_range(UInt32, UInt32, String) -> Self
 pub fn FromSchemaError::shape_mismatch(String, String, String) -> Self
 pub fn FromSchemaError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub suberror StreamError {
   Failed(@schema_model.TypedSchemaValue)
   Trapped(String)
@@ -125,30 +130,33 @@ pub suberror StreamError {
   Abandoned
   Interrupted(String)
   ResourceExhausted(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn StreamError::equal(Self, Self) -> Bool
 pub fn StreamError::not_equal(Self, Self) -> Bool
 pub fn StreamError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub suberror UuidParseError {
   UuidParseError(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn UuidParseError::equal(Self, Self) -> Bool
 pub fn UuidParseError::not_equal(Self, Self) -> Bool
 pub fn UuidParseError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) suberror WireError {
   Invalid(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn WireError::equal(Self, Self) -> Bool
 pub fn WireError::not_equal(Self, Self) -> Bool
 pub fn WireError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct AgentBinary {
   bytes : Bytes
   mime_type : String?
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentBinary::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn AgentBinary::append_result_type(WireTypeEncoder) -> Int32?
 pub fn AgentBinary::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -170,9 +178,10 @@ pub impl IntoSchema for AgentBinary
 pub impl IntoWire for AgentBinary
 pub impl WireSchema for AgentBinary
 
+#derive(Compare, Eq, Hash)
 pub struct AgentId {
   // private fields
-} derive(Compare, Eq, Hash)
+}
 pub fn AgentId::compare(Self, Self) -> Int32
 pub fn AgentId::equal(Self, Self) -> Bool
 pub fn AgentId::from_uuid(Uuid) -> Self
@@ -222,10 +231,11 @@ pub impl[T : IntoSchema] IntoSchema for AgentStream[T]
 pub impl[T] IntoWire for AgentStream[T]
 pub impl[T : WireSchema] WireSchema for AgentStream[T]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentStreamWriteOutcome {
   Accepted
   PeerDropped
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentStreamWriteOutcome::equal(Self, Self) -> Bool
 pub fn AgentStreamWriteOutcome::not_equal(Self, Self) -> Bool
 pub fn AgentStreamWriteOutcome::to_repr(Self) -> @debug.Repr
@@ -238,25 +248,28 @@ pub async fn[T] AgentStreamWriter::finish(Self[T], Error) -> Unit
 pub async fn[T] AgentStreamWriter::write_all(Self[T], Array[T]) -> AgentStreamWriteOutcome
 pub async fn[T] AgentStreamWriter::write_one(Self[T], T) -> AgentStreamWriteOutcome
 
+#derive(Eq, @debug.Debug)
 pub(all) struct AnyLanguage {
-} derive(Eq, @debug.Debug)
+}
 pub fn AnyLanguage::equal(Self, Self) -> Bool
 pub fn AnyLanguage::languages() -> Array[String]
 pub fn AnyLanguage::not_equal(Self, Self) -> Bool
 pub fn AnyLanguage::to_repr(Self) -> @debug.Repr
 pub impl AllowedLanguages for AnyLanguage
 
+#derive(Eq, @debug.Debug)
 pub(all) struct AnyMimeType {
-} derive(Eq, @debug.Debug)
+}
 pub fn AnyMimeType::equal(Self, Self) -> Bool
 pub fn AnyMimeType::mime_types() -> Array[String]
 pub fn AnyMimeType::not_equal(Self, Self) -> Bool
 pub fn AnyMimeType::to_repr(Self) -> @debug.Repr
 pub impl AllowedMimeTypes for AnyMimeType
 
+#derive(Compare, Eq, Hash)
 pub struct Datetime {
   // private fields
-} derive(Compare, Eq, Hash)
+}
 pub fn Datetime::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn Datetime::append_result_type(WireTypeEncoder) -> Int32?
 pub fn Datetime::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -295,9 +308,10 @@ pub impl WireSchema for Datetime
 pub impl Show for Datetime
 pub impl @debug.Debug for Datetime
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Duration {
   nanoseconds : Int64
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn Duration::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn Duration::append_result_type(WireTypeEncoder) -> Int32?
 pub fn Duration::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -322,9 +336,10 @@ pub impl IntoSchema for Duration
 pub impl IntoWire for Duration
 pub impl WireSchema for Duration
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Path {
   value : String
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn Path::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn Path::append_result_type(WireTypeEncoder) -> Int32?
 pub fn Path::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -349,11 +364,12 @@ pub impl IntoSchema for Path
 pub impl IntoWire for Path
 pub impl WireSchema for Path
 
+#derive(Eq, @debug.Debug)
 pub struct Quantity[U] {
   mantissa : Int64
   scale : Int32
   unit : String
-} derive(Eq, @debug.Debug)
+}
 pub fn[U] Quantity::append_result_payload(Self[U], WireEncoder) -> Int32? raise WireError
 pub fn[U : QuantityUnit] Quantity::append_result_type(WireTypeEncoder) -> Int32?
 pub fn[U] Quantity::append_wire(Self[U], WireEncoder) -> Int32 raise WireError
@@ -377,10 +393,11 @@ pub impl[U : QuantityUnit] IntoSchema for Quantity[U]
 pub impl[U] IntoWire for Quantity[U]
 pub impl[U : QuantityUnit] WireSchema for Quantity[U]
 
+#derive(Eq, @debug.Debug)
 pub struct Text[S] {
   value : String
   language : String?
-} derive(Eq, @debug.Debug)
+}
 pub fn[S] Text::append_result_payload(Self[S], WireEncoder) -> Int32? raise WireError
 pub fn[S : TextSpec] Text::append_result_type(WireTypeEncoder) -> Int32?
 pub fn[S] Text::append_wire(Self[S], WireEncoder) -> Int32 raise WireError
@@ -405,7 +422,8 @@ pub impl[S : TextSpec] IntoSchema for Text[S]
 pub impl[S] IntoWire for Text[S]
 pub impl[S : TextSpec] WireSchema for Text[S]
 
-pub(all) struct Tuple1[T](T) derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug)
+pub(all) struct Tuple1[T](T)
 pub impl[T : FromSchema] FromSchema for Tuple1[T]
 pub impl[T : FromWire] FromWire for Tuple1[T]
 pub impl[T : IntoSchema] IntoSchema for Tuple1[T]
@@ -473,9 +491,10 @@ pub impl[L : AllowedLanguages] WireSchema for UnstructuredText[L]
 pub impl[L] Eq for UnstructuredText[L]
 pub impl[L] @debug.Debug for UnstructuredText[L]
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Url {
   value : String
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn Url::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn Url::append_result_type(WireTypeEncoder) -> Int32?
 pub fn Url::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -500,9 +519,10 @@ pub impl IntoSchema for Url
 pub impl IntoWire for Url
 pub impl WireSchema for Url
 
+#derive(Compare, Eq, Hash)
 pub struct Uuid {
   // private fields
-} derive(Compare, Eq, Hash)
+}
 pub fn Uuid::append_result_payload(Self, WireEncoder) -> Int32? raise WireError
 pub fn Uuid::append_result_type(WireTypeEncoder) -> Int32?
 pub fn Uuid::append_wire(Self, WireEncoder) -> Int32 raise WireError
@@ -610,9 +630,9 @@ pub impl FromSchema for String
 pub impl[T : FromSchema] FromSchema for T?
 pub impl FromSchema for Bytes
 pub impl[T : FromSchema] FromSchema for Array[T]
-pub impl FromSchema for Json
 pub impl[K : FromSchema + Hash + Eq, V : FromSchema] FromSchema for Map[K, V]
 pub impl[T : FromSchema, E : FromSchema] FromSchema for Result[T, E]
+pub impl FromSchema for @json.Json
 pub impl[T0 : FromSchema, T1 : FromSchema] FromSchema for (T0, T1)
 pub impl[T0 : FromSchema, T1 : FromSchema, T2 : FromSchema] FromSchema for (T0, T1, T2)
 pub impl[T0 : FromSchema, T1 : FromSchema, T2 : FromSchema, T3 : FromSchema] FromSchema for (T0, T1, T2, T3)
@@ -645,9 +665,9 @@ pub impl FromWire for @schema_model.GuestQuotaTokenHandle
 pub impl FromWire for @schema_model.GuestSchemaValueStreamHandle
 pub impl FromWire for @schema_model.GuestSecretHandle
 pub impl[T : FromWire] FromWire for Array[T]
-pub impl FromWire for Json
 pub impl[K : FromWire + Hash + Eq, V : FromWire] FromWire for Map[K, V]
 pub impl[T : FromWire, E : FromWire] FromWire for Result[T, E]
+pub impl FromWire for @json.Json
 pub impl[A : FromWire, B : FromWire] FromWire for (A, B)
 pub impl[A : FromWire, B : FromWire, C : FromWire] FromWire for (A, B, C)
 pub impl[A : FromWire, B : FromWire, C : FromWire, D : FromWire] FromWire for (A, B, C, D)
@@ -677,9 +697,9 @@ pub impl IntoSchema for String
 pub impl[T : IntoSchema] IntoSchema for T?
 pub impl IntoSchema for Bytes
 pub impl[T : IntoSchema] IntoSchema for Array[T]
-pub impl IntoSchema for Json
 pub impl[K : IntoSchema, V : IntoSchema] IntoSchema for Map[K, V]
 pub impl[T : IntoSchema, E : IntoSchema] IntoSchema for Result[T, E]
+pub impl IntoSchema for @json.Json
 pub impl[T0 : IntoSchema, T1 : IntoSchema] IntoSchema for (T0, T1)
 pub impl[T0 : IntoSchema, T1 : IntoSchema, T2 : IntoSchema] IntoSchema for (T0, T1, T2)
 pub impl[T0 : IntoSchema, T1 : IntoSchema, T2 : IntoSchema, T3 : IntoSchema] IntoSchema for (T0, T1, T2, T3)
@@ -713,9 +733,9 @@ pub impl IntoWire for @schema_model.GuestQuotaTokenHandle
 pub impl IntoWire for @schema_model.GuestSchemaValueStreamHandle
 pub impl IntoWire for @schema_model.GuestSecretHandle
 pub impl[T : IntoWire] IntoWire for Array[T]
-pub impl IntoWire for Json
 pub impl[K : IntoWire, V : IntoWire] IntoWire for Map[K, V]
 pub impl[T : IntoWire, E : IntoWire] IntoWire for Result[T, E]
+pub impl IntoWire for @json.Json
 pub impl[A : IntoWire, B : IntoWire] IntoWire for (A, B)
 pub impl[A : IntoWire, B : IntoWire, C : IntoWire] IntoWire for (A, B, C)
 pub impl[A : IntoWire, B : IntoWire, C : IntoWire, D : IntoWire] IntoWire for (A, B, C, D)
@@ -758,9 +778,9 @@ pub impl WireSchema for String
 pub impl[T : WireSchema] WireSchema for T?
 pub impl WireSchema for Bytes
 pub impl[T : WireSchema] WireSchema for Array[T]
-pub impl WireSchema for Json
 pub impl[K : WireSchema, V : WireSchema] WireSchema for Map[K, V]
 pub impl[T : WireSchema, E : WireSchema] WireSchema for Result[T, E]
+pub impl WireSchema for @json.Json
 pub impl[A : WireSchema, B : WireSchema] WireSchema for (A, B)
 pub impl[A : WireSchema, B : WireSchema, C : WireSchema] WireSchema for (A, B, C)
 pub impl[A : WireSchema, B : WireSchema, C : WireSchema, D : WireSchema] WireSchema for (A, B, C, D)

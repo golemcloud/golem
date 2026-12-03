@@ -381,10 +381,19 @@ fn schema_variant(
   let choices : Array[Json] = []
   for entry in cases {
     match entry.payload {
-      None => choices.push(Json::object({ "const": Json::string(entry.name) }))
+      None =>
+        choices.push(
+          schema_with_metadata(
+            Json::object({ "const": Json::string(entry.name) }),
+            entry.metadata,
+          ),
+        )
       Some(payload) => {
         let properties : Map[String, Json] = Map([])
-        properties[entry.name] = schema_json(graph, payload)
+        properties[entry.name] = schema_with_metadata(
+          schema_json(graph, payload),
+          entry.metadata,
+        )
         choices.push(
           Json::object({
             "type": Json::string("object"),

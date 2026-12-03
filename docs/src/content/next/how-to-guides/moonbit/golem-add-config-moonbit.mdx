@@ -43,7 +43,11 @@ pub(all) struct Defaults {
 }
 ```
 
-Defaults supply missing deployment values; they are not runtime read fallbacks. A group cannot have a default: put defaults on its leaves or use a whole data record. Explicit names are exact path segments; dots, double quotes, backslashes, empty names and a leading `$` are invalid. A dot separates groups in CLI paths, not characters within a declared name. Catalog selectors are values and are not recased.
+Defaults fill missing static values below deployment values and creation overrides; an invalid supplied value still fails. They are not runtime read fallbacks. A group cannot have a default: put defaults on its leaves or use a whole data record. An omitted default differs from `default="null"` on an optional field. Never use a callback or a MoonBit expression as a portable default.
+
+Implicit declaration paths, static record fields and Enum/Variant case names use lowerCamelCase: `app_name` becomes `appName`, `httpURL` becomes `httpUrl`, and `HTTPReady` becomes `httpReady`. Collisions after projection are errors. Native field access and ordinary method schemas retain their source names. String data, arbitrary map keys, union branch tags and discriminator literals remain unchanged. Examples follow the schema projection, including examples attached to nested nodes.
+
+Explicit `#derive.config(name="Settings/Exact")` names are exact declaration path segments; dots, double quotes, backslashes, empty names and a leading `$` are invalid. A dot separates groups in CLI paths, not characters within a declared name. Catalog selectors are values and are not recased.
 
 ## 2. Inject Config into the Agent Constructor
 
@@ -70,6 +74,8 @@ pub fn MyAgent::do_work(self : Self) -> Unit {
   }
 }
 ```
+
+`Config.value` is the whole constructor-materialized record, not a host-reading getter. Repeated method calls do not refresh it. A config field named `value` is valid: read it as `self.config.value.value`. Snapshot restoration loads a new `Config` through the existing restoration path.
 
 ## 3. Add Secrets with `@config.Secret[T]`
 
@@ -98,7 +104,7 @@ pub fn MyAgent::connect(self : Self) -> Unit raise @common.AgentError {
 
 ### In `golem.yaml` (application manifest)
 
-Config values are typed — they match the schema defined in code:
+Config values use the canonical schema JSON/YAML, not MoonBit's native `ToJson` representation. `UInt64` and `Int64` values are decimal strings:
 
 ```yaml
 agents:
@@ -145,3 +151,4 @@ golem secret update database.password --value "new-pwd"
 - `#derive.config` types cannot be nested inside `Option`, `Array`, `Result`, or `Tuple` containers — only direct nesting of one config struct inside another is allowed
 - `Secret` cannot wrap a `#derive.config` type — only primitive/leaf types
 - Config values (non-secret) are materialized at construction; secrets are fetched dynamically on each `get()` call
+- A whole data record is one creation override; use a nested `#derive.config` group when its fields must have independent paths

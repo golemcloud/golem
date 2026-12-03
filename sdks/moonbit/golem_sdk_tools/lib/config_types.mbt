@@ -239,21 +239,60 @@ pub fn validate_config_types(
 /// Manifest field names use lowerCamelCase; catalog paths are never recased.
 fn config_field_name(name : String) -> String {
   let buf = StringBuilder()
-  let mut upper = false
-  for ch in name {
-    if ch == '_' {
-      upper = true
-    } else {
-      buf.write_char(
-        if upper && ch >= 'a' && ch <= 'z' {
-          (ch.to_int() - 32).unsafe_to_char()
-        } else {
-          ch
-        },
-      )
-      upper = false
+  let chars : Array[Char] = []
+  fn emit(start : Int, end : Int) {
+    let mut lower_start = start
+    if !buf.is_empty() {
+      buf.write_string(@unicode.to_uppercase(chars[start]))
+      lower_start += 1
+    }
+    for i in lower_start..<end {
+      // heck lowercases a terminal sigma even without a preceding cased letter.
+      if chars[i] == 'Σ' && i == end - 1 {
+        buf.write_char('ς')
+      } else {
+        buf.write_string(@unicode.to_lowercase(chars[i]))
+      }
     }
   }
+  fn flush() {
+    let mut start = 0
+    let mut mode = 0
+    for i, ch in chars {
+      if chars.get(i + 1) is Some(next) {
+        let next_mode = if @unicode.is_lowercase(ch) {
+          1
+        } else if @unicode.is_uppercase(ch) {
+          2
+        } else {
+          mode
+        }
+        if next_mode == 1 && @unicode.is_uppercase(next) {
+          emit(start, i + 1)
+          start = i + 1
+          mode = 0
+        } else if mode == 2 && @unicode.is_uppercase(ch) && @unicode.is_lowercase(next) {
+          emit(start, i)
+          start = i
+          mode = 0
+        } else {
+          mode = next_mode
+        }
+      } else {
+        emit(start, i + 1)
+      }
+    }
+    chars.clear()
+  }
+  for ch in name {
+    if @unicode.is_alphabetic(ch) ||
+      @unicode.general_category(ch).group() == @unicode.GeneralCategoryGroup::N {
+      chars.push(ch)
+    } else {
+      flush()
+    }
+  }
+  flush()
   buf.to_string()
 }
 

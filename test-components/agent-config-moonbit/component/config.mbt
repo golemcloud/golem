@@ -142,27 +142,27 @@ fn StaticDefaultsAgent::new(
 pub fn StaticDefaultsAgent::read(self : Self) -> String {
   let c = self.config.value
   let choice : Json = match c.choice {
-    Text(value) => { "Text": value.to_json() }
-    Other(value) => { "Other": value.to_json() }
+    Text(value) => { "Text": ToJson::to_json(value) }
+    Other(value) => { "Other": ToJson::to_json(value) }
   }
   let optional_int = fn(value : Int32?) -> Json {
     match value {
-      Some(value) => value.to_json()
+      Some(value) => ToJson::to_json(value)
       None => Json::null()
     }
   }
   let slots : Json = [
     optional_int(c.slots.0),
     optional_int(c.slots.1),
-    c.slots.2.to_json(),
+    ToJson::to_json(c.slots.2),
   ]
   let omitted : Json = match c.omitted {
-    Some(value) => value.to_json()
+    Some(value) => ToJson::to_json(value)
     None => Json::null()
   }
   (
     {
-      "settings": c.settings.to_json(),
+      "settings": ToJson::to_json(c.settings),
       "choice": choice,
       "slots": slots,
       "omitted": omitted,
@@ -208,20 +208,20 @@ fn StaticShapeAgent::new(
 pub fn StaticShapeAgent::read(self : Self) -> String {
   let c = self.config.value
   let child : Json = match c.tree.next {
-    Some(node) => node.display_name.to_json()
+    Some(node) => ToJson::to_json(node.display_name)
     None => Json::null()
   }
   let cleared : Json = match c.cleared {
-    Some(value) => value.to_json()
+    Some(value) => ToJson::to_json(value)
     None => Json::null()
   }
   (
     {
-      "maxChars": c.max_chars.to_json(),
-      "root": c.tree.display_name.to_json(),
+      "maxChars": ToJson::to_json(c.max_chars),
+      "root": ToJson::to_json(c.tree.display_name),
       "child": child,
       "cleared": cleared,
-      "enabled": c.enabled.to_json(),
-      "values": c.values.to_json(),
+      "enabled": ToJson::to_json(c.enabled),
+      "values": ToJson::to_json(c.values),
     } : Json).stringify()
 }

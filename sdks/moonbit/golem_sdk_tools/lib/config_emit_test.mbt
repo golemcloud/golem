@@ -70,6 +70,53 @@ test "config defaults are portable metadata and names agree across access paths"
 }
 
 ///|
+test "config declaration paths follow shared canonical casing" {
+  let cases = [
+    ("httpURL", "httpUrl"),
+    ("http2_value", "http2Value"),
+    ("http2Value", "http2Value"),
+    ("xmlHTTPParser", "xmlHttpParser"),
+    ("alreadyCamel", "alreadyCamel"),
+    ("value", "value"),
+    ("éCOLE", "éCole"),
+    ("éUrl", "éUrl"),
+  ]
+  for (native, canonical) in cases {
+    let source = "#derive.config\nstruct Config { " + native + " : String }"
+    let configs = @lib.parse_config_types([("config.mbt", source)]) catch {
+      @lib.AgentParseError(message) => fail(native + ": " + message)
+    }
+    assert_eq(configs[0].field_metadata[native].0, canonical)
+    let output = @formatter.impls_to_string(
+      @lib.generate_config_field_impls(configs),
+    )
+    assert_true(output.contains("fp0.push(\"" + canonical + "\")"))
+    assert_true(output.contains("let " + native + " :String"))
+    let overrides = @formatter.impls_to_string(
+      @lib.generate_config_override_walkers(configs),
+    )
+    assert_true(overrides.contains("p.push(\"" + canonical + "\")"))
+  }
+  for
+    fields in [
+      "httpURL : String\n http_url : String", "xmlHTTPParser : String\n xml_http_parser : String",
+      "http2Value : String\n http2_value : String",
+      "éUrl : String\n é_url : String",
+    ] {
+    try
+      @lib.parse_config_types([
+        ("collision.mbt", "#derive.config\nstruct Bad {\n" + fields + "\n}"),
+      ])
+    catch {
+      @lib.AgentParseError(message) =>
+        assert_true(message.contains("Duplicate canonical config field"))
+    } noraise {
+      _ => fail("expected a projected declaration collision: " + fields)
+    }
+  }
+}
+
+///|
 test "config rejects nonportable defaults and invalid canonical names" {
   for
     field in [
