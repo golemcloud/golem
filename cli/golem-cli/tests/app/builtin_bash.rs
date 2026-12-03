@@ -264,7 +264,7 @@ async fn invoke_with_key(
 }
 
 // RPC success and the script exit code are separate; decode the shell result from its envelope.
-fn decode_result(response: &Value) -> BashResult {
+fn decode_result<T: serde::de::DeserializeOwned>(response: &Value) -> T {
     let result = &response["result"];
     assert_eq!(result["type"], "Success", "{response:#}");
     let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone()).unwrap();
@@ -441,8 +441,11 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    // `run` has no streams, so the live call is a `session` that reads the script on its stdin.
     let live_input = ctx.cwd_path_join("live-tool-stdin");
-    std::fs::write(&live_input, []).unwrap();
+    let live_output = ctx.cwd_path_join("live-tool-stdout");
+    let live_errors = ctx.cwd_path_join("live-tool-stderr");
+    std::fs::write(&live_input, format!("{script}\n")).unwrap();
     let output = ctx
         .cli_with_input(
             [
@@ -457,13 +460,15 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
                 "component-tool-live-final-lookup-not-a-uuid",
                 "--stdin",
                 live_input.to_str().unwrap(),
+                "--stdout",
+                "--output",
+                live_output.to_str().unwrap(),
+                "--stderr",
+                "--stderr-output",
+                live_errors.to_str().unwrap(),
                 "bash",
                 "--",
-                "run",
-                "--timeout",
-                "10",
-                "--",
-                &script,
+                "session",
             ],
             &[],
         )
@@ -477,10 +482,14 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
     uuid::Uuid::parse_str(key).expect("live receipt contains the accepted invocation UUID");
     assert_eq!(invocation_id, format!("bash.{key}"));
     assert_ne!(key, "component-tool-live-final-lookup-not-a-uuid");
+    let streamed = std::fs::read_to_string(&live_output).unwrap();
+    assert!(streamed.contains("execution=2\n"), "{streamed:?}");
     for _ in 0..2 {
         let found = lookup_on(&ctx, "", invocation_id).await;
         assert_eq!(found["summary"]["invocationId"], invocation_id);
-        assert_result(&decode_result(&found["result"]), "execution=2\n", "", 0);
+        assert_eq!(found["summary"]["operation"], "tool:bash/session");
+        let status: Value = decode_result(&found["result"]);
+        assert_eq!(status["exit_code"], 0, "{status:#}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
     let _ = stop.send(());
