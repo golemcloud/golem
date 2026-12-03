@@ -828,6 +828,47 @@ async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kep
 
 #[test]
 #[timeout("10s")]
+async fn revision_lookup_in_flight_during_a_full_invalidation_is_not_kept() {
+    let component_id = ComponentId::new();
+    let environment_id = EnvironmentId::new();
+    let component = make_component(component_id, environment_id);
+    let revision = component.revision;
+    let registry = Arc::new(MockRegistryService::new([component]));
+    let gate = registry.gate_revision_lookup();
+    let service = Arc::new(ComponentServiceDefault::new(
+        registry.clone(),
+        1,
+        8,
+        Duration::from_secs(60),
+        0,
+        Arc::new(CompiledComponentServiceDisabled::new()),
+    ));
+    let lookup = tokio::spawn({
+        let service = service.clone();
+        async move { service.get_metadata(component_id, Some(revision)).await }
+    });
+    // The lookup has the live answer when all cached metadata is flushed.
+    gate.started.notified().await;
+    registry.hide_component(component_id);
+    service.invalidate_all().await;
+    gate.release.notify_one();
+    let in_flight = lookup.await.unwrap();
+
+    assert!(
+        matches!(
+            in_flight,
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        ),
+        "the lookup that was in flight asks the registry again, got {in_flight:?}"
+    );
+    assert!(matches!(
+        service.get_metadata(component_id, Some(revision)).await,
+        Err(WorkerExecutorError::ComponentNotFound { .. })
+    ));
+}
+
+#[test]
+#[timeout("10s")]
 async fn an_environment_invalidation_removes_only_the_cached_revisions_of_that_environment() {
     let deleted_component_id = ComponentId::new();
     let other_component_id = ComponentId::new();
