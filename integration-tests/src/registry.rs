@@ -15,10 +15,10 @@
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceClientLive, RegistryServiceDeployEnvironmentError,
 };
-use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::{AgentConfigEntryDto, AgentTypeName};
 use golem_common::model::application::Application;
 use golem_common::model::base64::Base64;
-use golem_common::model::component::{ComponentDto, ConfigBindingDto};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, DeploymentPlan};
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentUpdate};
@@ -234,11 +234,10 @@ pub fn grpc_registry(deps: &EnvBasedTestDependencies) -> GrpcRegistryService {
 }
 
 /// The agent config entry `value` at `path`.
-pub fn config_entry(path: &[&str], value: serde_json::Value) -> ConfigBindingDto {
-    ConfigBindingDto {
+pub fn config_entry(path: &[&str], value: serde_json::Value) -> AgentConfigEntryDto {
+    AgentConfigEntryDto {
         path: path.iter().map(|segment| segment.to_string()).collect(),
         value: value.into(),
-        origins: None,
     }
 }
 
