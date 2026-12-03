@@ -272,20 +272,20 @@ export interface SubscriptionsShape {
     succeededSince: Date
   ) => Effect.Effect<ReadonlyArray<SettlementCheckout>, SubscriptionsError>
   /**
-   * Records that the webhook of the settlement order of the account that pays exactly `orderIds`
-   * came: Polar has the payment of its settlement checkout, and the app handles it. The checkout is
-   * `succeeded` and handled, also when the app then refuses the payment.
+   * Records that the webhook of a settlement order of the account came from the settlement checkout
+   * `checkoutId`: Polar has its payment, and the app handles it. The checkout is `succeeded` and
+   * handled, also when the app then refuses the payment.
    */
-  readonly finishSettlementCheckouts: (
+  readonly markSettlementCheckoutHandled: (
     accountId: string,
-    orderIds: ReadonlyArray<string>
+    checkoutId: string
   ) => Effect.Effect<void, SubscriptionsError>
   /**
    * The unfinished checkouts of the account. A checkout of the paid product is unfinished while
    * Polar can still take its payment, or has taken it and the app has not recorded the subscription
    * that it started. It is finished when a subscription webhook links it (`linkCheckout`), or when
    * Polar reports it `expired` or `failed`. A settlement checkout is unfinished while it is `open`
-   * or `confirmed`; the webhook of its settlement order finishes it (`finishSettlementCheckouts`).
+   * or `confirmed`; the webhook of its settlement order handles it (`markSettlementCheckoutHandled`).
    */
   readonly unfinishedCheckouts: (accountId: string) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
   /** Links the checkout of the account to the subscription that it started, which finishes it. */
@@ -843,12 +843,11 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
         [accountId, succeededSince]
       ).pipe(Effect.map((result) => result.rows.map(fromSettlementCheckoutRow)))
 
-    const finishSettlementCheckouts = (accountId: string, orderIds: ReadonlyArray<string>) =>
+    const markSettlementCheckoutHandled = (accountId: string, checkoutId: string) =>
       query(
         `UPDATE settlement_checkouts SET status = 'succeeded', handled_at = clock_timestamp()
-          WHERE account_id = $1 AND handled_at IS NULL AND status IN ('open', 'confirmed', 'succeeded')
-            AND order_ids @> $2 AND order_ids <@ $2`,
-        [accountId, orderIds]
+          WHERE account_id = $1 AND checkout_id = $2 AND handled_at IS NULL`,
+        [accountId, checkoutId]
       ).pipe(Effect.asVoid)
 
     const unfinishedCheckouts = (accountId: string) =>
@@ -958,7 +957,7 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
       recordCheckout,
       recordSettlementCheckout,
       settlementCheckouts,
-      finishSettlementCheckouts,
+      markSettlementCheckoutHandled,
       unfinishedCheckouts,
       linkCheckout,
       checkoutsToRead,

@@ -207,23 +207,30 @@ export const makeHandler = Effect.gen(function* () {
       )
     }
     const currency = data.currency
-    if (!isCurrency(currency)) {
-      return unsupportedCurrency("Ignored a settlement order in a currency that the app has no prices for", {
-        golemAccountId: accountId,
-        settlementOrderId: data.id,
-        currency
-      })
-    }
     const listed = String(data.metadata?.[SETTLED_ORDERS_METADATA_KEY] ?? "")
       .split(",")
       .filter((orderId) => orderId !== "")
     return subscriptions.withAccountLock(
       accountId,
       Effect.gen(function* () {
-        // Polar has the payment, so the settlement checkout of these orders takes no payment more.
+        // Polar has the payment, so the settlement checkout of this order takes no payment more.
         // The app handles it here, also when it refuses the payment below, so that the settlement
-        // route no longer waits for this webhook and offers a new checkout of the debt.
-        yield* subscriptions.finishSettlementCheckouts(accountId, listed)
+        // route no longer waits for this webhook and offers a new checkout of the debt. Only the
+        // checkout of this order: a later checkout of the same orders can still be open.
+        if (typeof data.checkout_id === "string") {
+          yield* subscriptions.markSettlementCheckoutHandled(accountId, data.checkout_id)
+        } else {
+          yield* Effect.logWarning("A paid settlement order has no checkout").pipe(
+            Effect.annotateLogs({ golemAccountId: accountId, settlementOrderId: data.id })
+          )
+        }
+        if (!isCurrency(currency)) {
+          return yield* unsupportedCurrency("Ignored a settlement order in a currency that the app has no prices for", {
+            golemAccountId: accountId,
+            settlementOrderId: data.id,
+            currency
+          })
+        }
         const accountSubscriptions = yield* subscriptions.ofAccount(accountId, config.polar.productId)
         const unpaid = yield* subscriptions.unpaidOrders(accountId, config.polar.productId)
         const owed = Settlement.owedOrders(accountSubscriptions, unpaid).filter((order) =>

@@ -266,9 +266,10 @@ export const routes = HttpRouter.use((router) =>
         // only while one of those orders is unpaid. Then it shows the plan and any remaining debt.
         const paidOrderIds = (params.get(settlementOrdersParam) ?? "").split(",").filter((id) => id !== "")
         const settlementPending = debt !== undefined && paidOrderIds.some((id) => debt.unpaidOrderIds.includes(id))
-        const openUntil = Number(params.get(settlementOpenUntilParam) ?? Number.NaN)
+        // A value out of the range of a date gives an invalid date, which the page cannot format.
+        const openUntil = new Date(Number(params.get(settlementOpenUntilParam) ?? Number.NaN))
         const settlementOpenUntil =
-          Number.isFinite(openUntil) && openUntil > Date.now() ? new Date(openUntil) : undefined
+          !Number.isNaN(openUntil.getTime()) && openUntil.getTime() > Date.now() ? openUntil : undefined
         const limits: AccountLimits | undefined =
           plan === "paid" || plan === "free" || plan === "default"
             ? yield* registry.getLimits(user.golemToken, user.golemAccountId).pipe(
