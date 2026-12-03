@@ -123,6 +123,7 @@ fn entity_replay_growing_continuation_writes_only_changed_keys() {
             sets.iter().map(|(k, _)| k.clone()).collect::<HashSet<_>>(),
             HashSet::from([
                 STATUS_CORE_FIELD.to_string(),
+                STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD.to_string(),
                 "eo:1".to_string(),
                 format!("ep:{i}"),
                 format!("em:1:{i}"),

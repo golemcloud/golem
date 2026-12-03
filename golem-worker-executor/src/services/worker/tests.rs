@@ -753,6 +753,86 @@ async fn unreadable_status_cache_is_refolded_and_replaced() {
 }
 
 #[test]
+async fn a_stale_snapshot_counter_is_refolded_after_an_old_writer_advances_the_core() {
+    for snapshot in [false, true] {
+        let storage = Arc::new(InMemoryKeyValueStorage::new());
+        let owned_agent_id = test_owned_agent_id("mixed-writer-snapshot-counter");
+        let fingerprint = AgentFingerprint::new();
+        let mut entries = BTreeMap::from([(
+            OplogIndex::INITIAL,
+            test_create_entry(&owned_agent_id, AgentMode::Durable, fingerprint),
+        )]);
+        invocation_pair(&mut entries, 2, &idempotency_key("first"));
+        invocation_pair(&mut entries, 4, &idempotency_key("second"));
+        if snapshot {
+            entries.insert(
+                OplogIndex::from_u64(6),
+                OplogEntry::Snapshot {
+                    timestamp: Timestamp::now_utc(),
+                    data: OplogPayload::Inline(Box::new(vec![])),
+                    mime_type: "application/json".into(),
+                    active_cards: vec![],
+                    wallet_generation: 0,
+                    filesystem_snapshot: None,
+                    bootstrap: None,
+                },
+            );
+        }
+        let service = DefaultWorkerService::new(
+            storage.clone(),
+            Arc::new(ShardServiceDefault::new()),
+            Arc::new(IndexTestOplogService::new(entries)),
+            Arc::new(IndexTestComponentService),
+            Arc::new(GolemConfig::default()),
+        );
+        let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
+        let current = service
+            .get(&owned_agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_known_status
+            .unwrap();
+        let expected = if snapshot { 0 } else { 2 };
+        assert_eq!(current.invocations_since_snapshot, expected);
+
+        // An old writer advances all known fields but preserves the unknown counter from
+        // after the first completion. Its core encoding is unchanged by the transient field.
+        storage
+            .with_entity("test", "old_writer", "status")
+            .set_raw(
+                namespace.clone(),
+                STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD,
+                &serialize(&(OplogIndex::from_u64(3), 1u64)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            service
+                .read_split_status(&owned_agent_id, namespace.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let recovered = service
+            .get(&owned_agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_known_status
+            .unwrap();
+        assert_eq!(recovered.invocations_since_snapshot, expected);
+        let cached = service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.invocations_since_snapshot, expected);
+        assert_eq!(cached.oplog_idx, recovered.oplog_idx);
+    }
+}
+
+#[test]
 async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
 
@@ -1283,7 +1363,8 @@ fn hot_delta_only_writes_changed_fields() {
     assert!(!written.contains(STATUS_UPDATES_FIELD));
     assert!(!written.contains(status_received_card_transfer_field(&transfer_id(1)).as_str()));
     assert!(!written.contains(status_source_card_transfer_field(&transfer_id(1)).as_str()));
-    assert_eq!(written.len(), 2);
+    assert!(written.contains(STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD));
+    assert_eq!(written.len(), 3);
     assert!(dels.is_empty());
 
     let reassembled = apply_and_reassemble(&mut store, sets, dels).unwrap();
@@ -1358,6 +1439,7 @@ fn hot_delta_only_writes_changed_transfer_fields() {
         written,
         HashSet::from([
             STATUS_CORE_FIELD,
+            STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD,
             status_received_card_transfer_field(&transfer_id(2)).as_str(),
             status_source_card_transfer_field(&transfer_id(1)).as_str(),
             status_source_card_transfer_field(&transfer_id(3)).as_str(),
