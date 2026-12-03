@@ -6226,6 +6226,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "wasmtime",
 ]
 
 [[package]]

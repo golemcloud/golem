@@ -256,6 +256,10 @@ pub trait Benchmark: Send + Sync + Sized + 'static {
     fn name() -> &'static str;
     fn description() -> &'static str;
 
+    fn result_name(_item: &BenchmarkSuiteItem) -> &str {
+        Self::name()
+    }
+
     async fn create_benchmark_context(
         mode: &TestMode,
         verbosity: Level,
@@ -511,9 +515,9 @@ impl<B: Benchmark> BenchmarkApi for B {
             measurement_environment,
             ceiling: None,
             name: if item.disable_compilation_cache.unwrap_or_default() {
-                format!("{}-no-cache", B::name())
+                format!("{}-no-cache", B::result_name(item))
             } else {
-                B::name().to_string()
+                B::result_name(item).to_string()
             },
             description: B::description().to_string(),
             runs,

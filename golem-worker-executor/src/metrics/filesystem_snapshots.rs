@@ -258,6 +258,12 @@ pub fn dec_uploads_in_progress() {
     UPLOADS_IN_PROGRESS.dec();
 }
 
+pub fn initialize_restore_counts() {
+    for outcome in ["restored", "failed"] {
+        RESTORE_SECONDS.with_label_values(&[outcome]);
+    }
+}
+
 pub fn record_restore(outcome: &'static str, elapsed: Duration) {
     RESTORE_SECONDS
         .with_label_values(&[outcome])

@@ -43,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchmark_recovery_rust"
+version = "0.0.1"
+dependencies = [
+ "golem-rust",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,17 @@
+manifestVersion: 2.0.0
+app: benchmark-recovery-moonbit
+
+components:
+  benchmark:recovery-moonbit:
+    dir: component
+    templates: moonbit
+    presets:
+      release:
+        customCommands:
+          copy:
+          - command: cp "{{ appRootDir }}/_build/wasm/release/benchmark_recovery_moonbit.agent.wasm" "{{ appRootDir }}/../../benchmark_recovery_moonbit.wasm"
+
+environments:
+  local:
+    server: local
+    componentPresets: release

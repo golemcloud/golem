@@ -370,8 +370,8 @@ build_node_apps() {
     fi
 
     if [ "$subdir" = "benchmarks" ]; then
-      for sdk in scala moonbit go; do
-        manifest="benchmark-agent-$sdk/golem.yaml"
+      for app in benchmark-{agent,recovery}-{scala,moonbit,go}; do
+        manifest="$app/golem.yaml"
         if should_clean; then
           "$GOLEM_CLI" -A "$manifest" clean --yes
         fi
