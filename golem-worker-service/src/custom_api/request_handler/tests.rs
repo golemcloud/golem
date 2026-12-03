@@ -2518,6 +2518,10 @@ async fn durable_stream_operation_policy_is_isolated_per_route_family() {
     assert_eq!(environment, expected_environment.to_string());
     assert_eq!(revision, DeploymentRevision::INITIAL.to_string());
     assert_eq!(route, "11");
+    // The executor records the request's caller if the delete cancels a queued invocation.
+    let caller: golem_common::model::caller::Caller =
+        control.caller.clone().unwrap().try_into().unwrap();
+    assert_eq!(caller, golem_common::model::caller::Caller::anonymous());
 
     let response = handler.handle_request(request("stream")).await.unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);

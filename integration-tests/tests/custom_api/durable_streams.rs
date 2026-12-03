@@ -12,6 +12,7 @@ use golem_client::api::RegistryServiceDeployEnvironmentError;
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::caller::PublicPrincipal;
 use golem_common::model::durable_stream::{
     LocalStreamId, SessionStreamRole, StreamError, StreamRegisteredRecord, StreamSessionRecord,
     StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
@@ -22,7 +23,8 @@ use golem_common::model::invocation_session_public::{
     PublicStreamOutcome,
 };
 use golem_common::model::oplog::{
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    CancelInvocationControl, ControlAction, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogEntryWithIndex,
 };
 use golem_common::model::{AgentId, OplogIndex, PromiseId};
 use golem_common::schema::FromSchema;
@@ -2852,6 +2854,43 @@ async fn cancellation_closes_queued_output_without_starting_the_guest(
                         if method.invocation_id == queued.id())
         )),
         "the cancelled queued invocation must never start"
+    );
+    // The delete is a control of the route's caller: its `Control` comes right before the
+    // `CancelPendingInvocation` of the queued invocation. The route has no authentication, so
+    // the caller is anonymous in both roles.
+    let records = history
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            matches!(&entry.entry, PublicOplogEntry::Control(control)
+                if matches!(control.action, ControlAction::CancelInvocation(_)))
+        })
+        .collect::<Vec<_>>();
+    let [(record, entry)] = records.as_slice() else {
+        panic!("the delete must record one cancel: {records:#?}");
+    };
+    let PublicOplogEntry::Control(control) = &entry.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        control.action,
+        ControlAction::CancelInvocation(CancelInvocationControl {
+            invocation_id: queued.id(),
+        })
+    );
+    assert!(
+        matches!(control.requester.original, PublicPrincipal::Anonymous(_))
+            && matches!(control.requester.immediate, PublicPrincipal::Anonymous(_))
+            && control.requester.tokens.is_empty(),
+        "the anonymous route caller is the requester: {:?}",
+        control.requester
+    );
+    assert!(
+        matches!(history.get(record + 1).map(|entry| &entry.entry),
+            Some(PublicOplogEntry::CancelPendingInvocation(cancel))
+                if cancel.invocation_id == queued.id()),
+        "the cancellation follows its record: {:?}",
+        &history[*record..]
     );
     assert_cancelled_output(agent, &path).await?;
     Ok(())

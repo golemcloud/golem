@@ -145,6 +145,9 @@ pub struct ExportStreamControlRequest {
     pub route_scope: String,
     pub slot: Option<String>,
     pub expected_method: String,
+    /// The caller of the route request, recorded as the requester of a cancel that withdraws
+    /// the session's queued invocation.
+    pub requester: Caller,
 }
 
 /// Stable outcome of an export stream control operation.
@@ -1610,7 +1613,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
             // The method may count as started before its session is prepared, as on an ephemeral
             // target whose execution began; its streams then stay open for it.
-            if self.cancel_invocation(session_key, None).await?
+            if self
+                .cancel_invocation(session_key, Some(&request.requester))
+                .await?
                 == super::CancelInvocationOutcome::Running
             {
                 return Err(WorkerExecutorError::CannotCancelRunningInvocation);
