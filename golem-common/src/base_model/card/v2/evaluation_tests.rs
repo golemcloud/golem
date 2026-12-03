@@ -868,7 +868,9 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
     for (recipient, allowed) in [
         ("/acme/customer-1/-/shop/prod/Worker(*)", true),
         ("/acme/customer-1/-/shop/prod/Support(*)", false),
-        ("?env/Worker(*)", false),
+        ("?env/Worker(*)", true),
+        ("?env/Support(*)", false),
+        ("?agent", false),
     ] {
         assert_eq!(
             allows(
@@ -913,9 +915,18 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
             &w,
         )
         .unwrap();
-    for card in [&workers, &golem_only] {
-        assert!(allows(&w, Some(&person), &[wallet(card)], &[], &parts));
-        assert!(!allows(&w, Some(&agent_0), &[wallet(card)], &[], &parts));
+    for (principal, by_workers, by_golem_only) in [
+        (&person, true, true),
+        (&agent_0, true, false),
+        (&agent_1, false, false),
+    ] {
+        for (card, allowed) in [(&workers, by_workers), (&golem_only, by_golem_only)] {
+            assert_eq!(
+                allows(&w, Some(principal), &[wallet(card)], &[], &parts),
+                allowed,
+                "{principal:?}"
+            );
+        }
     }
 }
 

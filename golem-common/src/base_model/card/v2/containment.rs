@@ -947,9 +947,10 @@ fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) ->
 
 /// Whether an exception's recipient may admit `holder`, or an anonymous caller when `holder` is
 /// `None`. `*` admits every caller, and a recipient that names principals admits no anonymous
-/// caller, as for grants. A selector that still holds a placeholder may admit any Golem
-/// principal but no principal of another issuer, as no selector admits one. An agent named by
-/// ID whose lifetime the exception does not record may admit the principal's agent.
+/// caller, as for grants. Each placeholder of a selector takes the principal's value first, and
+/// a selector with a placeholder that has no value for the principal does not admit it: such a
+/// selector names a kind of principal that the principal is not. An agent named by ID whose
+/// lifetime the exception does not record may admit the principal's agent.
 fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn Directory) -> bool {
     let Recipient::Set(patterns) = except.recipient() else {
         return true;
@@ -958,11 +959,17 @@ fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn 
         return false;
     };
     patterns.iter().any(|pattern| {
-        if let PrincipalPattern::Selector(selector) = pattern
-            && super::grant::contains_placeholder(&selector.to_string())
-        {
-            return !matches!(holder, Holder::External(_));
-        }
+        let resolved;
+        let pattern = match pattern {
+            PrincipalPattern::Selector(selector) => match resolve_owner(selector, holder) {
+                Some(selector) => {
+                    resolved = PrincipalPattern::Selector(selector);
+                    &resolved
+                }
+                None => return false,
+            },
+            pair => pair,
+        };
         pattern_admits(pattern, &except.agent_fingerprints, holder, directory)
             || matches!(
                 (pattern, holder),
