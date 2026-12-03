@@ -1,4 +1,6 @@
 ///|
+// Keep casing aligned with golem_sdk_tools/lib/config_types.mbt. The native
+// generator cannot import this SDK's Wasm host bindings.
 fn canonical_config_name(name : String) -> String {
   let buffer = StringBuilder()
   let chars : Array[Char] = []

@@ -219,7 +219,7 @@ pub fn[T : @schema.IntoSchema] local_entry(
         @reflection.SchemaRef::new(graph).pack_json(@json.parse(json)) catch {
           error =>
             raise @common.AgentError::InvalidInput(
-              "invalid config default: " + repr(error),
+              "invalid config default at " + path.join(".") + ": " + repr(error),
             )
         }
       }),

@@ -390,6 +390,13 @@ test "config projection rejects colliding record names" {
 test "invalid defaults return diagnostics without preventing later declarations" {
   let encoder = @schema.WireTypeEncoder::new()
   let tag = (@schema.type_tag() : @schema.TypeTag[UInt32])
+  try local_entry(tag, ["settings", "limit"], default_value="\"wrong\"") catch {
+    @common.AgentError::InvalidInput(message) =>
+      assert_true(message.contains("settings.limit"))
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("expected wrong-typed model default to fail")
+  }
   try
     wire_local_entry(
       encoder,
@@ -418,6 +425,15 @@ test "invalid defaults return diagnostics without preventing later declarations"
 test "config projection normalizes record enum and variant names and rejects collisions" {
   let metadata = @schema.empty_wire_metadata()
   let cases = [
+    // Also exercise the native generator's declaration-path cases.
+    ("httpURL", "httpUrl"),
+    ("http2_value", "http2Value"),
+    ("http2Value", "http2Value"),
+    ("xmlHTTPParser", "xmlHttpParser"),
+    ("alreadyCamel", "alreadyCamel"),
+    ("value", "value"),
+    ("éCOLE", "éCole"),
+    ("éUrl", "éUrl"),
     ("HTTPServer", "httpServer"),
     ("XMLHTTPParser", "xmlhttpParser"),
     ("version2Value", "version2Value"),

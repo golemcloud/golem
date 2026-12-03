@@ -238,6 +238,8 @@ pub fn validate_config_types(
 
 ///|
 /// Manifest field names use lowerCamelCase; catalog paths are never recased.
+// Keep casing aligned with golem_sdk/schema/config.mbt. The native generator
+// cannot import that SDK package's Wasm host bindings.
 fn config_field_name(name : String) -> String {
   let buf = StringBuilder()
   let chars : Array[Char] = []

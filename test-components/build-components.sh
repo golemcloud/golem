@@ -450,7 +450,7 @@ build_sdk_apps() {
           test -s ../golem_it_agent_sdk_moonbit_gc.wasm
           ;;
         agent-config-moonbit)
-          test -s ../agent_config_moonbit.wasm
+          test -s ../golem_it_agent_config_moonbit.wasm
           ;;
         fault-matrix-moonbit)
           test -s ../golem_it_fault_matrix_moonbit.wasm

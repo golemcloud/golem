@@ -19,7 +19,7 @@ componentTemplates:
         componentWasm: "{{ appRootDir }}/_build/wasm/release/agent_config_moonbit.agent.wasm"
         customCommands:
           copy:
-          - command: cp "{{ appRootDir }}/_build/wasm/release/agent_config_moonbit.agent.wasm" "{{ appRootDir }}/../agent_config_moonbit.wasm"
+          - command: cp "{{ appRootDir }}/_build/wasm/release/agent_config_moonbit.agent.wasm" "{{ appRootDir }}/../golem_it_agent_config_moonbit.wasm"
 
 components:
   golem-it:agent-config-moonbit:

@@ -431,7 +431,7 @@ async fn moonbit_static_config_exports_corpus_metadata() -> anyhow::Result<()> {
     check_reference_metadata(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../test-components/agent_config_moonbit.wasm"
+            "/../../test-components/golem_it_agent_config_moonbit.wasm"
         ),
         "StaticDefaultsAgent",
     )

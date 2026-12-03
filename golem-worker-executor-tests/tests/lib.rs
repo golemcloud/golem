@@ -490,8 +490,8 @@ test_component!(
 test_component!(
     agent_config_moonbit,
     "agent_config_moonbit",
-    "agent_config_moonbit",
-    "golemcloud:agent-config-moonbit"
+    "golem_it_agent_config_moonbit",
+    "golem-it:agent-config-moonbit"
 );
 test_component!(
     http_tests,

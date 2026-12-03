@@ -20,7 +20,7 @@ async fn invoke(ctx: &TestContext, id: &str, method: &str, args: &[&str]) -> Val
 
 #[test]
 #[timeout("20 minutes")]
-async fn constructor_config_refreshes_on_update_and_replays_after_restart() {
+async fn constructor_config_is_retained_on_auto_update_and_replays_after_restart() {
     let mut ctx = TestContext::new();
     ctx.server_log = Some(ctx.cwd_path_join("server.log"));
     assert!(
@@ -100,23 +100,29 @@ async fn constructor_config_refreshes_on_update_and_replays_after_restart() {
         pub fn ConfiguredAgent::read(self : Self) -> String {
           let c = self.config.value
           let child : Json = match c.tree.next {
-            Some(node) => node.display_name.to_json()
+            Some(node) => ToJson::to_json(node.display_name)
             None => Json::null()
           }
           let cleared : Json = match c.cleared {
-            Some(value) => value.to_json()
+            Some(value) => ToJson::to_json(value)
             None => Json::null()
           }
-          ({ "label": c.label.to_json(), "maxChars": c.max_chars.to_json(),
-             "root": c.tree.display_name.to_json(), "child": child,
-             "cleared": cleared, "enabled": c.enabled.to_json(),
-             "values": c.values.to_json() } : Json).stringify()
+          ({ "label": ToJson::to_json(c.label), "maxChars": ToJson::to_json(c.max_chars),
+             "root": ToJson::to_json(c.tree.display_name), "child": child,
+             "cleared": cleared, "enabled": ToJson::to_json(c.enabled),
+             "values": ToJson::to_json(c.values) } : Json).stringify()
         }
 
         ///|
         pub fn ConfiguredAgent::remember(self : Self) -> String {
           self.labels.push(self.config.value.label)
-          self.labels.to_json().stringify()
+          ToJson::to_json(self.labels).stringify()
+        }
+
+        ///|
+        pub fn ConfiguredAgent::read_fresh(_self : Self) -> String raise {
+          let config = @config.load_config((@schema.TypeTag::{ } : @schema.TypeTag[Settings]))
+          ConfiguredAgent::{ config, labels: [], }.read()
         }
 
         ///|
@@ -183,7 +189,7 @@ async fn constructor_config_refreshes_on_update_and_replays_after_restart() {
     .unwrap();
     assert!(ctx.cli(["deploy", "--yes"]).await.success_or_dump());
     assert_eq!(invoke(&ctx, ordinary, "read", &[]).await, defaults);
-    let mut new_defaults = defaults;
+    let mut new_defaults = defaults.clone();
     new_defaults["label"] = json!("second");
     assert_eq!(
         invoke(&ctx, r#"ConfiguredAgent("new")"#, "read", &[]).await,
@@ -196,13 +202,18 @@ async fn constructor_config_refreshes_on_update_and_replays_after_restart() {
                 .success_or_dump()
         );
     }
-    let mut updated = captured;
-    updated["label"] = json!("second");
-    assert_eq!(invoke(&ctx, target, "read", &[]).await, updated);
-    assert_eq!(invoke(&ctx, ordinary, "read", &[]).await, new_defaults);
+    let mut fresh = captured.clone();
+    fresh["label"] = json!("second");
+    assert_eq!(invoke(&ctx, target, "read", &[]).await, captured);
+    assert_eq!(invoke(&ctx, ordinary, "read", &[]).await, defaults);
+    assert_eq!(invoke(&ctx, target, "read_fresh", &[]).await, fresh);
+    assert_eq!(
+        invoke(&ctx, ordinary, "read_fresh", &[]).await,
+        new_defaults
+    );
     assert_eq!(
         invoke(&ctx, target, "remember", &[]).await,
-        json!(["first", "second"])
+        json!(["first", "first"])
     );
 
     println!(
@@ -224,13 +235,18 @@ async fn constructor_config_refreshes_on_update_and_replays_after_restart() {
             &["ignored-after", "different-child", "99"]
         )
         .await,
-        updated
+        captured
     );
-    assert_eq!(invoke(&ctx, target, "read", &[]).await, updated);
-    assert_eq!(invoke(&ctx, ordinary, "read", &[]).await, new_defaults);
+    assert_eq!(invoke(&ctx, target, "read", &[]).await, captured);
+    assert_eq!(invoke(&ctx, ordinary, "read", &[]).await, defaults);
+    assert_eq!(invoke(&ctx, target, "read_fresh", &[]).await, fresh);
+    assert_eq!(
+        invoke(&ctx, ordinary, "read_fresh", &[]).await,
+        new_defaults
+    );
     assert_eq!(
         invoke(&ctx, target, "remember", &[]).await,
-        json!(["first", "second", "second"])
+        json!(["first", "first", "first"])
     );
     ctx.stop_server().await;
 }
