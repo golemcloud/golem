@@ -465,6 +465,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: declarations,
+            a2a: None,
         };
         validate_agent_config(&effective, &agent).unwrap();
         agent
