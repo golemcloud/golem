@@ -101,6 +101,7 @@ impl Fixture {
         };
         let account = AccountId::new();
         let metadata = AgentMetadata {
+            standalone_tool: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
             agent_id: identity.agent_id,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
@@ -125,6 +126,7 @@ impl Fixture {
             ),
         };
         let create = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             agent_id: identity.agent_id,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
             agent_type_name: None,
@@ -259,6 +261,70 @@ impl Fixture {
         self.indexed.reset();
         self.blobs.reset();
     }
+}
+
+/// A stored attachment row is the row of its key only when the attachment, the stream, the
+/// consumer environment and the consumer all match. A row stored under another key is a cache
+/// miss, not the row of the key that reads it.
+#[test]
+#[timeout("30s")]
+async fn an_attachment_row_decodes_only_for_its_own_key() {
+    let fixture = Fixture::new().await;
+    let producer = fixture.producer().await;
+    let handle = producer
+        .register(None, fixture.registration(0))
+        .await
+        .unwrap()
+        .value;
+    let key = crate::durable_host::durable_stream::tests::attachment_key(
+        &fixture.identity,
+        handle.stream_id,
+    );
+    producer.prepare_attachment(key.clone(), 100).await.unwrap();
+    let own = ProducerMetadataKey::Attachment(
+        key.attachment_id,
+        key.stream_id,
+        key.consumer_environment_id,
+        key.consumer,
+    );
+    let row = producer.index.lock().await.metadata_row(&own).unwrap();
+    let bytes = golem_common::serialization::serialize(&row).unwrap();
+    let other_consumer = golem_common::model::AgentId::from_parts(7, 0x0c);
+    let other_attachment = AttachmentId::primary(
+        key.consumer_environment_id,
+        &other_consumer,
+        &key.session_key.idempotency_key,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        ProducerMetadataRow::decode_for_key(&own, &bytes),
+        Ok(ProducerMetadataRow::Attachment(value)) if value.key == key
+    ));
+    [
+        ProducerMetadataKey::Attachment(
+            other_attachment,
+            key.stream_id,
+            key.consumer_environment_id,
+            key.consumer,
+        ),
+        ProducerMetadataKey::Attachment(
+            key.attachment_id,
+            key.stream_id,
+            key.consumer_environment_id,
+            other_consumer,
+        ),
+    ]
+    .iter()
+    .for_each(|other| {
+        assert!(
+            matches!(
+                ProducerMetadataRow::decode_for_key(other, &bytes),
+                Err(ProjectionError::CacheMiss)
+            ),
+            "{other:?}"
+        );
+    });
 }
 
 #[test]
@@ -396,7 +462,7 @@ async fn cold_session_mapping_loads_its_local_registration() {
 async fn persisted_metadata_restores_entity_attribution() {
     let fixture = Fixture::new().await;
     let producer = fixture.producer().await;
-    let entity_parent_start_index = Some(OplogIndex::from_u64(42));
+    let entity_parent_start_index = Some(OplogIndex::INITIAL);
     let mut request = fixture.registration(0);
     request.entity_parent_start_index = entity_parent_start_index;
     let handle = producer.register(None, request).await.unwrap().value;
@@ -554,7 +620,7 @@ async fn persisted_metadata_restores_entity_attribution() {
 #[timeout("60s")]
 async fn result_without_owned_outputs_retains_entity_attribution_after_reload() {
     let fixture = Fixture::new().await;
-    let attribution = Some(OplogIndex::from_u64(73));
+    let attribution = Some(OplogIndex::INITIAL);
     fixture
         .producer()
         .await
@@ -602,6 +668,43 @@ async fn result_without_owned_outputs_retains_entity_attribution_after_reload() 
         fixture.oplog.download_payload(record).await.unwrap(),
         StreamSessionRecord::Finished(_)
     ));
+}
+
+#[test]
+#[timeout("60s")]
+async fn mapping_free_return_is_idempotent_after_cold_load() {
+    let fixture = Fixture::new().await;
+    let bytes = golem_common::schema::streaming::encode_recursive_stream_value(
+        &SchemaValue::Option { inner: None },
+        |_, _| Err("the result has no streams".into()),
+    )
+    .unwrap();
+    let bytes = prost::Message::encode_to_vec(&bytes);
+    let register = async |producer: Arc<DurableStreamStore>| {
+        producer
+            .register_invocation_return(
+                None,
+                fixture.identity.invocation.clone(),
+                bytes.clone(),
+                Vec::new(),
+                None,
+                None,
+                ComponentRevision::INITIAL,
+            )
+            .await
+    };
+    let producer = fixture.producer().await;
+    let first = register(producer.clone()).await.unwrap();
+    assert_eq!(
+        register(producer.clone()).await.unwrap().oplog_index,
+        first.oplog_index
+    );
+    fixture.persist().await;
+    drop(producer);
+    let cold = fixture.producer().await;
+    let replay = register(cold).await.unwrap();
+    assert_eq!(replay.oplog_index, first.oplog_index);
+    assert_eq!(fixture.oplog.current_oplog_index().await, first.oplog_index);
 }
 
 #[test]
@@ -2372,6 +2475,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                 .service
                 .read_durable_stream_consumer_page(
                     &owner,
+                    AgentMode::Durable,
                     fixture.identity.fingerprint,
                     &target,
                     reader,
@@ -2453,6 +2557,7 @@ async fn persisted_fork_chain_preserves_consumer_only_heads() {
                     .service
                     .read_durable_stream_consumer_page(
                         &owner,
+                        AgentMode::Durable,
                         fixture.identity.fingerprint,
                         &target,
                         reader,
@@ -2664,6 +2769,7 @@ async fn host_observation_includes_native_append_before_its_mutation() {
     };
     record.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let prepared = consumer
         .prepare_consumer_observation(None, native)
@@ -2723,6 +2829,7 @@ async fn outcome_observation_preserves_terminal_progress_across_reconstruction()
         format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: StreamConsumerObservation::Guest {
             parent_start_index: None,
+            invocation: None,
         },
         reobserves: None,
         session_key: StreamRegistrationInvocation::Local(session.idempotency_key),
@@ -2821,6 +2928,7 @@ async fn source_unavailable_outcome_preserves_overlay_progress_across_reconstruc
             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: None,
+                invocation: None,
             },
             reobserves: None,
             session_key: StreamRegistrationInvocation::Local(session.idempotency_key),

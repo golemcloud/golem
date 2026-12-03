@@ -70,6 +70,14 @@ pub trait WorkerActivator<Ctx: WorkerCtx>: Send + Sync {
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError>;
 
+    /// Deletes a finished standalone owner if due; otherwise returns its later deadline.
+    /// Missing or replaced incarnations and unfinished owners are left alone.
+    async fn delete_finished_invocation(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<Option<jiff::Timestamp>, WorkerExecutorError>;
+
     async fn expire_durable_stream_session(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -143,6 +151,7 @@ impl<Ctx: WorkerCtx> Default for LazyWorkerActivator<Ctx> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
     async fn archive_oplog(
         &self,
@@ -321,6 +330,25 @@ impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
         }
     }
 
+    async fn delete_finished_invocation(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<Option<jiff::Timestamp>, WorkerExecutorError> {
+        let activator = self
+            .worker_activator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime("WorkerActivator is disabled, not deleting invocation")
+            })?;
+        activator
+            .delete_finished_invocation(owned_agent_id, fingerprint)
+            .await
+    }
+
     async fn enqueue_exact_existing(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -379,6 +407,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx>> DefaultWorkerActivator<Ctx, Svcs> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<Ctx>
     for DefaultWorkerActivator<Ctx, Svcs>
 {
@@ -391,7 +420,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         match self
             .all
             .active_agents()
-            .get_existing(&self.all, owned_agent_id, Caller::anonymous())
+            .get_existing(&self.all, owned_agent_id)
             .await
         {
             Ok(worker) => worker.archive_oplog(last_oplog_index, wait).await,
@@ -411,7 +440,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         let worker = match self
             .all
             .active_agents()
-            .get_existing(&self.all, owned_agent_id, Caller::anonymous())
+            .get_existing(&self.all, owned_agent_id)
             .await
         {
             Ok(worker) => worker,
@@ -434,7 +463,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
                 match self
                     .all
                     .active_agents()
-                    .get_existing(&self.all, owned_agent_id, Caller::anonymous())
+                    .get_existing(&self.all, owned_agent_id)
                     .await
                 {
                     Ok(worker) => worker,
@@ -567,6 +596,33 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         .await
     }
 
+    async fn delete_finished_invocation(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<Option<jiff::Timestamp>, WorkerExecutorError> {
+        let worker = match self
+            .all
+            .active_agents()
+            .get_existing_with_fingerprint(&self.all, owned_agent_id, Some(fingerprint))
+            .await
+        {
+            Ok(worker) => worker,
+            Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(deadline) = worker.finished_invocation_deadline().await? else {
+            return Ok(None);
+        };
+        if deadline > jiff::Timestamp::now() {
+            return Ok(Some(deadline));
+        }
+        match Worker::<Ctx>::delete(&self.all, owned_agent_id, fingerprint).await {
+            Ok(()) | Err(WorkerExecutorError::AgentNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn enqueue_exact_existing(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -576,12 +632,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         let worker = match self
             .all
             .active_agents()
-            .get_existing_with_fingerprint(
-                &self.all,
-                owned_agent_id,
-                Caller::anonymous(),
-                Some(expected_fingerprint),
-            )
+            .get_existing_with_fingerprint(&self.all, owned_agent_id, Some(expected_fingerprint))
             .await
         {
             Ok(worker) => worker,
@@ -590,9 +641,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         };
         match delivery {
             ExactExistingDelivery::WakeInvocation(key) => {
-                // A deletion that failed after stopping the state actor leaves the generation
-                // cached. The wake then fails and stays scheduled.
-                let status = worker.try_get_last_known_status().await?;
+                // A stopped actor or a detached projection that still cannot be repaired
+                // cannot prove that the scheduled work is no longer pending.
+                let status = worker.try_get_repaired_status().await?;
                 let now = golem_common::model::Timestamp::now_utc();
                 let pending = status.pending_invocations.iter().find(|pending| {
                     pending.has_idempotency_key(&key) && pending.not_before.is_some()

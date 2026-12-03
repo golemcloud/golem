@@ -10,7 +10,8 @@
     "report": "Root command report, summary \"Write a report\", with a body. Options: user (string, optional, \"User\"), password (string, optional, \"Password\"), mode (enum [live, dry], default live, \"Mode\"). Flags: json (\"JSON output\"), text (\"Text output\"). Constraints, in order: 0 mutex groups [[present json], [present text]]; 1 implies all [present user] then all [present password]; 2 forbids all [mode is dry] with any [present json].",
     "env": "Root command env, summary \"Read variables\", with a body. Options: token (string, required, variable TOKEN, \"Token\"), port (u32, default 80, variable PORT, \"Port\"), path (list of string, delimited by ':', variable PATHS, \"Search path\"). Flags: debug (bool, variable DEBUG, \"Debug output\"), level (count, max 2, variable LEVEL, \"Log level\").",
     "numbers": "Root command numbers, summary \"Read a number\", with a body. Positional value (s32, required, \"Value\"). Flag one (-1, \"Use one\").",
-    "bounded": "Root command bounded, summary \"Read a bounded size\", with a body. Positional size (u8, required, range 1 to 10, \"Size\"). Options: count (u32, optional, \"Count\"), file (path, optional, \"File\"), site (url, optional, \"Site\")."
+    "bounded": "Root command bounded, summary \"Read a bounded size\", with a body. Positional size (u8, required, range 1 to 10, \"Size\"). Options: count (u32, optional, \"Count\"), file (path, optional, \"File\"), site (url, optional, \"Site\").",
+    "payload": "Root command payload, summary \"Read a payload\", with a body. Options: data (JSON, optional, \"Data\"), names (list of string, one value, optional, \"Names\")."
   },
   "cases": [
     {
@@ -423,6 +424,30 @@
       "fixture": "bounded",
       "args": ["5", "--site="],
       "expected": {"errorPrefix": "invalid value \"\": "}
+    },
+    {
+      "id": "payload-json-keeps-a-surrogate-pair",
+      "fixture": "payload",
+      "args": ["--data", "{\"emoji\":\"\\ud83d\\ude00\"}"],
+      "expected": {"invoke": {"path": [], "input": {"data": {"emoji": "\ud83d\ude00"}, "names": null}}}
+    },
+    {
+      "id": "payload-json-unpaired-surrogate",
+      "fixture": "payload",
+      "args": ["--data", "{\"emoji\":\"\\ud800\"}"],
+      "expected": {"errorPrefix": "invalid value \"{\\\"emoji\\\":\\\"\\\\ud800\\\"}\": "}
+    },
+    {
+      "id": "payload-list-keeps-a-surrogate-pair",
+      "fixture": "payload",
+      "args": ["--names", "[\"\\ud83d\\ude00\"]"],
+      "expected": {"invoke": {"path": [], "input": {"data": null, "names": ["\ud83d\ude00"]}}}
+    },
+    {
+      "id": "payload-list-unpaired-surrogate",
+      "fixture": "payload",
+      "args": ["--names", "[\"\\ud800\"]"],
+      "expected": {"errorPrefix": "invalid value \"[\\\"\\\\ud800\\\"]\": "}
     }
   ]
 }

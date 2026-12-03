@@ -15,13 +15,13 @@ use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
     AgentFingerprint, AgentResourceDescription, AgentStatus, AgentStatusRecord, AssistedSelection,
     AuthoritativeSnapshot, AuthoritativeSnapshotKind, AutomaticSnapshot, DurableStreamSessionIndex,
-    ExportForkAdmissions, FailedUpdateRecord, InvocationResultMembership, InvocationResultPosition,
-    OplogProcessorCheckpointState, OwnedAgentId, PendingCardEventRef, PendingInvocationRef,
-    PendingUpdateKind, PendingUpdateRef, ReceivedCardTransferIndex, ReceivedCardTransferState,
-    RetryConfig, RetryPolicyState, SnapshotFiles, SuccessfulUpdateRecord, Timestamp,
-    UsableAutomaticSnapshot,
+    ExportForkAdmissions, FailedUpdateRecord, InvocationEnd, InvocationRequestRef,
+    InvocationResultMembership, InvocationResultPosition, OplogProcessorCheckpointState,
+    OwnedAgentId, PendingCardEventRef, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
+    ReceivedCardTransferIndex, ReceivedCardTransferState, RetryConfig, RetryPolicyState,
+    RunningInvocations, SnapshotFiles, SuccessfulUpdateRecord, Timestamp, UsableAutomaticSnapshot,
 };
-use golem_common::serialization::try_deserialize;
+use golem_common::serialization::decode;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -33,7 +33,8 @@ pub(crate) mod update_queue;
 pub(crate) use regions::{
     RegionFold, deleted_regions, fold_regions_from, revert_validation_regions, skipped_regions,
 };
-use update_queue::{UpdateStep, manual_update_target_revision_of};
+use update_queue::UpdateStep;
+pub(crate) use update_queue::request_operation;
 
 #[cfg(test)]
 pub(crate) use entity_replay::calculate_entity_replay_progress;
@@ -266,6 +267,14 @@ fn update_status_with_precomputed_regions(
     let skipped_regions = &skipped;
     let active_plugins = last_known.active_plugins.clone();
     let requests = InvocationRequests::of_status(&last_known);
+    let mut terminal_failure_at = last_known.terminal_failure_at;
+    let mut terminal_failure_index = last_known.terminal_failure_index;
+    let (invocation_results, requests, running_after) = calculate_invocation_results(
+        last_known.invocation_results,
+        requests,
+        deleted_regions,
+        &new_entries,
+    );
     let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
         calculate_latest_worker_status(
             last_known.status,
@@ -273,10 +282,13 @@ fn update_status_with_precomputed_regions(
             last_known.current_retry_state,
             last_known.current_retry_at,
             last_known.overridden_retry_config,
+            &running_after,
             default_retry_policy,
             skipped_regions,
             deleted_regions,
             &new_entries,
+            &mut terminal_failure_at,
+            &mut terminal_failure_index,
         );
 
     let pending_invocations =
@@ -396,13 +408,6 @@ fn update_status_with_precomputed_regions(
         &new_entries,
     )?;
 
-    let (invocation_results, requests) = calculate_invocation_results(
-        last_known.invocation_results,
-        requests,
-        deleted_regions,
-        &new_entries,
-    );
-
     let total_linear_memory_size = calculate_total_linear_memory_size(
         last_known.total_linear_memory_size,
         skipped_regions,
@@ -430,8 +435,16 @@ fn update_status_with_precomputed_regions(
             .max()
             .cloned()
             .unwrap_or(last_known.oplog_idx),
+        state_oplog_idx: new_entries
+            .iter()
+            .rev()
+            .find(|(_, entry)| !matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .map(|(index, _)| *index)
+            .unwrap_or(last_known.state_oplog_idx),
         status,
         last_error_kind,
+        terminal_failure_at,
+        terminal_failure_index,
         overridden_retry_config,
         pending_invocations,
         pending_card_events,
@@ -450,8 +463,8 @@ fn update_status_with_precomputed_regions(
         ephemeral_execution_begun,
         never_live,
         pending_durable_stream_cancellations,
-        current_idempotency_key: requests.current,
-        current_invocation_started_at: requests.current_started_at,
+        running: requests.running,
+        withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,
         owned_resources,

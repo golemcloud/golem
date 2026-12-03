@@ -47,6 +47,132 @@ fn rev(n: u64) -> ComponentRevision {
     ComponentRevision::new(n).unwrap()
 }
 
+#[test]
+fn cache_observations_expire_when_execution_selects_another_revision_or_ran_alongside_a_writer() {
+    let context = ReadOnlyContext {
+        method_name: "get".to_string(),
+        input: SchemaValue::Record { fields: Vec::new() },
+        caller: Caller::anonymous(),
+        cfg: ReadOnlyConfig {
+            cache_policy: CachePolicy::UntilWrite(Empty {}),
+        },
+        component_revision: rev(1),
+        cacheable: true,
+    };
+    for (selected_revision, ran_alone) in [
+        (Some(rev(1)), true),
+        (Some(rev(1)), false),
+        (Some(rev(2)), true),
+        (None, true),
+    ] {
+        let entry = build_read_only_cache_entry(
+            &context,
+            AgentInvocationOutput {
+                result: golem_common::model::AgentInvocationResult::AgentMethod {
+                    output: SchemaValue::U32(37),
+                },
+                consumed_fuel: None,
+                invocation_status: None,
+                component_revision: selected_revision,
+                agent_id: None,
+                idempotency_key: None,
+                oplog_index: None,
+                agent_fingerprint: None,
+                background_failure: None,
+            },
+            ran_alone,
+        );
+        assert_eq!(
+            entry.is_expired(Instant::now()),
+            selected_revision != Some(rev(1)) || !ran_alone
+        );
+    }
+}
+
+/// What a watched miss leads to, as the sequence of reports the Store makes while the caller
+/// watches it: whether the caller may cache its result.
+#[test]
+fn a_miss_is_cacheable_only_when_it_ended_live_without_a_writer_alongside() {
+    #[derive(Clone, Copy, Debug)]
+    enum Report {
+        Started { overlapped: bool },
+        WriterStarted,
+        Ended,
+    }
+    use Report::*;
+    let cases: &[(&[Report], bool)] = &[
+        // Started and ended with nothing alongside.
+        (&[Started { overlapped: false }, Ended], true),
+        // A writer or background work was alive at its start.
+        (&[Started { overlapped: true }, Ended], false),
+        // A writer started while it ran: its changes are not in the epoch until it records its
+        // result.
+        (
+            &[Started { overlapped: false }, WriterStarted, Ended],
+            false,
+        ),
+        // A writer that started before the miss is seen at the miss's start, not here.
+        (&[WriterStarted, Started { overlapped: false }, Ended], true),
+        // A writer that starts after the result was recorded does not change it.
+        (&[Started { overlapped: false }, Ended, WriterStarted], true),
+        // Not ended live: the result came from replay or the miss is still running.
+        (&[Started { overlapped: false }], false),
+        (&[], false),
+        (&[Ended], false),
+        // A start after a reconstruction keeps the overlap seen before it.
+        (
+            &[
+                Started { overlapped: true },
+                Started { overlapped: false },
+                Ended,
+            ],
+            false,
+        ),
+        (
+            &[
+                Started { overlapped: false },
+                Started { overlapped: false },
+                Ended,
+            ],
+            true,
+        ),
+    ];
+    for (reports, cacheable) in cases {
+        let misses = Arc::new(ReadOnlyMisses::default());
+        let id = InvocationId(Uuid::new_v4());
+        let other = InvocationId(Uuid::new_v4());
+        let watch = misses.watch(id);
+        // Another watched miss that starts alongside overlaps nothing.
+        let _other_watch = misses.watch(other);
+        misses.started(&other, false);
+        for report in *reports {
+            match report {
+                Started { overlapped } => misses.started(&id, *overlapped),
+                WriterStarted => misses.writer_started(),
+                Ended => misses.ended(&id),
+            }
+        }
+        assert_eq!(watch.ran_alone(), *cacheable, "{reports:?}");
+    }
+}
+
+#[test]
+fn a_miss_window_lives_while_a_caller_watches_it() {
+    let misses = Arc::new(ReadOnlyMisses::default());
+    let id = InvocationId(Uuid::new_v4());
+    let first = misses.watch(id);
+    let second = misses.watch(id);
+    misses.started(&id, false);
+    drop(first);
+    misses.ended(&id);
+    assert!(second.ran_alone());
+    drop(second);
+    // A new watch of the same ID starts queued: nothing of the earlier window is left.
+    let third = misses.watch(id);
+    misses.ended(&id);
+    assert!(!third.ran_alone());
+}
+
 fn read_only_method(name: &str, ro: Option<ReadOnlyConfig>) -> AgentMethodSchema {
     AgentMethodSchema {
         name: name.to_string(),
@@ -78,6 +204,7 @@ fn metadata_with_one_agent_type(
         methods,
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
@@ -386,6 +513,7 @@ fn method_name_changes_the_key() {
 fn classify_non_method_variants_are_mutating() {
     let m = AgentInvocation::ManualUpdate {
         target_revision: ComponentRevision::new(2).unwrap(),
+        requester: golem_common::model::caller::Caller::anonymous(),
     };
     assert_eq!(
         classify_invocation(None, None, &m),
@@ -473,7 +601,8 @@ fn classify_unknown_metadata_is_unknown_assume_mutating() {
     let m = AgentInvocation::AgentMethod {
         idempotency_key: InvocationId(Uuid::from_u128(2)),
         method_name: "m".into(),
-        input: tuple(vec![]),
+        allow_streams: false,
+        input: tuple(vec![]).try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
         scope_card: None,

@@ -139,7 +139,11 @@ impl PermissionShareService {
                 )
                 .await
             {
-                Ok(record) => return Ok(record.try_into()?),
+                Ok(record) => {
+                    return Ok(record
+                        .signal_new_events_available(&self.registry_change_notifier)
+                        .try_into()?);
+                }
                 Err(PermissionShareRepoError::CardTreeChangedDuringDelete)
                     if attempt + 1 < MAX_CARD_TREE_DELETE_ATTEMPTS =>
                 {
@@ -423,14 +427,16 @@ impl PermissionShareService {
             .collect()
     }
 
-    pub async fn target_account_email(
+    /// The account that a permission share targets: its ID and email.
+    pub async fn target_account(
         &self,
         permission_share_id: PermissionShareId,
-    ) -> Result<AccountEmail, PermissionShareError> {
-        Ok(self
-            .get_record_by_id(permission_share_id)
-            .await?
-            .target_account_email())
+    ) -> Result<(AccountId, AccountEmail), PermissionShareError> {
+        let record = self.get_record_by_id(permission_share_id).await?;
+        Ok((
+            AccountId(record.share.target_account_id),
+            record.target_account_email(),
+        ))
     }
 
     async fn get_account(
@@ -619,7 +625,7 @@ fn validate_delegation_surface_derivation(
 }
 
 fn derivation_error(error: CardAlgebraError) -> PermissionShareError {
-    PermissionShareError::GrantNotDelegable(format!("{error:?}"))
+    PermissionShareError::GrantNotDelegable(error.to_string())
 }
 
 fn invalid_grant(grant: &str, err: CardParseError) -> PermissionShareError {

@@ -15,11 +15,8 @@
 package reflection
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"strconv"
 	"strings"
@@ -870,41 +867,25 @@ func decodeArg(t core.Ref, raw string) (core.SchemaValue, error) {
 			value = true
 		case asciiEqualFold(raw, "false"):
 			value = false
-		default:
-			value, err = parseJSON(raw)
 		}
 	case core.U64Type, core.S64Type:
-		if strings.HasPrefix(raw, `"`) {
-			value, err = parseJSON(raw)
-		} else {
+		if !strings.HasPrefix(raw, `"`) {
 			value = raw
 		}
-	default:
-		value, err = parseJSON(raw)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("invalid value %q: %w", raw, err)
 	}
 	// Restrictions are checked by the validation of the whole input, after
-	// every value decodes.
-	v, err := t.PackJSONUnrestricted(value)
+	// every value decodes. Other text is JSON, read through the schema with
+	// the checks of its original text.
+	var v core.SchemaValue
+	if value == nil {
+		v, err = t.PackJSONBytesUnrestricted([]byte(raw))
+	} else {
+		v, err = t.PackJSONUnrestricted(value)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("invalid value %q: %w", raw, err)
 	}
 	return v, nil
-}
-
-func parseJSON(raw string) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader([]byte(raw)))
-	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
-		return nil, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("trailing characters")
-	}
-	return value, nil
 }
 
 // enumCase returns the case raw names: the exact one, or the only one equal

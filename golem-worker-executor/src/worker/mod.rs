@@ -23,6 +23,7 @@ mod runtime;
 mod startup;
 mod streaming;
 
+use acquisition::ConstructionError;
 #[cfg(test)]
 use acquisition::snapshot_policy_of_mode;
 #[cfg(test)]
@@ -55,6 +56,8 @@ use runtime::cleanup_typed_agent_filesystem;
 pub mod agent_config;
 pub mod cut_point;
 mod durable_stream_producer;
+mod external_reads;
+mod resident_queue;
 pub use durable_stream_producer::EphemeralResponseLease;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
@@ -66,11 +69,13 @@ pub use durable_stream_slots::{
 };
 pub mod entity_invocation;
 pub mod entity_slot;
+pub mod file_locks;
 pub(crate) mod filesystem_snapshots;
 pub mod instance;
 mod interrupt;
 pub mod invocation;
 mod invocation_loop;
+pub mod invocations;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -79,6 +84,7 @@ mod outcome;
 pub mod owner_lane;
 pub(crate) mod owner_wallet;
 pub mod read_only_cache;
+mod retention;
 pub(crate) mod snapshot_selection;
 pub(crate) mod start_outcome;
 mod state_actor;
@@ -89,8 +95,10 @@ pub(crate) mod suspension;
 pub mod target;
 pub(crate) mod tasks;
 
+pub use invocation_loop::RecoveredInvocation;
 #[cfg(test)]
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
+pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
 
 use self::agent_config::{
@@ -165,8 +173,8 @@ use crate::worker::lifecycle::state::{
 use crate::worker::snapshot_selection::{SnapshotExclusions, StartDecision, StartSelection};
 use crate::worker::status::update_queue::is_unselected_automatic;
 use crate::worker::status::{
-    InvocationRequests, calculate_last_known_status_with_checkpoint,
-    fold_invocation_result_entries, revert_validation_regions, update_status_with_new_entries,
+    calculate_last_known_status_with_checkpoint, revert_validation_regions,
+    update_status_with_new_entries,
 };
 use crate::workerctx::{WorkerCtx, WorkerCtxExecutable, WorkerFilesystemContext};
 use futures::{
@@ -189,6 +197,8 @@ use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::cache::PendingOrFinal;
 use golem_common::model::AgentStatus;
+use golem_common::model::InterruptKind;
+use golem_common::model::InvocationEnd;
 use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
 use golem_common::model::agent::{
@@ -214,9 +224,10 @@ use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationPayload,
-    AgentInvocationResult, AgentMetadata, AgentStatusRecord, InvocationResultPosition,
-    OwnedAgentId, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef, RetryPolicyState,
-    ShardAssignment, ShardEpoch, ShardId, Timestamp,
+    AgentInvocationResult, AgentMetadata, AgentStatusRecord, InvocationRequestOperation,
+    InvocationResultPosition, OwnedAgentId, PendingInvocationRef, PendingUpdateKind,
+    PendingUpdateRef, RetryPolicyState, ShardAssignment, ShardEpoch, ShardId,
+    StoredAgentInvocationPayload, Timestamp,
 };
 use golem_common::one_shot::OneShotEvent;
 use golem_common::read_only_lock;
@@ -224,7 +235,7 @@ use golem_common::related_span;
 use golem_common::retries::get_delay;
 use golem_common::schema::TypedSchemaValue;
 use golem_common::tracing::TraceOrigin;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
@@ -253,6 +264,7 @@ pub(crate) enum WorkerCreationMode {
     ComponentAgent,
     EphemeralExternalTool,
     OplogProcessor,
+    StandaloneTool,
 }
 
 /// The owner that a request creates when the owner it names does not exist yet.
@@ -265,6 +277,7 @@ pub struct NewOwner {
     pub constructor: Option<ParsedAgentKey>,
     /// Whether the agent owns the key of `constructor`. Its ID then derives from the key.
     pub keyed: bool,
+    pub standalone_tool: Option<Box<golem_common::model::oplog::StandaloneToolInvocation>>,
 }
 
 impl NewOwner {
@@ -273,6 +286,7 @@ impl NewOwner {
             component_id,
             constructor: Some(key),
             keyed: true,
+            standalone_tool: None,
         }
     }
 
@@ -281,6 +295,7 @@ impl NewOwner {
             component_id,
             constructor: Some(constructor),
             keyed: false,
+            standalone_tool: None,
         }
     }
 
@@ -290,6 +305,7 @@ impl NewOwner {
             component_id,
             constructor: None,
             keyed: false,
+            standalone_tool: None,
         }
     }
 
@@ -333,6 +349,7 @@ pub enum CreateIntent {
     Invocation {
         owner: NewOwner,
         idempotency_key: Option<IdempotencyKey>,
+        invocation: Option<Box<golem_api_grpc::proto::golem::worker::InvocationStart>>,
     },
     /// An explicit create request.
     Create {
@@ -360,6 +377,7 @@ impl CreateIntent {
             Self::Invocation {
                 owner,
                 idempotency_key,
+                ..
             } if !owner.keyed => (CreateRequestKind::Unkeyed, idempotency_key.clone()),
             Self::Invocation { .. } => (CreateRequestKind::GetOrCreate, None),
             Self::Create {
@@ -388,6 +406,7 @@ impl WorkerCreationMode {
             Self::ComponentAgent => OwnerKind::ComponentAgent,
             Self::EphemeralExternalTool => OwnerKind::EphemeralExternalTool,
             Self::OplogProcessor => OwnerKind::OplogProcessor,
+            Self::StandaloneTool => OwnerKind::StandaloneTool,
         }
     }
 }
@@ -429,6 +448,8 @@ pub struct DurableStreamingInvocationAcceptance {
 /// Durable state returned after resuming or taking over a streaming invocation.
 pub struct DurableStreamingResumeAcceptance {
     pub prepared: StreamSessionPreparedRecord,
+    /// The oplog index of `prepared`.
+    pub prepared_index: OplogIndex,
     pub mappings: Vec<StreamSessionMappingRecord>,
     pub streams: StreamSession,
     pub epoch: u64,
@@ -624,7 +645,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     pub(crate) tasks: tasks::WorkerTasks,
     worker_event_service: Arc<dyn WorkerEventService + Send + Sync>,
 
-    queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    queue: Arc<RwLock<resident_queue::ResidentQueue>>,
     /// How each not-yet-completed external invocation should be related to the
     /// trace of whatever enqueued it, so the invocation loop can attach the
     /// invocation's spans correctly when it picks the work up.
@@ -648,6 +669,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     #[allow(dead_code)]
     metrics_status: Arc<WorkerStatusMetric>,
     last_known_status_detached: Arc<AtomicBool>,
+    /// Set while an `AgentInvocationSettled` that the invocation loop appended waits for the
+    /// commit of the next `AgentInvocationStarted` (see [`Worker::defer_settlement_commit`]).
+    settlement_commit_deferred: AtomicBool,
     status_flusher: Arc<status_flusher::AgentStatusFlusher>,
     status_checkpointer: status_checkpointer::StatusCheckpointer,
     // Note: std lock for wasmtime reasons
@@ -717,6 +741,11 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
+    /// The read-only cache misses that callers watch, and whether each one ran alone.
+    read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
+    /// The filesystem generation that external file reads and listings use while the agent is
+    /// resident, published by the invocation loop.
+    external_reads: Arc<external_reads::ExternalReads>,
     durable_stream_producer: Arc<durable_stream_producer::DurableStreamProducerSlot>,
     export_fork_receipt: tokio::sync::OnceCell<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ForkStreamSlotSuccess>,
@@ -825,7 +854,8 @@ impl<Ctx: WorkerCtx> UsesAllDeps for Worker<Ctx> {
 /// unchanged for Started; lowering may transform only a separate invocation clone.
 pub struct HydratedInvocation {
     pub(crate) invocation: AgentInvocation,
-    pub(crate) payload: OplogPayload<AgentInvocationPayload>,
+    pub(crate) operation: InvocationRequestOperation,
+    pub(crate) payload: OplogPayload<StoredAgentInvocationPayload>,
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -924,33 +954,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.initial_worker_metadata.clone()
     }
 
-    /// This agent as a principal, under the Golem issuer. An owner that has no agent type gets
-    /// the fixed type name of its owner kind.
+    /// This agent as a principal, under the Golem issuer.
     pub(crate) fn self_principal(
         &self,
         issuer: &golem_common::model::golem_issuer::GolemIssuer,
     ) -> golem_common::model::caller::Principal {
-        use golem_common::model::agent::{AgentTypeName, OwnerKind};
-        use golem_common::model::caller::{AgentPrincipal, Principal};
-
-        let metadata = &self.initial_worker_metadata;
-        let agent_type = match (&metadata.agent_type_name, metadata.owner_kind) {
-            (Some(agent_type), _) => agent_type.clone(),
-            (None, OwnerKind::EphemeralExternalTool) => {
-                AgentTypeName("~golem-external-tool-owner".to_string())
-            }
-            (None, OwnerKind::OplogProcessor) => {
-                AgentTypeName("~golem-oplog-processor".to_string())
-            }
-            (None, OwnerKind::ComponentAgent) => AgentTypeName(String::new()),
-        };
-        Principal::Agent(AgentPrincipal::of_agent(
-            issuer.to_string(),
-            self.owned_agent_id.agent_id.clone(),
-            metadata.fingerprint,
-            agent_type,
-            self.owned_agent_id.environment_id,
-        ))
+        crate::golem_started::agent_principal(
+            issuer,
+            &self.owned_agent_id,
+            &self.initial_worker_metadata,
+        )
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {
@@ -963,6 +976,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub fn agent_mode(&self) -> AgentMode {
         self.execution_status.read().unwrap().agent_mode()
+    }
+
+    /// Whether a stream-permitted invocation needs a stream session. An ephemeral agent executes the
+    /// component it was created with, so its method is classified before acceptance; its
+    /// runtime ends with the invocation and cannot retain a durable attachment for scalar work.
+    pub(crate) fn invocation_needs_stream_session(&self, invocation: &AgentInvocation) -> bool {
+        self.agent_mode() != AgentMode::Ephemeral
+            || crate::worker::invocation::invocation_uses_streams(
+                invocation,
+                &self.current_component.load().metadata,
+                self.parsed_agent_id.as_ref(),
+            )
     }
 
     /// Gets the timestamp of the last time the execution status changed
@@ -1009,7 +1034,7 @@ impl Drop for WorkerStatusMetric {
 #[derive(Debug)]
 enum WorkerInstance {
     Unresolved,
-    Initializing(Shared<BoxFuture<'static, Result<bool, WorkerExecutorError>>>),
+    Initializing(Shared<BoxFuture<'static, Result<bool, ConstructionError>>>),
     /// No invocation loop runs. `startup_failure` is the failed last start of a durable agent:
     /// admission returns it until the next start, which runs the agent again.
     Unloaded {
@@ -1122,7 +1147,7 @@ enum WorkerInterruptState {
 struct RunningWorker {
     handle: JoinHandle<()>,
     sender: UnboundedSender<WorkerCommand>,
-    queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    queue: Arc<RwLock<resident_queue::ResidentQueue>>,
     waiting_for_command: Arc<AtomicBool>,
     concurrent_agent_permit_held: Arc<AtomicBool>,
     filesystem_activity: Arc<StdMutex<Option<ResidentFilesystemActivity>>>,
@@ -1290,6 +1315,8 @@ enum InvocationResult {
     Cancelled,
     Lazy {
         oplog_idx: OplogIndex,
+        /// The give-up entry of a background failure after the result at `oplog_idx`.
+        background_failure: Option<OplogIndex>,
     },
 }
 
@@ -1322,7 +1349,7 @@ struct HydratedInvocationResultCacheEntry {
 mod tests;
 
 /// Whether method-failure settlement failed before or after its invocation outcome was recorded.
-pub(crate) enum MethodFailureSettlementError {
+pub enum MethodFailureSettlementError {
     Invocation(WorkerExecutorError),
     Recovery(WorkerExecutorError),
 }
@@ -1332,6 +1359,8 @@ pub(crate) enum MethodFailureSettlementError {
 pub enum InvocationFailureDecision {
     /// Retry the invocation, or stop, as the retry decision says.
     Retry(RetryDecision),
+    /// The cancellation and typed rejection were committed. The rejected key must not run again.
+    Rejected,
     /// The oplog refused the record of the failure. A `RecoveryRequired` error, a storage that did
     /// not answer, sends the agent to infrastructure recovery, and the invocation stays pending, so
     /// it continues when the storage answers again. An `OplogFailed` error stops the agent, and the
@@ -1371,19 +1400,8 @@ enum WorkerCommand {
 
 #[derive(Debug)]
 pub enum QueuedWorkerInvocation {
-    GetFileSystemNode {
-        path: CanonicalFilePath,
-        sender: oneshot::Sender<Result<GetFileSystemNodeResult, WorkerExecutorError>>,
-    },
     GetWalletCards {
         sender: oneshot::Sender<Result<Vec<StoredCard>, WorkerExecutorError>>,
-    },
-    // Holds resident execution ownership until production has copied all selected bytes into the
-    // bounded response, or until cancellation/failure.
-    ReadFile {
-        path: CanonicalFilePath,
-        selection: FileByteSelection,
-        sender: tokio::sync::oneshot::Sender<Result<FileReadResponse, FileReadError>>,
     },
     // Waits for the invocation loop to pick up this message, ensuring that the worker is ready to process followup commands.
     // The sender will be called with Ok if the worker is in a running state.
@@ -1395,11 +1413,16 @@ pub enum QueuedWorkerInvocation {
 }
 
 impl QueuedWorkerInvocation {
+    /// Whether the work runs only while the agent is idle: a guest snapshot cannot hold the
+    /// exports of running invocations. The other requests only read the Store, so they run
+    /// beside the invocations of a busy period.
+    fn waits_for_idle(&self) -> bool {
+        matches!(self, Self::SaveSnapshot)
+    }
+
     /// Only transient commands are abandoned on disconnect; durable invocations live in the oplog.
     fn is_abandoned(&self) -> bool {
         match self {
-            Self::ReadFile { sender, .. } => sender.is_closed(),
-            Self::GetFileSystemNode { sender, .. } => sender.is_canceled(),
             Self::GetWalletCards { sender } => sender.is_canceled(),
             Self::AwaitReadyToProcessCommands { sender } => sender.is_canceled(),
             Self::SaveSnapshot => false,
@@ -1408,12 +1431,6 @@ impl QueuedWorkerInvocation {
 
     fn fail(self, error: &WorkerExecutorError) {
         match self {
-            Self::ReadFile { sender, .. } => {
-                let _ = sender.send(Err(FileReadError::Lifecycle));
-            }
-            Self::GetFileSystemNode { sender, .. } => {
-                let _ = sender.send(Err(error.clone()));
-            }
             Self::GetWalletCards { sender } => {
                 let _ = sender.send(Err(error.clone()));
             }
@@ -1483,22 +1500,22 @@ enum StopResult {
 mod resource_release_tests;
 
 pub use acquisition::merge_agent_env_with_default_env;
-pub(crate) use ingress::{await_scalar_invocation, require_expected_tool_deployment_revision};
-use ingress::{
-    inactive_ephemeral_agent_error, replace_invocation_input, validate_resolved_invocation_identity,
+pub(crate) use ingress::{
+    await_scalar_invocation, require_canonical_command_path,
+    require_expected_tool_deployment_revision,
 };
+use ingress::{inactive_ephemeral_agent_error, validate_resolved_invocation_identity};
 use interrupt::register_interrupt_request;
 use lifecycle::retirement::owned_shard_epoch;
 pub(crate) use lifecycle::retirement::retired_by_assignment;
-use lifecycle::stop::invocation_keys_to_fail;
+use lifecycle::stop::{invocation_keys_failed_on_giving_up, invocation_keys_to_fail};
 use read_only_cache::{build_read_only_cache_entry, is_no_cache, populate_read_only_cache};
 use runtime::shared_linear_memory_error;
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
-    stream_attempt_matches, stream_output_consumer_is_observer, stream_slot_session_matches,
-    validate_stream_session_record,
+    stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,
 };
 pub(crate) use streaming::sessions::{
-    same_origin_stream_invocation, stream_session_record_key, stream_session_record_keys,
-    stream_session_record_reference,
+    same_origin_queued_request, same_origin_stream_invocation, stream_session_record_key,
+    stream_session_record_keys, stream_session_record_reference,
 };

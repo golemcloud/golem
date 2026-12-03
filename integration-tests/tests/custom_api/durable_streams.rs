@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::{assert_invocation_receipt, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, make_test_context};
 use base64::Engine;
 use golem_common::agent_key;
@@ -11,8 +12,10 @@ use golem_common::base_model::agent::AgentTypeName;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::agent::OwnedAgentId;
 use golem_common::model::durable_stream::StreamTerminalRecord;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::model::{AgentId, OplogIndex};
+use golem_common::model::oplog::{
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::{AgentId, OplogIndex, PromiseId};
 use golem_common::schema::FromSchema;
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
@@ -285,8 +288,11 @@ async fn customized_json_routes_apply_aliases_and_route_local_load_limits(
     let base = format!("/durable-stream-agents/ds3-{session}/custom-echo/invocations/{session}");
     let input = format!("{base}/streams/messages");
     let output = format!("{base}/streams/responses");
-    let secondary_base =
-        format!("/durable-stream-agents/ds3-{session}/custom-echo-secondary/invocations/{session}");
+    // An agent runs one invocation at a time, and the primary session's open input keeps its
+    // invocation running, so the secondary session uses an agent of its own to become ready.
+    let secondary_base = format!(
+        "/durable-stream-agents/ds3-{session}-secondary/custom-echo-secondary/invocations/{session}"
+    );
     let secondary_input = format!("{secondary_base}/streams/secondary-messages");
     let secondary_output = format!("{secondary_base}/streams/secondary-responses");
 
@@ -1057,10 +1063,12 @@ async fn post_input_accepts_json_batches_and_is_idempotently_closed(
 
     let batch = append_json(agent, &input, serde_json::json!(["a", "b"]), false).await?;
     assert_eq!(batch.status(), StatusCode::NO_CONTENT);
+    assert_invocation_receipt(agent, &batch).await?;
     assert!(!batch.headers().contains_key("stream-closed"));
     let first_offset = header(&batch, "stream-next-offset");
     let single = append_json(agent, &input, serde_json::json!("c"), false).await?;
     assert_eq!(single.status(), StatusCode::NO_CONTENT);
+    assert_no_invocation_receipt(&single);
     assert!(header(&single, "stream-next-offset") > first_offset);
 
     for value in ["true", "TRUE"] {
@@ -1373,8 +1381,15 @@ async fn post_input_enforces_external_producer_sequence_and_epoch(
         StatusCode::BAD_REQUEST
     );
 
+    let initial_gap = post("7", "1", "gap").send().await?;
+    assert_eq!(initial_gap.status(), StatusCode::CONFLICT);
+    assert_eq!(header(&initial_gap, "producer-expected-seq"), "0");
+    assert_eq!(header(&initial_gap, "producer-received-seq"), "1");
+    assert_invocation_receipt(agent, &initial_gap).await?;
+
     let first = post("7", "0", "zero").send().await?;
     assert_eq!(first.status(), StatusCode::OK);
+    assert_no_invocation_receipt(&first);
     let first_offset = header(&first, "stream-next-offset");
     let second = post("7", "1", "one").send().await?;
     assert_eq!(second.status(), StatusCode::OK);
@@ -1543,6 +1558,7 @@ async fn lifecycle_json_binary_head_and_methods(
         .send()
         .await?;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_no_invocation_receipt(&rejected);
     let mismatch = agent
         .client
         .put(agent.base_url.join(&json)?)
@@ -1562,10 +1578,17 @@ async fn lifecycle_json_binary_head_and_methods(
 
     let first = create(agent, &json).await?;
     assert_eq!(first.status(), StatusCode::CREATED);
+    let receipt = assert_invocation_receipt(agent, &first).await?;
     assert_eq!(header(&first, CONTENT_TYPE.as_str()), "application/json");
     assert!(first.headers().contains_key("stream-next-offset"));
-    let repeated = create(agent, &json).await?;
+    let repeated = agent
+        .client
+        .put(agent.base_url.join(&json)?)
+        .header("Idempotency-Key", "unrelated-external-key")
+        .send()
+        .await?;
     assert_eq!(repeated.status(), StatusCode::OK);
+    assert_eq!(assert_invocation_receipt(agent, &repeated).await?, receipt);
     assert_eq!(
         agent
             .client
@@ -1585,6 +1608,7 @@ async fn lifecycle_json_binary_head_and_methods(
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(header(&head, CONTENT_TYPE.as_str()), "application/json");
     assert_eq!(header(&head, CACHE_CONTROL.as_str()), "no-store");
+    assert_no_invocation_receipt(&head);
     assert!(head.bytes().await?.is_empty());
 
     wait_for_closed(agent, &json).await?;
@@ -1728,6 +1752,7 @@ async fn generated_session_location_and_manifest(
     let base = format!("/durable-stream-agents/generated-{}/json/2", Uuid::new_v4());
     let created = create(agent, &format!("{base}?delay_ms=0")).await?;
     assert_eq!(created.status(), StatusCode::CREATED);
+    let receipt = assert_invocation_receipt(agent, &created).await?;
     let location = header(&created, "location");
     let session = location
         .strip_prefix(&format!("{base}/invocations/"))
@@ -1744,6 +1769,7 @@ async fn generated_session_location_and_manifest(
         .await?;
     assert_eq!(metadata.status(), StatusCode::OK);
     assert_eq!(header(&metadata, "cache-control"), "no-store");
+    assert_no_invocation_receipt(&metadata);
     let metadata = metadata.json::<Value>().await?;
     assert_eq!(metadata["session"], session);
     assert_eq!(metadata["closed"], true);
@@ -1763,18 +1789,17 @@ async fn generated_session_location_and_manifest(
     assert_eq!(header(&head, "content-type"), "application/json");
     assert_eq!(header(&head, "stream-closed"), "true");
     assert!(head.bytes().await?.is_empty());
-    assert_eq!(
-        create(agent, &format!("{location}?delay_ms=0"))
-            .await?
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        create(agent, &format!("{location}?delay_ms=1"))
-            .await?
-            .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    let replay = agent
+        .client
+        .put(agent.base_url.join(&format!("{location}?delay_ms=0"))?)
+        .header("Idempotency-Key", "different-from-session-identity")
+        .send()
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(assert_invocation_receipt(agent, &replay).await?, receipt);
+    let conflict = create(agent, &format!("{location}?delay_ms=1")).await?;
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_no_invocation_receipt(&conflict);
     let data = agent
         .client
         .get(agent.base_url.join(&stream)?)
@@ -2021,6 +2046,7 @@ async fn session_put_binds_body_query_header_and_path(
         );
     }
 
+    let mut receipt = None;
     for expected in [StatusCode::CREATED, StatusCode::OK] {
         let response = agent
             .client
@@ -2030,6 +2056,11 @@ async fn session_put_binds_body_query_header_and_path(
             .send()
             .await?;
         assert_eq!(response.status(), expected);
+        let current = assert_invocation_receipt(agent, &response).await?;
+        if let Some(previous) = &receipt {
+            assert_eq!(&current, previous);
+        }
+        receipt = Some(current);
     }
     for (label, message) in [
         ("different-header", "body-value"),
@@ -2043,6 +2074,7 @@ async fn session_put_binds_body_query_header_and_path(
             .send()
             .await?;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_no_invocation_receipt(&response);
     }
 
     for (method, path) in [
@@ -2068,7 +2100,17 @@ async fn session_put_binds_body_query_header_and_path(
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
     }
 
-    assert_eq!(create(agent, &stream).await?.status(), StatusCode::OK);
+    let existing_slot = agent
+        .client
+        .put(agent.base_url.join(&stream)?)
+        .header("Idempotency-Key", "unrelated-slot-key")
+        .send()
+        .await?;
+    assert_eq!(existing_slot.status(), StatusCode::OK);
+    assert_eq!(
+        Some(assert_invocation_receipt(agent, &existing_slot).await?),
+        receipt
+    );
     wait_for_closed(agent, &stream).await?;
     let response = agent
         .client
@@ -2188,7 +2230,8 @@ async fn websocket_and_http_sessions_have_isolated_identities(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     use crate::api::streaming_rpc::{
-        connect_public_invocation_socket, receive_public_response, send_public_request,
+        connect_public_invocation_socket, receive_public_response, receive_public_stream_readiness,
+        send_public_request,
     };
     use golem_common::model::invocation_session_public::{
         DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage,
@@ -2206,11 +2249,13 @@ async fn websocket_and_http_sessions_have_isolated_identities(
             attempt_id: Uuid::new_v4(),
             config: Vec::new(),
             idempotency_key: session.clone(),
-            method_parameters: native_input_stream(input_reference),
+            method_parameters: native_input_stream(input_reference).try_into()?,
             selector: Box::new(InvocationSelector {
                 agent_type: "DurableStreamAgent".into(),
                 application: agent.application_name.clone(),
-                constructor_parameters: native_constructor_id(format!("ds3-{session}")),
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters: native_constructor_id(format!("ds3-{session}")),
+                },
                 environment: agent.environment_name.clone(),
                 method: "echo".into(),
             }),
@@ -2218,17 +2263,17 @@ async fn websocket_and_http_sessions_have_isolated_identities(
         },
     )
     .await?;
-    let accepted = receive_public_response(&mut socket).await?;
-    let input_channel = match accepted {
-        PublicServerMessage::InvocationAccepted { mappings, .. } => {
-            mappings
-                .iter()
-                .find(|mapping| mapping.provisional_ref == Some(input_reference))
-                .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
-                .channel
-        }
+    let accepted = receive_public_stream_readiness(&mut socket).await?;
+    let mappings = match accepted {
+        PublicServerMessage::InvocationAccepted { mappings, .. }
+        | PublicServerMessage::InvocationReady { mappings, .. } => mappings,
         other => anyhow::bail!("invocation was not accepted: {other:?}"),
     };
+    let input_channel = mappings
+        .iter()
+        .find(|mapping| mapping.provisional_ref == Some(input_reference))
+        .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
+        .channel;
     send_public_request(
         &mut socket,
         &PublicClientMessage::InputStreamItem {
@@ -2257,46 +2302,48 @@ async fn websocket_and_http_sessions_have_isolated_identities(
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    assert_eq!(
-        append_json(agent, &input_path, serde_json::json!("http-only"), true)
-            .await?
-            .status(),
-        StatusCode::NO_CONTENT
-    );
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InputStreamItem {
-            channel: input_channel,
-            sequence: DecimalU64(1),
-            value: native_string("ws-last"),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::StreamEnd {
-            channel: input_channel,
-            direction: PublicStreamDirection::Input,
-            outcome: PublicStreamOutcome::Finished,
-            sequence: DecimalU64(2),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    loop {
-        match receive_public_response(&mut socket).await? {
-            PublicServerMessage::OutputStreamItem { value, .. } => output.push(value),
-            PublicServerMessage::InvocationFinished { outcome, .. } => {
-                assert!(matches!(outcome, PublicInvocationOutcome::Success));
-                break;
+    // The HTTP session is a second invocation of the same agent, so it stays queued while the
+    // websocket invocation runs, and its append is acknowledged only after it becomes ready.
+    let http_append = append_json(agent, &input_path, serde_json::json!("http-only"), true);
+    let websocket = async {
+        send_public_request(
+            &mut socket,
+            &PublicClientMessage::InputStreamItem {
+                channel: input_channel,
+                sequence: DecimalU64(1),
+                value: native_string("ws-last"),
+                version: INVOCATION_SESSION_VERSION,
+            },
+        )
+        .await?;
+        send_public_request(
+            &mut socket,
+            &PublicClientMessage::StreamEnd {
+                channel: input_channel,
+                direction: PublicStreamDirection::Input,
+                outcome: PublicStreamOutcome::Finished,
+                sequence: DecimalU64(2),
+                version: INVOCATION_SESSION_VERSION,
+            },
+        )
+        .await?;
+        loop {
+            match receive_public_response(&mut socket).await? {
+                PublicServerMessage::OutputStreamItem { value, .. } => output.push(value),
+                PublicServerMessage::InvocationFinished { outcome, .. } => {
+                    assert!(matches!(outcome, PublicInvocationOutcome::Success));
+                    break;
+                }
+                PublicServerMessage::InvocationRejected { code, message, .. } => {
+                    anyhow::bail!("invocation rejected ({code:?}): {message}");
+                }
+                _ => {}
             }
-            PublicServerMessage::InvocationRejected { code, message, .. } => {
-                anyhow::bail!("invocation rejected ({code:?}): {message}");
-            }
-            _ => {}
         }
-    }
+        anyhow::Ok(())
+    };
+    let (http_append, ()) = tokio::try_join!(http_append, websocket)?;
+    assert_eq!(http_append.status(), StatusCode::NO_CONTENT);
     let public_values = serde_json::json!([native_string("ws-first"), native_string("ws-last")]);
     assert_eq!(serde_json::json!(output), public_values);
     let values = serde_json::json!(["http-only"]);
@@ -2904,9 +2951,8 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = delayed_stream_path("delayed-output/10000", &session, "$result", 0);
     let session_path =
-        format!("/durable-stream-agents/ds3-{session}/delayed-output/10000/invocations/{session}");
+        format!("/durable-stream-agents/ds3-{session}/gated-output/invocations/{session}");
     assert_eq!(
         agent
             .client
@@ -2916,12 +2962,13 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let gated = start_gated_output(agent, &session).await?;
     let head = agent
         .client
-        .head(agent.base_url.join(&path)?)
+        .head(agent.base_url.join(&gated.path)?)
         .send()
         .await?;
+    assert_eq!(head.status(), StatusCode::OK);
     assert!(!head.headers().contains_key("stream-closed"));
     let wrong_method = format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{session}");
     assert_eq!(
@@ -2942,22 +2989,160 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NO_CONTENT
     );
+    assert_cancelled_output(agent, &gated.path).await?;
+
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    // This method runs after the gated invocation settles. Its marker proves the guest
+    // returned its late output, rather than cancellation withdrawing an unstarted call.
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    assert_cancelled_output(agent, &gated.path).await?;
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &gated.path).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn cancellation_closes_queued_output_without_starting_the_guest(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    let gated = start_gated_output(agent, &session).await?;
+    let queued_session = Uuid::new_v4().to_string();
+    let session_path =
+        format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{queued_session}");
+    let path = format!("{session_path}/streams/$result?delay_ms=0");
+    let created = create(agent, &path).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let queued = assert_invocation_receipt(agent, &created).await?;
+    assert_eq!(
+        agent
+            .client
+            .delete(agent.base_url.join(&session_path)?)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_cancelled_output(agent, &path).await?;
+
+    // The earlier invocation is still gated during reconstruction. The cancelled call
+    // must remain readable without either preparation or guest execution.
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &path).await?;
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    let history = agent
+        .user
+        .get_oplog(&gated.worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        !history.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.invocation_id == queued.id())
+        )),
+        "the cancelled queued invocation must never start"
+    );
+    assert_cancelled_output(agent, &path).await?;
+    Ok(())
+}
+
+struct GatedOutput {
+    worker: OwnedAgentId,
+    release: PromiseId,
+    path: String,
+}
+
+async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::Result<GatedOutput> {
+    let id = format!("ds3-{session}");
+    let gate = agent
+        .client
+        .put(
+            agent
+                .base_url
+                .join(&format!("/durable-stream-agents/{id}/create-output-gate"))?,
+        )
+        .send()
+        .await?;
+    assert_eq!(gate.status(), StatusCode::OK);
+    let promise_index = gate.json::<String>().await?.parse::<u64>()?;
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", id),
+    )
+    .await?;
+    let release = agent
+        .user
+        .promise_id(&worker, OplogIndex::from_u64(promise_index))
+        .await?;
+    let path = stream_path("gated-output", session, "$result");
+    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(start)
+                        if matches!(&start.invocation,
+                            PublicAgentInvocation::AgentMethodInvocation(method)
+                                if method.method_name == "gated_output")
+                )
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(GatedOutput {
+        worker,
+        release,
+        path,
+    })
+}
+
+async fn assert_cancelled_output(agent: &HttpTestContext, path: &str) -> anyhow::Result<()> {
+    let mut long_poll = agent.base_url.join(path)?;
+    long_poll.query_pairs_mut().append_pair("live", "long-poll");
     let result = agent
         .client
-        .get(agent.base_url.join(&format!("{path}&live=long-poll"))?)
+        .get(long_poll)
         .timeout(Duration::from_secs(3))
         .send()
         .await?;
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert_eq!(header(&result, "stream-closed"), "true");
     assert_eq!(header(&result, "stream-cancelled"), "true");
-    // The method later produces its output; that must not reopen the cancelled slot.
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    let result = agent.client.get(agent.base_url.join(&path)?).send().await?;
-    assert_eq!(result.status(), StatusCode::OK);
-    assert_eq!(header(&result, "stream-closed"), "true");
-    assert_eq!(header(&result, "stream-cancelled"), "true");
-    assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+    for method in [Method::HEAD, Method::GET] {
+        let result = agent
+            .client
+            .request(method.clone(), agent.base_url.join(path)?)
+            .send()
+            .await?;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(header(&result, "stream-closed"), "true");
+        assert_eq!(header(&result, "stream-cancelled"), "true");
+        if method == Method::GET {
+            assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+        }
+    }
     Ok(())
 }
 

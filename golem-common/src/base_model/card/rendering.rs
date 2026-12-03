@@ -170,7 +170,7 @@ where
     })
 }
 
-trait RenderFragment {
+pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
@@ -712,6 +712,7 @@ impl RenderFragment for NetworkResourcePattern {
             Self::SocketAddress { host, port, .. } => {
                 format!("{}:{port}", render_network_host(host))
             }
+            Self::Lookup { host } => render_network_host(host),
         })
     }
 }

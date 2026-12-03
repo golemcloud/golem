@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::builtin_manifest::{InventoryEntry, OPTIONAL_BUILTINS_ENV, inventory};
 use crate::services::application::{ApplicationError, ApplicationService};
 use crate::services::auth::AuthService;
 use crate::services::builtin_artifact::BuiltinArtifactResolver;
@@ -186,6 +187,21 @@ static BUILTIN_EXPORTS: &[BuiltinExportDescriptor] = &[
     },
 ];
 
+/// Splits the exports into those this server provisions and the optional ones it skips
+/// because no source is selected for them. A mandatory export without a source is
+/// provisioned, so resolving its artifact fails startup.
+fn select_exports(
+    has_source: impl Fn(&str) -> bool,
+    inventory: &BTreeMap<String, InventoryEntry>,
+) -> (Vec<BuiltinExportDescriptor>, Vec<BuiltinExportDescriptor>) {
+    BUILTIN_EXPORTS.iter().copied().partition(|descriptor| {
+        has_source(descriptor.artifact_id)
+            || !inventory
+                .get(descriptor.artifact_id)
+                .is_some_and(|entry| entry.optional)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn provision_builtin_tools(
     artifact_resolver: &BuiltinArtifactResolver,
@@ -201,10 +217,10 @@ pub async fn provision_builtin_tools(
     tool_release_service: &Arc<ToolReleaseService>,
     tool_middleware_release_service: &Arc<ToolMiddlewareReleaseService>,
 ) -> anyhow::Result<()> {
-    let (descriptors, unselected): (Vec<_>, Vec<_>) = BUILTIN_EXPORTS
-        .iter()
-        .copied()
-        .partition(|descriptor| artifact_resolver.has_source(descriptor.artifact_id));
+    let (descriptors, unselected) = select_exports(
+        |artifact_id| artifact_resolver.has_source(artifact_id),
+        &inventory()?,
+    );
     for artifact_id in unselected
         .iter()
         .map(|descriptor| descriptor.artifact_id)
@@ -212,7 +228,7 @@ pub async fn provision_builtin_tools(
     {
         tracing::info!(
             artifact_id,
-            "Not provisioning optional built-in; select it with GOLEM_OPTIONAL_BUILTINS"
+            "Not provisioning optional built-in; select it with {OPTIONAL_BUILTINS_ENV}"
         );
     }
     let artifacts = artifact_resolver
@@ -821,6 +837,48 @@ mod tests {
                 assert_eq!(previous, descriptor.artifact_id);
             }
         }
+    }
+
+    #[test]
+    fn only_optional_exports_without_a_source_are_skipped() {
+        let inventory = inventory().unwrap();
+        for descriptor in BUILTIN_EXPORTS {
+            assert!(
+                inventory.contains_key(descriptor.artifact_id),
+                "{} is not in builtin-artifacts.json",
+                descriptor.artifact_id
+            );
+        }
+
+        let (provisioned, skipped) = select_exports(|_| false, &inventory);
+        assert!(
+            skipped
+                .iter()
+                .all(|descriptor| inventory[descriptor.artifact_id].optional)
+        );
+        for descriptor in &provisioned {
+            assert!(!inventory[descriptor.artifact_id].optional);
+        }
+        for default_tool in DEFAULT_TOOLS {
+            assert!(
+                provisioned
+                    .iter()
+                    .any(|descriptor| descriptor.export_name == default_tool.name),
+                "default tool {} is skipped without a source",
+                default_tool.name
+            );
+        }
+
+        let mut marked = inventory;
+        marked.get_mut("bash").unwrap().optional = true;
+        let (provisioned, skipped) = select_exports(|id| id != "bash", &marked);
+        assert!(
+            skipped
+                .iter()
+                .all(|descriptor| descriptor.artifact_id == "bash")
+        );
+        assert!(!skipped.is_empty());
+        assert_eq!(provisioned.len() + skipped.len(), BUILTIN_EXPORTS.len());
     }
 
     #[test]

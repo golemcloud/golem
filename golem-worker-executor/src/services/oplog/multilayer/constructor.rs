@@ -57,6 +57,7 @@ impl CreateOplogConstructor {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogConstructor for CreateOplogConstructor {
     fn shard_epoch(&self) -> Option<ShardEpoch> {
         self.shard_epoch
@@ -75,7 +76,6 @@ impl OplogConstructor for CreateOplogConstructor {
             Err(error)
         };
         let agent_mode = self.agent_mode;
-        let account_id = self.initial_worker_metadata.created_by;
         let fingerprint = self.initial_worker_metadata.fingerprint;
 
         match agent_mode {
@@ -136,7 +136,6 @@ impl OplogConstructor for CreateOplogConstructor {
                 MultiLayerOplog::new(
                     self.owned_agent_id,
                     agent_mode,
-                    account_id,
                     primary,
                     self.service,
                     close,
@@ -152,7 +151,6 @@ impl OplogConstructor for CreateOplogConstructor {
                     &self.service.lower,
                     &self.owned_agent_id,
                     agent_mode,
-                    account_id,
                     self.service.entry_count_limit,
                     &tx,
                     &self.service,

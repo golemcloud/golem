@@ -12,16 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Context;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use bytes::Bytes;
 use golem_client::api::RegistryServiceClient;
-use golem_common::model::agent::{AgentMode, OwnedAgentId, OwnerKind};
+use golem_common::model::agent::{AgentMode, AgentTypeName, OwnedAgentId, OwnerKind};
 use golem_common::model::base64::Base64;
 use golem_common::model::component::{
-    PluginInstallation, PluginInstallationAction, PluginPriority, PluginUninstallation,
+    AgentTypeProvisionConfigUpdate, ComponentProvisionConfigCreation, ComponentUpdate,
+    PluginInstallation, PluginInstallationAction, PluginInstallationUpdate, PluginPriority,
+    PluginUninstallation, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
 use golem_common::model::oplog::PublicOplogEntry;
@@ -31,13 +34,18 @@ use golem_common::model::permission_share::{
 use golem_common::model::plugin_registration::{
     OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
 };
+use golem_common::model::tool::ToolBindingInput;
+use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
 use golem_common::model::{AgentStatus, OplogIndex};
+use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{
     EnvBasedTestDependencies, TestDependencies, WorkerExecutorClusterControl,
     WorkerExecutorClusterControlStub,
 };
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{
+    TestDsl, TestDslExtended, default_test_agent_initial_permissions_for_account,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +56,13 @@ use tracing::Instrument;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 inherit_test_dep!(WorkerExecutorClusterControlStub);
+
+const STANDALONE_PROCESSOR_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(IntoSchema)]
+struct StandaloneProcessorInput {
+    value: String,
+}
 
 // ============================================================================
 // Helpers
@@ -61,7 +76,7 @@ struct BatchCallback {
     #[allow(dead_code)]
     account_id: String,
     #[allow(dead_code)]
-    component_id: String,
+    agent_type: Option<String>,
     first_entry_index: u64,
     entry_count: u64,
     invocations: Vec<InvocationRecord>,
@@ -69,12 +84,40 @@ struct BatchCallback {
     /// plugin after calling `enrich-oplog-entries` on the batch
     #[serde(default)]
     durable_entries: Vec<DurableEntryRecord>,
+    /// The caller that the processor guest observes for this batch
+    caller: CallerRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct CallerRecord {
+    original: PrincipalRecord,
+    immediate: PrincipalRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct PrincipalRecord {
+    kind: String,
+    account_id: Option<String>,
+    agent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct InvocationRecord {
     oplog_index: u64,
     fn_name: String,
+    /// The principal that started the chain, when the start was in the same batch
+    #[serde(default)]
+    original_caller: Option<CallerRoleRecord>,
+    /// The principal that made the call, when the start was in the same batch
+    #[serde(default)]
+    immediate_caller: Option<CallerRoleRecord>,
+}
+
+/// One role of an invocation's caller, as the oplog processor saw it.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct CallerRoleRecord {
+    kind: String,
+    subject: Option<String>,
 }
 
 /// Post-enrichment evidence of a durable host-call entry, as observed by the
@@ -490,6 +533,25 @@ async fn oplog_processor(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
     assert_function_names(&batches, &["agent-initialization", "add", "add", "add"]);
     assert_unique_oplog_indices(&batches);
 
+    // The processor sees the calling account in both roles of the REST invocations.
+    let account = CallerRoleRecord {
+        kind: "account".to_string(),
+        subject: Some(format!("account:{}", user.account_id)),
+    };
+    let adds = batches
+        .iter()
+        .flat_map(|batch| batch.invocations.iter())
+        .filter(|invocation| invocation.fn_name == "add" && invocation.original_caller.is_some())
+        .collect::<Vec<_>>();
+    assert!(
+        !adds.is_empty(),
+        "no invocation with a caller in {batches:?}"
+    );
+    for invocation in adds {
+        assert_eq!(invocation.original_caller.as_ref(), Some(&account));
+        assert_eq!(invocation.immediate_caller.as_ref(), Some(&account));
+    }
+
     // E2: Verify oplog entries exist for the worker
     let oplog = user.get_oplog(&worker_id, OplogIndex::from_u64(0)).await?;
     assert!(!oplog.is_empty(), "Worker oplog should not be empty");
@@ -502,8 +564,8 @@ async fn oplog_processor(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
         "the plugin must have a persisted target"
     );
     for target in &targets {
-        let metadata = user.get_worker_metadata(target).await?;
-        assert_eq!(metadata.owner_kind, OwnerKind::OplogProcessor);
+        // Processor IDs are not agent addresses in the public metadata API.
+        // Read the persisted owner identity from the target's Create entry instead.
         let target_oplog = user.get_oplog(target, OplogIndex::INITIAL).await?;
         let PublicOplogEntry::Create(parameters) = &target_oplog[0].entry else {
             panic!("processor target has no Create entry")
@@ -525,6 +587,209 @@ async fn oplog_processor(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
             )),
             "processor dispatch must not run an agent constructor"
         );
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// The caller of a batch: the installing account and the processed agent
+// ============================================================================
+
+/// One account owns the environment and creates the agent. Another account installs the
+/// processor in that environment. Every batch runs with the installing account as the original
+/// caller and the processed agent as the immediate caller, as the processor guest observes it.
+#[test]
+#[tracing::instrument]
+async fn oplog_processor_runs_as_the_installer_and_the_processed_agent(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    assert_batches_run_as_the_installer(deps, false).await
+}
+
+/// The owner of the environment changes the priority and the parameters of a processor that
+/// another account installed. The installing account stays the installer: the component still
+/// names it, and every batch still runs with it as the original caller.
+#[test]
+#[tracing::instrument]
+async fn oplog_processor_keeps_its_installer_when_another_account_updates_it(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    assert_batches_run_as_the_installer(deps, true).await
+}
+
+/// The account `installer` installs the processor on a component of the account `owner`. With
+/// `owner_updates_the_installation`, the owner then changes the installation. The processor guest
+/// must observe the installer as the original caller of every batch.
+async fn assert_batches_run_as_the_installer(
+    deps: &EnvBasedTestDependencies,
+    owner_updates_the_installation: bool,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let installer = deps.user().await?;
+    let installer_client = installer.registry_service_client().await;
+
+    let environment = format!(
+        "{}/{}/{}",
+        owner.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    let grantee = installer.account_email.as_str();
+    owner
+        .registry_service_client()
+        .await
+        .create_permission_share(
+            &owner.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: installer.account_email.clone(),
+                name: PermissionShareName("plugin-installer-access".to_string()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!("environment({environment}) @ {grantee} : view :"),
+                        format!("environment({environment}) @ {grantee} : view-deployment-plan :"),
+                        format!("environment({environment}) @ {grantee} : deploy :"),
+                        format!("component({environment}/*) @ {grantee} : create : *"),
+                        format!("component({environment}/*) @ {grantee} : view : *"),
+                        format!("component({environment}/*) @ {grantee} : update : *"),
+                        format!("environment.plugin-grant({environment}) @ {grantee} : create : *"),
+                        format!("environment.plugin-grant({environment}) @ {grantee} : view : *"),
+                    ],
+                    lower_negative: Vec::new(),
+                    upper_positive: Vec::new(),
+                    upper_negative: Vec::new(),
+                },
+            },
+        )
+        .await?;
+
+    let (callback_url, received_batches, _http_server) = start_callback_server().await;
+
+    let plugin_component = installer
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let oplog_processor_plugin = installer_client
+        .create_plugin(
+            &installer.account_id.0,
+            &PluginRegistrationCreation {
+                name: "oplog-processor-caller".to_string(),
+                version: "v1".to_string(),
+                description: "A test".to_string(),
+                icon: Base64(Vec::new()),
+                homepage: "none".to_string(),
+                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
+                    component_id: plugin_component.id,
+                    component_revision: plugin_component.revision,
+                }),
+            },
+        )
+        .await?;
+    let oplog_processor_plugin_grant = installer_client
+        .create_environment_plugin_grant(
+            &env.id.0,
+            &EnvironmentPluginGrantCreation {
+                plugin_registration_id: oplog_processor_plugin.id,
+            },
+        )
+        .await?;
+
+    let mut plugin_params = BTreeMap::new();
+    plugin_params.insert("callback-url".to_string(), callback_url.clone());
+    let unplugged_component = owner
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let component = installer
+        .update_component_with(
+            &unplugged_component.id,
+            unplugged_component.revision,
+            None,
+            Some(BTreeMap::from([(
+                AgentTypeName("Repository".to_string()),
+                AgentTypeProvisionConfigUpdate {
+                    plugin_updates: vec![PluginInstallationAction::Install(PluginInstallation {
+                        environment_plugin_grant_id: oplog_processor_plugin_grant.id,
+                        priority: PluginPriority(0),
+                        parameters: plugin_params,
+                    })],
+                    ..Default::default()
+                },
+            )])),
+            Vec::new(),
+        )
+        .await?;
+
+    let component = if owner_updates_the_installation {
+        let updated = owner
+            .update_component_with(
+                &component.id,
+                component.revision,
+                None,
+                Some(BTreeMap::from([(
+                    AgentTypeName("Repository".to_string()),
+                    AgentTypeProvisionConfigUpdate {
+                        plugin_updates: vec![PluginInstallationAction::Update(
+                            PluginInstallationUpdate {
+                                environment_plugin_grant_id: oplog_processor_plugin_grant.id,
+                                new_priority: Some(PluginPriority(1)),
+                                new_parameters: Some(BTreeMap::from([
+                                    ("callback-url".to_string(), callback_url.clone()),
+                                    ("updated".to_string(), "yes".to_string()),
+                                ])),
+                            },
+                        )],
+                        ..Default::default()
+                    },
+                )])),
+                Vec::new(),
+            )
+            .await?;
+        // The update is in effect, and it did not change the installer.
+        let plugins = &updated.metadata.agent_type_provision_configs
+            [&AgentTypeName("Repository".to_string())]
+            .plugins;
+        assert_eq!(plugins.len(), 1, "{plugins:?}");
+        assert_eq!(plugins[0].priority, PluginPriority(1));
+        assert_eq!(
+            plugins[0].parameters.get("updated").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(plugins[0].installed_by, installer.account_id);
+        updated
+    } else {
+        component
+    };
+
+    let repo_id = agent_key!("Repository", "installer-caller");
+    let worker_id = owner.start_agent(&component.id, repo_id.clone()).await?;
+    owner
+        .invoke_and_await_agent(
+            &component,
+            &repo_id,
+            "add",
+            data_value!("G1000", "Golem T-Shirt M"),
+        )
+        .await?;
+
+    let batches = wait_for_invocations(&received_batches, 2, Duration::from_secs(300)).await;
+    let expected = CallerRecord {
+        original: PrincipalRecord {
+            kind: "account".to_string(),
+            account_id: Some(installer.account_id.0.to_string()),
+            agent_id: None,
+        },
+        immediate: PrincipalRecord {
+            kind: "agent".to_string(),
+            account_id: None,
+            agent_id: Some(worker_id.agent_id.to_string()),
+        },
+    };
+    for batch in &batches {
+        assert_eq!(batch.source_worker_id, worker_id.agent_id.to_string());
+        assert_eq!(batch.caller, expected);
     }
 
     Ok(())
@@ -796,12 +1061,12 @@ async fn oplog_processor_p3_entries(deps: &EnvBasedTestDependencies) -> anyhow::
     let all_batches = wait_for_invocations(&received_batches, 5, Duration::from_secs(300)).await;
     let batches: Vec<BatchCallback> = all_batches
         .iter()
-        .filter(|b| b.source_worker_id.contains("HttpClient2"))
+        .filter(|b| b.source_worker_id == worker_id.agent_id.to_string())
         .cloned()
         .collect();
     let cancel_batches: Vec<BatchCallback> = all_batches
         .iter()
-        .filter(|b| b.source_worker_id.contains("HttpClient4"))
+        .filter(|b| b.source_worker_id == cancel_worker_id.agent_id.to_string())
         .cloned()
         .collect();
 
@@ -1093,6 +1358,254 @@ async fn oplog_processor_in_different_env_after_unregistering(
     Ok(())
 }
 
+#[test]
+#[tracing::instrument]
+#[test_r::timeout("4m")]
+async fn standalone_tool_oplog_processors_exclude_component_baseline(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = user.registry_service_client().await;
+    let (tool_url, tool_batches, _tool_server) = start_callback_server().await;
+    let (middleware_url, middleware_batches, _middleware_server) = start_callback_server().await;
+    let (baseline_url, baseline_batches, _baseline_server) = start_callback_server().await;
+    let processor = user
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let mut installations = Vec::new();
+    for (name, url) in [
+        ("tool", tool_url),
+        ("middleware", middleware_url),
+        ("baseline", baseline_url),
+    ] {
+        let plugin = client
+            .create_plugin(
+                &user.account_id.0,
+                &PluginRegistrationCreation {
+                    name: format!("standalone-{name}"),
+                    version: "v1".into(),
+                    description: "Standalone processor recipient".into(),
+                    icon: Base64(Vec::new()),
+                    homepage: "none".into(),
+                    spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
+                        component_id: processor.id,
+                        component_revision: processor.revision,
+                    }),
+                },
+            )
+            .await?;
+        let grant = client
+            .create_environment_plugin_grant(
+                &env.id.0,
+                &EnvironmentPluginGrantCreation {
+                    plugin_registration_id: plugin.id,
+                },
+            )
+            .await?;
+        installations.push(PluginInstallation {
+            environment_plugin_grant_id: grant.id,
+            priority: PluginPriority(0),
+            parameters: BTreeMap::from([("callback-url".into(), url)]),
+        });
+    }
+    let provision = |installation| ToolProvisionConfigUpdate {
+        config: None,
+        env: None,
+        plugin_updates: vec![PluginInstallationAction::Install(installation)],
+        files_to_add_or_update: BTreeMap::new(),
+        files_to_remove: Vec::new(),
+        file_permission_updates: BTreeMap::new(),
+    };
+    let caller = user
+        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
+        .name("standalone-processors:caller")
+        .store()
+        .await?;
+    let provider = user
+        .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+        .name("standalone-processors:provider")
+        .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
+        .store()
+        .await?;
+    let middleware = user
+        .component(&env.id, "golem_it_tool_streaming_rust_middleware_release")
+        .store()
+        .await?;
+    let middleware_name = "streaming-universal-pass-through";
+    let empty_update = |revision| ComponentUpdate {
+        current_revision: revision,
+        package_metadata: None,
+        config_schema: None,
+        component_provision_config: None,
+        agent_types: None,
+        agent_type_provision_config_updates: None,
+        tools: None,
+        tool_deployment_config_updates: None,
+        tool_middlewares: None,
+        tool_middleware_provision_config_updates: None,
+        allow_incompatible_config: false,
+    };
+    let mut update = empty_update(middleware.revision);
+    update.tool_middleware_provision_config_updates = Some(BTreeMap::from([(
+        middleware_name.try_into().unwrap(),
+        provision(installations[1].clone()),
+    )]));
+    client
+        .update_component(&middleware.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
+        .await?;
+    let mut update = empty_update(caller.revision);
+    update.component_provision_config = Some(ComponentProvisionConfigCreation {
+        initial_permissions: default_test_agent_initial_permissions_for_account(
+            user.account_email.clone(),
+        ),
+        plugin_installations: vec![installations[2].clone()],
+        ..Default::default()
+    });
+    client
+        .update_component(&caller.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
+        .await?;
+    let mut update = empty_update(provider.revision);
+    update.tool_deployment_config_updates = Some(BTreeMap::from([(
+        "streaming".try_into().unwrap(),
+        ToolDeploymentConfigUpdate {
+            provision: Some(provision(installations[0].clone())),
+            environment_binding: Default::default(),
+            component_bindings: Some(BTreeMap::from([(
+                caller.component_name.clone(),
+                ToolBindingInput {
+                    middleware: Some(vec![ToolMiddlewareInstallation {
+                        name: middleware_name.try_into().unwrap(),
+                        version: None,
+                        parameters: golem_common::model::json::NormalizedJsonValue::new(
+                            serde_json::json!({}),
+                        ),
+                        account: None,
+                        secret_keys_readable: None,
+                        secret_keys_revealable: None,
+                        filesystem_access: Default::default(),
+                    }]),
+                    ..Default::default()
+                },
+            )])),
+            agent_bindings: None,
+        },
+    )]));
+    client
+        .update_component(&provider.id.0, &update, None::<Vec<u8>>, None::<Vec<u8>>)
+        .await?;
+    user.deploy_environment(env.id).await?;
+
+    let input: ExternalTypedSchemaValue = StandaloneProcessorInput {
+        value: "processor-recipients".into(),
+    }
+    .into_typed_schema_value()?
+    .try_into()
+    .map_err(anyhow::Error::msg)?;
+    let service = deps.worker_service();
+    let response = service
+        .base_http_client()
+        .await
+        .post(format!(
+            "http://{}:{}/v1/runtime/envs/{}/invoke-tool",
+            service.http_host(),
+            service.http_port(),
+            env.id,
+        ))
+        .bearer_auth(user.token.secret())
+        .header("Idempotency-Key", "standalone-processors")
+        .json(&serde_json::json!({
+            "componentId": caller.id,
+            "toolName": "streaming", "commandPath": ["no-stream"],
+            "input": input, "mode": "await",
+        }))
+        .send()
+        .await?;
+    let status = response.status();
+    let invocation_id = response
+        .headers()
+        .get("Golem-Invocation-Id")
+        .context("standalone invocation receipt")?
+        .to_str()?
+        .parse::<golem_common::model::OwnedInvocationId>()
+        .map_err(anyhow::Error::msg)?;
+    let body = response.text().await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "standalone invocation returned {status}: {body}"
+    );
+    assert!(body.contains("no-stream:processor-recipients"), "{body}");
+
+    wait_for_invocations(&tool_batches, 1, STANDALONE_PROCESSOR_CALLBACK_TIMEOUT).await;
+    wait_for_invocations(
+        &middleware_batches,
+        1,
+        STANDALONE_PROCESSOR_CALLBACK_TIMEOUT,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let tool = tool_batches.lock().unwrap().clone();
+    let middleware = middleware_batches.lock().unwrap().clone();
+    assert_function_names(&tool, &["external-tool"]);
+    assert_function_names(&middleware, &["external-tool"]);
+    assert_unique_oplog_indices(&tool);
+    assert_unique_oplog_indices(&middleware);
+    assert_eq!(tool[0].source_worker_id, middleware[0].source_worker_id);
+    assert_eq!(tool[0].agent_type, None);
+    let source = OwnedAgentId {
+        environment_id: env.id,
+        agent_id: tool[0].source_worker_id.parse()?,
+    };
+    let oplog = user.get_oplog(&source, OplogIndex::INITIAL).await?;
+    let PublicOplogEntry::Create(create) = &oplog[0].entry else {
+        panic!("standalone source has no Create entry")
+    };
+    assert_eq!(create.owner_kind, OwnerKind::StandaloneTool);
+    assert_eq!(
+        create.standalone_tool.as_ref().unwrap().invocation_id,
+        invocation_id.id()
+    );
+    assert_eq!(
+        create
+            .initial_active_plugins
+            .iter()
+            .map(|plugin| plugin.environment_plugin_grant_id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            installations[0].environment_plugin_grant_id,
+            installations[1].environment_plugin_grant_id,
+        ])
+    );
+    let finishes: Vec<_> = oplog
+        .iter()
+        .filter_map(|entry| {
+            matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                .then_some(entry.oplog_index.as_u64())
+        })
+        .collect();
+    for batches in [&tool, &middleware] {
+        assert!(batches.iter().all(|batch| {
+            batch.source_worker_id == tool[0].source_worker_id && batch.agent_type.is_none()
+        }));
+        assert_eq!(
+            batches
+                .iter()
+                .flat_map(|batch| batch
+                    .invocations
+                    .iter()
+                    .map(|invocation| invocation.oplog_index))
+                .collect::<Vec<_>>(),
+            finishes
+        );
+    }
+    assert!(
+        baseline_batches.lock().unwrap().is_empty(),
+        "component baseline must not receive standalone tool entries"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // E3: Executor crash after confirmed flush — no entry loss or duplicates
 // ============================================================================
@@ -1345,11 +1858,11 @@ async fn oplog_processor_crash_stress(
     cluster_control
         .restart_all_with_env_vars(vec![
             (
-                "GOLEM__OPLOG__PLUGIN_MAX_COMMIT_COUNT".to_string(),
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__PLUGIN_MAX_COMMIT_COUNT".to_string(),
                 "100000".to_string(),
             ),
             (
-                "GOLEM__OPLOG__PLUGIN_MAX_ELAPSED_TIME".to_string(),
+                "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__PLUGIN_MAX_ELAPSED_TIME".to_string(),
                 "3600s".to_string(),
             ),
         ])

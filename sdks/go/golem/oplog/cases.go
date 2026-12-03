@@ -30,10 +30,14 @@ const (
 	Cancelled = oplogwit.PublicOplogEntryCancelled
 	// The agent has been invoked
 	AgentInvocationStarted = oplogwit.PublicOplogEntryAgentInvocationStarted
+	// The export returned a value before its returned streams ended.
+	AgentInvocationReturned = oplogwit.PublicOplogEntryAgentInvocationReturned
 	// The agent has completed an invocation
 	AgentInvocationFinished = oplogwit.PublicOplogEntryAgentInvocationFinished
 	// A method failed without failing the agent.
 	AgentInvocationFailed = oplogwit.PublicOplogEntryAgentInvocationFailed
+	// The background work of an agent invocation ended after its result was recorded
+	AgentInvocationSettled = oplogwit.PublicOplogEntryAgentInvocationSettled
 	// Agent suspended
 	Suspend = oplogwit.PublicOplogEntrySuspend
 	// Agent failed
@@ -136,4 +140,7 @@ const (
 	// The agent released a host resource and its span closed; the release is not a
 	// durable call
 	SpanClosed = oplogwit.PublicOplogEntrySpanClosed
+	// An ordering point of a filesystem operation took place at this point in the
+	// recorded execution
+	FilesystemOrderingPoint = oplogwit.PublicOplogEntryFilesystemOrderingPoint
 )

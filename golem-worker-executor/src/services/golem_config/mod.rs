@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use figment::Figment;
-use figment::providers::{Format, Toml};
 use golem_common::SafeDisplay;
-use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples, RedisConfig};
+use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples};
 use golem_common::model::RetryConfig;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::tracing::TracingConfig;
@@ -70,8 +68,8 @@ pub use services::{
 mod storage;
 pub use storage::{
     IndexedStorageConfig, IndexedStorageInMemoryConfig, IndexedStorageKVStoreMultiSqliteConfig,
-    IndexedStorageKVStoreRedisConfig, IndexedStorageKVStoreSqliteConfig,
-    IndexedStorageMultiSqliteConfig, IndexedStoragePostgresConfig, KeyValueStorageConfig,
+    IndexedStorageKVStoreSqliteConfig, IndexedStorageMultiSqliteConfig,
+    IndexedStoragePostgresConfig, KeyValueStorageCacheConfig, KeyValueStorageConfig,
     KeyValueStorageInMemoryConfig, KeyValueStorageInnerConfig, KeyValueStorageMultiSqliteConfig,
     KeyValueStorageNamespaceRoutedConfig, KeyValueStoragePostgresConfig, SchedulerStorageConfig,
     SchedulerStorageInMemoryConfig, SchedulerStoragePostgresConfig,
@@ -130,6 +128,8 @@ pub struct GolemConfig {
     pub agent_status_checkpoint: AgentStatusCheckpointConfig,
     #[serde(default)]
     pub invocation_results: InvocationResultsConfig,
+    #[serde(with = "humantime_serde")]
+    pub standalone_tool_invocation_retention: Duration,
     pub scheduler: SchedulerConfig,
     pub public_worker_api: WorkerServiceGrpcConfig,
     pub memory: MemoryConfig,
@@ -297,6 +297,11 @@ impl SafeDisplay for GolemConfig {
             "{}",
             self.invocation_results.to_safe_string_indented()
         );
+        let _ = writeln!(
+            &mut result,
+            "standalone_tool_invocation_retention: {:?}",
+            self.standalone_tool_invocation_retention
+        );
         let _ = writeln!(&mut result, "scheduler:");
         let _ = writeln!(&mut result, "{}", self.scheduler.to_safe_string_indented());
         let _ = writeln!(&mut result, "public worker api:");
@@ -445,6 +450,7 @@ impl Default for GolemConfig {
             agent_status_flush: AgentStatusFlushConfig::default(),
             agent_status_checkpoint: AgentStatusCheckpointConfig::default(),
             invocation_results: InvocationResultsConfig::default(),
+            standalone_tool_invocation_retention: Duration::from_secs(7 * 24 * 60 * 60),
             public_worker_api: WorkerServiceGrpcConfig::default(),
             memory: MemoryConfig::default(),
             filesystem_storage: FilesystemStorageConfig::default(),
@@ -514,13 +520,6 @@ impl GolemConfig {
 }
 
 impl GolemConfig {
-    pub fn from_file(path: &str) -> Self {
-        Figment::new()
-            .merge(Toml::file(path))
-            .extract()
-            .expect("Failed to parse config")
-    }
-
     pub fn http_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind_address, self.http_port)
     }
@@ -562,12 +561,8 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
     fn examples() -> Vec<ConfigExample<GolemConfig>> {
         vec![
             (
-                "with redis indexed_storage and s3 blob storage",
+                "with s3 blob storage",
                 Self {
-                    key_value_storage: KeyValueStorageConfig::InMemory(
-                        KeyValueStorageInMemoryConfig {},
-                    ),
-                    indexed_storage: IndexedStorageConfig::Redis(RedisConfig::default()),
                     blob_storage: BlobStorageConfig::default_s3(),
                     ..Self::default()
                 },
@@ -602,4 +597,5 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
 
 pub fn make_config_loader() -> ConfigLoader<GolemConfig> {
     ConfigLoader::new_with_examples(Path::new("config/worker-executor.toml"))
+        .for_service("worker_executor")
 }

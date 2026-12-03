@@ -16,6 +16,7 @@ package tool_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -215,6 +216,35 @@ func TestRunCommandLineProjectsACallAsAProcess(t *testing.T) {
 				t.Errorf("the call carried stdin %q, want none", *gotStdin)
 			case c.wantStdin != "" && (gotStdin == nil || *gotStdin != c.wantStdin):
 				t.Errorf("the call carried stdin %v, want %q", gotStdin, c.wantStdin)
+			}
+		})
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout closed") }
+
+// Output the process prints itself and fails to write is a failure, as a
+// failed copy of a command's own output is.
+func TestRunCommandLineReportsAFailedWrite(t *testing.T) {
+	client := procTool(t)
+	cases := []struct {
+		name string
+		args []string
+		call tool.ScriptedCall
+	}{
+		{"help", []string{"status", "--help"}, tool.ScriptedCall{}},
+		{"text result", []string{"name"}, tool.ScriptedCall{Result: result("hello")}},
+		{"structured result", []string{"describe"}, tool.ScriptedCall{Result: result(ProcReport{Name: "a", Size: 1})}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tool.ScriptToolCalls(t, func([]string, io.Reader) tool.ScriptedCall { return c.call })
+			var stderr bytes.Buffer
+			code := client.RunCommandLine(c.args, nil, nil, failingWriter{}, &stderr)
+			if code != 1 || stderr.String() != "stdout closed\n" {
+				t.Errorf("got %d, stderr %q; want 1, %q", code, stderr.String(), "stdout closed\n")
 			}
 		})
 	}

@@ -1,4 +1,94 @@
 ///|
+pub impl IntoSchema for Json with fn type_id() {
+  "json"
+}
+
+///|
+pub impl IntoSchema for Json with fn register_in(_builder) {
+  @model.schema_type(@model.Json)
+}
+
+///|
+pub impl IntoSchema for Json with fn to_value(self) {
+  @model.SchemaValue::Json(self.stringify())
+}
+
+///|
+pub impl FromSchema for Json with fn from_value(value) {
+  match value {
+    @model.SchemaValue::Json(text) => parse_json_value(text)
+    _ => raise FromSchemaError::Custom("expected JSON value")
+  }
+}
+
+///|
+/// Parse one JSON leaf with at most 127 nested arrays or objects.
+pub fn parse_json_value(text : String) -> Json raise FromSchemaError {
+  let mut depth = 0
+  let mut in_string = false
+  let mut escaped = false
+  for c in text {
+    if in_string {
+      if escaped {
+        escaped = false
+      } else if c == '\\' {
+        escaped = true
+      } else if c == '"' {
+        in_string = false
+      }
+    } else {
+      match c {
+        '"' => in_string = true
+        '[' | '{' => {
+          depth += 1
+          if depth > 127 {
+            raise FromSchemaError::Custom(
+              "JSON nesting exceeds maximum depth of 127",
+            )
+          }
+        }
+        ']' | '}' => if depth > 0 { depth -= 1 }
+        _ => ()
+      }
+    }
+  }
+  @json.parse(text) catch {
+    error => raise FromSchemaError::Custom(error.to_string())
+  }
+}
+
+///|
+/// Check a native JSON leaf before recursively serializing it.
+pub fn validate_json_depth(value : Json) -> Unit raise FromSchemaError {
+  fn visit(value : Json, depth : Int32) -> Unit raise FromSchemaError {
+    match value {
+      Array(values) => {
+        if depth == 127 {
+          raise FromSchemaError::Custom(
+            "JSON nesting exceeds maximum depth of 127",
+          )
+        }
+        for value in values {
+          visit(value, depth + 1)
+        }
+      }
+      Object(fields) => {
+        if depth == 127 {
+          raise FromSchemaError::Custom(
+            "JSON nesting exceeds maximum depth of 127",
+          )
+        }
+        for _, value in fields {
+          visit(value, depth + 1)
+        }
+      }
+      _ => ()
+    }
+  }
+  visit(value, 0)
+}
+
+///|
 pub(all) struct Path {
   value : String
 } derive(Debug, Eq, Hash)

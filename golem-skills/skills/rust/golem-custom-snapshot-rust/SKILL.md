@@ -156,7 +156,7 @@ impl CounterWithSnapshotAgent for CounterImpl {
 - When custom implementations are present, automatic serde-based snapshotting is bypassed.
 - `save_snapshot` returns `Result<Vec<u8>, String>` — the bytes are the snapshot payload.
 - `load_snapshot` is an associated restoration factory. It receives `Vec<u8>` and `SnapshotRestoreContext`, then returns a complete `Self` in `Result<Self, String>`.
-- Restoration does not call `new`. Use the context's `parameters`, `principal`, `agent_type`, and `agent_id` fields to reconstruct identity-dependent state. Agent config can be read through `Config::<T>::new().get()` while restoring.
+- Restoration does not call `new`. Use the context's `parameters`, `agent_type`, and `agent_id` fields to reconstruct identity-dependent state. A snapshot holds no caller: to remember the agent's creator, keep `ctx.caller().original().principal_ref()` (a `PrincipalRef`) in the state you save. Agent config can be read through `Config::<T>::new().get()` while restoring.
 - `parameters` is a `SchemaValueTree`. Pass it to `DirectAgentInput::new`, call `take::<T>()` once for each constructor parameter in declaration order, then call `finish()` to reject extra values and incomplete wire data. Each method returns a `WireError` on malformed input.
 - Both methods are `async` — they can perform asynchronous operations during serialization/deserialization.
 - Returning `Err` from `load_snapshot` rejects the incomplete instance. A manual update fails and remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the agent stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the agent fails.
@@ -180,6 +180,31 @@ async fn load_snapshot(
 
 Do not initialize an ordinary instance and mutate it after loading. Construct and return the complete restored `Self`; the SDK installs it only after the factory succeeds.
 
+## A Restored Agent Must Behave Like the Live Agent
+
+After `load_snapshot`, Golem replays the invocations recorded after the snapshot and compares every result with the oplog. The restored agent must give exactly the results that the live agent gave, for every later method result and host call. When a result differs, the replay diverges with `Unexpected oplog entry at <index>: expected …, got …`, and the error names the oplog index of the snapshot that the failing replay started from, if any, and the oplog indexes of the snapshots that recovery rejected before it. After an automatic snapshot, Golem rejects the snapshot and tries an older restore point. But once the agent has run live from a faulty restore, for example after a restart right after a snapshot, no older restore point reproduces the results it recorded, and the agent fails with a `Recovery` error, possibly long after the snapshot was taken.
+
+So `load_snapshot` must rebuild every value that a later result depends on in the same way as the live code keeps it. This also applies to the automatic serde snapshotting when fields use `#[serde(skip)]` or a custom deserializer. Common mistakes:
+
+- **Derived or cached values computed differently on load.** Live code keeps `approx_bytes += row.len()` for each write, but `load_snapshot` sets `approx_bytes = bytes.len()`. Recompute the value from the restored data with the live formula, or save it.
+- **Fields that `save_snapshot` leaves out**, so that `load_snapshot` resets them.
+- **Approximate counters or statistics** that `load_snapshot` resets or estimates.
+- **Order-dependent results**: a `HashMap` or `HashSet` whose iteration order differs after the rebuild, or a sort without a total order. Use `BTreeMap`/`BTreeSet` or sort by a complete key when the order reaches a result.
+
+Test restoration by behavior. Keep the encoding and decoding in plain functions over the state, apply the same operations to a live state and to the state decoded from its encoding, and compare the results of every method that reads state:
+
+```rust
+#[test]
+fn restored_state_behaves_like_live_state() {
+    let mut live = State::default();
+    live.add("a");
+    let mut restored = State::decode(&live.encode()).unwrap();
+    assert_eq!(restored.add("bb"), live.add("bb"));
+}
+```
+
+Comparing `save(load(save(x)))` with `save(x)` is not enough: it does not find a value that `save_snapshot` leaves out.
+
 ## Agent Files
 
 A snapshot holds only the agent's in-memory state: the serde form of the agent, or the bytes that `save_snapshot` returns. It does not hold the files that the agent wrote.
@@ -188,14 +213,14 @@ A snapshot holds only the agent's in-memory state: the serde form of the agent, 
 - Do not write files in `save_snapshot` or `load_snapshot`, and do not copy file contents into the snapshot to keep them. Golem does not run `save_snapshot` again in a replay, and `load_snapshot` runs in read-only mode.
 - On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## Best Practices
 
 1. **Prefer automatic (serde) snapshotting** unless you need a compact binary format or cross-version migration logic.
 2. **Keep snapshots small** — large snapshots impact recovery and update time.
 3. **Version your snapshot format** — include a version byte or tag so `load_snapshot` can handle snapshots from older versions.
-4. **Test round-trips** — verify that `save_snapshot` → `load_snapshot` produces equivalent state without calling `new`.
+4. **Test round-trips by behavior** — verify that the state that `load_snapshot` returns, without calling `new`, gives the same method results as the live state. See [A Restored Agent Must Behave Like the Live Agent](#a-restored-agent-must-behave-like-the-live-agent).
 5. **Handle migration** — when the state schema changes between versions, `load_snapshot` in the new version should be able to parse snapshots from the old version.
 
 ## Project Template

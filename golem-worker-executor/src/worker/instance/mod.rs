@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::entity_slot::{EntitySlot, EntitySlotRegistration};
+use super::file_locks::OwnerFileLocks;
 use super::invocation::{interrupt_kind_in, resource_capacity_error};
 use super::owner_lane::OwnerLane;
 use super::owner_wallet::{OwnerWallet, WalletBaseline};
@@ -20,8 +21,8 @@ use super::state_actor::OwnerCommitController;
 use super::tasks::RuntimeAppendTasks;
 use super::{ObservedPrimaryStore, Worker};
 use crate::durable_host::durability::GuestTaskContext;
-use crate::durable_host::replay_state::ReplayState;
-use crate::durable_host::tool::operation::{DeferredAdmissionTable, OwnerToolOperations};
+use crate::durable_host::replay_state::{ReplayOverlap, ReplayState};
+use crate::durable_host::tool::operation::OwnerToolOperations;
 use crate::model::{ExecutionStatus, FailureProvenance};
 use crate::services::active_agents::WorkerComponentCharge;
 use crate::services::agent_filesystem::FilesystemGenerationHandle;
@@ -32,6 +33,8 @@ use crate::services::resource_limits::{
 use crate::services::{HasActiveAgents, HasComponentService, HasWasmtimeEngine};
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
+#[cfg(any(test, feature = "test-utils"))]
+use golem_common::model::InterruptKind;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::entity::{
     EntityActivation, EntityInvocationScope, ExecutableTarget, FilesystemCapability,
@@ -39,8 +42,6 @@ use golem_common::model::entity::{
 };
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::regions::DeletedRegions;
-#[cfg(any(test, feature = "test-utils"))]
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component as ComponentMetadata;
 use std::future::Future;
@@ -297,9 +298,9 @@ pub struct OwnerExecution {
     append_tasks: Arc<Mutex<Arc<RuntimeAppendTasks>>>,
     commit: Arc<OwnerCommitController>,
     lane: OwnerLane,
+    file_locks: OwnerFileLocks,
     primary_tail_work: crate::durable_host::tail_work::TailWorkTracker,
     tool_operations: Arc<OwnerToolOperations>,
-    deferred_tool_admission: Arc<DeferredAdmissionTable>,
     #[cfg(any(test, feature = "test-utils"))]
     monotonic_clock_start_gate: Mutex<Option<Arc<ClockNowGate>>>,
 }
@@ -368,9 +369,9 @@ impl OwnerExecution {
             append_tasks,
             commit,
             lane,
+            file_locks: OwnerFileLocks::default(),
             tool_operations: OwnerToolOperations::new(),
             primary_tail_work,
-            deferred_tool_admission: Arc::new(DeferredAdmissionTable::default()),
             #[cfg(any(test, feature = "test-utils"))]
             monotonic_clock_start_gate: Mutex::new(None),
         }
@@ -392,6 +393,10 @@ impl OwnerExecution {
         self.lane.clone()
     }
 
+    pub fn file_locks(&self) -> &OwnerFileLocks {
+        &self.file_locks
+    }
+
     pub fn tool_operation_metadata(&self) -> crate::durable_host::tool::ToolOperationSetMetadata {
         self.tool_operations.metadata()
     }
@@ -404,10 +409,6 @@ impl OwnerExecution {
         &self,
     ) -> crate::durable_host::tail_work::TailWorkTracker {
         self.primary_tail_work.clone()
-    }
-
-    pub(crate) fn deferred_tool_admission(&self) -> Arc<DeferredAdmissionTable> {
-        self.deferred_tool_admission.clone()
     }
 
     /// Installs a fresh owner replay cursor. Lifecycle recovery uses the returned cursor through
@@ -429,12 +430,21 @@ impl OwnerExecution {
             .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
             .await?;
         let horizon = self.oplog.current_oplog_index().await;
+        let overlap = self
+            .generation
+            .read()
+            .await
+            .as_ref()
+            .map_or(ReplayOverlap::SERIAL, |generation| {
+                generation.replay.overlap()
+            });
         self.install_replay_generation_locked(
             deleted_regions,
             initial_snapshot_skip_end,
             baseline,
             horizon,
             self.wallet().await?.tasks.clone(),
+            overlap,
             &boundary,
         )
         .await
@@ -447,6 +457,7 @@ impl OwnerExecution {
         baseline: WalletBaseline,
         horizon: OplogIndex,
         tasks: super::tasks::WorkerTasks,
+        overlap: ReplayOverlap,
         _boundary: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(generation) = self.generation.read().await.as_ref() {
@@ -463,7 +474,6 @@ impl OwnerExecution {
         .await?;
         self.tool_operations.join_owner_failure_cleanup().await?;
         self.tool_operations.begin_generation()?;
-        self.deferred_tool_admission.begin_generation()?;
         let status = self.commit.repaired_status().await?;
         let mut generation = self.generation.write().await;
         wallet.activate_interest().await;
@@ -478,6 +488,7 @@ impl OwnerExecution {
             self.tool_operations.clone(),
             horizon,
             Some(wallet.clone()),
+            overlap,
         )
         .await
         .inspect_err(|_| wallet.retire())?;
@@ -487,6 +498,8 @@ impl OwnerExecution {
             .inspect_err(|_| wallet.retire())?;
         *generation = Some(OwnerReplayGeneration { replay, wallet });
         *self.append_tasks.lock().unwrap() = append_tasks;
+        // The reconstructed Store runs no invocation until its loop begins one.
+        self.primary_tail_work.end_invocation();
         // Observation state follows the existing replay generation. Old Store callbacks retain
         // the old coordinator and cannot alter eligibility of the reconstructed generation.
         *self.suspension.lock().unwrap() = super::suspension::OwnerSuspension::new();
@@ -538,6 +551,47 @@ impl OwnerExecution {
             .await?;
         drop(reconstruction);
         Ok(())
+    }
+
+    /// The wallet pin an invocation admitted now records: the current wallet's identity,
+    /// generation and cards.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_current_wallet_pin(
+        &self,
+    ) -> Result<golem_common::model::card::InvocationWalletPin, WorkerExecutorError> {
+        use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
+        let wallet = self.wallet().await?.snapshot();
+        Ok(InvocationWalletPin {
+            wallet_token: WalletVersionToken {
+                wallet_id_hash: wallet.wallet_id_hash,
+                generation: wallet.generation,
+            },
+            pinned_card_ids: wallet.cards.keys().copied().collect(),
+            scope_card_id: None,
+        })
+    }
+
+    /// Replays the `AgentInvocationStarted` at `anchor` through the production reader, as the
+    /// primary Store does before it replays the invocation.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_replay_invocation_started(
+        &self,
+        anchor: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        match self
+            .replay()
+            .await?
+            .get_oplog_entry_agent_invocation_started()
+            .await?
+        {
+            Some(started) if started.oplog_index == anchor => Ok(()),
+            other => Err(WorkerExecutorError::runtime(format!(
+                "expected to replay the AgentInvocationStarted at {anchor}, got {:?}",
+                other.map(|started| started.oplog_index)
+            ))),
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -931,16 +985,17 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         let engine = owner.engine();
         let mut store = ObservedPrimaryStore::new(&engine, context, self.release_scope.as_ref());
         let guest_imports = store.data().durable_ctx().guest_imports.clone();
+        let attribution = store.data().durable_ctx().attribution.clone();
         let runtime = super::suspension::RuntimeStore::with_guest_imports(
             self.owner_execution.suspension(),
             guest_imports.clone(),
+            attribution.clone(),
         );
         store.data_mut().durable_ctx_mut().runtime_suspension = Some(runtime.clone());
         store
             .as_context_mut()
             .set_runtime_observer(runtime)
             .map_err(anyhow::Error::from)?;
-        let attribution = store.data().durable_ctx().attribution.clone();
         store.as_context_mut().task_group_hook(attribution.hook());
         let fuel_metering = store.data().fuel_metering_enabled();
         store.call_hook(move |mut store, boundary| {
@@ -948,12 +1003,21 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             // the import's host code runs; see `GuestImportNumbering`.
             match boundary {
                 CallHook::CallingHost => {
-                    if attribution.resolve().is_none() {
+                    let invocation = attribution.resolve();
+                    if invocation.is_none() {
                         error!(
                             agent_id = %store.data().agent_id(),
                             "A guest host call has no attributed invocation"
                         );
                     }
+                    // The export's return, which the export future's waker signals inside
+                    // `task.return`, cuts off the invocation's scope card at its next host call.
+                    // A call made before keeps the authority it was made with.
+                    let before_cut_off = store
+                        .data_mut()
+                        .durable_ctx_mut()
+                        .host_call_made_before_cut_off(invocation);
+                    attribution.mark_next_import_before_cut_off(before_cut_off);
                     let custom_invocation_scope = store
                         .as_context()
                         .guest_task_context::<GuestTaskContext>()?
@@ -1367,15 +1431,10 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
         (self.instance, self.store.into_inner())
     }
 
-    pub(crate) async fn prepare_tool_parent_end(
-        &mut self,
-        parent: crate::worker::owner_lane::OwnerInvocationId,
-    ) -> Result<(), WorkerExecutorError> {
-        let errors = crate::durable_host::tool::prepare_tool_parent_end(
-            &mut self.store.as_context_mut(),
-            parent,
-        )
-        .await;
+    pub(crate) async fn prepare_tool_parent_end(&mut self) -> Result<(), WorkerExecutorError> {
+        let errors =
+            crate::durable_host::tool::prepare_tool_parent_end(&mut self.store.as_context_mut())
+                .await;
         self.classify_finalization_errors(errors).await
     }
 
@@ -1657,11 +1716,12 @@ mod tests {
 
     #[test]
     fn epoch_capacity_trap_retains_raw_suspend_only_for_resource_exhaustion() {
+        use golem_common::model::InterruptKind;
         use golem_common::model::agent::AgentMode;
         use golem_common::model::oplog::{
             EphemeralCannotSuspendError, EphemeralFuelExhaustedError,
         };
-        use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
 
         for exhaustion in [
             AgentError::EphemeralCannotSuspend(EphemeralCannotSuspendError {
@@ -1692,11 +1752,12 @@ mod tests {
     #[timeout("10s")]
     async fn instantiation_error_classification_recognises_host_call_interruption()
     -> anyhow::Result<()> {
+        use golem_common::model::InterruptKind;
         use golem_common::model::Timestamp;
         use golem_common::model::entity::{AgentEntity, OwnerRuntime};
         use golem_common::model::oplog::EphemeralCannotSuspendError;
         use golem_common::model::tool::ToolName;
-        use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
 
         let engine =
             Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())?;

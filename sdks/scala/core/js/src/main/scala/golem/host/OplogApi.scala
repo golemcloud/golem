@@ -176,6 +176,41 @@ object OplogApi {
     scopeCardId: Option[UUID]
   )
 
+  /** The (issuer, subject) pair of a principal in an oplog record. */
+  final case class PublicPrincipalRef(issuer: String, subject: String)
+
+  /**
+   * One principal of an invocation's caller, as the oplog shows it to a guest.
+   * It never holds a user's claims.
+   */
+  sealed trait PublicPrincipal extends Product with Serializable
+  object PublicPrincipal {
+    final case class User(pair: PublicPrincipalRef, authenticatedAt: ContextApi.DateTime)       extends PublicPrincipal
+    final case class Account(pair: PublicPrincipalRef, accountId: UUID, authentication: String) extends PublicPrincipal
+    final case class Agent(
+      pair: PublicPrincipalRef,
+      agentId: AgentId,
+      agentType: String,
+      environmentId: UUID
+    ) extends PublicPrincipal
+    final case class Tool(pair: PublicPrincipalRef, environmentId: UUID, toolName: String) extends PublicPrincipal
+    case object Anonymous                                                                  extends PublicPrincipal
+  }
+
+  /** A token that the request presented, and the pair of its maker. */
+  final case class PublicTokenProvenance(id: UUID, maker: Option[PublicPrincipalRef])
+
+  /**
+   * The caller of a recorded invocation: the principal that started the chain,
+   * the principal that made the call, and the tokens presented at the entry
+   * point. Both roles are always present.
+   */
+  final case class PublicCaller(
+    original: PublicPrincipal,
+    immediate: PublicPrincipal,
+    tokens: List[PublicTokenProvenance]
+  )
+
   final case class AgentInvocationStartedParameters(
     timestamp: ContextApi.DateTime,
     functionName: String,
@@ -184,7 +219,16 @@ object OplogApi {
     traceId: String,
     traceStates: List[String],
     invocationContext: List[List[SpanData]],
-    walletPin: PublicInvocationWalletPin
+    walletPin: PublicInvocationWalletPin,
+    caller: Option[PublicCaller] = None
+  )
+
+  final case class AgentInvocationReturnedParameters(
+    timestamp: ContextApi.DateTime,
+    invocationId: UUID,
+    result: TypedSchemaValue,
+    methodName: Option[String],
+    componentRevision: Long
   )
 
   final case class AgentInvocationFinishedParameters(
@@ -199,6 +243,12 @@ object OplogApi {
     invocationId: UUID,
     error: String,
     startIndex: OplogIndex
+  )
+
+  final case class AgentInvocationSettledParameters(
+    timestamp: ContextApi.DateTime,
+    invocationId: UUID,
+    consumedFuel: Long
   )
 
   sealed trait OplogErrorKind extends Product with Serializable
@@ -224,6 +274,7 @@ object OplogApi {
 
   final case class SetRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String,
     priority: Long,
     predicateJson: String,
@@ -232,6 +283,7 @@ object OplogApi {
 
   final case class RemoveRetryPolicyParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[DurableInvocationId],
     name: String
   )
 
@@ -246,18 +298,21 @@ object OplogApi {
     input: Option[List[TypedSchemaValue]],
     traceId: String,
     traceStates: List[String],
-    invocationContext: List[List[SpanData]]
+    invocationContext: List[List[SpanData]],
+    caller: PublicCaller
   )
 
   sealed trait AgentInvocation extends Product with Serializable
   object AgentInvocation {
-    final case class ExportedFunction(params: AgentMethodInvocationParameters) extends AgentInvocation
-    final case class AgentInitialization(invocationId: UUID)                   extends AgentInvocation
-    final case class ExternalTool(invocationId: UUID)                          extends AgentInvocation
-    case object SaveSnapshot                                                   extends AgentInvocation
-    case object LoadSnapshot                                                   extends AgentInvocation
-    final case class ProcessOplogEntries(invocationId: UUID)                   extends AgentInvocation
-    final case class ManualUpdate(componentRevision: BigInt)                   extends AgentInvocation
+    final case class ExportedFunction(params: AgentMethodInvocationParameters)     extends AgentInvocation
+    final case class AgentInitialization(invocationId: UUID, caller: PublicCaller) extends AgentInvocation
+    final case class ExternalTool(invocationId: UUID, caller: PublicCaller)        extends AgentInvocation
+    final case class SaveSnapshot(caller: PublicCaller)                            extends AgentInvocation
+    final case class LoadSnapshot(caller: PublicCaller)                            extends AgentInvocation
+    final case class ProcessOplogEntries(invocationId: UUID, caller: PublicCaller) extends AgentInvocation
+
+    /** A manual update. Its requester is who asked for it, not a caller. */
+    final case class ManualUpdate(componentRevision: BigInt, requester: PublicCaller) extends AgentInvocation
   }
 
   final case class PendingAgentInvocationParameters(
@@ -272,10 +327,15 @@ object OplogApi {
     final case class SnapshotBased(data: Array[Byte], filesystemSnapshot: Option[String]) extends UpdateDescription
   }
 
+  /**
+   * A pending update. The requester is who asked for the update; it is never
+   * the caller of the update's snapshot save or load.
+   */
   final case class PendingUpdateParameters(
     timestamp: ContextApi.DateTime,
     targetRevision: BigInt,
-    updateDescription: UpdateDescription
+    updateDescription: UpdateDescription,
+    requester: PublicCaller
   )
 
   final case class SuccessfulUpdateParameters(
@@ -408,10 +468,16 @@ object OplogApi {
     final case class AgentInvocationStarted(params: AgentInvocationStartedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
+    final case class AgentInvocationReturned(params: AgentInvocationReturnedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
     final case class AgentInvocationFinished(params: AgentInvocationFinishedParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class AgentInvocationFailed(params: AgentInvocationFailedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class AgentInvocationSettled(params: AgentInvocationSettledParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class Suspend(ts: ContextApi.DateTime) extends OplogEntry {
@@ -522,6 +588,10 @@ object OplogApi {
     ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class FilesystemOrderingPoint(ts: ContextApi.DateTime, anchor: OplogIndex, point: BigInt)
+        extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -566,6 +636,17 @@ object OplogApi {
           AgentInvocationStarted(
             parseAgentInvocationStartedParameters(v.asInstanceOf[JsAgentInvocationStartedParameters])
           )
+        case "agent-invocation-returned" =>
+          val p = v.asInstanceOf[JsAgentInvocationReturnedParameters]
+          AgentInvocationReturned(
+            AgentInvocationReturnedParameters(
+              timestamp = parseDateTime(p.timestamp),
+              invocationId = JsUuid.toUuid(p.invocationId),
+              result = typedFromJs(p.result),
+              methodName = p.methodName.toOption,
+              componentRevision = BigInt(p.componentRevision.toString).toLong
+            )
+          )
         case "agent-invocation-finished" | "exported-function-completed" =>
           AgentInvocationFinished(
             parseAgentInvocationFinishedParameters(v.asInstanceOf[JsAgentInvocationFinishedParameters])
@@ -578,6 +659,15 @@ object OplogApi {
               invocationId = JsUuid.toUuid(p.invocationId),
               error = p.error,
               startIndex = BigInt(p.startIndex.toString)
+            )
+          )
+        case "agent-invocation-settled" =>
+          val p = v.asInstanceOf[JsAgentInvocationSettledParameters]
+          AgentInvocationSettled(
+            AgentInvocationSettledParameters(
+              timestamp = parseDateTime(p.timestamp),
+              invocationId = JsUuid.toUuid(p.invocationId),
+              consumedFuel = BigInt(p.consumedFuel.toString).toLong
             )
           )
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
@@ -649,6 +739,13 @@ object OplogApi {
             resourceStartIndex = sc.resourceStartIndex.toOption.map(index => BigInt(index.toString)),
             spanFinished = parseSpanFinished(sc.spanFinished)
           )
+        case "filesystem-ordering-point" =>
+          val fp = v.asInstanceOf[JsFilesystemOrderingPointParameters]
+          FilesystemOrderingPoint(
+            ts = parseDateTime(fp.timestamp),
+            anchor = BigInt(fp.anchor.toString),
+            point = BigInt(fp.point.toString)
+          )
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(
@@ -674,6 +771,48 @@ object OplogApi {
 
   private def typedFromJs(value: JsTypedSchemaValue): TypedSchemaValue =
     SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
+
+  private def parsePublicCaller(raw: JsPublicCaller): PublicCaller =
+    PublicCaller(
+      original = parsePublicPrincipal(raw.original),
+      immediate = parsePublicPrincipal(raw.immediate),
+      tokens = raw.tokens.toList.map { token =>
+        PublicTokenProvenance(
+          id = JsUuid.toUuid(token.id),
+          maker = token.maker.toOption.map(parsePublicPrincipalRef)
+        )
+      }
+    )
+
+  private def parsePublicPrincipalRef(raw: JsPublicPrincipalRef): PublicPrincipalRef =
+    PublicPrincipalRef(raw.issuer, raw.subject)
+
+  private def parsePublicPrincipal(raw: JsPublicPrincipal): PublicPrincipal = {
+    def value[T]: T = raw.asInstanceOf[JsPublicPrincipalWithValue].value.asInstanceOf[T]
+    raw.tag match {
+      case "user" =>
+        val p = value[JsPublicUserPrincipal]
+        PublicPrincipal.User(parsePublicPrincipalRef(p.pair), parseDateTime(p.authenticatedAt))
+      case "account" =>
+        val p = value[JsPublicAccountPrincipal]
+        PublicPrincipal.Account(parsePublicPrincipalRef(p.pair), JsUuid.toUuid(p.accountId.uuid), p.authentication)
+      case "agent" =>
+        val p = value[JsPublicAgentPrincipal]
+        PublicPrincipal.Agent(
+          pair = parsePublicPrincipalRef(p.pair),
+          agentId = JsAgentId.toAgentId(p.agentId),
+          agentType = p.agentType,
+          environmentId = JsUuid.toUuid(p.environmentId.uuid)
+        )
+      case "tool" =>
+        val p = value[JsPublicToolPrincipal]
+        PublicPrincipal.Tool(parsePublicPrincipalRef(p.pair), JsUuid.toUuid(p.environmentId.uuid), p.toolName)
+      case "anonymous" =>
+        PublicPrincipal.Anonymous
+      case other =>
+        throw new IllegalArgumentException(s"Unknown PublicPrincipal tag: $other")
+    }
+  }
 
   private def parseDateTime(raw: JsDatetime): ContextApi.DateTime = {
     val secs  = BigInt(raw.seconds.toString)
@@ -846,7 +985,8 @@ object OplogApi {
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case "agent-initialization" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsAgentInitializationParameters]
@@ -858,7 +998,8 @@ object OplogApi {
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case "external-tool" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsExternalToolInvocationParameters]
@@ -870,9 +1011,11 @@ object OplogApi {
           traceId = p.traceId,
           traceStates = p.traceStates.toList,
           invocationContext = parseSpanDataLists(p.invocationContext),
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case "save-snapshot" =>
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsSaveSnapshotParameters]
         AgentInvocationStartedParameters(
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<save-snapshot>",
@@ -881,9 +1024,11 @@ object OplogApi {
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case "load-snapshot" =>
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsLoadSnapshotParameters]
         AgentInvocationStartedParameters(
           timestamp = parseDateTime(raw.timestamp),
           functionName = "<load-snapshot>",
@@ -892,7 +1037,8 @@ object OplogApi {
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case "process-oplog-entries" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsProcessOplogEntriesParameters]
@@ -904,7 +1050,8 @@ object OplogApi {
           traceId = "",
           traceStates = Nil,
           invocationContext = Nil,
-          walletPin = walletPin
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
         )
       case other =>
         AgentInvocationStartedParameters(
@@ -962,6 +1109,7 @@ object OplogApi {
     val p = raw.policy
     SetRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = p.name,
       priority =
         if (
@@ -979,6 +1127,7 @@ object OplogApi {
   private def parseRemoveRetryPolicyParameters(raw: JsRemoveRetryPolicyParameters): RemoveRetryPolicyParameters =
     RemoveRetryPolicyParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(parseDurableInvocationId),
       name = raw.name
     )
 
@@ -1002,25 +1151,34 @@ object OplogApi {
             input = Some(List(typedFromJs(p.functionInput))),
             traceId = p.traceId,
             traceStates = p.traceStates.toList,
-            invocationContext = parseSpanDataLists(p.invocationContext)
+            invocationContext = parseSpanDataLists(p.invocationContext),
+            caller = parsePublicCaller(p.caller)
           )
         )
       case "agent-initialization" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsAgentInitializationParameters]
-        AgentInvocation.AgentInitialization(invocationId = JsUuid.toUuid(p.invocationId))
+        AgentInvocation.AgentInitialization(
+          invocationId = JsUuid.toUuid(p.invocationId),
+          caller = parsePublicCaller(p.caller)
+        )
       case "external-tool" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsExternalToolInvocationParameters]
-        AgentInvocation.ExternalTool(JsUuid.toUuid(p.invocationId))
+        AgentInvocation.ExternalTool(JsUuid.toUuid(p.invocationId), parsePublicCaller(p.caller))
       case "save-snapshot" =>
-        AgentInvocation.SaveSnapshot
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsSaveSnapshotParameters]
+        AgentInvocation.SaveSnapshot(parsePublicCaller(p.caller))
       case "load-snapshot" =>
-        AgentInvocation.LoadSnapshot
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsLoadSnapshotParameters]
+        AgentInvocation.LoadSnapshot(parsePublicCaller(p.caller))
       case "process-oplog-entries" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsProcessOplogEntriesParameters]
-        AgentInvocation.ProcessOplogEntries(invocationId = JsUuid.toUuid(p.invocationId))
+        AgentInvocation.ProcessOplogEntries(
+          invocationId = JsUuid.toUuid(p.invocationId),
+          caller = parsePublicCaller(p.caller)
+        )
       case "manual-update" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsManualUpdateParameters]
-        AgentInvocation.ManualUpdate(BigInt(p.targetRevision.toString))
+        AgentInvocation.ManualUpdate(BigInt(p.targetRevision.toString), parsePublicCaller(p.requester))
       case other =>
         throw new IllegalArgumentException(s"Unknown AgentInvocation tag: $other")
     }
@@ -1047,7 +1205,8 @@ object OplogApi {
     PendingUpdateParameters(
       timestamp = parseDateTime(raw.timestamp),
       targetRevision = BigInt(raw.targetRevision.toString),
-      updateDescription = ud
+      updateDescription = ud,
+      requester = parsePublicCaller(raw.requester)
     )
   }
 

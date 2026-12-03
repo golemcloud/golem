@@ -24,7 +24,6 @@ use crate::services::oplog::rate_limited::RateLimitedOplog;
 use crate::services::resource_limits::AtomicResourceEntry;
 use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep_tracing};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
-use crate::storage::indexed::redis::RedisIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::indexed::{
     IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
@@ -32,8 +31,7 @@ use crate::storage::indexed::{
 };
 use assert2::check;
 use bytes::Bytes;
-use futures::FutureExt;
-use golem_common::config::RedisConfig;
+use futures::{FutureExt, StreamExt};
 use golem_common::model::ShardEpoch;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, OwnerKind};
@@ -44,7 +42,6 @@ use golem_common::model::oplog::{AgentError, LogLevel, OplogErrorKind};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentFingerprint, AgentMetadata, AgentStatusRecord, OwnedAgentId};
 use golem_common::model::{AgentInvocationPayload, RetryConfig};
-use golem_common::redis::RedisPool;
 use golem_common::schema::{BinaryValuePayload, FromSchema, IntoTypedSchemaValue, SchemaValue};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -74,6 +71,7 @@ macro_rules! create_oplog_entry {
      $environment_id:expr, $created_by:expr, $parent:expr, $component_size:expr,
      $memory_size:expr, $plugins:expr, $config:expr, $instance_id:expr $(,)?) => {
         OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             component_id: ComponentId(Uuid::from_u128(1)),
             agent_type_name: None,
             canonical_key: None,
@@ -102,7 +100,7 @@ macro_rules! create_oplog_entry {
     };
 }
 
-fn create_test_entry(
+pub(crate) fn create_test_entry(
     agent_id: AgentId,
     agent_mode: AgentMode,
     component_revision: ComponentRevision,
@@ -168,6 +166,7 @@ struct RecordingArchive {
 }
 
 #[async_trait::async_trait]
+#[golem_async_trait::region_simple]
 impl OplogArchiveService for RecordingArchiveService {
     async fn open(
         &self,
@@ -233,6 +232,7 @@ impl OplogArchiveService for RecordingArchiveService {
 }
 
 #[async_trait::async_trait]
+#[golem_async_trait::region_simple]
 impl OplogArchive for RecordingArchive {
     async fn read_source(
         &self,
@@ -279,12 +279,13 @@ pub(super) fn test_type_id() -> golem_common::model::type_id::TypeId {
     golem_common::model::type_id::TypeId::try_from(7u32).unwrap()
 }
 
-pub(super) fn make_agent_metadata(
+pub(crate) fn make_agent_metadata(
     agent_id: AgentId,
     created_by: AccountId,
     environment_id: EnvironmentId,
 ) -> AgentMetadata {
     AgentMetadata {
+        standalone_tool: None,
         component_id: ComponentId(Uuid::from_u128(1)),
         agent_type_name: None,
         canonical_key: None,
@@ -321,14 +322,14 @@ fn invocation_wallet_pin() -> InvocationWalletPin {
     }
 }
 
-pub(super) fn default_last_known_status()
+pub(crate) fn default_last_known_status()
 -> read_only_lock::arc_swap::ReadOnlyView<AgentStatusRecord> {
     read_only_lock::arc_swap::ReadOnlyView::new(Arc::new(arc_swap::ArcSwap::from_pointee(
         AgentStatusRecord::default(),
     )))
 }
 
-pub(super) fn default_execution_status(
+pub(crate) fn default_execution_status(
     agent_mode: AgentMode,
 ) -> read_only_lock::std::ReadOnlyLock<ExecutionStatus> {
     read_only_lock::std::ReadOnlyLock::new(Arc::new(RwLock::new(ExecutionStatus::Suspended {
@@ -363,6 +364,7 @@ impl Debug for BlockingArchiveService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogArchiveService for BlockingArchiveService {
     async fn open(
         &self,
@@ -484,6 +486,7 @@ impl Debug for BlockingArchive {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogArchive for BlockingArchive {
     async fn read_source(
         &self,
@@ -562,6 +565,7 @@ impl TransferTestArchive {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogArchive for TransferTestArchive {
     async fn read_source(
         &self,
@@ -723,7 +727,7 @@ pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
     discard_compressed_appends: bool,
-    read_error: Option<IndexedStorageError>,
+    read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
     hidden_reads: AtomicUsize,
     append_failures: StdMutex<VecDeque<InjectedAppendFailure>>,
@@ -738,6 +742,7 @@ pub(crate) struct ReadCountingIndexedStorage {
     fail_length_once: AtomicBool,
     fail_exists_once: AtomicBool,
     miss_closest_once: AtomicBool,
+    primary_last_id_error: StdMutex<Option<IndexedStorageError>>,
     /// Fails every `last_id` of a compressed archive level with this error.
     archive_last_id_error: Option<IndexedStorageError>,
     /// Fails every epoch record of a compressed archive level with this error.
@@ -760,9 +765,13 @@ impl ReadCountingIndexedStorage {
 
     fn failing_reads(error: IndexedStorageError) -> Self {
         Self {
-            read_error: Some(error),
+            read_error: RwLock::new(Some(error)),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn set_read_error(&self, error: Option<IndexedStorageError>) {
+        *self.read_error.write().unwrap() = error;
     }
 
     pub(crate) fn reads(&self) -> usize {
@@ -857,6 +866,7 @@ impl ReadCountingIndexedStorage {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl IndexedStorage for ReadCountingIndexedStorage {
     async fn set_key_epoch(
         &self,
@@ -1163,7 +1173,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         end_id: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
         self.count_read();
-        if let Some(error) = &self.read_error {
+        if let Some(error) = self.read_error.read().unwrap().as_ref() {
             return Err(error.clone());
         }
         if let Some(error) = self.read_failures.lock().unwrap().pop_front() {
@@ -1226,6 +1236,11 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         key: &str,
     ) -> Result<Option<u64>, IndexedStorageError> {
         self.count_read();
+        if matches!(&namespace, IndexedStorageNamespace::OpLog { .. })
+            && let Some(error) = self.primary_last_id_error.lock().unwrap().as_ref()
+        {
+            return Err(error.clone());
+        }
         if let (Some(error), IndexedStorageNamespace::CompressedOpLog { .. }) =
             (&self.archive_last_id_error, &namespace)
         {
@@ -1246,7 +1261,7 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         id: u64,
     ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
         self.count_read();
-        if let Some(error) = &self.read_error {
+        if let Some(error) = self.read_error.read().unwrap().as_ref() {
             return Err(error.clone());
         }
         if let Some(error) = self.read_failures.lock().unwrap().pop_front() {
@@ -1404,6 +1419,7 @@ impl<B> ReadCountingBlobStorage<B> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
     async fn copy_between_at(
         &self,
@@ -3059,6 +3075,48 @@ async fn archiving_auto_committed_entries_does_not_consume_explicit_commit_repor
 }
 
 #[test]
+async fn a_failed_commit_report_keeps_the_explicit_commit_in_the_next_report(_tracing: &Tracing) {
+    let indexed_storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = PrimaryOplogService::new(
+        indexed_storage.clone(),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        1,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog = create_append_reconciliation_oplog(&service, "failed-commit-report").await;
+    let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    oplog.set_auto_commit_listener(Arc::downgrade(&listener));
+    let expected: BTreeMap<_, _> = futures::stream::iter(1..=5)
+        .then(|delta| {
+            let oplog = oplog.clone();
+            async move {
+                let entry = OplogEntry::grow_memory(delta).rounded();
+                (oplog.add(entry.clone()).await.unwrap(), entry)
+            }
+        })
+        .collect()
+        .await;
+    assert_eq!(expected.len(), 5);
+    indexed_storage
+        .read_failures
+        .lock()
+        .unwrap()
+        .push_back(IndexedStorageError::Other("injected read failure".into()));
+    assert!(matches!(
+        oplog.commit(CommitLevel::Always).await,
+        Err(OplogError::Unreadable(_))
+    ));
+    assert_eq!(
+        oplog.commit(CommitLevel::ReportOnly).await.unwrap(),
+        expected
+    );
+}
+
+#[test]
 async fn report_only_returns_retained_threshold_commits_without_reading_storage(
     _tracing: &Tracing,
 ) {
@@ -3205,6 +3263,105 @@ async fn retried_append_many_accepts_only_the_same_serialized_batch(_tracing: &T
     assert_eq!(indexed_storage.append_many_attempts(), 1);
     assert_eq!(indexed_storage.reads(), 1);
     assert!(indexed_storage.append_many_reused_batch());
+}
+
+#[test]
+async fn invocation_return_and_registrations_survive_indeterminate_batch_writes(
+    _tracing: &Tracing,
+) {
+    use crate::durable_host::durable_stream::{
+        DurableStreamStore, ProducerOutputRegistration, ProducerOutputSource,
+        ProducerRegistrationRequest,
+    };
+    use golem_common::model::durable_stream::{
+        SessionStreamRole, StreamInvocationId, StreamRegistrationCoordinate,
+        StreamRegistrationInvocation, StreamRootKind, StreamSessionMapping, StreamSourceKind,
+    };
+    use golem_schema::schema::SchemaFingerprintV1;
+
+    for (failure, attempts) in [
+        (InjectedAppendFailure::IndeterminateBeforeWrite, 2),
+        (InjectedAppendFailure::CommitThenIndeterminate, 1),
+    ] {
+        let storage = Arc::new(ReadCountingIndexedStorage::new());
+        let service = append_reconciliation_service(storage.clone()).await;
+        let oplog = create_append_reconciliation_oplog(&service, "return-registration-batch").await;
+        let invocation = StreamInvocationId {
+            callee_environment_id: EnvironmentId::new(),
+            callee: crate::test_agent_id("return-registration-batch"),
+            callee_fingerprint: AgentFingerprint(Uuid::new_v4()),
+            idempotency_key: test_invocation_id("return-registration-batch".to_string()),
+        };
+        let producer = DurableStreamStore::load(
+            oplog.clone(),
+            invocation.callee_environment_id,
+            invocation.callee,
+            invocation.callee_fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+        storage.reset();
+        storage.reset_append_observations();
+        storage.inject_append_many_failure(failure);
+        let registered = producer
+            .register_invocation_return(
+                None,
+                invocation.clone(),
+                vec![17; 256],
+                vec![ProducerOutputRegistration {
+                    transport_stream_id: 7,
+                    source: ProducerOutputSource::New(ProducerRegistrationRequest {
+                        coordinate: StreamRegistrationCoordinate::Root {
+                            invocation_id: invocation.clone(),
+                            root_kind: StreamRootKind::MethodResult,
+                            recursive_value_path: vec![],
+                        },
+                        source_invocation: StreamRegistrationInvocation::Local(
+                            invocation.idempotency_key,
+                        ),
+                        entity_parent_start_index: None,
+                        component_revision: ComponentRevision::INITIAL,
+                        element_schema_fingerprint: SchemaFingerprintV1([3; 32]),
+                        source_kind: StreamSourceKind::InvocationOutput,
+                        session_mapping: Some(StreamSessionMapping {
+                            session_key: invocation.clone(),
+                            attachment_id:
+                                golem_common::model::durable_stream::AttachmentId::primary(
+                                    invocation.callee_environment_id,
+                                    &invocation.callee,
+                                    &invocation.idempotency_key,
+                                )
+                                .unwrap(),
+                            role: SessionStreamRole::Output,
+                        }),
+                    }),
+                    cancellation_epoch: None,
+                    role: SessionStreamRole::Output,
+                }],
+                None,
+                Some("produce".into()),
+                ComponentRevision::INITIAL,
+            )
+            .await
+            .unwrap();
+        assert_eq!(oplog.current_oplog_index().await, OplogIndex::from_u64(3));
+        let entries = oplog.read_exact(OplogIndex::from_u64(2), 2).await.unwrap();
+        assert!(matches!(
+            entries[&OplogIndex::from_u64(2)],
+            OplogEntry::StreamRegistered { .. }
+        ));
+        assert!(
+            matches!(entries[&registered.oplog_index], OplogEntry::AgentInvocationReturned { invocation_id, .. } if invocation_id == invocation.idempotency_key)
+        );
+        assert_eq!(registered.returned_value.stream_bindings.len(), 1);
+        assert!(storage.append_many_reused_batch());
+        assert_eq!(
+            storage.append_many_attempts(),
+            attempts,
+            "registration and return must commit as one batch, even when the first attempt is indeterminate"
+        );
+    }
 }
 
 #[test]
@@ -3663,7 +3820,7 @@ async fn primary_read_range_overflow_fails_without_storage_io(_tracing: &Tracing
 }
 
 #[test]
-async fn primary_storage_read_failures_panic_from_all_read_paths(_tracing: &Tracing) {
+async fn primary_storage_read_failures_return_from_all_read_paths(_tracing: &Tracing) {
     let indexed_storage = Arc::new(ReadCountingIndexedStorage::failing_reads(
         IndexedStorageError::Other("injected permanent read failure".to_string()),
     ));
@@ -3682,7 +3839,7 @@ async fn primary_storage_read_failures_panic_from_all_read_paths(_tracing: &Trac
     let agent_id = AgentId::from_parts(7, 19);
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
 
-    assert_panics(oplog_service.read_exact(
+    assert_unreadable(oplog_service.read_exact(
         &owned_agent_id,
         AgentMode::Durable,
         OplogIndex::INITIAL,
@@ -3703,7 +3860,7 @@ async fn primary_storage_read_failures_panic_from_all_read_paths(_tracing: &Trac
         )
         .await
         .unwrap();
-    assert_panics(oplog.read_exact(OplogIndex::INITIAL, 1)).await;
+    assert_unreadable(oplog.read_exact(OplogIndex::INITIAL, 1)).await;
     drop(oplog);
 
     let oplog = oplog_service
@@ -3719,22 +3876,255 @@ async fn primary_storage_read_failures_panic_from_all_read_paths(_tracing: &Trac
         )
         .await
         .unwrap();
-    assert_panics(oplog.read(OplogIndex::INITIAL)).await;
-    assert_eq!(indexed_storage.reads(), 3);
+    assert_unreadable(Oplog::read(oplog.as_ref(), OplogIndex::INITIAL)).await;
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    oplog.add(OplogEntry::suspend()).await.unwrap();
+    assert!(matches!(
+        oplog.commit(CommitLevel::ReportOnly).await,
+        Err(OplogError::Unreadable(_))
+    ));
+    assert_eq!(indexed_storage.reads(), 4);
 }
 
 #[test]
-async fn exhausted_primary_read_retries_panic(_tracing: &Tracing) {
-    let indexed_storage = Arc::new(ReadCountingIndexedStorage::failing_reads(
-        IndexedStorageError::Transient("injected transient read failure".to_string()),
+async fn exhausted_primary_read_retries_remain_transient(_tracing: &Tracing) {
+    let failures = [IndexedStorageError::Transient(
+        "injected transient read failure".to_string(),
+    )];
+    for failure in failures {
+        let described = format!("{failure:?}");
+        let indexed_storage = Arc::new(ReadCountingIndexedStorage::failing_reads(failure));
+        let retry_config = RetryConfig {
+            max_attempts: 3,
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            max_jitter_factor: None,
+        };
+        let oplog_service = PrimaryOplogService::new(
+            indexed_storage.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            retry_config,
+        )
+        .await;
+        let agent_id = AgentId::from_parts(7, 20);
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+
+        let error = assert_unreadable(oplog_service.read_exact(
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::INITIAL,
+            1,
+        ))
+        .await;
+        assert!(error.is_transient(), "{described}: {error:?}");
+        assert!(
+            !matches!(
+                WorkerExecutorError::from(error),
+                WorkerExecutorError::OplogFailed { .. }
+            ),
+            "{described}"
+        );
+        assert_eq!(indexed_storage.reads(), 3, "{described}");
+    }
+}
+
+#[test]
+async fn primary_post_claim_open_returns_the_failed_horizon_read(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = append_reconciliation_service(storage.clone()).await;
+    let (agent_id, owner, metadata) = archive_open_agent("primary-post-claim-read");
+    let mode = AgentMode::Durable;
+    let mut lifecycle = service.lock_lifecycle(&agent_id).await;
+
+    *storage.primary_last_id_error.lock().unwrap() = Some(IndexedStorageError::Transient(
+        "injected horizon outage".into(),
     ));
-    let retry_config = RetryConfig {
-        max_attempts: 3,
-        min_delay: Duration::ZERO,
-        max_delay: Duration::ZERO,
-        multiplier: 1.0,
-        max_jitter_factor: None,
-    };
+    let error = service
+        .open(
+            &mut lifecycle,
+            &owner,
+            mode,
+            Some(OplogIndex::NONE),
+            metadata.clone(),
+            default_last_known_status(),
+            default_execution_status(mode),
+            Some(ShardEpoch(1)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerExecutorError::RecoveryRequired { .. }
+    ));
+    assert!(error.to_string().contains("get_last_index"));
+    assert!(error.to_string().contains(&owner.storage_key()));
+    assert_eq!(storage.reads(), 3);
+
+    *storage.primary_last_id_error.lock().unwrap() = None;
+    service
+        .open(
+            &mut lifecycle,
+            &owner,
+            mode,
+            Some(OplogIndex::NONE),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(mode),
+            Some(ShardEpoch(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(storage.reads(), 4);
+}
+
+#[test]
+async fn primary_create_refuses_to_append_when_the_existence_probe_fails(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = append_reconciliation_service(storage.clone()).await;
+    let (agent_id, owner, metadata) = archive_open_agent("primary-create-read");
+    let mode = AgentMode::Durable;
+    let create = create_test_entry(
+        agent_id,
+        mode,
+        ComponentRevision::INITIAL,
+        owner.environment_id,
+        metadata.created_by,
+        metadata.fingerprint.0,
+    );
+    storage.fail_next_exists();
+    let error = service
+        .create(
+            &mut service.lock_lifecycle(&agent_id).await,
+            &owner,
+            mode,
+            create,
+            metadata,
+            default_last_known_status(),
+            default_execution_status(mode),
+            Some(ShardEpoch(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_oplog_failed(&error, &owner, &["create_exists", &owner.storage_key()]);
+    assert_eq!(storage.reads(), 1);
+    assert_eq!(storage.append_attempts(), 0);
+    assert!(!service.exists(&owner, mode).await.unwrap());
+}
+
+#[test]
+async fn primary_exists_returns_the_failed_read(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = append_reconciliation_service(storage.clone()).await;
+    let (_, owner, _) = archive_open_agent("primary-exists-read");
+    storage.fail_next_exists();
+    let error = assert_unreadable(service.exists(&owner, AgentMode::Durable)).await;
+    assert_eq!(error.agent_id, owner.agent_id);
+    assert!(matches!(error.error, OplogReadError::SourceFailure { .. }));
+    let message = error.to_string();
+    assert!(message.contains("exists") && message.contains(&owner.storage_key()));
+    assert_eq!(storage.reads(), 1);
+}
+
+#[test]
+async fn primary_handle_length_returns_the_failed_read(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = append_reconciliation_service(storage.clone()).await;
+    let oplog = create_append_reconciliation_oplog(&service, "primary-length-read").await;
+    storage.fail_next_length();
+    let error = assert_unreadable(oplog.length()).await;
+    assert_eq!(error.agent_id, crate::test_agent_id("primary-length-read"));
+    assert!(matches!(error.error, OplogReadError::SourceFailure { .. }));
+    assert!(error.to_string().contains("length"));
+    assert_eq!(storage.reads(), 1);
+    assert_eq!(oplog.length().await.unwrap(), 1);
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn oplog_horizon_preserves_primary_read_failure_classification(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service =
+        cold_ambiguity_service(storage.clone(), Arc::new(InMemoryBlobStorage::new()), None).await;
+    let (agent_id, owner, metadata) = archive_open_agent("primary-horizon-read");
+    let mode = AgentMode::Durable;
+    let create = create_test_entry(
+        agent_id,
+        mode,
+        ComponentRevision::INITIAL,
+        owner.environment_id,
+        metadata.created_by,
+        metadata.fingerprint.0,
+    );
+    let _oplog = service
+        .create_fresh(
+            &mut service.lock_lifecycle(&agent_id).await,
+            &owner,
+            mode,
+            create,
+            metadata,
+            default_last_known_status(),
+            default_execution_status(mode),
+            None,
+        )
+        .await
+        .unwrap();
+
+    storage.reset();
+    *storage.primary_last_id_error.lock().unwrap() =
+        Some(IndexedStorageError::Transient("injected outage".into()));
+    let error = assert_unreadable(service.get_last_index(&owner, mode)).await;
+    assert_eq!(error.agent_id, agent_id);
+    assert!(matches!(
+        error.error,
+        OplogReadError::SourceUnavailable {
+            source: OplogReadSource::Primary,
+            ..
+        }
+    ));
+    assert_eq!(storage.reads(), 3);
+
+    storage.reset();
+    *storage.primary_last_id_error.lock().unwrap() =
+        Some(IndexedStorageError::Other("injected schema failure".into()));
+    let error = assert_unreadable(service.get_last_index(&owner, mode)).await;
+    assert_eq!(error.agent_id, agent_id);
+    assert!(matches!(
+        error.error,
+        OplogReadError::SourceFailure {
+            source: OplogReadSource::Primary,
+            ..
+        }
+    ));
+    assert_eq!(storage.reads(), 1);
+
+    *storage.primary_last_id_error.lock().unwrap() = None;
+    assert_eq!(
+        service.get_last_index(&owner, mode).await.unwrap(),
+        OplogIndex::INITIAL
+    );
+}
+
+#[test]
+async fn primary_decode_failure_names_the_entry_without_exposing_its_bytes(_tracing: &Tracing) {
+    assert_primary_decode_diagnostic(
+        b"\xffprivate payload".to_vec(),
+        "unknown serialization version: 255",
+    )
+    .await;
+}
+
+#[test]
+async fn primary_invalid_data_names_the_codec_version_and_entry(_tracing: &Tracing) {
+    assert_primary_decode_diagnostic(vec![3], "serialization version 3").await;
+}
+
+async fn assert_primary_decode_diagnostic(bytes: Vec<u8>, diagnostic: &str) {
+    let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
     let oplog_service = PrimaryOplogService::new(
         indexed_storage.clone(),
         Arc::new(InMemoryBlobStorage::new()),
@@ -3742,20 +4132,64 @@ async fn exhausted_primary_read_retries_panic(_tracing: &Tracing) {
         1,
         100,
         32,
-        retry_config,
+        RetryConfig::default(),
     )
     .await;
-    let agent_id = AgentId::from_parts(7, 20);
-    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
-
-    assert_panics(oplog_service.read_exact(
-        &owned_agent_id,
-        AgentMode::Durable,
-        OplogIndex::INITIAL,
-        1,
-    ))
-    .await;
-    assert_eq!(indexed_storage.reads(), 3);
+    let environment_id = EnvironmentId::new();
+    let agent_id = crate::test_agent_id("unknown-version");
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let index = OplogIndex::from_u64(7);
+    indexed_storage
+        .with_entity("test", "corrupt", "entry")
+        .append_raw(
+            IndexedStorageNamespace::OpLog {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: AgentMode::Durable,
+            },
+            &owned_agent_id.storage_key(),
+            index.into(),
+            bytes,
+            None,
+        )
+        .await
+        .unwrap();
+    let oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            Some(index),
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let errors = [
+        assert_unreadable(oplog_service.read_exact(&owned_agent_id, AgentMode::Durable, index, 1))
+            .await,
+        assert_unreadable(oplog.read_exact(index, 1)).await,
+        assert_unreadable(oplog.read_source(index, 1)).await,
+        assert_unreadable(Oplog::read(oplog.as_ref(), index)).await,
+    ];
+    errors.into_iter().for_each(|error| {
+        assert_eq!(error.agent_id, agent_id);
+        assert!(
+            matches!(
+                &error.error,
+                OplogReadError::Corruption {
+                    source: OplogReadSource::Primary,
+                    detail,
+                } if detail.starts_with("failed to decode oplog entry 7: ")
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(diagnostic), "{message}");
+        assert!(message.contains("entry 7"), "{message}");
+        assert!(!message.contains("private payload"), "{message}");
+    });
 }
 
 #[test]
@@ -3875,7 +4309,7 @@ async fn durable_stream_batch_uses_payload_threshold_for_each_record(_tracing: &
                         session_key: golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
                             invocation_id.idempotency_key,
                         ),
-                        result: Err(vec![57; 1024]),
+                        result: Err(golem_common::model::durable_stream::SessionFailure::Protocol("9".repeat(1024))),
                     })),
                 ),
             ]
@@ -3922,7 +4356,14 @@ async fn durable_stream_batch_uses_payload_threshold_for_each_record(_tracing: &
                 else {
                     panic!("expected finished session");
                 };
-                assert_eq!(record.result, Err(vec![57; 1024]));
+                assert_eq!(
+                    record.result,
+                    Err(
+                        golem_common::model::durable_stream::SessionFailure::Protocol(
+                            "9".repeat(1024)
+                        )
+                    )
+                );
             }
             _ => panic!("durable stream batch appended a non-stream entry"),
         }
@@ -4012,7 +4453,7 @@ async fn ephemeral_durable_stream_batch_keeps_terminals_inline_atomically(_traci
                     Box::new(StreamSessionRecord::Finished(StreamSessionFinishedRecord {
                         format_version: 1,
                         session_key: golem_common::model::durable_stream::StreamRegistrationInvocation::Local(session_key.idempotency_key),
-                        result: Err(vec![91; 1024]),
+                        result: Err(golem_common::model::durable_stream::SessionFailure::Protocol("[".repeat(1024))),
                     })),
                 ),
             ]
@@ -4053,7 +4494,10 @@ async fn ephemeral_durable_stream_batch_keeps_terminals_inline_atomically(_traci
     else {
         panic!("persisted terminal batch must end with Finished");
     };
-    assert_eq!(finished.result, Err(vec![91; 1024]));
+    assert_eq!(
+        finished.result,
+        Err(golem_common::model::durable_stream::SessionFailure::Protocol("[".repeat(1024)))
+    );
     assert!(matches!(
         &added[0].1,
         OplogEntry::StreamTerminal {
@@ -4073,7 +4517,10 @@ async fn ephemeral_durable_stream_batch_keeps_terminals_inline_atomically(_traci
     else {
         panic!("expected finished session");
     };
-    assert_eq!(finished.result, Err(vec![91; 1024]));
+    assert_eq!(
+        finished.result,
+        Err(golem_common::model::durable_stream::SessionFailure::Protocol("[".repeat(1024)))
+    );
 }
 
 #[test]
@@ -4184,7 +4631,7 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
                                 session_key: golem_common::model::durable_stream::StreamRegistrationInvocation::Local(
                                     session_key.idempotency_key,
                                 ),
-                                result: Err(vec![73; 1024]),
+                                result: Err(golem_common::model::durable_stream::SessionFailure::Protocol("I".repeat(1024))),
                             })),
                         )
                     }))
@@ -4244,6 +4691,7 @@ async fn blocked_durable_stream_batch_prepares_before_atomic_commit_and_append(_
     *reobserves = Some(OplogIndex::INITIAL);
     *observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let validated = producer.prepare_consumer_observation(None, reobservation);
     tokio::pin!(validated);
@@ -5264,9 +5712,12 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
             AgentInvocation::AgentMethod {
                 idempotency_key: invocation_id,
                 method_name: "f2".to_string(),
+                allow_streams: false,
                 input: SchemaValue::Record {
                     fields: vec![SchemaValue::String("request".to_string())],
-                },
+                }
+                .try_into()
+                .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
@@ -5285,9 +5736,11 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
                     fields: vec![SchemaValue::String("response".to_string())],
                 },
             },
+            None,
             Some("f2".to_string()),
             42,
             ComponentRevision::INITIAL,
+            false,
         )
         .await
         .unwrap();
@@ -5306,6 +5759,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
         timestamp: Timestamp::now_utc(),
         description: desc.clone(),
         update_attempt_index: None,
+        requester: Box::new(golem_common::model::caller::Caller::anonymous()),
     }
     .rounded();
     oplog.add(entry4.clone()).await.unwrap();
@@ -5380,13 +5834,24 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
         _ => panic!("unexpected entry"),
     };
     let p2 = match entry2 {
-        OplogEntry::AgentInvocationStarted { payload, .. } => {
-            let payload: AgentInvocationPayload = oplog_service
+        OplogEntry::AgentInvocationStarted {
+            operation, payload, ..
+        } => {
+            let payload = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, payload)
                 .await
+                .unwrap()
+                .with_operation(*operation)
                 .unwrap();
             match payload {
-                AgentInvocationPayload::AgentMethod { input, .. } => match input {
+                AgentInvocationPayload::AgentMethod {
+                    method_name,
+                    input: golem_common::model::agent::AgentMethodInput::Native(input),
+                    ..
+                } if method_name == "f2" => match input
+                    .decode(|_, _| Err("unexpected stream".into()))
+                    .unwrap()
+                {
                     SchemaValue::Record { fields } => match fields.into_iter().next() {
                         Some(SchemaValue::String(value)) => value,
                         _ => panic!("unexpected element"),
@@ -5399,7 +5864,10 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
         _ => panic!("unexpected entry"),
     };
     let p3 = match entry3 {
-        OplogEntry::AgentInvocationFinished { result, .. } => {
+        OplogEntry::AgentInvocationFinished {
+            result: golem_common::model::oplog::FinishedResult::Payload(result),
+            ..
+        } => {
             let result: AgentInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
@@ -5564,9 +6032,12 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
         AgentInvocation::AgentMethod {
             idempotency_key: InvocationId(Uuid::new_v4()),
             method_name: "run".to_string(),
+            allow_streams: false,
             input: SchemaValue::Tuple {
                 elements: Vec::new(),
-            },
+            }
+            .try_into()
+            .unwrap(),
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: Caller::anonymous(),
             scope_card: None,
@@ -5667,10 +6138,13 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
             AgentInvocation::AgentMethod {
                 idempotency_key: InvocationId(Uuid::new_v4()),
                 method_name: "large-input".to_string(),
+                allow_streams: false,
                 input: SchemaValue::Binary(BinaryValuePayload {
                     bytes: vec![1_u8; 1024],
                     mime_type: None,
-                }),
+                })
+                .try_into()
+                .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
@@ -5739,19 +6213,23 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             .unwrap();
         let value = AgentInvocationPayload::AgentMethod {
             method_name: "cold-payload".to_string(),
+            allow_streams: false,
             input: SchemaValue::List {
                 elements: (0..513).map(|i| SchemaValue::U8((i % 251) as u8)).collect(),
-            },
+            }
+            .try_into()
+            .unwrap(),
             caller: Caller::anonymous(),
             scope_card: None,
         };
-        let payload = old.upload_payload_owned(value.clone()).await.unwrap();
+        let (operation, payload) = old.upload_request(value.clone()).await.unwrap();
         assert!(matches!(payload, OplogPayload::External { .. }));
         let context = InvocationContextStack::fresh_rounded();
         let spans = context.to_oplog_data();
         let pending = OplogEntry::pending_agent_invocation(
             None,
             test_invocation_id("cold-payload".to_string()),
+            Box::new(operation),
             payload,
             context.trace_id,
             context.trace_states,
@@ -5795,11 +6273,16 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             expected
         );
         assert_eq!(cold.length().await.unwrap(), 3);
-        let OplogEntry::PendingAgentInvocation { payload, .. } = cold.read(second).await.unwrap()
+        let OplogEntry::PendingAgentInvocation {
+            operation, payload, ..
+        } = cold.read(second).await.unwrap()
         else {
             panic!("cold owner lost the payload entry");
         };
-        assert_eq!(cold.download_payload(payload).await.unwrap(), value);
+        assert_eq!(
+            cold.download_request(*operation, payload).await.unwrap(),
+            value
+        );
         assert_eq!(blobs.puts.load(Ordering::Relaxed), 1);
         old.add(OplogEntry::exited().rounded()).await.unwrap();
         assert!(matches!(
@@ -6106,14 +6589,12 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         };
         let payload_value = AgentInvocationPayload::AgentMethod {
             method_name: "large-input".to_string(),
-            input,
+            allow_streams: false,
+            input: input.try_into().unwrap(),
             caller: Caller::anonymous(),
             scope_card: None,
         };
-        let payload = oplog
-            .upload_payload_owned(payload_value.clone())
-            .await
-            .unwrap();
+        let (operation, payload) = oplog.upload_request(payload_value.clone()).await.unwrap();
         let uploads = blob_storage.puts.load(Ordering::Relaxed);
         assert_eq!(uploads, usize::from(inline_limit == 1));
         let pending_context = InvocationContextStack::fresh_rounded();
@@ -6122,6 +6603,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             .add(OplogEntry::pending_agent_invocation(
                 None,
                 key,
+                Box::new(operation.clone()),
                 payload,
                 pending_context.trace_id,
                 pending_context.trace_states,
@@ -6132,7 +6614,11 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         oplog.commit(CommitLevel::Always).await.unwrap();
 
         // Read persisted entries, not the resident oplog buffer or typed payload cache.
-        let OplogEntry::PendingAgentInvocation { payload, .. } = service
+        let OplogEntry::PendingAgentInvocation {
+            operation: pending_operation,
+            payload,
+            ..
+        } = service
             .read_exact(&owned, AgentMode::Durable, pending, 1)
             .await
             .unwrap()
@@ -6141,8 +6627,12 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         else {
             panic!("missing committed Pending")
         };
+        assert_eq!(*pending_operation, operation);
         assert_eq!(
-            oplog.download_payload(payload.clone()).await.unwrap(),
+            oplog
+                .download_request(operation.clone(), payload.clone())
+                .await
+                .unwrap(),
             payload_value
         );
         let executing_context = InvocationContextStack::fresh_rounded();
@@ -6150,6 +6640,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         let started = oplog
             .add_agent_invocation_started_from_pending(
                 key,
+                operation.clone(),
                 payload.clone(),
                 executing_context.clone(),
                 pin.clone(),
@@ -6163,6 +6654,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
 
         let OplogEntry::AgentInvocationStarted {
             invocation_id: idempotency_key,
+            operation: recorded_operation,
             payload: recorded,
             trace_id,
             wallet_pin,
@@ -6177,16 +6669,21 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             panic!("missing committed Started")
         };
         assert_eq!(recorded, payload);
+        assert_eq!(*recorded_operation, operation);
         assert_eq!(idempotency_key, key);
         assert_eq!(trace_id, executing_context.trace_id);
         assert_eq!(*wallet_pin, pin);
         assert_eq!(
-            oplog.download_payload(recorded.clone()).await.unwrap(),
+            oplog
+                .download_request(operation.clone(), recorded.clone())
+                .await
+                .unwrap(),
             payload_value
         );
         oplog
             .add_agent_invocation_started_from_pending(
                 key,
+                operation.clone(),
                 recorded.clone(),
                 executing_context,
                 invocation_wallet_pin(),
@@ -6207,7 +6704,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         );
         assert_eq!(blob_storage.puts.load(Ordering::Relaxed), uploads);
         assert_eq!(
-            oplog.download_payload(recorded).await.unwrap(),
+            oplog.download_request(operation, recorded).await.unwrap(),
             payload_value
         );
     }
@@ -6270,12 +6767,15 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
             AgentInvocation::AgentMethod {
                 idempotency_key: invocation_id,
                 method_name: "f2".to_string(),
+                allow_streams: false,
                 input: SchemaValue::Record {
                     fields: vec![SchemaValue::Binary(BinaryValuePayload {
                         bytes: large_payload2.clone(),
                         mime_type: None,
                     })],
-                },
+                }
+                .try_into()
+                .unwrap(),
                 invocation_context: InvocationContextStack::fresh_rounded(),
                 caller: Caller::anonymous(),
                 scope_card: None,
@@ -6297,9 +6797,11 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
                     })],
                 },
             },
+            None,
             Some("f2".to_string()),
             42,
             ComponentRevision::INITIAL,
+            false,
         )
         .await
         .unwrap();
@@ -6318,6 +6820,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
         timestamp: Timestamp::now_utc(),
         description: desc.clone(),
         update_attempt_index: None,
+        requester: Box::new(golem_common::model::caller::Caller::anonymous()),
     }
     .rounded();
     oplog.add(entry4.clone()).await.unwrap();
@@ -6392,13 +6895,24 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
         _ => panic!("unexpected entry"),
     };
     let p2 = match entry2 {
-        OplogEntry::AgentInvocationStarted { payload, .. } => {
-            let payload: AgentInvocationPayload = oplog_service
+        OplogEntry::AgentInvocationStarted {
+            operation, payload, ..
+        } => {
+            let payload = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, payload)
                 .await
+                .unwrap()
+                .with_operation(*operation)
                 .unwrap();
             match payload {
-                AgentInvocationPayload::AgentMethod { input, .. } => match input {
+                AgentInvocationPayload::AgentMethod {
+                    method_name,
+                    input: golem_common::model::agent::AgentMethodInput::Native(input),
+                    ..
+                } if method_name == "f2" => match input
+                    .decode(|_, _| Err("unexpected stream".into()))
+                    .unwrap()
+                {
                     SchemaValue::Record { fields } => match fields.into_iter().next() {
                         Some(SchemaValue::Binary(BinaryValuePayload { bytes, .. })) => bytes,
                         _ => panic!("unexpected element"),
@@ -6411,7 +6925,10 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
         _ => panic!("unexpected entry"),
     };
     let p3 = match entry3 {
-        OplogEntry::AgentInvocationFinished { result, .. } => {
+        OplogEntry::AgentInvocationFinished {
+            result: golem_common::model::oplog::FinishedResult::Payload(result),
+            ..
+        } => {
             let result: AgentInvocationResult = oplog_service
                 .download_payload(&owned_agent_id, AgentMode::Durable, result)
                 .await
@@ -6444,50 +6961,43 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
 
 #[test]
 async fn multilayer_transfers_entries_after_limit_reached_1(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 315, 5, 1, 3, false).await;
+    multilayer_transfers_entries_after_limit_reached(315, 5, 1, 3, false).await;
 }
 
 #[test]
 async fn multilayer_transfers_entries_after_limit_reached_2(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 12, 2, 1, 0, false).await;
+    multilayer_transfers_entries_after_limit_reached(12, 2, 1, 0, false).await;
 }
 
 #[test]
 async fn multilayer_transfers_entries_after_limit_reached_3(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 10000, 0, 0, 100, false).await;
+    multilayer_transfers_entries_after_limit_reached(10000, 0, 0, 100, false).await;
 }
 
 #[test]
 async fn blob_multilayer_transfers_entries_after_limit_reached_1(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 315, 5, 1, 3, true).await;
+    multilayer_transfers_entries_after_limit_reached(315, 5, 1, 3, true).await;
 }
 
 #[test]
 async fn blob_multilayer_transfers_entries_after_limit_reached_2(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 12, 2, 1, 0, true).await;
+    multilayer_transfers_entries_after_limit_reached(12, 2, 1, 0, true).await;
 }
 
 #[test]
 async fn blob_multilayer_transfers_entries_after_limit_reached_3(_tracing: &Tracing) {
-    multilayer_transfers_entries_after_limit_reached(false, 10000, 0, 0, 100, true).await;
+    multilayer_transfers_entries_after_limit_reached(10000, 0, 0, 100, true).await;
 }
 
 async fn multilayer_transfers_entries_after_limit_reached(
-    use_redis: bool,
     n: u64,
     expected_1: u64,
     expected_2: u64,
     expected_3: u64,
     use_blob: bool,
 ) {
-    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = if use_redis {
-        let pool = RedisPool::configured(&RedisConfig::default())
-            .await
-            .unwrap();
-        Arc::new(RedisIndexedStorage::new(pool))
-    } else {
-        Arc::new(InMemoryIndexedStorage::new())
-    };
+    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> =
+        Arc::new(InMemoryIndexedStorage::new());
 
     let blob_storage = Arc::new(InMemoryBlobStorage::new());
     let primary_oplog_service = Arc::new(
@@ -6928,6 +7438,7 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
     let create_entry = OplogEntry::Create {
         timestamp,
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             owner_kind: OwnerKind::ComponentAgent,
             agent_id: AgentId::from_parts(7, 41),
             component_id: create_component_id,
@@ -7095,6 +7606,7 @@ async fn ephemeral_read_initial_from_archive_impl(use_blob: bool) {
     let create_entry = OplogEntry::Create {
         timestamp,
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             owner_kind: OwnerKind::ComponentAgent,
             agent_id: AgentId::from_parts(7, 41),
             component_id: create_component_id,
@@ -8824,10 +9336,9 @@ async fn corrupt_compressed_chunk_fails_the_read_without_a_panic(_tracing: &Trac
         panic!("a chunk that does not decode is corruption, got {error:?}");
     };
     assert_eq!(*source, OplogReadSource::Archive(1));
-    assert!(
-        detail.contains("failed to decode compressed oplog chunk ending at 2")
-            && detail.contains("Input ended unexpectedly"),
-        "{detail}"
+    assert_eq!(
+        detail,
+        "failed to decode compressed oplog chunk ending at 2: failed to deserialize oplog chunk: invalid data for serialization version 3"
     );
 
     let primary = Arc::new(
@@ -8865,7 +9376,8 @@ async fn corrupt_compressed_chunk_fails_the_read_without_a_panic(_tracing: &Trac
     assert!(
         rendered.contains(&owned_agent_id.agent_id().to_string())
             && rendered.contains("archive layer 1")
-            && rendered.contains("Input ended unexpectedly"),
+            && rendered.contains("chunk ending at 2")
+            && rendered.contains("invalid data for serialization version 3"),
         "{rendered}"
     );
 
@@ -9049,7 +9561,7 @@ fn assert_oplog_failed(
     needles: &[&str],
 ) {
     assert!(
-        matches!(error, WorkerExecutorError::OplogFailed { agent_id, details }
+        matches!(error, WorkerExecutorError::OplogFailed { agent_id, details, .. }
             if agent_id == &owned_agent_id.agent_id
                 && needles.iter().all(|needle| details.contains(needle))),
         "{error:?}"
@@ -9094,136 +9606,6 @@ async fn an_archive_last_index_that_is_unavailable_requires_a_recovery(_tracing:
                 && details.contains("injected archive index outage")),
         "{error:?}"
     );
-}
-
-/// Reads one RESP command of the client, as a list of its arguments.
-async fn read_resp_command(
-    reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
-) -> Option<Vec<Vec<u8>>> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-    let mut line = String::new();
-    if reader.read_line(&mut line).await.ok()? == 0 {
-        return None;
-    }
-    let count = line.strip_prefix('*')?.trim_end().parse::<usize>().ok()?;
-    let mut parts = Vec::with_capacity(count);
-    for _ in 0..count {
-        line.clear();
-        reader.read_line(&mut line).await.ok()?;
-        let len = line.strip_prefix('$')?.trim_end().parse::<usize>().ok()?;
-        let mut part = vec![0; len];
-        reader.read_exact(&mut part).await.ok()?;
-        let mut crlf = [0; 2];
-        reader.read_exact(&mut crlf).await.ok()?;
-        parts.push(part);
-    }
-    Some(parts)
-}
-
-/// A Redis server that holds no oplog: it answers the last-index read of a primary oplog with an
-/// empty stream, and closes the connection on the last-index read of a compressed oplog, as when
-/// the connection is lost. It counts the primary reads it answers.
-async fn redis_losing_the_archive_last_index(
-    stream: tokio::net::TcpStream,
-    primary_reads: Arc<AtomicUsize>,
-) {
-    use tokio::io::AsyncWriteExt;
-    let mut reader = tokio::io::BufReader::new(stream);
-    while let Some(command) = read_resp_command(&mut reader).await {
-        let name = command
-            .first()
-            .map(|name| String::from_utf8_lossy(name).to_ascii_uppercase())
-            .unwrap_or_default();
-        let key = command
-            .get(1)
-            .map(|key| String::from_utf8_lossy(key).into_owned())
-            .unwrap_or_default();
-        let reply: &[u8] = match name.as_str() {
-            "XREVRANGE" if key.contains("-oplog:") && !key.contains(":oplog:") => return,
-            "XREVRANGE" => {
-                primary_reads.fetch_add(1, Ordering::SeqCst);
-                b"*0\r\n"
-            }
-            "EXISTS" | "XLEN" => b":0\r\n",
-            _ => b"+OK\r\n",
-        };
-        reader.get_mut().write_all(reply).await.unwrap();
-    }
-}
-
-/// A lost Redis connection on the last-index read of an archive layer, after the primary oplog
-/// answered, is a storage that did not answer: the open gives `RecoveryRequired`, which the start
-/// and shard-assignment recovery retry, and not `OplogFailed`.
-#[test]
-async fn a_redis_archive_last_index_lost_in_transport_requires_a_recovery(_tracing: &Tracing) {
-    use fred::prelude::{Config, Pool, ReconnectPolicy};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let primary_reads = Arc::new(AtomicUsize::new(0));
-    let answered = primary_reads.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(redis_losing_the_archive_last_index(
-                stream,
-                answered.clone(),
-            ));
-        }
-    });
-    let config = Config::from_url(&format!("redis://{address}")).unwrap();
-    let pool = Pool::new(
-        config,
-        None,
-        None,
-        Some(ReconnectPolicy::new_constant(20, 10)),
-        1,
-    )
-    .unwrap();
-    let storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(RedisIndexedStorage::new(
-        RedisPool::new(pool, String::new()),
-    ));
-    let primary = Arc::new(
-        PrimaryOplogService::new(
-            storage.clone(),
-            Arc::new(InMemoryBlobStorage::new()),
-            1,
-            1,
-            16,
-            32,
-            immediate_archive_retry_config(2),
-        )
-        .await,
-    );
-    let archive: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
-        storage,
-        1,
-        immediate_archive_retry_config(2),
-    ));
-    let service = MultiLayerOplogService::new(primary, nev![archive], 10, 10);
-    let (_, owned_agent_id, metadata) = archive_open_agent("redis-archive-index-lost");
-
-    let error = tokio::time::timeout(
-        Duration::from_secs(10),
-        failed_open(
-            &service,
-            &owned_agent_id,
-            AgentMode::Durable,
-            None,
-            metadata,
-            None,
-        ),
-    )
-    .await
-    .unwrap();
-
-    assert!(primary_reads.load(Ordering::SeqCst) > 0);
-    assert!(
-        matches!(&error, WorkerExecutorError::RecoveryRequired { details, .. }
-            if details.contains(&owned_agent_id.agent_id.to_string())
-                && details.contains("archive layer 0")),
-        "{error:?}"
-    );
-    server.abort();
 }
 
 /// Only a storage that did not answer is a transient archive failure. An error of the data or of
@@ -9457,7 +9839,7 @@ fn an_archive_epoch_record_is_counted_as_an_archive_record() {
     fn accepted(op: &str) -> f64 {
         prometheus::gather()
             .into_iter()
-            .filter(|family| family.name() == "oplog_epoch_fence_total")
+            .filter(|family| family.name() == "golem_oplog_epoch_fence_total")
             .flat_map(|family| family.get_metric().to_vec())
             .filter(|metric| {
                 let labels = metric.get_label();
@@ -12268,6 +12650,7 @@ async fn owned_snapshot_payloads_persist_and_replay_across_inline_threshold(_tra
             timestamp: Timestamp::now_utc(),
             description: inline_description,
             update_attempt_index: None,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         })
         .await
         .unwrap();
@@ -12276,6 +12659,7 @@ async fn owned_snapshot_payloads_persist_and_replay_across_inline_threshold(_tra
             timestamp: Timestamp::now_utc(),
             description: external_description,
             update_attempt_index: None,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         })
         .await
         .unwrap();
@@ -12741,6 +13125,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
     struct NoPluginsOplogProcessorPlugin;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl OplogProcessorPlugin for NoPluginsOplogProcessorPlugin {
         async fn resolve_target(
             &self,
@@ -12793,6 +13178,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
     struct NoComponentsComponentService;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl ComponentService for NoComponentsComponentService {
         async fn get(
             &self,
@@ -12833,6 +13219,7 @@ async fn reserved_start_through_production_stack_smoke(_tracing: &Tracing) {
     struct UnlimitedResourceLimits;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl ResourceLimits for UnlimitedResourceLimits {
         async fn initialize_account(
             &self,
@@ -13830,6 +14217,7 @@ async fn a_fork_target_handle_is_not_reused_by_the_owners_first_open(_tracing: &
     let agent_id = AgentId::from_parts(7, 108);
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
     let create_entry = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+        standalone_tool: None,
         agent_id,
         component_id: ComponentId(Uuid::from_u128(1)),
         agent_type_name: None,
@@ -14025,6 +14413,7 @@ async fn a_stale_create_of_an_oplog_the_owner_already_created_is_fenced_not_fata
     let losing_executor = fencing_oplog_service(&tempdir, "shared").await;
     let create_entry = || {
         OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+            standalone_tool: None,
             agent_id,
             component_id: ComponentId(Uuid::from_u128(1)),
             agent_type_name: None,
@@ -15260,10 +15649,16 @@ fn a_read_that_outlives_the_blocking_pool_parks_instead_of_failing() {
 
     let live = runtime.block_on(read(1)).unwrap();
     assert_eq!(live.get(&OplogIndex::from_u64(1)), Some(&entry));
-    let corrupt = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(read(2))));
+    let corrupt = runtime
+        .block_on(read(2))
+        .expect_err("a corrupt stored entry must fail the read without panicking");
+    assert_eq!(corrupt.agent_id, agent_id);
     assert!(
-        corrupt.is_err(),
-        "a corrupt stored entry must still fail the read"
+        corrupt.to_string().contains("oplog entry 2")
+            && corrupt
+                .to_string()
+                .contains("unknown serialization version: 255"),
+        "{corrupt}"
     );
 
     let handle = runtime.handle().clone();

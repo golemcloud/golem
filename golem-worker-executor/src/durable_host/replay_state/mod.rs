@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::QuotaClass;
+use crate::durable_host::attribution::ExportReturned;
 use crate::durable_host::concurrent::{ReplayCallHandle, Resolution, ResolutionOutcome};
 use crate::services::oplog::{Oplog, OplogOps};
 use golem_common::model::card::{CardHolder, CardId, InvocationWalletPin, StoredCard};
@@ -184,12 +185,83 @@ impl BlockedOn {
 mod abandoned;
 mod claims;
 mod cursor;
+mod owners;
 mod resolution;
 mod starts;
 
 use abandoned::AbandonedStarts;
 pub(crate) use claims::{CustomStartClaimOutcome, ReplayStartClaimOutcome, StartClaim};
+pub use resolution::OrderingPointReplay;
 pub(crate) use starts::ReplayStarts;
+
+/// Whether the invocations of the replayed agent may overlap in one Store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationOverlap {
+    /// The agent type is serial: its invocations run one at a time, so an entry of another
+    /// invocation at the head of a reader is a divergence.
+    Serial,
+    /// The agent type is not serial: a reader waits at the head for an entry that another open
+    /// invocation can still consume.
+    Overlapping,
+}
+
+impl InvocationOverlap {
+    /// The overlap of the invocations of an agent of `agent_type`. An owner without an agent type
+    /// (a component baseline or an oplog processor) is serial.
+    pub fn of_agent_type(agent_type: Option<&golem_common::schema::AgentTypeSchema>) -> Self {
+        match agent_type {
+            Some(agent_type) if !agent_type.serial => Self::Overlapping,
+            _ => Self::Serial,
+        }
+    }
+}
+
+/// The overlap of the replayed agent's invocations in each component revision that replay
+/// passes through. Replay starts in the mode of the revision it starts at, and switches at every
+/// `SuccessfulUpdate` it consumes to the mode of the update's target revision: the history after
+/// an update was recorded under that revision's `serial` flag. Replay fails at an update whose
+/// target revision has no mode here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOverlap {
+    initial: InvocationOverlap,
+    updates: std::collections::BTreeMap<ComponentRevision, InvocationOverlap>,
+}
+
+impl ReplayOverlap {
+    /// Serial from the start, for a history that contains no update.
+    pub const SERIAL: Self = Self {
+        initial: InvocationOverlap::Serial,
+        updates: std::collections::BTreeMap::new(),
+    };
+
+    /// The mode `initial` of the revision replay starts at, and the mode of the target revision
+    /// of every update the history can contain.
+    pub fn new(
+        initial: InvocationOverlap,
+        updates: std::collections::BTreeMap<ComponentRevision, InvocationOverlap>,
+    ) -> Self {
+        Self { initial, updates }
+    }
+
+    /// The mode replay starts in.
+    pub fn initial(&self) -> InvocationOverlap {
+        self.initial
+    }
+
+    /// The mode of the history after a `SuccessfulUpdate` to `target`.
+    fn after_update(
+        &self,
+        index: OplogIndex,
+        target: ComponentRevision,
+    ) -> Result<InvocationOverlap, WorkerExecutorError> {
+        self.updates.get(&target).copied().ok_or_else(|| {
+            WorkerExecutorError::runtime(format!(
+                "the SuccessfulUpdate at {index} targets component revision {target}, whose \
+                 invocation overlap was not resolved before replay"
+            ))
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReplayState {
@@ -315,19 +387,71 @@ impl CompletionMarkers {
     }
 }
 type TransactionMarkers = HashMap<OplogIndex, std::collections::BTreeMap<OplogIndex, OplogEntry>>;
-type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, Option<OplogIndex>>;
+/// The owner of a guest-consumed stream journal record: the scope `Start` that encloses the
+/// read, and the agent invocation that made a read with no enclosing `Start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamObservationOwner {
+    parent: Option<OplogIndex>,
+    invocation: Option<OplogIndex>,
+}
+
+type StreamObservationPositions = std::collections::BTreeMap<OplogIndex, StreamObservationOwner>;
 type StartsByInvocationId =
     HashMap<DurableInvocationId, std::collections::BTreeMap<OplogIndex, claims::RecordedStart>>;
-// Terminal index -> local-failure invocation anchor; successful terminals have no anchor.
-type InvocationFinishes = std::collections::BTreeMap<OplogIndex, Option<OplogIndex>>;
+type InvocationBoundaries = std::collections::BTreeMap<OplogIndex, RecordedBoundary>;
+/// The visible `FilesystemOrderingPoint` markers, keyed by their anchor `Start` and point.
+type OrderingPoints = HashMap<(OplogIndex, u64), OplogIndex>;
+
+/// An invocation boundary in [`InvocationBoundaries`]: its kind and the invocation it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedBoundary {
+    kind: BoundaryKind,
+    invocation_id: golem_common::model::InvocationId,
+}
+
+/// The kind of a [`RecordedBoundary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryKind {
+    /// An `AgentInvocationStarted`.
+    Started,
+    /// An `AgentInvocationFinished`.
+    Finished,
+    /// An `AgentInvocationFailed` that no entity body recorded.
+    LocalFailure,
+    /// An `AgentInvocationSettled`.
+    Settled,
+}
+
+/// Where [`ReplayState::close_invocation_anchor`] found the end of an invocation's background
+/// work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledAt {
+    /// The `AgentInvocationSettled` of the invocation is at this index.
+    Recorded(OplogIndex),
+    /// The replay range ends before the invocation's `AgentInvocationSettled`. The live run
+    /// appends it.
+    ReplayTail,
+}
+
+/// Where the recorded terminal of a replayed invocation lies
+/// ([`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalRead {
+    /// At the export's return: the background work of the invocation replays meanwhile.
+    AtReturn,
+    /// After the invocation's own work ended (a method that uses streams), while other
+    /// invocations of the agent may still replay.
+    AfterOwnWork,
+}
 
 /// The recovery metadata that one scan of a visible oplog range collects.
 struct ScannedRecoveryMetadata {
     completion_markers: CompletionMarkers,
+    ordering_points: OrderingPoints,
     stream_observations: StreamObservationPositions,
     transaction_markers: TransactionMarkers,
     start_invocation_ids: StartsByInvocationId,
-    invocation_finishes: InvocationFinishes,
+    invocation_boundaries: InvocationBoundaries,
 }
 
 /// The consuming invocation whose earlier retained Starts must be claimed before a native read
@@ -598,6 +722,10 @@ struct ReplayCursor {
     advance_gate: Arc<tokio::sync::Mutex<()>>,
     /// Distinguishes an unacknowledged guest delivery from an ordinary cursor transaction.
     delivery_in_progress: AtomicBool,
+    /// The reads of invocation terminals in progress ([`TerminalReadInProgress`]). A read can
+    /// consume its terminal, and with it the hints after it, before its invocation receives the
+    /// terminal, so the replay of a busy period is not drained while one runs.
+    terminal_reads: AtomicUsize,
     /// Set when replay cannot reproduce a recorded successful delivery (for example, the guest
     /// cancels the completion after its delivery marker was consumed). Every subsequent cursor
     /// transaction fails with this same deterministic replay error.
@@ -605,16 +733,22 @@ struct ReplayCursor {
     /// Guest-consumed journal positions, with their durable scope owner. Host projections are
     /// ordinary hints; guest records reserve the cursor until the native read observer fires.
     stream_observations: std::sync::Mutex<StreamObservationPositions>,
+    /// Whether the agent's invocations may overlap in one Store, in each revision replay passes
+    /// through.
+    overlap: ReplayOverlap,
     /// The `Start`s recorded under each durable invocation id, in oplog order, including the ones
     /// in deleted regions. Built by the recovery metadata scan with the delivery markers, and
     /// extended by the scan of exactly the newly visible range when the replay target grows. A
     /// claim of an identified call looks its `Start` up here instead of scanning the oplog.
     start_invocation_ids: std::sync::Mutex<StartsByInvocationId>,
-    /// The visible invocation terminal positions up to the replay target. Built and kept in
-    /// sync with the visible prefix by the same scans as the delivery markers; an entry in a
-    /// deleted region is not visible. A delivery wait looks up its invocation boundary here
-    /// instead of reading the oplog.
-    invocation_finishes: std::sync::Mutex<InvocationFinishes>,
+    /// The visible invocation boundaries up to the replay target, with their invocation ids: the
+    /// `AgentInvocationStarted` entries, the invocation terminals and the
+    /// `AgentInvocationSettled` entries. Built and kept in sync with the
+    /// visible prefix by the same scans as the delivery markers; an entry in a deleted region is
+    /// not visible. A delivery wait looks up its invocation boundary here instead of reading the
+    /// oplog, and the settlement walks find the `AgentInvocationSettled` entries the cursor passed
+    /// here.
+    invocation_boundaries: std::sync::Mutex<InvocationBoundaries>,
     /// Published physical and claimed positions. Lock-free reads; writes hold `state`.
     position: PublishedPosition,
     /// The oplog index replay runs up to. Read lock-free everywhere; set at phase boundaries via
@@ -654,6 +788,11 @@ struct ReplayCursor {
     /// recorder is an owned tokio task that must not queue on the cursor lock, and all accesses
     /// are short synchronous map operations that never hold the lock across an `await`.
     completion_markers: std::sync::Mutex<CompletionMarkers>,
+    /// The visible `FilesystemOrderingPoint` markers, built and kept in sync with the visible
+    /// prefix by the same scans as the delivery markers. An ordering point that finds its marker
+    /// here replays at the marker; one that does not ran after the recorded history, so it runs
+    /// live once replay is naturally exhausted.
+    ordering_points: std::sync::Mutex<OrderingPoints>,
     /// Transaction protocol markers are resolved by scope owner, never by cursor position.
     transaction_markers: std::sync::Mutex<TransactionMarkers>,
     /// Retained accepted output writes and their ancestor links, independent of Start claims
@@ -716,19 +855,39 @@ pub(super) enum CompletionMarker {
     Discarded(OplogIndex),
 }
 
-/// Ownership of the cursor gate after a guest observation record has been consumed. Only its
-/// actual guest boundary may acknowledge it; later cursor transactions remain blocked until then.
-pub(in crate::durable_host) struct ReplayDeliveryBarrier {
+/// Ownership of the cursor gate after a guest observation record or a filesystem ordering point
+/// has been consumed. Only its actual boundary may acknowledge it: the guest delivery of an
+/// observation, or the end of the ordering point on the host. Later cursor transactions remain
+/// blocked until then.
+pub struct ReplayDeliveryBarrier {
     replay_state: ReplayState,
     boundary: String,
     gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+/// A read of an invocation terminal in progress, from its start until the read returns the
+/// terminal to its invocation.
+pub struct TerminalReadInProgress(ReplayState);
+
+impl Drop for TerminalReadInProgress {
+    fn drop(&mut self) {
+        self.0.cursor.terminal_reads.fetch_sub(1, Ordering::AcqRel);
+        self.0.cursor.progress.notify_waiters();
+    }
+}
+
+impl ReplayState {
+    /// Marks a read of an invocation terminal in progress until the returned value is dropped.
+    pub fn begin_terminal_read(&self) -> TerminalReadInProgress {
+        self.cursor.terminal_reads.fetch_add(1, Ordering::AcqRel);
+        TerminalReadInProgress(self.clone())
+    }
+}
+
 impl ReplayDeliveryBarrier {
     fn new(
         replay_state: ReplayState,
-        start_index: OplogIndex,
-        marker_index: OplogIndex,
+        boundary: String,
         gate: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
         replay_state
@@ -737,25 +896,7 @@ impl ReplayDeliveryBarrier {
             .store(true, Ordering::Release);
         Self {
             replay_state,
-            boundary: format!(
-                "CompletionDelivered at {marker_index} for durable call Start at {start_index}"
-            ),
-            gate: Some(gate),
-        }
-    }
-
-    fn for_stream(
-        replay_state: ReplayState,
-        index: OplogIndex,
-        gate: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Self {
-        replay_state
-            .cursor
-            .delivery_in_progress
-            .store(true, Ordering::Release);
-        Self {
-            replay_state,
-            boundary: format!("consumer stream observation at {index}"),
+            boundary,
             gate: Some(gate),
         }
     }
@@ -839,6 +980,9 @@ struct PublishedPosition {
 /// [`ReplayCursor::state`]; this is the single thing the "cursor lock" protects.
 #[derive(Debug)]
 struct CursorState {
+    /// Whether the invocations of the history at the cursor may overlap: the mode of the
+    /// revision replay started at, or of the target of the last `SuccessfulUpdate` consumed.
+    invocation_overlap: InvocationOverlap,
     skipped_regions: DeletedRegions,
     next_skipped_region: Option<OplogRegion>,
     initial_snapshot_skip_end: Option<OplogIndex>,
@@ -867,6 +1011,56 @@ struct CursorState {
     /// them again. The map stores every known member index for each root so nested descendants
     /// can be recognized by parent.
     custom_subtrees: HashMap<OplogIndex, HashSet<OplogIndex>>,
+    /// The lifecycle of every invocation the cursor started, and the owners of the committed
+    /// `Start`s.
+    owners: owners::OwnerMap,
+    /// The last committed `Start` whose owner a close dropped that a later `Start` named as its
+    /// parent or observational owner. A store task resumed after its spawner settled records
+    /// every request-body chunk under the same such `Start`, so this saves an oplog read per
+    /// chunk. A lowered replay target clears it.
+    pruned_start: Option<OplogIndex>,
+}
+
+/// Whether `entry` is the primary invocation terminal (`AgentInvocationFinished`, or an
+/// `AgentInvocationFailed` that no entity body recorded) of `invocation_id`.
+fn is_invocation_terminal_of(
+    entry: &OplogEntry,
+    invocation_id: &golem_common::model::InvocationId,
+) -> bool {
+    primary_invocation_terminal_id(entry) == Some(invocation_id)
+}
+
+fn primary_invocation_terminal_id(
+    entry: &OplogEntry,
+) -> Option<&golem_common::model::InvocationId> {
+    match entry {
+        OplogEntry::AgentInvocationFinished { invocation_id, .. }
+        | OplogEntry::AgentInvocationFailed {
+            entity_parent_start_index: None,
+            invocation_id,
+            ..
+        } => Some(invocation_id),
+        _ => None,
+    }
+}
+
+impl CursorState {
+    /// Whether `entry` is the primary invocation terminal of an open invocation that records its
+    /// result at the export's return, and whose export returned. Only the open-anchor reader
+    /// consumes such a terminal.
+    fn is_returned_open_invocation_terminal(&self, entry: &OplogEntry) -> bool {
+        primary_invocation_terminal_id(entry)
+            .and_then(|id| self.owners.open_invocation(id))
+            .is_some_and(|(_, open)| open.has_returned())
+    }
+
+    /// Whether the entry buffered at the cursor head is the primary invocation terminal of an
+    /// open invocation whose export returned.
+    fn returned_open_invocation_terminal_at_head(&self) -> bool {
+        self.replay_buffer
+            .front()
+            .is_some_and(|(_, entry)| self.is_returned_open_invocation_terminal(entry))
+    }
 }
 
 /// One retained entry of [`CursorState::starts`].
@@ -902,10 +1096,6 @@ impl RetainedStartCounts {
         self.total.store(retained.total, Ordering::Release);
         self.http.store(retained.http, Ordering::Release);
         self.rpc.store(retained.rpc, Ordering::Release);
-    }
-
-    fn clear(&self) {
-        self.publish(&starts::RetainedSummary::default());
     }
 
     fn any(&self) -> bool {

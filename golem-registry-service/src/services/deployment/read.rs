@@ -140,6 +140,9 @@ impl DeploymentService {
             .collect()
     }
 
+    /// Authorizes viewing the environment. A deleted environment is still authorized for the
+    /// callers that could view it, so its agents are not found for them, while an environment
+    /// that never existed is not found for every caller.
     pub async fn authorize_environment(
         &self,
         environment_id: EnvironmentId,
@@ -147,8 +150,14 @@ impl DeploymentService {
     ) -> Result<(), DeploymentError> {
         let environment = self
             .environment_service
-            .get(environment_id, false, &AuthCtx::system())
-            .await?;
+            .get(environment_id, true, &AuthCtx::system())
+            .await
+            .map_err(|error| match error {
+                EnvironmentError::EnvironmentNotFound(environment_id) => {
+                    DeploymentError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })?;
         authorize_environment_permission(auth, &environment, EnvironmentVerb::View)?;
         Ok(())
     }
@@ -166,6 +175,18 @@ impl DeploymentService {
                     .map(|(kind, name, _)| (kind, name))
                     .map_err(Into::into)
             })
+            .transpose()
+    }
+
+    pub async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, DeploymentError> {
+        self.deployment_repo
+            .get_environment_tool_type_id(environment_id.0, tool_name.as_str())
+            .await?
+            .map(|row| row.into_model().map(|(_, _, id)| id).map_err(Into::into))
             .transpose()
     }
 
@@ -769,6 +790,7 @@ mod tests {
                 methods: vec![],
                 dependencies: vec![],
                 mode: AgentMode::Durable,
+                serial: true,
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],

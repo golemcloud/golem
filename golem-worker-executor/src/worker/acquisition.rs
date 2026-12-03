@@ -18,7 +18,42 @@ use uuid::Uuid;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::InvocationId;
 
+use crate::worker::state_actor::{InvocationAppendOutcome, StoredAppend};
 use crate::worker::*;
+
+#[derive(Clone, Debug)]
+pub(crate) enum ConstructionError {
+    RequestRejected(WorkerExecutorError),
+    Failed(WorkerExecutorError),
+}
+
+impl ConstructionError {
+    fn error(&self) -> &WorkerExecutorError {
+        match self {
+            Self::RequestRejected(error) | Self::Failed(error) => error,
+        }
+    }
+}
+
+impl From<WorkerExecutorError> for ConstructionError {
+    fn from(error: WorkerExecutorError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ConstructionError> for WorkerExecutorError {
+    fn from(error: ConstructionError) -> Self {
+        match error {
+            ConstructionError::RequestRejected(error) | ConstructionError::Failed(error) => error,
+        }
+    }
+}
+
+impl From<OplogError> for ConstructionError {
+    fn from(error: OplogError) -> Self {
+        Self::Failed(error.into())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CreateDecision {
@@ -92,9 +127,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<(), WorkerExecutorError> {
         match &status.status {
             AgentStatus::Failed => {
+                // An unreadable history gives its read error, not a prior failure.
                 let error_and_retry_count =
                     Ctx::get_last_error_and_retry_count(deps, owned_agent_id, agent_mode, status)
-                        .await;
+                        .await?;
                 if let Some(last_error) = error_and_retry_count {
                     if status.last_error_kind == Some(OplogErrorKind::Recovery) {
                         Err(WorkerExecutorError::failed_to_resume_worker(
@@ -130,14 +166,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
         loop {
-            let worker =
-                match Self::get_exact_existing_suspended(deps, owned_agent_id, Caller::anonymous())
-                    .await
-                {
-                    Ok(worker) => worker,
-                    Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                };
+            let worker = match Self::get_exact_existing_suspended(deps, owned_agent_id).await {
+                Ok(worker) => worker,
+                Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
             if worker.agent_mode() != AgentMode::Ephemeral {
                 return Ok(Some((worker, None)));
             }
@@ -217,13 +250,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub async fn get_exact_existing_suspended<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        caller: Caller,
     ) -> Result<Arc<Self>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
         deps.active_agents()
-            .get_existing(deps, owned_agent_id, caller)
+            .get_existing(deps, owned_agent_id)
             .await
     }
     /// Pins an existing owner's response metadata without allowing owner creation. With an
@@ -232,7 +264,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) async fn get_exact_existing_suspended_for_response<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        caller: Caller,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<(Arc<Self>, Option<Arc<EphemeralResponseLease>>), WorkerExecutorError>
     where
@@ -241,12 +272,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         loop {
             let worker = deps
                 .active_agents()
-                .get_existing_with_fingerprint(
-                    deps,
-                    owned_agent_id,
-                    caller.clone(),
-                    expected_fingerprint,
-                )
+                .get_existing_with_fingerprint(deps, owned_agent_id, expected_fingerprint)
                 .await?;
             // The deleting generation stays cached until its deletion ends, with its runtime
             // stopped, so it is refused here rather than by whichever step reads it next.
@@ -350,12 +376,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     {
         let worker = deps
             .active_agents()
-            .get_existing_with_fingerprint(
-                deps,
-                owned_agent_id,
-                Caller::anonymous(),
-                Some(expected_fingerprint),
-            )
+            .get_existing_with_fingerprint(deps, owned_agent_id, Some(expected_fingerprint))
             .await?;
 
         let lifecycle = deps
@@ -641,8 +662,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             };
             let (started, result) = self.initialize_with(build).await;
             let newly_created = match result {
-                Err(WorkerExecutorError::AgentNotFound { .. }) if !started => continue,
-                result => result?,
+                Err(
+                    ConstructionError::RequestRejected(_)
+                    | ConstructionError::Failed(WorkerExecutorError::AgentNotFound { .. }),
+                ) if !started => continue,
+                result => result.map_err(WorkerExecutorError::from)?,
             };
             if self.initial_worker_metadata.owner_kind != creation_mode.owner_kind() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -650,6 +674,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ));
             }
             self.ensure_owns_key(create_intent.owner())?;
+            if creation_mode == WorkerCreationMode::StandaloneTool
+                && let Some(owner) = create_intent.owner()
+                && (self.initial_worker_metadata.component_id != owner.component_id
+                    || self
+                        .initial_worker_metadata
+                        .standalone_tool
+                        .as_ref()
+                        .zip(owner.standalone_tool.as_ref())
+                        .is_none_or(|(accepted, requested)| {
+                            accepted.tool_name != requested.tool_name
+                                || accepted.command_path != requested.command_path
+                                || accepted.invocation_id != requested.invocation_id
+                        }))
+            {
+                return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                    agent_id: self.agent_id(),
+                });
+            }
             // Construction success belongs to all waiters. Only the task's originating caller
             // may treat a newly written Create as its own, rather than an existing incarnation.
             let exclusive = matches!(
@@ -786,7 +828,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub(crate) async fn ensure_existing_with_fingerprint(
         self: &Arc<Self>,
-        _principal: Caller,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<(), WorkerExecutorError> {
         // Existing-only acquisition resolves identity, not execution readiness. Deletion
@@ -825,15 +866,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             WorkerExecutorError::worker_not_found(worker.owned_agent_id.agent_id())
                         })
                     });
-                worker.finish_construction(start, metadata).await
+                worker
+                    .finish_construction(start, metadata.map_err(Into::into))
+                    .await
             }
             .boxed();
             let (started, result) = self.initialize_with(build).await;
             match result {
                 // A load another caller started answers that caller's expected fingerprint,
                 // not this one's, so this caller loads again with its own.
-                Err(WorkerExecutorError::AgentNotFound { .. }) if !started => continue,
-                result => return result.map(|_| ()),
+                Err(
+                    ConstructionError::RequestRejected(_)
+                    | ConstructionError::Failed(WorkerExecutorError::AgentNotFound { .. }),
+                ) if !started => continue,
+                result => return result.map(|_| ()).map_err(Into::into),
             }
         }
     }
@@ -841,8 +887,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// can use that provenance to admit a newly created agent; followers still see an existing one.
     pub(in crate::worker) async fn initialize_with(
         self: &Arc<Self>,
-        build: BoxFuture<'static, Result<ConstructedWorker<Ctx>, WorkerExecutorError>>,
-    ) -> (bool, Result<bool, WorkerExecutorError>) {
+        build: BoxFuture<'static, Result<ConstructedWorker<Ctx>, ConstructionError>>,
+    ) -> (bool, Result<bool, ConstructionError>) {
         let (started, completion) = {
             let mut instance = self.instance.lock().await;
             match instance.transition() {
@@ -852,7 +898,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         receiver.await.unwrap_or_else(|_| {
                             Err(WorkerExecutorError::runtime(
                                 "Worker initialization task ended without a result",
-                            ))
+                            )
+                            .into())
                         })
                     }
                     .boxed()
@@ -882,6 +929,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                     worker.resolved.set(data).map(|()| newly_created).map_err(
                                         |_| {
                                             WorkerExecutorError::runtime("Worker initialized twice")
+                                                .into()
                                         },
                                     )
                                 }
@@ -892,7 +940,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             },
                             _ => Err(WorkerExecutorError::runtime(
                                 "Worker initialization no longer owns its lifecycle phase",
-                            )),
+                            )
+                            .into()),
                         };
                         if published.is_ok() {
                             Self::start_durable_stream_attachment_reconciler(&worker);
@@ -904,6 +953,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             worker.retire_if_shard_left_during_construction().await;
                             if !worker.owner_retirement_requested.is_cancelled() {
                                 worker.register_pending_invocation_wakes().await;
+                                worker.schedule_finished_invocation_retention().await;
                             }
                         }
                     };
@@ -913,7 +963,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             false,
                             Err(WorkerExecutorError::runtime(
                                 "Worker initialization rejected because its executor is stopping",
-                            )),
+                            )
+                            .into()),
                         );
                     }
                     (true, completion)
@@ -921,14 +972,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 LifecycleTransition::Initializing(initializing) => {
                     (false, initializing.completion())
                 }
-                LifecycleTransition::CleanupFailed(error) => return (false, Err(error.clone())),
+                LifecycleTransition::CleanupFailed(error) => {
+                    return (false, Err(error.clone().into()));
+                }
                 _ if self.resolved.get().is_some() => return (false, Ok(false)),
                 _ => {
                     return (
                         false,
                         Err(WorkerExecutorError::runtime(
                             "Worker initialization entered an invalid lifecycle state",
-                        )),
+                        )
+                        .into()),
                     );
                 }
             }
@@ -956,12 +1010,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn finish_construction(
         self: &Arc<Self>,
         start: std::time::Instant,
-        metadata: Result<GetOrCreateWorkerResult, WorkerExecutorError>,
-    ) -> Result<ConstructedWorker<Ctx>, WorkerExecutorError> {
+        metadata: Result<GetOrCreateWorkerResult, ConstructionError>,
+    ) -> Result<ConstructedWorker<Ctx>, ConstructionError> {
         let mut metadata = match metadata {
             Ok(result) => result,
             Err(err) => {
-                crate::metrics::wasm::record_create_worker_failure(&err);
+                crate::metrics::wasm::record_create_worker_failure(err.error());
                 return Err(err);
             }
         };
@@ -984,7 +1038,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )),
                 };
                 crate::metrics::wasm::record_create_worker_failure(&error);
-                return Err(error);
+                return Err(error.into());
             }
         };
         crate::metrics::wasm::record_create_worker(start.elapsed());
@@ -1024,7 +1078,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 never_started_ephemeral_admission(
                     &current_status.load(),
                     (initial_worker_metadata.owner_kind != OwnerKind::EphemeralExternalTool)
-                        .then(|| self.initialization_idempotency_key())
+                        .then(|| InvocationId::constructor(initial_worker_metadata.fingerprint))
                         .as_ref(),
                 )
             })
@@ -1066,7 +1120,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // in-process originator to relate them to. They start with no origin rather
         // than being attributed to whichever request happened to trigger the load,
         // which is neither their true origin nor a span that outlives them.
-        let queue = Arc::new(RwLock::new(VecDeque::new()));
+        let queue = Arc::new(RwLock::new(resident_queue::ResidentQueue::default()));
         let external_invocation_origins = Arc::new(RwLock::new(HashMap::new()));
 
         let hydrated_invocation_results =
@@ -1141,6 +1195,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             initial_worker_metadata.fingerprint,
             initial_worker_metadata.agent_mode,
             initial_worker_metadata.created_by,
+            initial_worker_metadata
+                .standalone_tool
+                .as_ref()
+                .map(|tool| tool.invocation_id),
             oplog.clone(),
             current_status.clone(),
             last_known_status_detached.clone(),
@@ -1217,6 +1275,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             owner_execution,
             owner_runtime_resources,
             last_known_status_detached,
+            settlement_commit_deferred: AtomicBool::new(false),
             status_flusher,
             status_checkpointer,
             last_resume_request: Mutex::new(Timestamp::now_utc()),
@@ -1228,6 +1287,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            read_only_misses: Arc::default(),
+            external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
             export_fork_receipt: tokio::sync::OnceCell::new(),
             owner_retirement: Arc::new(std::sync::OnceLock::new()),
@@ -1260,7 +1321,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let create_request = &worker.initial_worker_metadata.create_request;
             let invocation_context = create_request.invocation_context();
             let caller = create_request.caller.clone();
-            let idempotency_key = self.initialization_idempotency_key();
+            let idempotency_key =
+                InvocationId::constructor(worker.initial_worker_metadata.fingerprint);
             let (_, entry) = self
                 .pending_invocation_entry(
                     &worker.oplog,
@@ -1274,20 +1336,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
             let status = worker.state_actor.status().await;
-            // Returned rather than ignored: an agent created at an epoch another executor has
-            // already claimed is refused here with `OplogFenced`, which its caller retries on the
-            // shard's owner. Nothing is lost by returning early, since the next load repeats this
-            // check against the same short oplog.
-            worker
+            // A write refusal aborts construction. If the constructor was stored but cannot be
+            // observed, abort construction with the read error as well. The next load reconstructs
+            // from the oplog rather than publishing this worker with a detached status.
+            if let InvocationAppendOutcome::Appended(StoredAppend::Unreported(unreadable)) = worker
                 .state_actor
                 .append_invocation_if_version(
                     entry,
+                    None,
                     idempotency_key,
                     status.invocation_results.change_generation(),
                     status.invocation_results.revert_generation(),
                     self.instance.clone().lock_owned().await,
                 )
-                .await?;
+                .await?
+            {
+                return Err(unreadable.into());
+            }
         }
         if worker.last_known_status.load().has_durable_stream_history
             && !self
@@ -1392,16 +1457,46 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .map_err(WorkerExecutorError::invalid_request)?,
         };
-        if matches!(owner_context, ResolvedOwnerContext::ComponentBaseline)
+        if initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
             && initial_worker_metadata.agent_mode == AgentMode::Durable
         {
             return Err(WorkerExecutorError::invalid_request(
                 "An external tool owner cannot use durable mode",
             ));
         }
+        if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
+            let invocation = initial_worker_metadata
+                .standalone_tool
+                .as_ref()
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request(
+                        "standalone tool owner has no invocation identity",
+                    )
+                })?;
+            let tool_type_id = owned_agent_id.agent_id.type_id().ok_or_else(|| {
+                WorkerExecutorError::invalid_request("standalone tool owner has a reserved tag")
+            })?;
+            if agent_mode != AgentMode::Durable
+                || owned_agent_id.agent_id
+                    != AgentId::standalone_tool_invocation(
+                        owned_agent_id.environment_id,
+                        tool_type_id,
+                        invocation.invocation_id,
+                    )
+            {
+                return Err(WorkerExecutorError::invalid_request(
+                    "invalid standalone tool owner identity or mode",
+                ));
+            }
+        }
         let ResolvedAgentProperties {
             snapshot_policy, ..
-        } = resolve_agent_properties(this, &owner_context, &initial_component.metadata);
+        } = resolve_agent_properties(
+            this,
+            &owner_context,
+            initial_worker_metadata.owner_kind,
+            &initial_component.metadata,
+        );
         let execution_status = Arc::new(std::sync::RwLock::new(ExecutionStatus::Suspended {
             agent_mode,
             timestamp: Timestamp::now_utc(),
@@ -1440,6 +1535,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             + HasOplogService
             + HasEnvironmentStateService
             + HasShardService
+            + HasSchedulerService
             + Sync,
     >(
         this: &T,
@@ -1454,7 +1550,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         freshness_disposition: InvocationFreshnessDisposition,
         creation_mode: WorkerCreationMode,
         create_intent: &CreateIntent,
-    ) -> Result<GetOrCreateWorkerResult, WorkerExecutorError> {
+    ) -> Result<GetOrCreateWorkerResult, ConstructionError> {
         // Captured once, here, and cached for the life of the oplog. One live oplog is one
         // ownership generation. Re-reading the epoch per write would only let a losing executor
         // talk itself back into ownership. A renewal never moves an epoch. A delivery that raises
@@ -1480,16 +1576,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if existing.initial_worker_metadata.owner_kind != owner_kind {
                     return Err(WorkerExecutorError::invalid_request(
                         "execution owner kind does not match the requested creation mode",
-                    ));
+                    )
+                    .into());
                 }
                 Ok(existing)
             }
             None => {
                 // A request that names an agent only by ID never creates it.
                 let Some(new_owner) = create_intent.owner() else {
-                    return Err(WorkerExecutorError::worker_not_found(
-                        owned_agent_id.agent_id(),
-                    ));
+                    return Err(
+                        WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()).into(),
+                    );
                 };
                 let component_id = new_owner.component_id;
                 let component = this
@@ -1504,17 +1601,38 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     &component.metadata,
                 )
                 .map_err(WorkerExecutorError::invalid_request)?;
+                if let Some(constructor) = owner_context.agent() {
+                    constructor
+                        .validate_restrictions()
+                        .map_err(WorkerExecutorError::invalid_request)?;
+                }
                 if component.environment_id != owned_agent_id.environment_id {
                     return Err(WorkerExecutorError::invalid_request(
                         "owner environment does not match the component environment",
-                    ));
+                    )
+                    .into());
+                }
+                if owner_kind == OwnerKind::ComponentAgent
+                    && let CreateIntent::Invocation { invocation, .. } = create_intent
+                {
+                    let invocation = invocation.as_ref().ok_or_else(|| {
+                        ConstructionError::RequestRejected(WorkerExecutorError::invalid_request(
+                            "invocation-driven creation requires method input",
+                        ))
+                    })?;
+                    crate::worker::invocation::validate_fresh_invocation(
+                        invocation,
+                        &component.metadata,
+                        &owner_context,
+                    )
+                    .map_err(ConstructionError::RequestRejected)?;
                 }
                 let agent_id = owner_context.agent().cloned();
 
                 let ResolvedAgentProperties {
                     agent_mode,
                     snapshot_policy,
-                } = resolve_agent_properties(this, &owner_context, &component.metadata);
+                } = resolve_agent_properties(this, &owner_context, owner_kind, &component.metadata);
 
                 let execution_status = ExecutionStatus::Suspended {
                     agent_mode,
@@ -1546,19 +1664,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let created_at = Timestamp::now_utc();
                 let instance_id = Uuid::now_v7();
 
+                let active_plugins = if let Some(tool) = &new_owner.standalone_tool {
+                    tool.activation
+                        .processor_plugins()
+                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .collect()
+                } else {
+                    component
+                        .metadata
+                        .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .collect()
+                };
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
                     component_revision: component.revision,
                     component_revision_for_replay: component.revision,
                     component_size: component.component_size,
                     total_linear_memory_size: component.metadata.initial_linear_memory_bytes(),
-                    active_plugins: component
-                        .metadata
-                        .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|i| i.environment_plugin_grant_id)
-                        .collect(),
+                    active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {
                         owner_fingerprint: Some(AgentFingerprint(instance_id)),
@@ -1593,6 +1719,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     last_known_status: initial_status.clone(),
                     fingerprint: AgentFingerprint(instance_id),
                     agent_mode,
+                    standalone_tool: new_owner.standalone_tool.clone(),
                     create_request: create_intent.request(
                         caller.clone(),
                         &invocation_context
@@ -1644,6 +1771,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         local_agent_config,
                         instance_id,
                         create_request: initial_worker_metadata.create_request.clone(),
+                        standalone_tool: new_owner.standalone_tool.clone(),
                         never_live: false,
                     }));
 
@@ -1682,6 +1810,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     let mut status = initial_status.load_full().as_ref().clone();
                     status.oplog_idx = oplog.current_oplog_index().await;
+                    status.state_oplog_idx = status.oplog_idx;
                     initial_status.store(Arc::new(status));
                 }
 
@@ -1705,6 +1834,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
     deps: &T,
     owner_context: &ResolvedOwnerContext,
+    owner_kind: OwnerKind,
     metadata: &golem_common::model::component_metadata::ComponentMetadata,
 ) -> ResolvedAgentProperties {
     match owner_context {
@@ -1722,7 +1852,11 @@ pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
             }
         }
         ResolvedOwnerContext::ComponentBaseline => ResolvedAgentProperties {
-            agent_mode: AgentMode::Ephemeral,
+            agent_mode: if owner_kind == OwnerKind::StandaloneTool {
+                AgentMode::Durable
+            } else {
+                AgentMode::Ephemeral
+            },
             snapshot_policy: SnapshotPolicy::Disabled,
         },
         ResolvedOwnerContext::OplogProcessor => ResolvedAgentProperties {

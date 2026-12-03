@@ -41,6 +41,8 @@ const processExitStatusID = "golem.tool.ProcessExitStatus"
 //   - a ProcessExitStatus result gives the status; another result goes to
 //     stdout, a string as it is and other values as JSON, unless the command
 //     writes its own standard output;
+//   - help or a result that fails to write to stdout, like a failed copy of
+//     the command's outputs, is reported on stderr, with status 1;
 //   - a failed call is reported on stderr: denied gives 3, an unknown tool 127,
 //     cancellation 130, invalid input 2, a declared error the status it
 //     declares (1 when it declares none), anything else 1.
@@ -54,8 +56,7 @@ func (c *ToolClient) RunCommandLine(args []string, variables map[string]string,
 		return 2
 	}
 	if parsed.Help != "" {
-		_, _ = io.WriteString(stdout, parsed.Help)
-		return 0
+		return writeStdout(stdout, stderr, []byte(parsed.Help))
 	}
 	cmd, _ := c.tool.Command(parsed.Path)
 	body := cmd.node().Body.Some()
@@ -114,8 +115,7 @@ func (c *ToolClient) RunCommandLine(args []string, variables map[string]string,
 		return 0
 	}
 	if text, ok := result.(string); ok {
-		_, _ = io.WriteString(stdout, text)
-		return 0
+		return writeStdout(stdout, stderr, []byte(text))
 	}
 	var rendered bytes.Buffer
 	enc := json.NewEncoder(&rendered)
@@ -124,7 +124,16 @@ func (c *ToolClient) RunCommandLine(args []string, variables map[string]string,
 		fmt.Fprintf(stderr, "result: %v\n", err)
 		return 1
 	}
-	_, _ = stdout.Write(rendered.Bytes())
+	return writeStdout(stdout, stderr, rendered.Bytes())
+}
+
+// writeStdout writes what the process prints itself. A failed write is
+// reported on stderr with status 1, as a failed output copy is.
+func writeStdout(stdout, stderr io.Writer, data []byte) uint8 {
+	if _, err := stdout.Write(data); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	return 0
 }
 

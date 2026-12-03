@@ -201,6 +201,11 @@ pub fn create_linker<Ctx: WorkerCtx + Send + Sync>(
         get,
     )?;
 
+    crate::preview2::golem::file_lock::locks::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
+        &mut linker,
+        get,
+    )?;
+
     crate::preview2::golem::quota::types::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
         &mut linker,
         get,
@@ -266,6 +271,7 @@ mod tests {
     struct Ready;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl wasmtime_wasi::Pollable for Ready {
         async fn ready(&mut self) {}
     }

@@ -13,8 +13,442 @@
 // limitations under the License.
 
 use crate::worker::*;
+use golem_common::model::durable_stream::{AttachmentId, StreamInvocationId};
+use golem_common::serialization::DecodeError;
+use std::ops::ControlFlow;
+
+use super::ingress::EnqueueInvocationOutcome;
+use super::state_actor::StoredAppend;
+
+struct StreamRecoveryWake(WorkerExecutorError);
+
+struct FailedStreamRecoveryWake {
+    read_error: WorkerExecutorError,
+    start_error: WorkerExecutorError,
+}
+
+impl StreamRecoveryWake {
+    /// A committed append whose report did not read for a time wakes the agent, so the
+    /// committed invocation runs. A read that fails for good fails the agent when it runs.
+    fn after_committed_read(error: UnreadableOplog) -> Result<Self, WorkerExecutorError> {
+        if error.is_transient() {
+            Ok(Self(error.into()))
+        } else {
+            Err(error.into())
+        }
+    }
+
+    fn after_start(
+        self,
+        start: Result<(), WorkerExecutorError>,
+    ) -> ControlFlow<WorkerExecutorError, FailedStreamRecoveryWake> {
+        match start {
+            Ok(()) => ControlFlow::Break(self.0),
+            Err(error) if RetirementReason::of_error(&error).is_some() => ControlFlow::Break(error),
+            Err(start_error) => ControlFlow::Continue(FailedStreamRecoveryWake {
+                read_error: self.0,
+                start_error,
+            }),
+        }
+    }
+}
+
+/// Whether a request replays the retained stream attachment. A route session is created again
+/// with a fresh attempt and an expiry deadline computed at that creation, so it matches every
+/// other part of the retained acceptance, including the execution configuration. The binding
+/// checks the expiry policy. Any other session start must repeat the retained attempt exactly.
+///
+/// When the execution configuration is the only difference, the retained configuration must be
+/// readable. If it is not readable, the result is its decode error, not a mismatch.
+fn retained_acceptance_matches(
+    retained: &StreamSessionAttachedRecord,
+    requested: &golem_common::model::durable_stream::StreamSessionAcceptance,
+    attempt_id: AttemptId,
+) -> Result<bool, DecodeError> {
+    let (expected, same_attempt) = match &requested.route_scope {
+        Some(_) => (
+            golem_common::model::durable_stream::StreamSessionAcceptance {
+                expiry_deadline_millis: retained.acceptance.expiry_deadline_millis,
+                ..requested.clone()
+            },
+            true,
+        ),
+        None => (requested.clone(), retained.attempt_id == attempt_id),
+    };
+    if !same_attempt {
+        return Ok(false);
+    }
+    if retained.acceptance == expected {
+        return Ok(true);
+    }
+    if retained.acceptance
+        == (golem_common::model::durable_stream::StreamSessionAcceptance {
+            execution_config: retained.acceptance.execution_config.clone(),
+            ..expected
+        })
+    {
+        sessions::decode_stream_execution(&retained.acceptance.execution_config)?;
+    }
+    Ok(false)
+}
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
+    /// Whether a request repeats the stream attachment retained at `index`, under the rule of
+    /// `retained_acceptance_matches`. An unreadable retained execution configuration is a read
+    /// error of the entry at `index`.
+    pub(crate) fn retained_attachment_matches(
+        &self,
+        index: OplogIndex,
+        retained: &StreamSessionAttachedRecord,
+        requested: &golem_common::model::durable_stream::StreamSessionAcceptance,
+        attempt_id: AttemptId,
+    ) -> Result<bool, WorkerExecutorError> {
+        retained_acceptance_matches(retained, requested, attempt_id)
+            .map_err(|error| self.stream_execution_config_read_error(index, error))
+    }
+
+    pub(in crate::worker) async fn ensure_matching_stream_attachment(
+        &self,
+        requested: &StreamSessionAttachedRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        let producer = self.durable_stream_producer().await?;
+        let key =
+            producer.qualify_session(&StreamRegistrationInvocation::Local(requested.session_key));
+        if let Some((index, retained)) = self.retained_stream_attachment(&key).await?
+            && !self.retained_attachment_matches(
+                index,
+                &retained,
+                &requested.acceptance,
+                requested.attempt_id,
+            )?
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "AttemptConflict: stream acceptance differs from the retained request",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn accept_queued_method(
+        self: &Arc<Self>,
+        invocation: AgentInvocation,
+        mut acceptance: golem_common::model::durable_stream::StreamSessionAcceptance,
+        attempt_id: AttemptId,
+        committed: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<(StreamSessionAttachedRecord, bool), WorkerExecutorError> {
+        let worker = self.clone();
+        self.tasks.finish_on_drop(tokio::spawn(async move {
+            let key = Self::require_idempotency_key(&invocation)?;
+            let producer = worker.durable_stream_producer().await?;
+            let session_key = StreamInvocationId {
+                callee_environment_id: worker.owned_agent_id.environment_id,
+                callee: worker.owned_agent_id.agent_id,
+                callee_fingerprint: worker.initial_worker_metadata.fingerprint,
+                idempotency_key: key,
+            };
+            let _session = producer.session_lock(&session_key).lock_owned().await;
+            let lookup = worker.lookup_matching_invocation(&invocation).await?;
+            if acceptance.public_session_id.is_empty() {
+                acceptance.public_session_id = key.to_string();
+            }
+            let existing = worker.retained_stream_attachment(&session_key).await?;
+            let (attached, replayed) = if let Some((index, attached)) = existing {
+                if !worker.retained_attachment_matches(index, &attached, &acceptance, attempt_id)? {
+                    return Err(WorkerExecutorError::invalid_request("AttemptConflict: stream acceptance does not match the retained request"));
+                }
+                (attached, true)
+            } else {
+                if lookup != LookupResult::New {
+                    return Err(WorkerExecutorError::invalid_request("IdempotencyConflict: retained invocation has no stream attachment"));
+                }
+                if let AgentInvocation::AgentMethod { scope_card: Some(card), .. } = &invocation {
+                    crate::services::card::validate_scope_card(worker.card_service().as_ref(), card).await?;
+                }
+                let mut attached = StreamSessionAttachedRecord {
+                    format_version: DURABLE_STREAM_FORMAT_VERSION,
+                    session_key: key,
+                    attachment_id: AttachmentId::primary(worker.owned_agent_id.environment_id, &worker.owned_agent_id.agent_id, &key)
+                        .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?,
+                    attempt_id,
+                    epoch: producer.attachment_epoch_floor(),
+                    pending_invocation_oplog_index: OplogIndex::NONE,
+                    acceptance,
+                };
+                worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
+                    attached.acceptance.expiry_deadline_millis).await?;
+                match worker.enqueue_worker_invocation_with_attachment(invocation,
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone())).await? {
+                    EnqueueInvocationOutcome::Appended { stored: StoredAppend::Reported(index), .. } => {
+                        attached.pending_invocation_oplog_index = index;
+                        (attached, false)
+                    }
+                    EnqueueInvocationOutcome::Existing => {
+                        let (_, retained) = worker.retained_stream_attachment(&session_key).await?
+                            .ok_or_else(|| WorkerExecutorError::runtime("committed invocation has no stream attachment"))?;
+                        (retained, true)
+                    }
+                    EnqueueInvocationOutcome::Appended { stored: StoredAppend::Unreported(error), .. } => {
+                        drop(_session);
+                        return Err(worker.resolve_committed_invocation_failure(error).await);
+                    }
+                }
+            };
+            worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
+                attached.acceptance.expiry_deadline_millis).await?;
+            let _ = committed.send(());
+            drop(_session);
+            // A replay of a completed invocation observes its recorded result; only pending work
+            // needs a running instance, and a finished ephemeral agent must never start again.
+            if matches!(
+                worker.try_lookup_invocation_result(&key).await?,
+                LookupResult::Pending
+            ) {
+                Worker::start_if_needed(worker.clone()).await?;
+            }
+            Ok((attached, replayed))
+        })).await.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+    }
+
+    pub(crate) async fn queued_method_session(
+        &self,
+        key: InvocationId,
+        epoch: u64,
+        attempt: AttemptId,
+    ) -> Result<StreamSession, WorkerExecutorError> {
+        let response_lease = if self.agent_mode() == AgentMode::Ephemeral {
+            Some(
+                self.durable_stream_producer
+                    .retain_response()
+                    .map_err(|error| {
+                        error.into_worker_executor_error(WorkerExecutorError::runtime)
+                    })?,
+            )
+        } else {
+            None
+        };
+        let producer = self.durable_stream_producer().await?;
+        // A revert or a takeover can advance the attachment past the retained record, so the
+        // session reports the current epoch that a resume must name.
+        let epoch = self
+            .oplog
+            .raw_durable_stream_session_status(
+                &producer.qualify_session(&StreamRegistrationInvocation::Local(key)),
+            )
+            .await
+            .status
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+            .and_then(|status| status.attachment_epoch)
+            .unwrap_or(epoch);
+        Ok(StreamSession::open(
+            producer,
+            self.oplog.clone(),
+            StreamRegistrationInvocation::Local(key),
+            std::iter::empty(),
+        )
+        .await
+        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+        .with_attachment(epoch, attempt)
+        .with_response_lease(response_lease))
+    }
+
+    pub(crate) async fn resume_queued_method(
+        self: &Arc<Self>,
+        attempt: &ResumeAttemptDescriptor,
+    ) -> Result<Option<(StreamSessionAttachedRecord, u64, StreamSession)>, WorkerExecutorError>
+    {
+        let producer = self.durable_stream_producer().await?;
+        let worker = self.clone();
+        let attempt = attempt.clone();
+        let memory = golem_common::serialization::serialize(&attempt)
+            .map_err(WorkerExecutorError::runtime)?
+            .len();
+        producer
+            .run_admitted(None, memory, true, move |producer, admission| async move {
+                Ok::<_, crate::durable_host::durable_stream::SessionError>(
+                    worker
+                        .resume_queued_method_owned(&attempt, producer, &admission)
+                        .await,
+                )
+            })
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+    }
+
+    async fn resume_queued_method_owned(
+        &self,
+        attempt: &ResumeAttemptDescriptor,
+        producer: Arc<crate::durable_host::durable_stream::DurableStreamStore>,
+        admission: &Arc<crate::durable_host::durable_stream::StreamWriteAdmission>,
+    ) -> Result<Option<(StreamSessionAttachedRecord, u64, StreamSession)>, WorkerExecutorError>
+    {
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
+        let session_guard = producer
+            .session_lock(&attempt.session_key)
+            .lock_owned()
+            .await;
+        let instance_guard = self.lock_non_stopping_worker().await;
+        instance_guard
+            .ensure_not_deleting()
+            .map_err(|_| WorkerExecutorError::invalid_request("Cannot resume a deleting worker"))?;
+        let records = self
+            .stream_session_records(&attempt.session_key, Some(attempt.attempt_id))
+            .await?
+            .records;
+        if records
+            .iter()
+            .any(|(_, record)| matches!(record, StreamSessionRecord::Prepared(_)))
+        {
+            return Ok(None);
+        }
+        let attached = records.iter().find_map(|(_, record)| {
+            if let StreamSessionRecord::Attached(record) = record {
+                Some(record.clone())
+            } else {
+                None
+            }
+        });
+        let Some(attached) = attached else {
+            return Ok(None);
+        };
+        if attempt.expected_callee_fingerprint != self.initial_worker_metadata.fingerprint
+            || attached.attachment_id != attempt.attachment_id
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "IncarnationMismatch: resume does not identify the persisted callee attachment",
+            ));
+        }
+        if attached.acceptance.effective_identity != attempt.effective_identity {
+            return Err(WorkerExecutorError::invalid_request(
+                "Unauthorized: resume identity differs from the pinned caller and grant",
+            ));
+        }
+        if attached.attempt_id == attempt.attempt_id {
+            return Err(WorkerExecutorError::invalid_request(
+                "AttemptConflict: Start attempt cannot be reused for resume",
+            ));
+        }
+        if !attempt.cursors.is_empty() {
+            return Err(WorkerExecutorError::invalid_request(
+                "queued invocation has no output cursors",
+            ));
+        }
+        for (_, record) in &records {
+            if let StreamSessionRecord::ResumeAttempt(record) = record
+                && record.attempt.attempt_id == attempt.attempt_id
+            {
+                if &record.attempt != attempt {
+                    return Err(WorkerExecutorError::invalid_request(
+                        "AttemptConflict: retained resume attempt differs",
+                    ));
+                }
+                let streams = self
+                    .queued_method_session(
+                        attempt.session_key.idempotency_key,
+                        record.accepted_epoch,
+                        attempt.attempt_id,
+                    )
+                    .await?;
+                return Ok(Some((attached, streams.attachment_epoch(), streams)));
+            }
+        }
+        let epoch = attempt.expected_epoch.checked_add(1).ok_or_else(|| {
+            WorkerExecutorError::invalid_request("ResourceExhausted: attachment epoch cannot wrap")
+        })?;
+        let streams = self
+            .queued_method_session(
+                attempt.session_key.idempotency_key,
+                attempt.expected_epoch,
+                attempt.attempt_id,
+            )
+            .await?;
+        streams
+            .commit_resume_attempt_locked(
+                StreamSessionResumeAttemptRecord {
+                    format_version: DURABLE_STREAM_FORMAT_VERSION,
+                    session_key: attempt.session_key.idempotency_key,
+                    attempt: attempt.clone(),
+                    accepted_epoch: epoch,
+                },
+                session_guard,
+                admission,
+            )
+            .await
+            .map_err(|error| {
+                error.into_worker_executor_error(WorkerExecutorError::invalid_request)
+            })?;
+        Ok(Some((
+            attached,
+            epoch,
+            streams.with_attachment(epoch, attempt.attempt_id),
+        )))
+    }
+
+    pub(crate) async fn wait_method_session_ready(
+        self: Arc<Self>,
+        key: InvocationId,
+    ) -> Result<(StreamSessionPreparedRecord, StreamSession), WorkerExecutorError> {
+        let producer = self.durable_stream_producer().await?;
+        let mut events = self.events().subscribe();
+        loop {
+            let changed = producer.session_records_changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self
+                .durable_stream_session_status(&key)
+                .await?
+                .is_some_and(|status| status.expired || status.cancellation_requested)
+            {
+                return Err(WorkerExecutorError::invalid_request(
+                    "stream session was cancelled or expired",
+                ));
+            }
+            if let Some((prepared, streams)) = self.native_tool_session(&key).await? {
+                let status = self
+                    .durable_stream_session_status(&key)
+                    .await?
+                    .ok_or_else(|| {
+                        WorkerExecutorError::runtime("ready session has no attachment status")
+                    })?;
+                let (graph, elements) =
+                    crate::grpc::resumed_input_schema(&prepared).map_err(|error| {
+                        match status.first_prepared {
+                            Some(index) => error.at(index).into(),
+                            None => WorkerExecutorError::from(error),
+                        }
+                    })?;
+                let streams = streams
+                    .with_attachment(
+                        status.attachment_epoch.unwrap_or_default(),
+                        status
+                            .attachment_attempt_id
+                            .unwrap_or(prepared.attempt.attempt_id),
+                    )
+                    .with_input_schema(
+                        Arc::new(graph),
+                        prepared.attempt.invocation.target_component_revision,
+                        elements,
+                    );
+                return Ok((prepared, streams));
+            }
+            match self.try_lookup_invocation_result(&key).await? {
+                LookupResult::Complete(Err(error)) => return Err(error),
+                LookupResult::Complete(Ok(_)) | LookupResult::Interrupted => {
+                    return Err(WorkerExecutorError::runtime(
+                        "queued session ended before preparation",
+                    ));
+                }
+                _ => {}
+            }
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = events.wait_for(|_| Some(())) => {},
+                _ = self.owner_retirement_requested.cancelled() => return Err(self.retirement_error()),
+            }
+        }
+    }
+
     pub(in crate::worker) async fn pending_streaming_invocation_entry(
         &self,
         invocation: AgentInvocation,
@@ -23,9 +457,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let (idempotency_key, invocation_payload, invocation_context) = invocation.into_parts();
         let invocation_context = invocation_context
             .limit_depth(self.deps.config().limits.max_invocation_context_stack_depth);
-        let payload = self
+        let (operation, payload) = self
             .oplog
-            .upload_payload_owned(invocation_payload)
+            .upload_request(invocation_payload)
             .await
             .map_err(|error| {
                 WorkerExecutorError::invalid_request(format!(
@@ -36,6 +470,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Ok(OplogEntry::pending_agent_invocation(
             None,
             idempotency_key,
+            Box::new(operation),
             payload,
             invocation_context.trace_id,
             invocation_context.trace_states,
@@ -150,14 +585,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Err(self.retirement_error());
         }
         let session_key = request.attempt.session_key.clone();
-        let records = self.stream_session_records(&session_key, None).await?;
+        let records = self
+            .stream_session_records(&session_key, None)
+            .await?
+            .records;
         let status = self
             .oplog
             .raw_durable_stream_session_status(&session_key)
             .await
             .status
-            .map_err(WorkerExecutorError::runtime)?;
-        let initial_epoch = match records.iter().find_map(|record| match record {
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        let initial_epoch = match records.iter().find_map(|(_, record)| match record {
             StreamSessionRecord::Attached(attached) => Some(attached.epoch),
             _ => None,
         }) {
@@ -167,8 +605,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .unwrap_or(epoch),
             None => producer.attachment_epoch_floor(),
         };
-        let mut prepared_records = records.iter().filter_map(|record| match record {
-            StreamSessionRecord::Prepared(prepared) => Some(prepared.clone()),
+        let mut prepared_records = records.iter().filter_map(|(index, record)| match record {
+            StreamSessionRecord::Prepared(prepared) => Some((*index, prepared.clone())),
             _ => None,
         });
         let existing_prepared = prepared_records.next();
@@ -179,7 +617,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         if existing_prepared
             .as_ref()
-            .is_some_and(|prepared| prepared.route_scope != route_scope)
+            .is_some_and(|(_, prepared)| prepared.route_scope != route_scope)
         {
             return Err(WorkerExecutorError::invalid_request(
                 "IdempotencyConflict: the durable stream session belongs to a different route",
@@ -236,7 +674,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         };
 
-        let prepared = if let Some(prepared) = existing_prepared {
+        let prepared = if let Some((prepared_index, prepared)) = existing_prepared {
             let mut requested_attempt = request.attempt.clone();
             let requested_handles = if foreign_mappings.is_empty() {
                 let mut handles = Vec::with_capacity(request.registrations.len());
@@ -245,10 +683,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         producer
                             .validate_registration(registration)
                             .await
-                            .map_err(|_| {
-                                WorkerExecutorError::invalid_request(
-                                    "IdempotencyConflict: persisted durable stream registration does not match the invocation descriptor",
-                                )
+                            .map_err(|error| match error {
+                                StreamStoreError::RegistrationDivergence => {
+                                    WorkerExecutorError::invalid_request(
+                                        "IdempotencyConflict: persisted durable stream registration does not match the invocation descriptor",
+                                    )
+                                }
+                                error => SessionError::from(error)
+                                    .into_worker_executor_error(WorkerExecutorError::runtime),
                             })?,
                     );
                 }
@@ -278,6 +720,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     || prepared.attempt.invocation.stream_handles
                         != requested_attempt.invocation.stream_handles)
                 && same_origin_stream_invocation(&prepared.attempt, &requested_attempt)
+                    .map_err(|error| self.stream_origin_read_error(prepared_index, error))?
                 && prepared.stream_mappings.len() == foreign_mappings.len()
                 && prepared
                     .stream_mappings
@@ -296,6 +739,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 DurableStreamingAcceptanceMatch::StreamSlotSession => true,
             };
             if !descriptor_matches && !joined_origin {
+                self.validate_retained_stream_descriptor_config(
+                    prepared_index,
+                    &prepared.attempt.invocation,
+                    &requested_attempt.invocation,
+                )?;
                 return Err(WorkerExecutorError::invalid_request(
                     "IdempotencyConflict: the invocation key is already bound to a different durable stream descriptor",
                 ));
@@ -453,7 +901,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         drop(expiry_publication_guard);
 
-        let mut attached_records = records.iter().filter_map(|record| match record {
+        let mut attached_records = records.iter().filter_map(|(_, record)| match record {
             StreamSessionRecord::Attached(attached) => Some(attached),
             _ => None,
         });
@@ -496,7 +944,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             || foreign_mappings.is_empty()
             || records
                 .iter()
-                .any(|record| matches!(record, StreamSessionRecord::Finished(_)))
+                .any(|(_, record)| matches!(record, StreamSessionRecord::Finished(_)))
         {
             &[][..]
         } else {
@@ -549,6 +997,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await?;
             let attached_attempt = prepared.attempt.clone();
+            let attached_acceptance = prepared.acceptance();
             self.oplog
                 .add_pair(
                     pending,
@@ -560,6 +1009,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             attempt_id: attached_attempt.attempt_id,
                             epoch: initial_epoch,
                             pending_invocation_oplog_index,
+                            acceptance: attached_acceptance,
                         });
                         let summary = DurableStreamEventSummary::session(&record);
                         OplogEntry::stream_session(
@@ -584,9 +1034,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 continue;
             }
             let mut retry_delay = Duration::from_millis(10);
-            // Not bounded: the pending invocation and its attachment are already committed, so
-            // stopping would report a failure for an invocation the agent still runs. Only an
-            // agent this executor no longer owns stops retrying.
+            // Leave this guard before recovering from unreadable history. Retry ordinary
+            // activation errors while the owner still has authority.
             loop {
                 if self.owner_retirement_requested.is_cancelled() {
                     return Err(self.retirement_error());
@@ -602,7 +1051,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     // A refusal is permanent. Retrying it would hold the worker lifecycle lock
                     // forever, and the retirement that has to take that lock could never stop the
                     // agent.
-                    Err(error @ SessionError::Fenced(_)) => {
+                    Err(error @ (SessionError::Fenced(_) | SessionError::Unreadable(_))) => {
                         return Err(error.into_worker_executor_error(WorkerExecutorError::runtime));
                     }
                     Err(error) => {
@@ -658,6 +1107,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             joined_origin_observer: joined_origin,
         })
     }
+
+    pub(super) async fn resolve_committed_invocation_failure(
+        self: &Arc<Self>,
+        error: UnreadableOplog,
+    ) -> WorkerExecutorError {
+        let wake = match StreamRecoveryWake::after_committed_read(error) {
+            Ok(wake) => wake,
+            Err(refusal) => return refusal,
+        };
+
+        // The owned admission task runs this wake even if its waiter is gone.
+        let start = Worker::start_if_needed(self.clone()).await.map(|_| ());
+        let failure = match wake.after_start(start) {
+            ControlFlow::Continue(failure) => failure,
+            ControlFlow::Break(refusal) => return refusal,
+        };
+        warn!(
+            agent_id = %self.agent_id(),
+            error = %failure.start_error,
+            "Failed to wake a committed invocation after a history read error"
+        );
+        failure.read_error
+    }
+
     /// Resumes or takes over an existing durable streaming invocation.
     pub async fn resume_durable_streaming_invocation(
         self: &Arc<Self>,
@@ -707,6 +1180,61 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         attempt: ResumeAttemptDescriptor,
     ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
+        let producer = self.durable_stream_producer().await?;
+        let worker = self.clone();
+        let memory = golem_common::serialization::serialize(&attempt)
+            .map_err(WorkerExecutorError::runtime)?
+            .len();
+        let acceptance = producer
+            .run_admitted(None, memory, true, move |producer, admission| async move {
+                Ok::<_, crate::durable_host::durable_stream::SessionError>(
+                    worker
+                        .resume_durable_streaming_invocation_owned(attempt, producer, &admission)
+                        .await,
+                )
+            })
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))??;
+        if !acceptance.replayed || acceptance.streams.ensure_current_attachment().await.is_ok() {
+            for mapping in &acceptance.mappings {
+                if !producer.owns_handle_identity(&mapping.handle) {
+                    if mapping.role.direction() == SessionStreamRole::Input
+                        && acceptance
+                            .streams
+                            .has_journaled_consumer_terminal(mapping)
+                            .await
+                            .map_err(|error| {
+                                error.into_worker_executor_error(WorkerExecutorError::runtime)
+                            })?
+                    {
+                        continue;
+                    }
+                    acceptance
+                        .streams
+                        .prepare_foreign_mapping(mapping.clone(), acceptance.epoch)
+                        .await
+                        .map_err(|error| {
+                            error.into_worker_executor_error(WorkerExecutorError::runtime)
+                        })?;
+                    acceptance
+                        .streams
+                        .activate_foreign_mapping(mapping.clone(), acceptance.epoch)
+                        .await
+                        .map_err(|error| {
+                            error.into_worker_executor_error(WorkerExecutorError::runtime)
+                        })?;
+                }
+            }
+        }
+        Ok(acceptance)
+    }
+
+    async fn resume_durable_streaming_invocation_owned(
+        self: &Arc<Self>,
+        attempt: ResumeAttemptDescriptor,
+        producer: Arc<crate::durable_host::durable_stream::DurableStreamStore>,
+        admission: &Arc<crate::durable_host::durable_stream::StreamWriteAdmission>,
+    ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
         {
             let instance = self.lock_non_stopping_worker().await;
             if instance.ensure_not_deleting().is_err() {
@@ -718,7 +1246,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Err(error.clone());
             }
         }
-        let producer = self.durable_stream_producer().await?;
+        let session_guard = producer
+            .session_lock(&attempt.session_key)
+            .lock_owned()
+            .await;
         let instance_guard = self.lock_non_stopping_worker().await;
         if instance_guard.ensure_not_deleting().is_err() {
             return Err(WorkerExecutorError::invalid_request(
@@ -729,13 +1260,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Err(error.clone());
         }
 
-        let records = self
+        let sessions::RetainedStreamSessionRecords {
+            records,
+            acceptance_mappings,
+        } = self
             .stream_session_records(&attempt.session_key, Some(attempt.attempt_id))
             .await?;
-        let prepared = records
+        let (prepared_index, prepared) = records
             .iter()
-            .find_map(|record| match record {
-                StreamSessionRecord::Prepared(record) => Some(record.clone()),
+            .find_map(|(index, record)| match record {
+                StreamSessionRecord::Prepared(record) => Some((*index, record.clone())),
                 _ => None,
             })
             .ok_or_else(|| {
@@ -743,6 +1277,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     "NotFound: durable Stream Session preparation was not found",
                 )
             })?;
+        // The owner decodes this input when it runs, so an input that does not decode is a read
+        // error of the Prepared entry, not a refusal of this attempt.
+        crate::grpc::resumed_input_schema(&prepared).map_err(|error| error.at(prepared_index))?;
         if prepared.attempt.attempt_id == attempt.attempt_id {
             return Err(WorkerExecutorError::invalid_request(
                 "AttemptConflict: a Start attempt ID cannot be reused for resume or takeover",
@@ -750,14 +1287,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
 
         let mut mappings = prepared.stream_mappings.clone();
-        for record in &records {
+        for (_, record) in &records {
             match record {
                 StreamSessionRecord::Mapping(record) => {
                     if !mappings.contains(&record.mapping) {
                         mappings.push(record.mapping.clone());
                     }
                 }
-                StreamSessionRecord::InvocationResult(record) => {
+                StreamSessionRecord::RemoteResult(record) => {
                     for mapping in &record.stream_mappings {
                         if !mappings.contains(mapping) {
                             mappings.push(mapping.clone());
@@ -786,6 +1323,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 _ => {}
             }
         }
+        acceptance_mappings.into_iter().for_each(|mapping| {
+            if !mappings.contains(&mapping) {
+                mappings.push(mapping);
+            }
+        });
 
         let materialized_mappings = producer
             .materialize_bindings(&mappings)
@@ -806,7 +1348,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Ok(base_streams.clone().with_attachment(epoch, attempt_id))
         };
 
-        for record in &records {
+        for (_, record) in &records {
             if let StreamSessionRecord::ResumeAttempt(existing) = record
                 && existing.attempt.attempt_id == attempt.attempt_id
             {
@@ -816,41 +1358,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ));
                 }
                 let streams = make_streams(existing.accepted_epoch, attempt.attempt_id)?;
-                if streams.ensure_current_attachment().await.is_ok() {
-                    for (binding, mapping) in mappings.iter().zip(&materialized_mappings) {
-                        if matches!(binding.source, StreamRecordReference::Foreign(_))
-                            && !producer.owns_handle_identity(&mapping.handle)
-                        {
-                            if mapping.role.direction() == SessionStreamRole::Input
-                                && streams
-                                    .has_journaled_consumer_terminal(mapping)
-                                    .await
-                                    .map_err(|error| {
-                                        error.into_worker_executor_error(
-                                            WorkerExecutorError::runtime,
-                                        )
-                                    })?
-                            {
-                                continue;
-                            }
-                            streams
-                                .prepare_foreign_mapping(mapping.clone(), existing.accepted_epoch)
-                                .await
-                                .map_err(|error| {
-                                    error.into_worker_executor_error(WorkerExecutorError::runtime)
-                                })?;
-                            streams
-                                .activate_foreign_mapping(mapping.clone(), existing.accepted_epoch)
-                                .await
-                                .map_err(|error| {
-                                    error.into_worker_executor_error(WorkerExecutorError::runtime)
-                                })?;
-                        }
-                    }
-                }
                 drop(instance_guard);
+                drop(session_guard);
                 return Ok(DurableStreamingResumeAcceptance {
                     prepared,
+                    prepared_index,
                     mappings: materialized_mappings,
                     streams,
                     epoch: existing.accepted_epoch,
@@ -914,49 +1426,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
         })?;
         current_streams
-            .commit_resume_attempt(StreamSessionResumeAttemptRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: attempt.session_key.idempotency_key,
-                attempt: attempt.clone(),
-                accepted_epoch,
-            })
+            .commit_resume_attempt_locked(
+                StreamSessionResumeAttemptRecord {
+                    format_version: DURABLE_STREAM_FORMAT_VERSION,
+                    session_key: attempt.session_key.idempotency_key,
+                    attempt: attempt.clone(),
+                    accepted_epoch,
+                },
+                session_guard,
+                admission,
+            )
             .await
             .map_err(|error| {
                 error.into_worker_executor_error(WorkerExecutorError::invalid_request)
             })?;
+        drop(instance_guard);
 
         let streams = make_streams(accepted_epoch, attempt.attempt_id)?;
-        for (binding, mapping) in mappings.iter().zip(&materialized_mappings) {
-            if matches!(binding.source, StreamRecordReference::Foreign(_))
-                && !producer.owns_handle_identity(&mapping.handle)
-            {
-                if mapping.role.direction() == SessionStreamRole::Input
-                    && streams
-                        .has_journaled_consumer_terminal(mapping)
-                        .await
-                        .map_err(|error| {
-                            error.into_worker_executor_error(WorkerExecutorError::runtime)
-                        })?
-                {
-                    continue;
-                }
-                streams
-                    .prepare_foreign_mapping(mapping.clone(), accepted_epoch)
-                    .await
-                    .map_err(|error| {
-                        error.into_worker_executor_error(WorkerExecutorError::runtime)
-                    })?;
-                streams
-                    .activate_foreign_mapping(mapping.clone(), accepted_epoch)
-                    .await
-                    .map_err(|error| {
-                        error.into_worker_executor_error(WorkerExecutorError::runtime)
-                    })?;
-            }
-        }
-        drop(instance_guard);
         Ok(DurableStreamingResumeAcceptance {
             prepared,
+            prepared_index,
             mappings: materialized_mappings,
             streams,
             epoch: accepted_epoch,
@@ -966,3 +1455,250 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 }
 
 pub(in crate::worker) mod sessions;
+
+#[cfg(test)]
+mod tests {
+    use super::retained_acceptance_matches;
+    use golem_common::model::durable_stream::{
+        AttachmentId, AttemptId, StreamSessionAcceptance, StreamSessionAttachedRecord,
+        StreamSessionExpiryPolicy,
+    };
+    use golem_common::model::{InvocationId, OplogIndex};
+    use test_r::test;
+
+    /// After a failed committed read, a start that passes or a start that retires the worker
+    /// ends the wake with the read error or the retirement. Any other start failure continues
+    /// with both errors, and the read error stays the answer.
+    #[test]
+    fn a_wake_continues_only_after_a_start_that_fails_without_a_retirement() {
+        use super::{FailedStreamRecoveryWake, StreamRecoveryWake};
+        use golem_common::model::InterruptKind;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
+        use std::ops::ControlFlow;
+
+        use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+        let unreadable = UnreadableOplog::new(
+            &golem_common::model::AgentId::from_parts(7, 0x1628),
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("test"),
+                "primary did not answer",
+            ),
+        );
+        let read = WorkerExecutorError::from(unreadable.clone());
+        let wake = || {
+            StreamRecoveryWake::after_committed_read(unreadable.clone())
+                .ok()
+                .unwrap()
+        };
+        let lost = WorkerExecutorError::Interrupted {
+            kind: InterruptKind::ShardLost,
+        };
+        let failed = WorkerExecutorError::unknown("the component did not load");
+
+        assert!(matches!(wake().after_start(Ok(())), ControlFlow::Break(error) if error == read));
+        assert!(
+            matches!(wake().after_start(Err(lost.clone())), ControlFlow::Break(error) if error == lost)
+        );
+        assert!(matches!(
+            wake().after_start(Err(failed.clone())),
+            ControlFlow::Continue(FailedStreamRecoveryWake { read_error, start_error })
+                if read_error == read && start_error == failed
+        ));
+    }
+
+    fn execution_config(stdout: bool) -> Vec<u8> {
+        golem_common::serialization::serialize(&(
+            Vec::<u8>::new(),
+            None::<Vec<(String, String)>>,
+            stdout,
+            false,
+        ))
+        .unwrap()
+    }
+
+    fn acceptance(route_scope: Option<&str>) -> StreamSessionAcceptance {
+        StreamSessionAcceptance {
+            public_session_id: "session".to_string(),
+            route_scope: route_scope.map(str::to_string),
+            expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 60 },
+            expiry_deadline_millis: Some(1_000),
+            effective_identity: vec![1, 2],
+            execution_config: execution_config(false),
+            live_join_buffer_events: 16,
+            transport_stream_ids: vec![1],
+        }
+    }
+
+    fn retained(
+        acceptance: StreamSessionAcceptance,
+        attempt_id: AttemptId,
+    ) -> StreamSessionAttachedRecord {
+        StreamSessionAttachedRecord {
+            format_version: 1,
+            session_key: InvocationId(uuid::Uuid::from_u128(1)),
+            attachment_id: AttachmentId(uuid::Uuid::from_u128(2)),
+            attempt_id,
+            epoch: 1,
+            pending_invocation_oplog_index: OplogIndex::from_u64(3),
+            acceptance,
+        }
+    }
+
+    #[test]
+    fn a_route_session_replay_with_a_fresh_attempt_and_deadline_matches() {
+        let retained = retained(
+            acceptance(Some("route")),
+            AttemptId(uuid::Uuid::from_u128(10)),
+        );
+        let requested = StreamSessionAcceptance {
+            expiry_deadline_millis: Some(2_000),
+            ..acceptance(Some("route"))
+        };
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &requested,
+                AttemptId(uuid::Uuid::from_u128(11))
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_route_session_with_another_execution_configuration_does_not_match() {
+        let retained = retained(
+            acceptance(Some("route")),
+            AttemptId(uuid::Uuid::from_u128(10)),
+        );
+        for requested in [
+            StreamSessionAcceptance {
+                execution_config: execution_config(true),
+                ..acceptance(Some("route"))
+            },
+            StreamSessionAcceptance {
+                expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 61 },
+                ..acceptance(Some("route"))
+            },
+            StreamSessionAcceptance {
+                live_join_buffer_events: 17,
+                ..acceptance(Some("route"))
+            },
+            StreamSessionAcceptance {
+                effective_identity: vec![1, 3],
+                ..acceptance(Some("route"))
+            },
+        ] {
+            assert_eq!(
+                retained_acceptance_matches(
+                    &retained,
+                    &requested,
+                    AttemptId(uuid::Uuid::from_u128(10))
+                ),
+                Ok(false),
+                "{requested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_route_must_repeat_the_attempt_and_the_deadline() {
+        let attempt = AttemptId(uuid::Uuid::from_u128(10));
+        let retained = retained(acceptance(None), attempt);
+        assert_eq!(
+            retained_acceptance_matches(&retained, &acceptance(None), attempt),
+            Ok(true)
+        );
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &acceptance(None),
+                AttemptId(uuid::Uuid::from_u128(11))
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &StreamSessionAcceptance {
+                    expiry_deadline_millis: Some(2_000),
+                    ..acceptance(None)
+                },
+                attempt
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_retained_configuration_is_a_read_error_only_when_it_decides_the_match() {
+        let attempt = AttemptId(uuid::Uuid::from_u128(10));
+        [None, Some("route")].into_iter().for_each(|route| {
+            let retained = retained(
+                StreamSessionAcceptance {
+                    execution_config: vec![99],
+                    ..acceptance(route)
+                },
+                attempt,
+            );
+            assert!(
+                retained_acceptance_matches(&retained, &acceptance(route), attempt).is_err(),
+                "{route:?}"
+            );
+            assert_eq!(
+                retained_acceptance_matches(
+                    &retained,
+                    &StreamSessionAcceptance {
+                        live_join_buffer_events: 17,
+                        ..acceptance(route)
+                    },
+                    attempt
+                ),
+                Ok(false),
+                "{route:?}"
+            );
+        });
+        let retained = retained(
+            StreamSessionAcceptance {
+                execution_config: vec![99],
+                ..acceptance(None)
+            },
+            attempt,
+        );
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &acceptance(None),
+                AttemptId(uuid::Uuid::from_u128(11))
+            ),
+            Ok(false)
+        );
+    }
+
+    /// Only a read of the history that failed for a time wakes the committed invocation. A read
+    /// that failed for good fails the agent and is returned as it is.
+    #[test]
+    fn only_a_temporary_read_failure_wakes_a_committed_invocation() {
+        use super::StreamRecoveryWake;
+        use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+        use golem_common::model::AgentId;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+        let agent_id = AgentId::from_parts(7, 0x1628);
+        let unavailable = UnreadableOplog::new(
+            &agent_id,
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("test"),
+                "primary did not answer",
+            ),
+        );
+        assert!(StreamRecoveryWake::after_committed_read(unavailable).is_ok());
+        let failed = UnreadableOplog::new(
+            &agent_id,
+            OplogReadError::corruption(OplogReadSource::Other("test"), "oplog entry 9 is corrupt"),
+        );
+        assert_eq!(
+            StreamRecoveryWake::after_committed_read(failed.clone()).err(),
+            Some(WorkerExecutorError::from(failed))
+        );
+    }
+}

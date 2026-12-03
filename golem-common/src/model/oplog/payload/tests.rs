@@ -42,6 +42,7 @@ mod tool_attachment {
             logical_invocation: uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(index(3)),
+                invocation: None,
             },
             ordinal: 3,
             read_attempt_ordinal: 7,
@@ -222,6 +223,7 @@ mod tool_attachment {
         replacement.read_attempt_ordinal = 2;
         replacement.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(16)),
+            invocation: None,
         };
         assert_eq!(history.validate_read(index(20), &replacement), Ok(()));
         history.observations.insert(index(20), replacement.clone());
@@ -249,6 +251,7 @@ mod tool_attachment {
         let mut invalid_original = read.clone();
         invalid_original.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(11)),
+            invocation: None,
         };
         history.observations.insert(index(10), invalid_original);
         assert_eq!(
@@ -846,17 +849,16 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::raw_types::SpanData;
 use crate::model::oplog::types::{
     SerializableCustomToolError, SerializableDateTime, SerializableEntityBodyExecution,
-    SerializableFileTimes, SerializableHttpErrorCode, SerializableHttpMethod,
+    SerializableFileKind, SerializableFileStat, SerializableHttpErrorCode, SerializableHttpMethod,
     SerializableIpAddress, SerializableIpAddresses, SerializableP3FileSystemError,
     SerializableP3FsErrorCode, SerializableP3HttpBodyChunk, SerializableP3HttpClientSend,
     SerializableP3HttpClientSendResult, SerializableP3HttpConsumeBodyResult,
     SerializableP3HttpRequestBodyFrame, SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3TcpChunk,
     SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializableResponseHeaders,
-    SerializableRpcError, SerializableScheduleId, SerializableStreamError,
-    SerializableToolAdmissionRefusal, SerializableToolError, SerializableToolInvocationResult,
-    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
-    SerializableToolStructuredResult,
+    SerializableRpcError, SerializableScheduleId, SerializableToolAdmissionRefusal,
+    SerializableToolError, SerializableToolInvocationResult, SerializableToolOperationTerminal,
+    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
 };
 use crate::model::oplog::{
     HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
@@ -1288,20 +1290,20 @@ fn post_epoch_systemtime_beyond_i64_seconds_saturates_if_representable() {
 }
 
 #[test]
-fn extreme_serializable_datetime_to_datetime_utc_clamps_to_chrono_bounds() {
+fn extreme_serializable_datetime_to_datetime_utc_clamps_to_jiff_bounds() {
     let min = SerializableDateTime {
         seconds: i64::MIN,
         nanoseconds: 0,
     };
-    let result: chrono::DateTime<chrono::Utc> = min.into();
-    assert_eq!(result, chrono::DateTime::<chrono::Utc>::MIN_UTC);
+    let result: jiff::Timestamp = min.into();
+    assert_eq!(result, jiff::Timestamp::MIN);
 
     let max = SerializableDateTime {
         seconds: i64::MAX,
         nanoseconds: 999_999_999,
     };
-    let result: chrono::DateTime<chrono::Utc> = max.into();
-    assert_eq!(result, chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let result: jiff::Timestamp = max.into();
+    assert_eq!(result, jiff::Timestamp::MAX);
 }
 
 #[test]
@@ -1335,11 +1337,27 @@ fn pre_epoch_serializable_datetime_to_datetime_utc_roundtrip() {
         seconds: -3,
         nanoseconds: 250_000_000,
     };
-    let datetime: chrono::DateTime<chrono::Utc> = value.clone().into();
-    assert_eq!(datetime.to_rfc3339(), "1969-12-31T23:59:57.250+00:00");
+    let datetime: jiff::Timestamp = value.clone().into();
+    assert_eq!(datetime.to_string(), "1969-12-31T23:59:57.25Z");
 
     let result: SerializableDateTime = datetime.into();
     assert_eq!(result, value);
+}
+
+#[test]
+fn jiff_oplog_timestamps_use_non_negative_fractional_nanoseconds() {
+    for (seconds, nanoseconds) in [(-3, 0), (-3, 1), (-1, 999_999_999), (0, 0), (1, 1)] {
+        let value = SerializableDateTime {
+            seconds,
+            nanoseconds,
+        };
+        let timestamp: jiff::Timestamp = value.clone().into();
+        assert_eq!(
+            timestamp.as_nanosecond(),
+            i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
+        );
+        assert_eq!(SerializableDateTime::from(timestamp), value);
+    }
 }
 
 #[test]
@@ -1917,7 +1935,10 @@ fn p3_filesystem_host_payload_pairs_roundtrip() {
             path: "/tmp/file.txt".to_string(),
         },
         HostResponseP3FileSystemStat {
-            result: Ok(SerializableFileTimes {
+            result: Ok(SerializableFileStat {
+                kind: SerializableFileKind::RegularFile,
+                link_count: 1,
+                size: 6,
                 data_access_timestamp: Some(SerializableDateTime {
                     seconds: 1,
                     nanoseconds: 2,
@@ -1964,6 +1985,56 @@ fn p3_filesystem_host_payload_pairs_roundtrip() {
             address: "127.0.0.1:9".to_string(),
         },
         HostResponsePermissionCheck { result: Ok(()) },
+    );
+}
+
+#[test]
+fn p2_tcp_socket_host_payload_pairs_roundtrip() {
+    use crate::model::oplog::types::SerializableSocketError;
+    use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
+    let local = SerializableP3IpSocketAddress {
+        address: SerializableIpAddress::IPv4 {
+            address: [127, 0, 0, 1],
+        },
+        port: 40123,
+        flow_info: None,
+        scope_id: None,
+    };
+    let remote = SerializableP3IpSocketAddress {
+        port: 5432,
+        ..local.clone()
+    };
+    assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpStartBind>(
+        super::HostRequestSocketsTcpBind {
+            local_address: local.clone(),
+        },
+        super::HostResponseSocketsTcpBind {
+            result: Ok(local.clone()),
+        },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpStartConnect>(
+        super::HostRequestSocketsTcpConnect {
+            remote_address: remote.clone(),
+        },
+        super::HostResponseSocketsTcpStartConnect {
+            result: Err(SerializableSocketError::from_result(Ok(
+                ErrorCode::ConcurrencyConflict,
+            ))),
+        },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpFinishConnect>(
+        HostRequestNoInput {},
+        super::HostResponseSocketsTcpFinishConnect {
+            result: Ok((local, remote)),
+        },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::SocketsTcpFinishConnect>(
+        HostRequestNoInput {},
+        super::HostResponseSocketsTcpFinishConnect {
+            result: Err(SerializableSocketError::from_result(Ok(
+                ErrorCode::WouldBlock,
+            ))),
+        },
     );
 }
 
@@ -2181,7 +2252,6 @@ fn prepared_revert_payload_pair_roundtrips() {
             }),
             resolved_revert: Some(ResolvedRevert {
                 last_oplog_index: OplogIndex::from_u64(42),
-                observed_oplog_index: OplogIndex::from_u64(100),
             }),
         },
         HostResponseGolemApiUnit { result: Ok(()) },
@@ -2213,7 +2283,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         secret_id: uuid::Uuid::from_u128(37),
         config_key: Some(vec!["external".to_string(), "credential".to_string()]),
         version: 9,
-        resolved_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
         category: None,
     });
     let reader = HostRequestDurableStreamReaderNew {
@@ -2322,12 +2392,12 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
         secret_id: uuid::Uuid::from_u128(37),
         config_key: Some(vec!["external".into(), "credential".into()]),
         version: 9,
-        resolved_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
         category: Some("streams".into()),
     };
     let id = reader.resource_id(Some(&auth)).unwrap();
     let mut reconstructed_auth = auth.clone();
-    reconstructed_auth.resolved_at += chrono::Duration::seconds(123);
+    reconstructed_auth.resolved_at += jiff::SignedDuration::from_secs(123);
     assert_eq!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
     assert_ne!(reader.resource_id(None).unwrap(), id);
     for altered in [
@@ -2658,7 +2728,7 @@ fn tool_predispatch_rejection_payload_roundtrips_with_selected_error() {
     ));
     let terminal = SerializableToolOperationTerminal {
         body_execution: SerializableEntityBodyExecution::Skipped,
-        result: Err(error.clone()),
+        result: Err(error.clone()).into(),
         admission_refusal: None,
     };
     let request = HostRequestGolemToolInvocationRejected {
@@ -2709,7 +2779,7 @@ fn named_custom_tool_error_payload_roundtrips() {
     let response = HostResponseEntityInvocation {
         result: Ok(SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Executed,
-            result: Err(error),
+            result: Err(error).into(),
             admission_refusal: None,
         }
         .into_typed_schema_value()
@@ -2738,7 +2808,8 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
         body_execution: SerializableEntityBodyExecution::Skipped,
         result: Err(SerializableToolRpcError::ResourceExhausted(
             "max_tool_attachment_bytes".to_string(),
-        )),
+        ))
+        .into(),
     };
     let typed = terminal.clone().into_typed_schema_value().unwrap();
     let decoded = SerializableToolOperationTerminal::from_value(typed.value()).unwrap();
@@ -2747,7 +2818,7 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
     let success = SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: SerializableEntityBodyExecution::Executed,
-        result: Ok(SerializableToolStructuredResult { result: None }),
+        result: Ok(SerializableToolStructuredResult { result: None }).into(),
     };
     assert_eq!(
         SerializableToolOperationTerminal::from_value(
@@ -2779,6 +2850,7 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
             consumer_read_ordinal: 11,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(crate::base_model::OplogIndex::from_u64(23)),
+                invocation: None,
             },
         },
         SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {
@@ -2818,12 +2890,15 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
         body_execution: SerializableEntityBodyExecution::Executed,
         result: Ok(SerializableToolStructuredResult {
             result: Some(SerializableToolResultValue::from_typed(&structured).unwrap()),
-        }),
+        })
+        .into(),
     };
     let typed = success.into_typed_schema_value().unwrap();
     let decoded = SerializableToolOperationTerminal::from_value(typed.value()).unwrap();
     let decoded = decoded
         .result
+        .into_inline()
+        .unwrap()
         .unwrap()
         .result
         .unwrap()
@@ -3127,14 +3202,6 @@ proptest! {
     }
 
     #[test]
-    fn roundtrip_stream_error_closed(_dummy in Just(())) {
-        let original = StreamError::Closed;
-        let serializable: SerializableStreamError = original.into();
-        let roundtripped: StreamError = serializable.into();
-        prop_assert!(matches!(roundtripped, StreamError::Closed));
-    }
-
-    #[test]
     fn guest_span_lifecycle_requests_roundtrip(_dummy in Just(())) {
         let resource = HostRequestGolemContextSpanResource {
             creation_index: Some(OplogIndex::from_u64(42)),
@@ -3155,4 +3222,196 @@ proptest! {
         assert_eq!(decoded, attributes);
     }
 
+}
+
+#[test]
+fn p2_tcp_stream_error_keeps_its_errno_and_kind_through_the_oplog() {
+    use crate::model::oplog::types::SerializableTcpStreamError;
+
+    fn replayed(error: StreamError) -> std::io::Error {
+        let recorded = SerializableTcpStreamError::from_stream_error(error).unwrap();
+        let bytes = desert_rust::serialize_to_byte_vec(&recorded).unwrap();
+        let decoded: SerializableTcpStreamError = desert_rust::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, recorded);
+        match StreamError::from(decoded) {
+            StreamError::LastOperationFailed(error) => error.downcast::<std::io::Error>().unwrap(),
+            other => panic!("expected last-operation-failed, got {other:?}"),
+        }
+    }
+
+    let os = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
+        std::io::Error::from_raw_os_error(32),
+    )));
+    assert_eq!(os.raw_os_error(), Some(32));
+    assert_eq!(os.kind(), std::io::ErrorKind::BrokenPipe);
+
+    let kind = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    )));
+    assert_eq!(kind.raw_os_error(), None);
+    assert_eq!(kind.kind(), std::io::ErrorKind::ConnectionReset);
+
+    // The native P2 TCP streams fail with a socket error code, not with an I/O error.
+    let native = wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::ConnectionAborted;
+    let code = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
+        native,
+    )));
+    assert_eq!(code.raw_os_error(), None);
+    assert_eq!(code.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(code.to_string(), native.to_string(), "the message is kept");
+
+    // The reader fails with the Wasmtime sockets error code instead of the P2 one.
+    let read = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
+        wasmtime_wasi::sockets::ErrorCode::ConnectionReset,
+    )));
+    assert_eq!(
+        wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::from(&read),
+        wasmtime_wasi::p2::bindings::sockets::network::ErrorCode::ConnectionReset
+    );
+
+    // Every code that a native stream can fail with comes back as the guest's
+    // `network-error-code`, which Wasmtime derives from the I/O error.
+    {
+        use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
+        for code in [
+            ErrorCode::AccessDenied,
+            ErrorCode::NotSupported,
+            ErrorCode::InvalidArgument,
+            ErrorCode::OutOfMemory,
+            ErrorCode::Timeout,
+            ErrorCode::ConcurrencyConflict,
+            ErrorCode::InvalidState,
+            ErrorCode::NewSocketLimit,
+            ErrorCode::AddressNotBindable,
+            ErrorCode::AddressInUse,
+            ErrorCode::RemoteUnreachable,
+            ErrorCode::ConnectionRefused,
+            ErrorCode::ConnectionReset,
+            ErrorCode::ConnectionAborted,
+            ErrorCode::DatagramTooLarge,
+        ] {
+            let error = replayed(StreamError::LastOperationFailed(wasmtime::Error::from(
+                code,
+            )));
+            assert_eq!(ErrorCode::from(&error), code, "{code:?} through the oplog");
+        }
+    }
+
+    let closed = SerializableTcpStreamError::from_stream_error(StreamError::Closed).unwrap();
+    assert!(matches!(StreamError::from(closed), StreamError::Closed));
+    assert!(SerializableTcpStreamError::from_stream_error(StreamError::trap("trap")).is_err());
+}
+
+#[test]
+fn referring_rpc_and_tool_results_roundtrip_without_an_inline_value() {
+    use super::types::{
+        RecordedRpcResult, RecordedToolResult, RemoteResultReference,
+        SerializableEntityBodyExecution, SerializableToolOperationTerminal,
+    };
+    use crate::model::durable_stream::StreamRegistrationInvocation;
+    use crate::schema::{FromSchema, IntoSchema, IntoTypedSchemaValue, SchemaGraph, SchemaType};
+
+    let reference = RemoteResultReference {
+        index: crate::model::OplogIndex::from_u64(137),
+        session_key: StreamRegistrationInvocation::Local(uuid::Uuid::from_u128(991).into()),
+    };
+    for result in [
+        RecordedRpcResult::Remote(reference.clone()),
+        RecordedRpcResult::Inline(Ok(SchemaValue::String("scalar result".into()))),
+        RecordedRpcResult::Inline(Err(SerializableRpcError::Denied {
+            details: "denied".into(),
+        })),
+    ] {
+        let response = super::HostResponseGolemRpcInvokeAndAwait {
+            result: result.clone(),
+        };
+        let bytes = desert_rust::serialize_to_byte_vec(&HostResponse::from(response)).unwrap();
+        let decoded: HostResponse = desert_rust::deserialize(&bytes).unwrap();
+        assert_eq!(
+            super::HostResponseGolemRpcInvokeAndAwait::try_from(decoded)
+                .unwrap()
+                .result,
+            result
+        );
+        assert_eq!(
+            RecordedRpcResult::from_value(&result.to_value()).unwrap(),
+            result
+        );
+    }
+    for custom_error in [None, Some("partial".to_string())] {
+        let terminal = SerializableToolOperationTerminal {
+            body_execution: SerializableEntityBodyExecution::Executed,
+            result: RecordedToolResult::Remote {
+                reference: reference.clone(),
+                graph: SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u32()))),
+                custom_error,
+            },
+            admission_refusal: None,
+        };
+        let response = super::HostResponseEntityInvocation {
+            result: Ok(terminal.clone().into_typed_schema_value().unwrap()),
+        };
+        let bytes = desert_rust::serialize_to_byte_vec(&HostResponse::from(response)).unwrap();
+        let decoded: HostResponse = desert_rust::deserialize(&bytes).unwrap();
+        let value = super::HostResponseEntityInvocation::try_from(decoded)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            SerializableToolOperationTerminal::from_value(value.value()).unwrap(),
+            terminal
+        );
+        assert!(terminal.result.into_inline().is_err());
+    }
+    let public_rpc = super::types::PublicRpcResponse {
+        result: Ok(SchemaValue::String("public scalar".into())),
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    let public_tool = super::types::PublicToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Executed,
+        result: Ok(super::types::SerializableToolStructuredResult { result: None }),
+        admission_refusal: None,
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    for (value, id, name, result_field) in [
+        (
+            &public_rpc,
+            "golem_common.model.oplog.payload.HostResponseGolemRpcInvokeAndAwait",
+            "HostResponseGolemRpcInvokeAndAwait",
+            0,
+        ),
+        (
+            &public_tool,
+            "golem_common.model.oplog.payload.types.SerializableToolOperationTerminal",
+            "SerializableToolOperationTerminal",
+            1,
+        ),
+    ] {
+        let definition = value
+            .graph()
+            .defs
+            .iter()
+            .find(|definition| definition.id == crate::schema::TypeId::new(id))
+            .unwrap();
+        assert_eq!(definition.name.as_deref(), Some(name));
+        let SchemaValue::Record { fields } = value.value() else {
+            panic!("public response is a record")
+        };
+        assert!(
+            matches!(&fields[result_field], SchemaValue::Result(_)),
+            "the public result must not expose the raw Inline/Remote enum"
+        );
+        assert!(
+            !value
+                .graph()
+                .defs
+                .iter()
+                .any(
+                    |definition| definition.name.as_deref() == Some("RecordedRpcResult")
+                        || definition.name.as_deref() == Some("RecordedToolResult")
+                )
+        );
+    }
 }

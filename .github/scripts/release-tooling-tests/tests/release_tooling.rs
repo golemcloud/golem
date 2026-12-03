@@ -43,139 +43,10 @@ fn managed_xfs_reuses_downloads_without_reusing_vm_state() {
 }
 
 #[test]
-fn main_validation_dashboard_validates_and_persists_public_observations() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/main-validation/observer/dashboard/test_server.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_retains_logs_and_reports_actual_task_lifetimes() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_progress.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_freezes_executor_binaries_without_changing_the_selection() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_freeze.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_slack_preserves_delivery_receipts_with_formatted_alerts() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_slack.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_discovers_durable_events_and_preserves_webhook_configuration() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_events.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_lists_all_commits_since_the_previous_selected_run() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_changes.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_reuses_component_wasms_by_source_across_languages() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_fixtures.py",
-        ])
-        .current_dir(workspace_path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn main_validation_keeps_failed_workload_results_separate_from_cache_delivery() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_cache_lifecycle.py",
-        ])
-        .current_dir(workspace_path())
+fn main_validation_typescript_fixtures() {
+    let output = Command::new("bun")
+        .args(["test", "--timeout", "180000", "."])
+        .current_dir(workspace_path().join(".github/main-validation"))
         .output()
         .unwrap();
     assert!(
@@ -295,13 +166,10 @@ fn main_uses_main_validation_without_legacy_workflows() {
 }
 
 #[test]
-fn main_validation_cutover_executes_selection_and_exact_release_gate_shells() {
-    let output = Command::new("python3")
-        .args([
-            "-B",
-            ".github/scripts/release-tooling-tests/tests/main_validation_cutover.py",
-        ])
-        .current_dir(workspace_path())
+fn main_validation_typescript_checks() {
+    let output = Command::new("npm")
+        .args(["run", "check"])
+        .current_dir(workspace_path().join(".github/main-validation"))
         .output()
         .unwrap();
     assert!(
@@ -979,8 +847,9 @@ fn builtin_packaging_failure_precedes_every_publication() {
     let repo = fixture.path();
     copy_makefiles(repo);
     fs::rename(repo.join("Makefile.toml"), repo.join("Release.toml")).unwrap();
-    // Replace source validation and expensive compilation, not packaging or publication.
-    fs::write(repo.join("Makefile.toml"), "extend = 'Release.toml'\n[tasks.validate-builtin-release]\nclear = true\nscript_runner = '@duckscript'\nscript = 'echo validated'\n[tasks.ensure-builtin-artifacts]\nclear = true\nscript_runner = '@duckscript'\nscript = '''\nmkdir plugins\nmkdir builtin-tools\nwritefile plugins/otlp-exporter.wasm plugin\nwritefile builtin-tools/filesystem-tools.wasm tools\n'''\n").unwrap();
+    // Replace source validation and expensive compilation, not packaging or publication. The
+    // optional built-in is built only when publication selects every optional built-in.
+    fs::write(repo.join("Makefile.toml"), "extend = 'Release.toml'\n[tasks.validate-builtin-release]\nclear = true\nscript_runner = '@duckscript'\nscript = 'echo validated'\n[tasks.ensure-builtin-artifacts]\nclear = true\nscript_runner = '@duckscript'\nscript = '''\nmkdir plugins\nmkdir builtin-tools\nwritefile plugins/otlp-exporter.wasm plugin\noptional = get_env GOLEM_OPTIONAL_BUILTINS\nif equals ${optional} all\n    writefile builtin-tools/filesystem-tools.wasm tools\nend\n'''\n").unwrap();
     fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     fs::write(repo.join("LICENSE"), "test license").unwrap();
     fs::write(
@@ -990,7 +859,7 @@ fn builtin_packaging_failure_precedes_every_publication() {
     .unwrap();
     fs::write(repo.join("builtin-artifacts.json"), json!({
         "otlp_exporter": {"component": "otlp-exporter", "path": "plugins/otlp-exporter.wasm"},
-        "filesystem_tools": {"component": "filesystem-tools", "path": "builtin-tools/filesystem-tools.wasm"}
+        "filesystem_tools": {"component": "filesystem-tools", "path": "builtin-tools/filesystem-tools.wasm", "optional": true}
     }).to_string()).unwrap();
     git(repo, &["init"]);
     git(repo, &["config", "user.name", "release-test"]);
@@ -1033,6 +902,7 @@ fn builtin_packaging_failure_precedes_every_publication() {
         ])
         .env_remove("CI")
         .env_remove("BUILTIN_DRY_RUN")
+        .env_remove("GOLEM_OPTIONAL_BUILTINS")
         .env("PATH", &path)
         .env("CARGO_TARGET_DIR", &target)
         .env("BUILTIN_VERSION", "9.8.7-rc1")
@@ -1121,6 +991,7 @@ cp "public/$relative" "$output"
         ])
         .env_remove("CI")
         .env_remove("BUILTIN_DRY_RUN")
+        .env_remove("GOLEM_OPTIONAL_BUILTINS")
         .env("PATH", &path)
         .env("CARGO_TARGET_DIR", &target)
         .env("RELEASE_TEST_TARGET", &target)

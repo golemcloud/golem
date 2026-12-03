@@ -222,8 +222,6 @@ impl Guest for AgentRuntime {
         Ok(())
     }
 
-    // https://github.com/golemcloud/golem/issues/2374#issuecomment-3618565370
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn invoke(
         method_name: String,
         input: crate::schema::wit::wire::SchemaValueTree,
@@ -235,8 +233,6 @@ impl Guest for AgentRuntime {
         with_agent_instance_async(|resolved_agent| async move {
             let result = resolved_agent
                 .agent
-                .borrow_mut()
-                .as_mut()
                 .invoke(method_name, input, context)
                 .await?;
             Ok(result.value)
@@ -245,9 +241,7 @@ impl Guest for AgentRuntime {
     }
 
     fn get_definition() -> AgentType {
-        with_agent_instance(|resolved_agent| {
-            resolved_agent.agent.borrow().as_ref().get_definition()
-        })
+        with_agent_instance(|resolved_agent| resolved_agent.agent.get_definition())
     }
 
     fn discover_agent_types() -> Result<Vec<AgentType>, AgentError> {
@@ -276,13 +270,10 @@ impl LoadSnapshotGuest for AgentRuntime {
 }
 
 impl SaveSnapshotGuest for AgentRuntime {
-    // https://github.com/golemcloud/golem/issues/2374#issuecomment-3618565370
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn save() -> crate::save_snapshot::exports::golem::api::save_snapshot::Snapshot {
         with_agent_instance_async(|resolved_agent| async move {
             let snapshot_data = resolved_agent
                 .agent
-                .borrow()
                 .save_snapshot_base()
                 .await
                 .expect("Failed to save agent snapshot");
@@ -322,8 +313,8 @@ impl SaveSnapshotGuest for AgentRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        RestoreIdentity, agent_id_from_env, decode_snapshot, encode_json_snapshot,
-        golem_env_var_not_readable, load_agent_snapshot,
+        BINARY_SNAPSHOT_VERSION, RestoreIdentity, agent_id_from_env, decode_snapshot,
+        encode_json_snapshot, golem_env_var_not_readable, load_agent_snapshot,
     };
     use crate::agentic::{
         AgentInitiator, AgentInvocationResult, BaseAgent, InvocationContext, ResolvedAgent,
@@ -352,7 +343,7 @@ mod tests {
         }
 
         async fn invoke(
-            &mut self,
+            &self,
             _method_name: String,
             _input: crate::schema::wit::wire::SchemaValueTree,
             _context: InvocationContext,
@@ -394,9 +385,7 @@ mod tests {
                 return Err("expected bytes".to_string());
             };
             RESTORE_CALLS.fetch_add(1, Ordering::SeqCst);
-            if context.agent_type != "RestoreTest"
-                || context.agent_id != restore_test_agent_id()
-            {
+            if context.agent_type != "RestoreTest" || context.agent_id != restore_test_agent_id() {
                 return Err("unexpected restore context".to_string());
             }
             let mut parameters = crate::agentic::DirectAgentInput::new(context.parameters)
@@ -727,7 +716,7 @@ mod tests {
         assert_eq!(RESTORE_CALLS.load(Ordering::SeqCst), 3);
 
         let saved = with_agent_instance_async(|agent| async move {
-            agent.agent.borrow().save_snapshot_base().await.unwrap()
+            agent.agent.save_snapshot_base().await.unwrap()
         })
         .await;
         let SnapshotData::Bytes(saved) = saved else {

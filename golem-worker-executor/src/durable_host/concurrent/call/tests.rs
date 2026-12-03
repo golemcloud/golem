@@ -577,8 +577,10 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
     use golem_common::model::oplog::HostRequestGolemContextSpanResource;
     use golem_common::model::oplog::host_functions::GolemContextSpanFinish;
 
-    let recorded_invocation_id = DurableInvocationId::new(OplogIndex::from_u64(1), 7);
-    for parent_start_index in [None, Some(OplogIndex::from_u64(19))] {
+    let invocation_anchor = OplogIndex::from_u64(2);
+    let recorded_invocation_id = DurableInvocationId::new(invocation_anchor, 7);
+    let parent_invocation_id = DurableInvocationId::new(invocation_anchor, 6);
+    for recorded_parent in [false, true] {
         let request = HostRequestGolemContextSpanResource {
             creation_index: Some(OplogIndex::from_u64(7)),
         };
@@ -589,6 +591,52 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             })
             .await
             .unwrap();
+        oplog
+            .add(OplogEntry::AgentInvocationStarted {
+                timestamp: Timestamp::now_utc(),
+                invocation_id: uuid::Uuid::from_u128(1).into(),
+                operation: Box::new(golem_common::model::InvocationRequestOperation::SaveSnapshot),
+                payload: OplogPayload::Inline(Box::new(
+                    golem_common::model::StoredAgentInvocationPayload::SaveSnapshot {
+                        caller: golem_common::model::caller::Caller::anonymous(),
+                    },
+                )),
+                trace_id: golem_common::model::invocation_context::TraceId::generate(),
+                trace_states: Vec::new(),
+                invocation_context: Vec::new(),
+                wallet_pin: Box::new(golem_common::model::card::InvocationWalletPin {
+                    wallet_token: golem_common::model::card::WalletVersionToken {
+                        wallet_id_hash: [3; 32],
+                        generation: 0,
+                    },
+                    pinned_card_ids: Vec::new(),
+                    scope_card_id: None,
+                }),
+            })
+            .await
+            .unwrap();
+        let parent_start_index = if recorded_parent {
+            Some(
+                oplog
+                    .add(OplogEntry::Start {
+                        timestamp: Timestamp::now_utc(),
+                        parent_start_index: None,
+                        function_name: HostFunctionName::MonotonicClockNow,
+                        invocation_id: Some(parent_invocation_id),
+                        observational_owner: None,
+                        request: Some(OplogPayload::Inline(Box::new(
+                            golem_common::model::oplog::HostRequestNoInput {}.into(),
+                        ))),
+                        durable_function_type: DurableFunctionType::ReadLocal,
+                        span_started: None,
+                        denial: None,
+                    })
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let start_index = oplog
             .add(OplogEntry::Start {
                 timestamp: Timestamp::now_utc(),
@@ -625,9 +673,33 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
+        replay_state
+            .get_oplog_entry_agent_invocation_started()
+            .await
+            .unwrap()
+            .expect("an invocation starts");
+        let _parent = if recorded_parent {
+            let ReplayStartClaimOutcome::Claimed { handle, .. } = replay_state
+                .claim_start_or_replay_end(
+                    StartClaim::unowned(
+                        &HostFunctionName::MonotonicClockNow,
+                        &DurableFunctionType::ReadLocal,
+                    )
+                    .with_invocation_id(Some(parent_invocation_id)),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected the recorded parent Start to be claimed");
+            };
+            Some(handle)
+        } else {
+            None
+        };
         let claim = |invocation_id| {
             DurableCallSession::<GolemContextSpanFinish, NotCancellable>::replay_start_claim(
                 &AccessClaimOptions::default(),
@@ -653,14 +725,25 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .unwrap()
         };
         let wrong = replay_state
-            .claim_start_or_replay_end(claim(DurableInvocationId::new(OplogIndex::from_u64(1), 8)))
+            .claim_start_or_replay_end(claim(DurableInvocationId::new(invocation_anchor, 8)))
             .await;
         // A top-level Start with another invocation id belongs to a concurrent sibling call,
-        // so the claim retains it and goes live; under an unknown parent it is divergence.
+        // so the claim retains it and goes live; under the claim's own recorded parent it is
+        // divergence.
         if parent_start_index.is_none() {
             assert!(matches!(wrong, Ok(ReplayStartClaimOutcome::ReplayEnded)));
         } else {
-            assert!(wrong.is_err());
+            assert!(
+                matches!(
+                    &wrong,
+                    Err(WorkerExecutorError::UnexpectedOplogEntry { divergence })
+                        if divergence.oplog_index == start_index
+                            && divergence.mismatched
+                                == [golem_common::model::oplog::StartIdentityField::InvocationId]
+                ),
+                "unexpected error: {:?}",
+                wrong.as_ref().err()
+            );
         }
         let claimed = replay_state
             .claim_start_or_replay_end(claim(recorded_invocation_id))
@@ -729,6 +812,7 @@ async fn replay_state_with(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap()
@@ -810,6 +894,7 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
             clock_start(HostFunctionName::MonotonicClockResolution),
             clock_end(7),
@@ -922,6 +1007,7 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "replay-policy".to_string(),
+                invocation_id: None,
             },
         ],
         DeletedRegions::from_regions([OplogRegion::from_range(2..=3)]),
@@ -956,4 +1042,39 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
             HostFunctionName::MonotonicClockNow.to_string()
         );
     }
+}
+
+#[test]
+async fn an_undecodable_recorded_request_is_unreadable_at_its_start() {
+    use crate::durable_host::durable_stream::tests::TestOplog;
+
+    let agent_id = crate::test_agent_id("durable-call-request-unreadable");
+    let oplog = TestOplog::default();
+
+    let error = download_recorded_request(
+        &oplog,
+        &agent_id,
+        OplogIndex::from_u64(9),
+        OplogPayload::SerializedInline {
+            bytes: vec![255, 7, 7],
+            cached: None,
+        },
+    )
+    .await
+    .expect_err("an undecodable request must fail");
+
+    let WorkerExecutorError::OplogFailed {
+        agent_id: failed,
+        details,
+        ..
+    } = &error
+    else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(*failed, agent_id);
+    assert!(details.contains("at oplog index 9:"), "{details}");
+    assert!(
+        details.contains("unknown serialization version: 255"),
+        "{details}"
+    );
 }

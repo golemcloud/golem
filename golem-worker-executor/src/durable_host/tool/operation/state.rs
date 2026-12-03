@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use super::{
-    AcquisitionControl, Arc, BodyAdmissionState, BoxFuture, FutureExt, LaneOwnership, Notify,
-    OwnerFailureCleanupOwner, OwnerFailureWinner, OwnerInvocationPermit, OwnerInvocationTicket,
-    OwnerToolOperations, SerializableToolOperationTerminal, Shared, ToolBodyAdmissionMetadata,
-    ToolOperationLaneMetadata, ToolOperationWinner, ToolOperationWinnerMetadata,
+    Arc, BodyAdmissionState, BoxFuture, FutureExt, Notify, OwnerFailureCleanupOwner,
+    OwnerFailureWinner, OwnerToolOperations, SerializableToolOperationTerminal, Shared,
+    ToolBodyAdmissionMetadata, ToolOperationWinner, ToolOperationWinnerMetadata,
     WorkerExecutorError, watch,
 };
 
@@ -287,8 +286,6 @@ pub(super) struct OperationState {
     winner: ToolOperationWinner,
     winner_tx: watch::Sender<ToolOperationWinner>,
     admission: BodyAdmissionState,
-    lane: LaneOwnership,
-    acquisition_error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -312,46 +309,12 @@ impl OpenTerminal<'_> {
     }
 }
 
-pub(super) struct ReadyBody<'a> {
-    state: &'a mut OperationState,
-}
-
-impl ReadyBody<'_> {
-    pub(super) fn queue(self, ticket: OwnerInvocationTicket) {
-        self.state.lane = LaneOwnership::Ticket(ticket);
-        self.state.admission = BodyAdmissionState::Registered;
-    }
-}
-
-pub(super) struct StartingAcquisition<'a> {
-    state: &'a mut OperationState,
-}
-
-impl StartingAcquisition<'_> {
-    pub(super) fn install(self, control: AcquisitionControl) {
-        self.state.lane = LaneOwnership::Acquiring(control);
-    }
-}
-
-pub(super) struct AcquiringBody<'a> {
-    state: &'a mut OperationState,
-}
-
-impl AcquiringBody<'_> {
-    pub(super) fn install_grant(self, permit: OwnerInvocationPermit) {
-        self.state.lane = LaneOwnership::Permit { _permit: permit };
-        self.state.admission = BodyAdmissionState::Running;
-    }
-}
-
 impl OperationState {
     pub(super) fn new(winner_tx: watch::Sender<ToolOperationWinner>) -> Self {
         Self {
             winner: ToolOperationWinner::Open,
             winner_tx,
             admission: BodyAdmissionState::Staging,
-            lane: LaneOwnership::None,
-            acquisition_error: None,
         }
     }
 
@@ -360,9 +323,6 @@ impl OperationState {
     }
     pub(super) fn admission(&self) -> BodyAdmissionState {
         self.admission
-    }
-    pub(super) fn lane(&self) -> &LaneOwnership {
-        &self.lane
     }
 
     fn publish(&mut self, winner: ToolOperationWinner) {
@@ -447,22 +407,15 @@ impl OperationState {
         Ok(())
     }
 
-    pub(super) fn mark_body_ready(&mut self) -> bool {
-        self.transition_admission(BodyAdmissionState::Staging, BodyAdmissionState::Ready)
-    }
-
-    pub(super) fn start_body_without_lane(&mut self) -> bool {
+    pub(super) fn start_body(&mut self) -> bool {
         self.transition_admission(BodyAdmissionState::Staging, BodyAdmissionState::Running)
     }
 
-    pub(super) fn settle_without_body(&mut self, expected: BodyAdmissionState) -> bool {
-        if !matches!(
-            expected,
-            BodyAdmissionState::Staging | BodyAdmissionState::Ready
-        ) {
-            return false;
-        }
-        self.transition_admission(expected, BodyAdmissionState::SettledWithoutBody)
+    pub(super) fn settle_without_body(&mut self) -> bool {
+        self.transition_admission(
+            BodyAdmissionState::Staging,
+            BodyAdmissionState::SettledWithoutBody,
+        )
     }
 
     fn transition_admission(
@@ -477,79 +430,11 @@ impl OperationState {
         true
     }
 
-    pub(super) fn ready_body(&mut self) -> Option<ReadyBody<'_>> {
-        if self.admission == BodyAdmissionState::Ready
-            && matches!(self.winner, ToolOperationWinner::Open)
-            && matches!(self.lane, LaneOwnership::None)
-        {
-            Some(ReadyBody { state: self })
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn take_ticket(
-        &mut self,
-    ) -> Result<(OwnerInvocationTicket, StartingAcquisition<'_>), WorkerExecutorError> {
-        if self.admission != BodyAdmissionState::Registered {
-            return Err(WorkerExecutorError::runtime("tool body is not registered"));
-        }
-        match std::mem::replace(&mut self.lane, LaneOwnership::None) {
-            LaneOwnership::Ticket(ticket) => Ok((ticket, StartingAcquisition { state: self })),
-            lane => {
-                self.lane = lane;
-                Err(WorkerExecutorError::runtime(
-                    "registered tool operation lost its lane ticket",
-                ))
-            }
-        }
-    }
-
-    pub(super) fn acquiring_body(&mut self) -> Option<AcquiringBody<'_>> {
-        if self.admission == BodyAdmissionState::Registered
-            && matches!(self.lane, LaneOwnership::Acquiring(_))
-            && matches!(self.winner, ToolOperationWinner::Open)
-        {
-            Some(AcquiringBody { state: self })
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn fail_acquisition(&mut self, error: String) {
-        if matches!(self.lane, LaneOwnership::Acquiring(_)) {
-            self.lane = LaneOwnership::None;
-            self.acquisition_error = Some(error);
-        }
-    }
-
-    pub(super) fn take_acquisition_error(&mut self) -> Option<String> {
-        self.acquisition_error.take()
-    }
-
-    pub(super) fn take_lane_for_drain(&mut self) -> LaneOwnership {
-        std::mem::replace(&mut self.lane, LaneOwnership::None)
-    }
-
-    pub(super) fn metadata(
-        &self,
-    ) -> (
-        ToolBodyAdmissionMetadata,
-        ToolOperationLaneMetadata,
-        ToolOperationWinnerMetadata,
-    ) {
+    pub(super) fn metadata(&self) -> (ToolBodyAdmissionMetadata, ToolOperationWinnerMetadata) {
         let admission = match self.admission {
             BodyAdmissionState::Staging => ToolBodyAdmissionMetadata::Staging,
-            BodyAdmissionState::Ready => ToolBodyAdmissionMetadata::Ready,
-            BodyAdmissionState::Registered => ToolBodyAdmissionMetadata::Registered,
             BodyAdmissionState::Running => ToolBodyAdmissionMetadata::Running,
             BodyAdmissionState::SettledWithoutBody => ToolBodyAdmissionMetadata::SettledWithoutBody,
-        };
-        let lane = match self.lane {
-            LaneOwnership::None => ToolOperationLaneMetadata::None,
-            LaneOwnership::Ticket(_) => ToolOperationLaneMetadata::Queued,
-            LaneOwnership::Acquiring(_) => ToolOperationLaneMetadata::Acquiring,
-            LaneOwnership::Permit { .. } => ToolOperationLaneMetadata::Granted,
         };
         let winner = match self.winner {
             ToolOperationWinner::Open => ToolOperationWinnerMetadata::Open,
@@ -564,18 +449,6 @@ impl OperationState {
             ToolOperationWinner::Trap => ToolOperationWinnerMetadata::Trap,
             ToolOperationWinner::FencedByOwner => ToolOperationWinnerMetadata::FencedByOwner,
         };
-        (admission, lane, winner)
-    }
-
-    #[cfg(test)]
-    pub(super) fn acquiring_for_test(
-        winner_tx: watch::Sender<ToolOperationWinner>,
-        control: AcquisitionControl,
-    ) -> Self {
-        Self {
-            admission: BodyAdmissionState::Registered,
-            lane: LaneOwnership::Acquiring(control),
-            ..Self::new(winner_tx)
-        }
+        (admission, winner)
     }
 }

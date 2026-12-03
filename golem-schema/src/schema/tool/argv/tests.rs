@@ -2002,6 +2002,23 @@ fn conformance_tool(fixture: &str) -> Tool {
             ];
             vec![conformance_node("bounded", "Read a bounded size", Some(b))]
         }
+        "payload" => {
+            b.options = vec![
+                conformance_option(
+                    "data",
+                    None,
+                    OptionShape::Scalar(SchemaType::json()),
+                    "Data",
+                ),
+                conformance_option(
+                    "names",
+                    None,
+                    OptionShape::Scalar(SchemaType::list(string())),
+                    "Names",
+                ),
+            ];
+            vec![conformance_node("payload", "Read a payload", Some(b))]
+        }
         other => panic!("unknown argv conformance fixture {other}"),
     };
     Tool {

@@ -73,6 +73,34 @@ describe('agent metadata (Phase 3)', () => {
     expect(get('ephemeralAgent')!.mode).toBe('ephemeral');
   });
 
+  it('marks every agent serial, by default and with the explicit flag', () => {
+    defineAgent({
+      name: 'serialByDefault',
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('serialByDefault')!.serial).toBe(true);
+
+    defineAgent({
+      name: 'explicitlySerial',
+      serial: true,
+      id: { name: z.string() },
+      methods: { ping: method({ input: {}, returns: z.string() }) },
+    });
+    expect(get('explicitlySerial')!.serial).toBe(true);
+
+    defineAgent({
+      name: 'notSerial',
+      serial: false as unknown as true,
+      id: {},
+      methods: {},
+    });
+    expect(get('notSerial')).toBeUndefined();
+    expect(AgentTypeRegistry.getRegistrationError('notSerial')).toEqual([
+      'Definition failed: Agent "notSerial": non-serial agents are not supported yet; remove serial: false',
+    ]);
+  });
+
   it('propagates per-method description / promptHint / readOnly', () => {
     defineAgent({
       name: 'methodMeta',
@@ -539,9 +567,10 @@ describe('agent metadata (Phase 3)', () => {
     expect(restoredIds).toEqual([{ region: 'eu-west', tenant: 'acme' }]);
     const saved = await isolatedGuest.saveSnapshot.save();
     expect(saved.payload[0]).toBe(3);
-    expect(
-      JSON.parse(new TextDecoder().decode(saved.payload.slice(1))),
-    ).toEqual({ region: 'eu-west', tenant: 'acme:stored' });
+    expect(JSON.parse(new TextDecoder().decode(saved.payload.slice(1)))).toEqual({
+      region: 'eu-west',
+      tenant: 'acme:stored',
+    });
   });
 
   it('strictly validates JSON, multipart, and binary snapshot envelopes', async () => {

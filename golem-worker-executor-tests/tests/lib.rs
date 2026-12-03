@@ -14,13 +14,14 @@
 
 #![recursion_limit = "256"]
 
+use crate::persistent_storage::PersistentStorage;
 use golem_common::tracing::{TracingConfig, init_tracing_returning_provider};
 use golem_worker_executor_test_utils::{
     LastUniqueId, LastUniqueIdOwner, PrecompiledComponent, WorkerExecutorTestDependencies,
     test_component,
 };
 use std::fmt::Debug;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use test_r::{sequential_suite, tag_suite, test_dep};
 
 pub mod active_agents;
@@ -29,8 +30,10 @@ pub mod agent_sdk_go;
 pub mod agent_sdk_moonbit;
 pub mod agent_sdk_ts;
 pub mod api;
+pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
+mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
@@ -53,11 +56,13 @@ pub mod in_function_retry;
 pub mod indexed_storage;
 pub mod instance_layer;
 pub mod invocation_context;
+mod invocation_reads;
 mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
 pub mod mcp_stdout;
 pub mod namespace_routed_key_value_storage;
+pub mod non_serial;
 pub mod observability;
 pub mod oplog_archive_schedule;
 pub mod oplog_blob_archive;
@@ -68,6 +73,7 @@ pub mod oplog_unreadable;
 pub mod owner_tool_isolation;
 mod panic_watch;
 pub mod permission_cards_scala;
+mod persistent_storage;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
@@ -85,16 +91,35 @@ pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
 pub mod socket_replay;
+pub mod stale_writer;
 pub mod suspension_races;
 pub mod tool_discovery;
 pub mod tool_runtime_bypass;
 pub mod tool_streaming;
 pub mod transactions;
+mod unreadable_call_paths;
 pub mod wasi;
 pub mod websocket;
 pub mod worker_initialization;
 
 test_r::enable!();
+
+#[test_dep(scope = Shared, tagged_as = "durable_sqlite")]
+fn durable_sqlite() -> Arc<PersistentStorage> {
+    Arc::new(persistent_storage::PersistentStorage::Sqlite)
+}
+
+#[test_dep(scope = Shared, tagged_as = "durable_postgres")]
+async fn durable_postgres() -> Arc<PersistentStorage> {
+    let postgres = golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb::new(
+        &uuid::Uuid::new_v4().to_string(),
+        false,
+    )
+    .await;
+    Arc::new(persistent_storage::PersistentStorage::Postgres(Box::new(
+        postgres,
+    )))
+}
 
 /// Build the schema-native invocation input carrier from already-encoded
 /// parameter [`SchemaValue`](golem_common::schema::SchemaValue)s.
@@ -174,6 +199,7 @@ tag_suite!(permission_cards_scala, group4);
 tag_suite!(scalability, group4);
 tag_suite!(readonly, group4);
 tag_suite!(invocation_context, group4);
+tag_suite!(background_work, group4);
 
 tag_suite!(ignite_service, ignite_service);
 tag_suite!(rdbms_service, rdbms_service);
@@ -535,5 +561,11 @@ test_component!(
     agent_sdk_moonbit,
     "agent_sdk_moonbit",
     "golem_it_agent_sdk_moonbit",
+    "golem-it:agent-sdk-moonbit"
+);
+test_component!(
+    agent_sdk_moonbit_gc,
+    "agent_sdk_moonbit_gc",
+    "golem_it_agent_sdk_moonbit_gc",
     "golem-it:agent-sdk-moonbit"
 );

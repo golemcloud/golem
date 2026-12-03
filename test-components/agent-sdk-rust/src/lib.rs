@@ -1,3 +1,4 @@
+mod background_work;
 mod capabilities;
 mod config;
 mod durable_streams;
@@ -5,6 +6,7 @@ mod http;
 mod invocation_context_probe;
 mod large_oplog_entries;
 mod method_failure;
+mod non_serial;
 mod phantom_http;
 pub mod quota_rpc;
 mod readonly;

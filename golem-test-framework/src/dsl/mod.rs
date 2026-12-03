@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod debug_render;
+pub mod oplog_shape;
 
 use self::debug_render::debug_render_oplog_entry;
 use crate::components::redis::Redis;
@@ -44,6 +45,7 @@ use golem_common::model::component::{
 };
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, RevertWorkerTarget, UpdateRecord,
 };
@@ -54,7 +56,7 @@ use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, AgentStatus, IdempotencyKey, OplogIndex, ScanCursor};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +67,18 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot::Sender;
 use tracing::{Instrument, debug, info};
 use uuid::Uuid;
+
+/// Reads the typed native request projection from a public method invocation.
+/// Stream leaves remain ordinal placeholders, not executable endpoints.
+pub fn original_native_method_input(input: &TypedSchemaValue) -> anyhow::Result<SchemaValue> {
+    use golem_common::model::agent::PublicMethodInput;
+
+    let PublicMethodInput::Native { value, .. } = PublicMethodInput::from_value(input.value())?
+    else {
+        anyhow::bail!("expected a native method request")
+    };
+    Ok(value)
+}
 
 /// Represents a test component whose analysis cache has been pre-warmed
 /// during test-r dependency initialization. Tests that depend on a
@@ -87,12 +101,29 @@ pub fn default_test_agent_initial_permissions_for_account(
     })
 }
 
-/// The default initial card of agents, plus grants that name the loopback addresses: test peers
-/// listen there, and the default `network` wildcard reaches only public addresses over raw sockets.
+/// The default initial card of agents without its `card` grant.
+///
+/// Test agents manage no cards by default. A test whose agent derives, inspects, installs or
+/// revokes a card names those verbs in that agent's own initial card, so that no test depends on
+/// the default card's `card` grant.
+pub(crate) fn default_agent_initial_permissions_without_card_grants(
+    recipient: RecipientPattern,
+) -> AgentTypeInitialPermissions {
+    let mut permissions = AgentTypeInitialPermissions::default_for_recipient(recipient);
+    permissions
+        .lower_bound
+        .positive
+        .retain(|grant| !matches!(grant, PolymorphicPermissionPattern::Card(_)));
+    permissions
+}
+
+/// The default initial card of agents without its `card` grant, plus grants that name the
+/// loopback addresses: test peers listen there, and the default `network` wildcard reaches only
+/// public addresses over raw sockets.
 pub fn default_test_agent_initial_permissions(
     recipient: RecipientPattern,
 ) -> AgentTypeInitialPermissions {
-    let mut permissions = AgentTypeInitialPermissions::default_for_recipient(recipient.clone());
+    let mut permissions = default_agent_initial_permissions_without_card_grants(recipient.clone());
     for loopback in ["127.0.0.1", "[::1]"] {
         permissions
             .lower_bound
@@ -169,11 +200,30 @@ impl Drop for LogOutputGuard {
 pub struct AgentResult {
     value: Option<SchemaValue>,
     agent_id: OwnedAgentId,
+    background_failure: Option<String>,
 }
 
 impl AgentResult {
     pub fn new(value: Option<SchemaValue>, agent_id: OwnedAgentId) -> Self {
-        Self { value, agent_id }
+        Self {
+            value,
+            agent_id,
+            background_failure: None,
+        }
+    }
+
+    /// The result with the background failure that the result lookup reported.
+    pub fn with_background_failure(self, background_failure: Option<String>) -> Self {
+        Self {
+            background_failure,
+            ..self
+        }
+    }
+
+    /// The failure of the agent during the background work of the invocation, after it
+    /// recorded this result. Only a later lookup of the result reports it.
+    pub fn background_failure(&self) -> Option<&str> {
+        self.background_failure.as_deref()
     }
 
     pub fn agent_id(&self) -> &OwnedAgentId {
@@ -508,6 +558,14 @@ pub trait TestDsl {
         from: OplogIndex,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
+    /// Reads the oplog like [`TestDsl::get_oplog`], and asks for the verified claims of the users
+    /// among the callers.
+    async fn get_oplog_with_claims(
+        &self,
+        agent_id: &OwnedAgentId,
+        from: OplogIndex,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
+
     async fn get_oplog_last_index(&self, agent_id: &OwnedAgentId) -> anyhow::Result<u64>;
 
     async fn search_oplog(
@@ -735,6 +793,19 @@ pub trait TestDsl {
         target_revision: ComponentRevision,
         disable_wakeup: bool,
     ) -> anyhow::Result<()>;
+
+    /// Updates an agent as the given caller, which the agent records as the requester of the
+    /// update, and gives the index of the update attempt. Only the worker-executor gRPC DSL can
+    /// send a caller: the REST DSL refuses one, because REST takes the caller from the request's
+    /// credentials.
+    async fn update_worker_as_caller(
+        &self,
+        agent_id: &OwnedAgentId,
+        mode: golem_common::model::agent::AgentUpdateMode,
+        target_revision: ComponentRevision,
+        disable_wakeup: bool,
+        caller: golem_common::model::caller::Caller,
+    ) -> anyhow::Result<OplogIndex>;
 
     async fn delete_worker(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
@@ -1276,6 +1347,7 @@ pub fn is_worker_execution_error(
 
 pub fn worker_error_message(error: &WorkerExecutorError) -> String {
     match error {
+        WorkerExecutorError::NotAnAgent { agent_id } => format!("Not an agent: {agent_id}"),
         WorkerExecutorError::InvalidRequest { details } => details.clone(),
         WorkerExecutorError::PermissionDenied { details } => details.clone(),
         WorkerExecutorError::OplogFenced {
@@ -1375,6 +1447,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
             requested_key,
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
+        error @ (WorkerExecutorError::InvocationCancelled
+        | WorkerExecutorError::CannotCancelRunningInvocation) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }
@@ -1494,4 +1568,46 @@ pub async fn build_ifs_archive(
 #[async_trait]
 pub trait WorkerLogEventStream: 'static + Send {
     async fn message(&mut self) -> anyhow::Result<Option<LogEvent>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use test_r::test;
+
+    use super::default_test_agent_initial_permissions;
+    use golem_common::model::card::PolymorphicPermissionPattern;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::component::AgentTypeInitialPermissions;
+
+    fn is_card_grant(grant: &PolymorphicPermissionPattern) -> bool {
+        matches!(grant, PolymorphicPermissionPattern::Card(_))
+    }
+
+    #[test]
+    fn test_agent_default_card_has_no_card_grant() {
+        let permissions = default_test_agent_initial_permissions(RecipientPattern::Any);
+
+        assert!(
+            !permissions.lower_bound.positive.iter().any(is_card_grant),
+            "a test agent must name the card verbs it uses in its own initial card"
+        );
+    }
+
+    #[test]
+    fn test_agent_default_card_keeps_every_other_default_grant() {
+        let permissions = default_test_agent_initial_permissions(RecipientPattern::Any);
+        let default = AgentTypeInitialPermissions::default_for_recipient(RecipientPattern::Any);
+
+        for grant in default
+            .lower_bound
+            .positive
+            .iter()
+            .filter(|grant| !is_card_grant(grant))
+        {
+            assert!(
+                permissions.lower_bound.positive.contains(grant),
+                "missing default grant {grant:?}"
+            );
+        }
+    }
 }

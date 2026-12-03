@@ -683,6 +683,19 @@ fn durable_stream_session_index_serialization_stays_bounded() {
     );
 }
 
+fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamSessionAcceptance {
+    crate::model::durable_stream::StreamSessionAcceptance {
+        public_session_id: key.to_string(),
+        route_scope: None,
+        expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy::None,
+        expiry_deadline_millis: None,
+        effective_identity: Vec::new(),
+        execution_config: Vec::new(),
+        live_join_buffer_events: 1,
+        transport_stream_ids: Vec::new(),
+    }
+}
+
 #[test]
 fn durable_stream_initial_attachment_requires_exact_pending_evidence() {
     let key = invocation_id(14);
@@ -699,20 +712,15 @@ fn durable_stream_initial_attachment_requires_exact_pending_evidence() {
         &session_key.idempotency_key,
     )
     .unwrap();
-    let pending = OplogIndex::from_u64(12);
-    let mut status = DurableStreamSessionStatus {
-        first_prepared: Some(OplogIndex::from_u64(10)),
-        prepared: Some(OplogIndex::from_u64(10)),
-        session_key: Some(session_key.idempotency_key),
-        prepared_attempt_id: Some(attempt),
-        ..Default::default()
-    };
+    let pending = OplogIndex::from_u64(9);
+    let mut status = DurableStreamSessionStatus::default();
     status.apply_pending_invocation(pending, &key);
     status.apply_record(
         OplogIndex::from_u64(13),
         &StreamSessionRecord::Attached(StreamSessionAttachedRecord {
             format_version: 1,
             session_key: session_key.idempotency_key,
+            acceptance: stream_acceptance(key),
             attachment_id,
             attempt_id: attempt,
             epoch: 1,
@@ -720,6 +728,53 @@ fn durable_stream_initial_attachment_requires_exact_pending_evidence() {
         }),
     );
     assert_eq!(status.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(status.lifecycle_error, None);
+    assert_eq!(status.prepared, None);
+    assert_eq!(status.attachment_epoch, Some(1));
+    assert_eq!(status.attachment_attempt_id, Some(attempt));
+    assert_eq!(status.attachment_attached, Some(true));
+    use crate::model::durable_stream::{
+        PersistedInvocationTarget, PersistedStreamInvocationDescriptor, StartAttemptDescriptor,
+        StreamSessionPreparedRecord,
+    };
+    status.apply_record(
+        OplogIndex::from_u64(14),
+        &StreamSessionRecord::Prepared(StreamSessionPreparedRecord {
+            format_version: 1,
+            public_session_id: key.to_string(),
+            route_scope: None,
+            session_key: key,
+            expiry_policy: StreamSessionExpiryPolicy::None,
+            expiry_deadline_millis: None,
+            attempt: StartAttemptDescriptor {
+                format_version: 1,
+                session_key: session_key.clone(),
+                attachment_id,
+                expected_callee_fingerprint: session_key.callee_fingerprint,
+                attempt_id: attempt,
+                invocation: PersistedStreamInvocationDescriptor {
+                    format_version: 1,
+                    session_key,
+                    target_component_revision: ComponentRevision::INITIAL,
+                    target: PersistedInvocationTarget::AgentMethod {
+                        method_name: "test".into(),
+                    },
+                    invocation_value: Vec::new(),
+                    stream_handles: Vec::new(),
+                    execution_config: Vec::new(),
+                    effective_identity: Vec::new(),
+                },
+                effective_identity: Vec::new(),
+                live_join_buffer_events: 1,
+            },
+            stream_mappings: Vec::new(),
+        }),
+    );
+    assert_eq!(status.prepared, Some(OplogIndex::from_u64(14)));
+    assert_eq!(status.validated_initial_pending_invocation, Some(pending));
+    assert_eq!(status.attachment_epoch, Some(1));
+    assert_eq!(status.attachment_attempt_id, Some(attempt));
+    assert_eq!(status.attachment_attached, Some(true));
     assert_eq!(status.lifecycle_error, None);
 }
 
@@ -751,6 +806,7 @@ fn durable_stream_initial_attachment_records_malformed_pending_relationship() {
         &StreamSessionRecord::Attached(StreamSessionAttachedRecord {
             format_version: 1,
             session_key: session_key.idempotency_key,
+            acceptance: stream_acceptance(key),
             attachment_id,
             attempt_id: attempt,
             epoch: 1,
@@ -762,7 +818,6 @@ fn durable_stream_initial_attachment_records_malformed_pending_relationship() {
 
     for pending in [
         OplogIndex::NONE,
-        OplogIndex::from_u64(9),
         OplogIndex::from_u64(13),
         OplogIndex::from_u64(14),
     ] {
@@ -777,6 +832,7 @@ fn durable_stream_initial_attachment_records_malformed_pending_relationship() {
         let mut attached = match StreamSessionRecord::Attached(StreamSessionAttachedRecord {
             format_version: 1,
             session_key: invalid.session_key.unwrap(),
+            acceptance: stream_acceptance(key),
             attachment_id: AttachmentId::primary(
                 session_key.callee_environment_id,
                 &session_key.callee,
@@ -819,7 +875,34 @@ fn result_at(terminal: u64) -> InvocationResultPosition {
     InvocationResultPosition {
         terminal: OplogIndex::from_u64(terminal),
         request: Some(OplogIndex::from_u64(terminal - 1)),
+        end: golem_common::model::InvocationEnd::Completed,
+        operation: None,
+        accepted_at: None,
+        changed_at: golem_common::model::Timestamp::from(0),
     }
+}
+
+#[test]
+fn long_operations_switch_the_membership_to_its_bounded_form_sooner() {
+    let fill = |operation: &str| {
+        let mut membership = InvocationResultMembership::new(1, 8 * 1024, 3);
+        for terminal in 1..=5 {
+            membership.insert(
+                InvocationId::new(),
+                InvocationResultPosition {
+                    operation: Some(crate::model::InvocationOperation::Method(
+                        operation.to_string(),
+                    )),
+                    ..result_at(terminal + 1)
+                },
+            );
+        }
+        membership
+    };
+
+    // With a 1 KiB Bloom filter, five entries stay exact only while their operations are small.
+    assert!(fill("m").is_exact_complete());
+    assert!(!fill(&"m".repeat(400)).is_exact_complete());
 }
 
 #[test]
@@ -954,6 +1037,40 @@ fn timestamp_conversion() {
     let ts2: Timestamp = prost_ts.into();
 
     assert_eq!(ts2, ts);
+}
+
+#[test]
+fn decode_rejects_a_timestamp_outside_the_calendar() {
+    use crate::serialization::{DecodeError, decode, serialize};
+
+    [i64::MAX as u64, i64::MIN as u64]
+        .into_iter()
+        .for_each(|millis| {
+            let bytes = serialize(&millis).unwrap();
+            assert!(matches!(
+                decode::<Timestamp>(&bytes),
+                Err(DecodeError::InvalidData(_))
+            ));
+        });
+
+    let bytes = serialize(&1_234u64).unwrap();
+    assert_eq!(decode::<Timestamp>(&bytes).unwrap().to_millis(), 1_234);
+}
+
+#[test]
+fn a_timestamp_before_the_epoch_round_trips() {
+    use crate::serialization::{decode, serialize};
+
+    [-1i64, -1_000].into_iter().for_each(|millis| {
+        let before = Timestamp(
+            iso8601_timestamp::Timestamp::UNIX_EPOCH
+                .checked_add(iso8601_timestamp::Duration::milliseconds(millis))
+                .unwrap(),
+        );
+        let bytes = serialize(&before).unwrap();
+        assert_eq!(bytes, serialize(&(millis as u64)).unwrap(), "{millis}");
+        assert_eq!(decode::<Timestamp>(&bytes).unwrap(), before, "{millis}");
+    });
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, BinaryCodec)]
@@ -1486,6 +1603,7 @@ fn worker_filter_combination() {
 fn worker_filter_matches() {
     let component_id = ComponentId::new();
     let worker_metadata = AgentMetadata {
+        standalone_tool: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
         component_id,
         agent_type_name: Some(AgentTypeName("Worker".to_string())),
@@ -1698,6 +1816,7 @@ fn worker_filter_matches() {
 fn sandbox_metadata(never_live: bool, status: AgentStatus) -> AgentMetadata {
     let component_id = ComponentId(uuid!("15d70aa5-2e23-4ee3-b65c-4e1d702836a3"));
     AgentMetadata {
+        standalone_tool: None,
         component_id,
         agent_type_name: None,
         canonical_key: None,
@@ -1802,6 +1921,7 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
         agent_id: AgentId::from_parts(1, 1),
         agent_type_name: None,
         canonical_key: None,
+        origin: crate::model::agent::AgentOrigin::Forked,
         constructor_parameters: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
         environment_id: EnvironmentId::new(),
@@ -1837,6 +1957,7 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
     let json = serde_json::to_value(&sandbox).unwrap();
     assert_eq!(json["status"], "Sandboxed");
     assert_eq!(json["underlyingStatus"], "Interrupted");
+    assert_eq!(json["origin"], "forked");
 
     let live = dto(AgentStatus::Idle, None);
     let proto = ProtoAgentMetadata::try_from(live.clone()).unwrap();
@@ -1853,6 +1974,7 @@ fn agent_status_record_has_pending_work_for_pending_invocations() {
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
+        operation: None,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -1868,6 +1990,7 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             oplog_index: OplogIndex::INITIAL,
             idempotency_key: Some(InvocationId::new()),
             manual_update_target_revision: None,
+            operation: None,
         }],
         ..Default::default()
     };
@@ -2012,6 +2135,31 @@ fn agent_status_record_agent_mode_is_not_serialized() {
             updated_millis: 1200,
             credit_millis: Some(900),
         },
+        running: {
+            let mut running = crate::model::RunningInvocations::default();
+            let request = |index| crate::model::InvocationRequestRef {
+                index: OplogIndex::from_u64(index),
+                accepted_at: crate::model::Timestamp::from(1_000),
+                operation: None,
+            };
+            running.start(
+                invocation_id(11),
+                request(3),
+                crate::model::Timestamp::from(1_100),
+            );
+            running.start(
+                invocation_id(12),
+                request(4),
+                crate::model::Timestamp::from(1_200),
+            );
+            running.end(&invocation_id(11), Some(result_at(5)));
+            running.record_change(
+                &invocation_id(12),
+                OplogIndex::from_u64(6),
+                crate::model::Timestamp::from(1_300),
+            );
+            running
+        },
         agent_mode: AgentMode::Ephemeral,
         ..AgentStatusRecord::default()
     };
@@ -2046,7 +2194,7 @@ fn agent_invocation_result_redacted_debug_hides_capability_material() {
                     secret_id: uuid::Uuid::nil(),
                     config_key: None,
                     version: 0,
-                    resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                    resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),
             ],
@@ -2090,9 +2238,12 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
     let invocation = AgentInvocation::AgentMethod {
         idempotency_key: InvocationId::new(),
         method_name: "run".to_string(),
+        allow_streams: false,
         input: SchemaValue::Tuple {
             elements: Vec::new(),
-        },
+        }
+        .try_into()
+        .unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
@@ -2116,6 +2267,46 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         original_claims_json(&caller),
         original_claims_json(&sample_caller())
     );
+}
+
+/// A queued manual update keeps its requester, both roles and the exact claims, from the
+/// invocation to its payload, through the binary codec and back. The requester is not the
+/// invocation's caller.
+#[test]
+fn manual_update_payload_round_trips_the_requester() {
+    use crate::base_model::caller::test_support::{original_claims_json, sample_caller};
+    use crate::model::{AgentInvocation, AgentInvocationPayload};
+    use crate::serialization::{deserialize, serialize};
+
+    let target_revision = ComponentRevision::new(3).unwrap();
+    let invocation = AgentInvocation::ManualUpdate {
+        target_revision,
+        requester: sample_caller(),
+    };
+    assert_eq!(invocation.caller(), None);
+
+    let (idempotency_key, payload, invocation_context) = invocation.clone().into_parts();
+    assert_eq!(
+        payload,
+        AgentInvocationPayload::ManualUpdate {
+            target_revision,
+            requester: sample_caller(),
+        }
+    );
+    let decoded: AgentInvocationPayload = deserialize(&serialize(&payload).unwrap()).unwrap();
+    assert_eq!(decoded, payload);
+    let AgentInvocationPayload::ManualUpdate { requester, .. } = &decoded else {
+        panic!("expected a manual update payload, got {decoded:?}");
+    };
+    assert_eq!(
+        original_claims_json(requester),
+        original_claims_json(&sample_caller())
+    );
+
+    let rebuilt = AgentInvocation::from_parts(idempotency_key, decoded, invocation_context);
+    assert_eq!(rebuilt, invocation);
+    let decoded: AgentInvocation = deserialize(&serialize(&invocation).unwrap()).unwrap();
+    assert_eq!(decoded, invocation);
 }
 
 #[test]
@@ -2199,7 +2390,7 @@ fn durable_stream_session_index_rejects_unloaded_external_payload() {
 }
 
 #[test]
-fn durable_stream_session_index_rejects_unsupported_inline_payload_version() {
+fn durable_stream_session_index_rejects_unknown_inline_payload_version() {
     use crate::model::oplog::{OplogEntry, OplogPayload};
 
     let entry = OplogEntry::StreamSession {
@@ -2207,15 +2398,18 @@ fn durable_stream_session_index_rejects_unsupported_inline_payload_version() {
         entity_parent_start_index: None,
         summary: None,
         record: OplogPayload::SerializedInline {
-            bytes: vec![0xff],
+            bytes: b"\xffprivate payload".to_vec(),
             cached: None,
         },
     };
 
     let error = DurableStreamSessionIndex::default()
-        .apply_oplog_entry(OplogIndex::from_u64(1), &entry)
+        .apply_oplog_entry(OplogIndex::from_u64(7), &entry)
         .unwrap_err();
-    assert!(error.contains("unsupported serialization version"));
+    assert_eq!(
+        error,
+        "failed to decode inline durable stream session record at oplog index 7: unknown serialization version: 255"
+    );
 }
 
 #[test]

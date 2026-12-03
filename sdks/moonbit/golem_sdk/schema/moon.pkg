@@ -5,6 +5,7 @@ import {
   "golemcloud/golem_sdk/internal/permission_card" @card,
   "golemcloud/golem_sdk/schema_model" @model,
   "golemcloud/golem_sdk/schema_model_host" @model_host,
+  "moonbitlang/core/json",
 }
 
 import {
@@ -14,4 +15,8 @@ import {
   "moonbitlang/core/hashset",
 } for "test"
 
-supported_targets = "+wasm"
+supported_targets = "+wasm+wasm-gc"
+
+options(
+  link: { "wasm-gc": { "export-memory-name": "memory" } },
+)

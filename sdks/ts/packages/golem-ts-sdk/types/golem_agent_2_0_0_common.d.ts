@@ -67,18 +67,17 @@ declare module 'golem:agent/common@2.0.0' {
   export type ReadOnlyConfig = {
     cachePolicy: CachePolicy;
   };
-  export type PhantomIdBindingDetails = {
+  export type AgentIdBindingDetails = {
     name: string;
-    optional: boolean;
   };
-  export type PhantomIdBinding =
+  export type AgentIdBinding =
   {
     tag: 'path'
-    val: PhantomIdBindingDetails
+    val: AgentIdBindingDetails
   } |
   {
     tag: 'query'
-    val: PhantomIdBindingDetails
+    val: AgentIdBindingDetails
   };
   export type CorsOptions = {
     allowedPatterns: string[];
@@ -108,7 +107,8 @@ declare module 'golem:agent/common@2.0.0' {
     pathPrefix: PathSegment[];
     authDetails?: AuthDetails;
     phantomAgent: boolean;
-    phantomIdBinding?: PhantomIdBinding;
+    agentIdBinding?: AgentIdBinding;
+    createRoute?: PathSegment[];
     corsOptions: CorsOptions;
     webhookSuffix: PathSegment[];
     staticBindings: FileMapping[];
@@ -284,6 +284,11 @@ declare module 'golem:agent/common@2.0.0' {
     methods: AgentMethod[];
     dependencies: AgentDependency[];
     mode: AgentMode;
+    /**
+     * Whether the agent starts an invocation only while it is idle. A serial agent runs one
+     * invocation at a time; a non-serial agent admits invocations while others wait.
+     */
+    serial: boolean;
     httpMount?: HttpMountDetails;
     snapshotting: Snapshotting;
     config: AgentConfigDeclaration[];

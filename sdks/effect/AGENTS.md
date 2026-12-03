@@ -7,7 +7,7 @@ QuickJS-backed WASI Preview 3 components.
 
 - Agent metadata uses `id`, methods use `input`, and `defineAgent` returns a spec with `.client` and
   `.implement(...)`. Do not reintroduce `constructorParams`, `params`, or standalone old clients.
-- Agent IDs are opaque UUIDs that the host issues. `AgentId` (`{ uuid }`, text form the UUID) is
+- Agent IDs are opaque UUIDs that the host issues. `AgentId` (a branded string, the lower-case UUID text) is
   the only ID type; `AgentId.parse` checks only the text form. Guest code never derives an ID
   offline and never reads the agent type or constructor input out of an ID.
 - Durable agents expose `client.bindSelf`, `upsert`, `create`, and `getById`; ephemeral agents
@@ -70,7 +70,8 @@ QuickJS-backed WASI Preview 3 components.
   and value-only binding in `DynamicClient`. Parse ID text through `AgentId.parse` once; pass the
   typed `AgentId` to typed, reflected, and dynamic binding. Narrow reflected `mode` before
   selecting a lifecycle factory; ephemeral clients expose their ID only in invocation metadata.
-- Snapshot envelopes hold only the principal and the state. Restoration reads the agent type from
+- Snapshot envelopes are `{ version: 2, state }`; a 1.6 envelope (`version: 1`) is still read, and its
+  principal is checked and dropped. Restoration reads the agent type from
   `GOLEM_AGENT_TYPE` and decodes the constructor input from the `constructor` parameter of
   `load-snapshot`, as `initialize` decodes its input.
 

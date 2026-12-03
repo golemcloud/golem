@@ -34,12 +34,13 @@ use crate::workerctx::WorkerCtx;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::card::{AgentCardHolder, CardHolder, CardId, ScopeCard, StoredCard};
 use golem_common::model::oplog::{CardInstallFailure, OplogEntry, OplogIndex, QueuedCardEvent};
 use golem_common::model::{OwnedAgentId, Timestamp};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1071,7 +1072,7 @@ impl OwnerWallet {
                     .iter()
                     .filter_map(|card| {
                         card.expires_at()
-                            .filter(|at| *at <= chrono::Utc::now())
+                            .filter(|at| *at <= jiff::Timestamp::now())
                             .map(|_| card.card_id())
                     })
                     .collect::<Vec<_>>();
@@ -1318,7 +1319,7 @@ impl OwnerWallet {
             .iter()
             .filter_map(|(id, card)| {
                 card.expires_at()
-                    .filter(|at| *at <= chrono::Utc::now())
+                    .filter(|at| *at <= jiff::Timestamp::now())
                     .map(|_| *id)
             })
             .collect::<Vec<_>>();

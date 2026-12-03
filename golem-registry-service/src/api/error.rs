@@ -243,6 +243,7 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
             api::error_code::deployment_validation::TOOL_DEFINITION_NAME_MISMATCH
         }
         DeployValidationError::InvalidTool { .. }
+        | DeployValidationError::UuidToolName { .. }
         | DeployValidationError::ToolMetadataSerialization { .. }
         | DeployValidationError::ToolFilesystemRequirement { .. } => {
             api::error_code::deployment_validation::INVALID_TOOL
@@ -736,6 +737,9 @@ impl From<ComponentError> for ApiError {
             }
             ComponentError::DuplicateAgentTypeName(_) => {
                 Self::bad_request(api::error_code::DUPLICATE_AGENT_TYPE_NAME, error)
+            }
+            ComponentError::AgentMethodNameTooLong { .. } => {
+                Self::bad_request(api::error_code::AGENT_METHOD_NAME_TOO_LONG, error)
             }
             ComponentError::DuplicateToolName(_) => {
                 Self::bad_request(api::error_code::DUPLICATE_TOOL_NAME, error)

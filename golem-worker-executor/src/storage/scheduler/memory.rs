@@ -17,9 +17,9 @@ use super::{
     millis_to_datetime,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 use golem_common::model::{ScheduleId, ShardAssignment, ShardId};
-use golem_common::serialization::deserialize;
+use golem_common::serialization::decode;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -47,11 +47,12 @@ impl InMemorySchedulerStorage {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl SchedulerStorage for InMemorySchedulerStorage {
     async fn insert(
         &self,
         schedule_id: ScheduleId,
-        due_at: DateTime<Utc>,
+        due_at: jiff::Timestamp,
         shard_id: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
@@ -75,9 +76,43 @@ impl SchedulerStorage for InMemorySchedulerStorage {
         Ok(())
     }
 
+    async fn get_action(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&schedule_id.id)
+            .map(|entry| entry.action.clone()))
+    }
+
+    async fn replace_action(
+        &self,
+        schedule_id: &ScheduleId,
+        expected_action: &[u8],
+        action: &[u8],
+        due_at: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&schedule_id.id)
+            && entry.action == expected_action
+        {
+            entry.action = action.to_vec();
+            entry.due_at_ms = datetime_to_millis(due_at);
+            entry.lease_owner = None;
+            entry.lease_until_ms = None;
+            entry.attempt_count = 0;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         assignment: &ShardAssignment,
         limit: u32,
         lease_ttl: Duration,
@@ -110,7 +145,7 @@ impl SchedulerStorage for InMemorySchedulerStorage {
                 entry.attempt_count += 1;
                 result.push(ClaimedScheduledAction {
                     schedule_id: ScheduleId { id },
-                    action: deserialize(&entry.action)?,
+                    action: decode(&entry.action).map_err(|error| error.to_string())?,
                     due_at: millis_to_datetime(entry.due_at_ms)?,
                     lease_owner,
                     attempt_count: entry.attempt_count,
@@ -123,7 +158,7 @@ impl SchedulerStorage for InMemorySchedulerStorage {
 
     async fn count_due(
         &self,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         assignment: &ShardAssignment,
     ) -> Result<u64, SchedulerStorageError> {
         let now_ms = datetime_to_millis(now);
@@ -140,13 +175,42 @@ impl SchedulerStorage for InMemorySchedulerStorage {
         &self,
         schedule_id: &ScheduleId,
         lease_owner: Uuid,
-        lease_until: DateTime<Utc>,
+        lease_until: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        let now_ms = datetime_to_millis(now);
+        let requested_until_ms = datetime_to_millis(lease_until);
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&schedule_id.id)
+            && entry.lease_owner == Some(lease_owner)
+            && let Some(current_until_ms) = entry.lease_until_ms
+            && current_until_ms > now_ms
+            && requested_until_ms > now_ms
+        {
+            entry.lease_until_ms = Some(current_until_ms.max(requested_until_ms));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn reschedule(
+        &self,
+        schedule_id: &ScheduleId,
+        lease_owner: Uuid,
+        due_at: jiff::Timestamp,
+        now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get_mut(&schedule_id.id)
             && entry.lease_owner == Some(lease_owner)
+            && entry
+                .lease_until_ms
+                .is_some_and(|until| until > datetime_to_millis(now))
         {
-            entry.lease_until_ms = Some(datetime_to_millis(lease_until));
+            entry.due_at_ms = datetime_to_millis(due_at);
+            entry.lease_owner = None;
+            entry.lease_until_ms = None;
             Ok(true)
         } else {
             Ok(false)
@@ -157,12 +221,15 @@ impl SchedulerStorage for InMemorySchedulerStorage {
         &self,
         schedule_id: &ScheduleId,
         lease_owner: Uuid,
+        now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
         let mut entries = self.entries.lock().unwrap();
-        if entries
-            .get(&schedule_id.id)
-            .is_some_and(|entry| entry.lease_owner == Some(lease_owner))
-        {
+        if entries.get(&schedule_id.id).is_some_and(|entry| {
+            entry.lease_owner == Some(lease_owner)
+                && entry
+                    .lease_until_ms
+                    .is_some_and(|until| until > datetime_to_millis(now))
+        }) {
             entries.remove(&schedule_id.id);
             Ok(true)
         } else {

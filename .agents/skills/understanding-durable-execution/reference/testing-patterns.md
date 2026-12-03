@@ -69,15 +69,15 @@ the proxy has seen two identical attempts and the target oplog holds exactly one
 `CardTransferred`. `tests/rpc.rs::counter_resource_test_2_with_restart` (counter reads `1`
 before and `2` after the restart: reconstruction neither lost nor repeated the increment).
 `tests/rpc.rs::ephemeral_rpc_invocations_get_distinct_final_identities` (distinct *logical*
-invocations must get distinct phantom identities; the same one must not).
+invocations must get distinct target IDs; the same one must not).
 
 ## Pattern 3: gate a crash at a named window
 
 Mistake caught: designs that are only correct for the crash windows the author imagined.
 
 Do: pick the windows from `crash-matrix.md` — before `Start`, after effect before `End`, after
-`End` before delivery, after `AgentInvocationFinished`, during snapshot load, mid-update — and
-force the crash there. Use `wrap_rpc`/`wrap_key_value_storage` to fail the exact operation, or
+`End` before delivery, after `AgentInvocationFinished`, during the drain before
+`AgentInvocationSettled`, during snapshot load, mid-update — and force the crash there. Use `wrap_rpc`/`wrap_key_value_storage` to fail the exact operation, or
 a guest method that performs the effect and then traps (`increment_remote_then_fail`), or
 `simulated_crash` while a guest is parked on a known await.
 
@@ -93,8 +93,19 @@ Mistake caught: "cursor rewind is recreation" and fixes that only work while cac
 Do: drop the executor (or `simulated_crash`) and start again; then assert (a) guest-visible state
 via a fresh invocation and (b) oplog shape via `get_oplog`/`search_oplog`: exactly one
 `AgentInvocationFinished` per key, every `Start` in successfully settled history has one
-terminal, no positional `Start`/`End` after the last `AgentInvocationFinished` (hint entries such
-as stream-session completion may follow), expected `CompletionDelivered` markers present. When
+terminal (except a `LeaveIncompleteOnDrop` call that was in flight when its entity body was
+cancelled; any other incomplete `Start` is expected only where the crash was injected), no
+positional `Start`/`End` of an invocation after its `AgentInvocationSettled`, or
+after its terminal (`AgentInvocationFinished` or `AgentInvocationFailed`) when it writes no
+`Settled` (methods that use streams, through stream inputs or a stream result, snapshot save and
+load including a manual update's, oplog-processor batches and external-tool invocations; hint entries such as stream-session
+completion may follow), expected `CompletionDelivered` markers present. Background work of an
+invocation appends its `Start`/`End` entries between its terminal and its `Settled`. The
+exception is the terminal of a retained call or deferred destructor that resumes in a later
+invocation, or of a task parked at a safe park point; such work keeps its own invocation's
+attribution and lands after the later invocation's `AgentInvocationStarted` and before the next
+`AgentInvocationStarted`, because the serial gate waits for idle in between. Work that outlives
+its invocation's `Settled` the same way lies before the next `AgentInvocationStarted`. When
 component
 revision, plugins or metadata matter, the restart must go through instance creation
 (`recovering_an_old_worker_after_updating_a_component`).
@@ -623,8 +634,11 @@ Empty before commit release and exactly one afterward, including on the returned
 ordinary status drops the sender, require Closed rather than an artificially retained channel. A raw
 signal channel likewise need not remain open after the status and native wait drop its last sender.
 Do not accept an additional signal or acknowledgement. The append
-owns the instance mutex: do not query it or submit another stop while held. Started can precede Running
-and promise no public receipt. Keep exact marker, key, result, cleanup and reconstruction assertions.
+owns the instance mutex: do not query it or submit another stop while held. The start of an
+invocation marks the agent Running before it releases the instance lock, so a stop sees either an
+unstarted pending invocation or a Running one with a public receipt; to stop a started invocation,
+let it wait for a promise (`Counter.increment_after_promise`) instead of holding its `Started`
+append. Keep exact marker, key, result, cleanup and reconstruction assertions.
 Monthly native tests use test-side `published_interrupt_receipt` while provider or oplog work is held;
 it observes ordinary status rather than invent a Worker receipt. Read-only status is not a pause
 point or a separate lifecycle protocol.
@@ -762,8 +776,10 @@ permit through selected packed reads, consumer-journal commit and nested mapping
 adding polls or wakes. It distinguishes entered Pending from never-polled Drop and keeps ordinal
 zero through interruption. Other body tests distinguish source errors, real End and missing-terminal
 failure. `external_inline_demand_interrupt_preserves_ordinal_and_journal` exercises the full
-ExternalInlineInput branch that cannot suspend, including an ignored suspension wait and mandatory
-journal completion after source selection. These tests do not change native read cancellation or replay.
+ExternalInlineInput branch, including mandatory journal completion after source selection.
+`tests/rpc.rs::consumed_input_boundary` shows the agent suspending while external input is
+outstanding and the next item reloading it; `a_stream_input_wait_on_a_serial_agent_keeps_a_second_call_pending`
+shows that the suspended wait keeps a serial agent busy. These tests do not change native read cancellation or replay.
 
 The native `durable_native_stdin_memory_quota_preserves_accepted_session` has a different scope.
 Accepted can precede remaining ingress startup calls. Before applying exhaustion, the test subscribes

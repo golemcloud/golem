@@ -61,6 +61,17 @@ pub(crate) fn process_entries_from(
             OplogEntry::AgentInvocationFinished(params) => {
                 handle_invocation_finished(state, params, &mut completed_spans, &mut metrics);
             }
+            OplogEntry::AgentInvocationReturned(params) => {
+                handle_stream_summary(
+                    &params.timestamp,
+                    DurableStreamEventSummary::SessionResult,
+                    &mut metrics,
+                );
+            }
+            OplogEntry::AgentInvocationSettled(params) => {
+                let time_ns = datetime_to_nanos(&params.timestamp).to_string();
+                push_fuel_consumed(&mut metrics, time_ns, params.consumed_fuel);
+            }
             OplogEntry::AgentInvocationFailed(params) => {
                 let time_ns = datetime_to_nanos(&params.timestamp);
                 handle_error(
@@ -594,6 +605,7 @@ fn handle_create(
             OwnerKind::ComponentAgent => "component-agent",
             OwnerKind::EphemeralExternalTool => "ephemeral-external-tool",
             OwnerKind::OplogProcessor => "oplog-processor",
+            OwnerKind::StandaloneTool => "standalone-tool",
         },
     });
 
@@ -886,9 +898,13 @@ fn handle_invocation_finished(
 ) {
     let end_time_ns = datetime_to_nanos(&params.timestamp);
     finish_invocation(state, end_time_ns, false, completed, metrics);
-    let time_ns = end_time_ns.to_string();
+    push_fuel_consumed(metrics, end_time_ns.to_string(), params.consumed_fuel);
+}
 
-    if params.consumed_fuel > 0 {
+/// The fuel an invocation consumed up to its result is recorded in `AgentInvocationFinished`,
+/// and the fuel its background work consumed after the result in `AgentInvocationSettled`.
+fn push_fuel_consumed(metrics: &mut Vec<OtlpMetric>, time_ns: String, consumed_fuel: i64) {
+    if consumed_fuel > 0 {
         metrics.push(OtlpMetric {
             name: "golem.invocation.fuel_consumed".to_string(),
             unit: "1".to_string(),
@@ -899,7 +915,7 @@ fn handle_invocation_finished(
                 data_points: vec![OtlpNumberDataPoint {
                     start_time_unix_nano: time_ns.clone(),
                     time_unix_nano: time_ns,
-                    as_int: Some(params.consumed_fuel.to_string()),
+                    as_int: Some(consumed_fuel.to_string()),
                     as_double: None,
                     attributes: Vec::new(),
                 }],
@@ -1121,9 +1137,10 @@ mod tests {
     use golem_rust::bindings::golem::api::context::{Attribute, AttributeValue};
     use golem_rust::bindings::golem::api::oplog::{
         EnvironmentId, JumpParameters, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
-        RawCreateResourceParameters, RawErrorParameters, RawInvocationWalletPin,
-        RawSpanClosedParameters, ResourceTypeId, RevertParameters, SpanLink, Timestamp,
-        WalletVersionToken, WorkerError, WrappedFunctionType,
+        RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
+        RawInvocationRequestOperation, RawInvocationWalletPin, RawSpanClosedParameters,
+        ResourceTypeId, RevertParameters, SpanLink, Timestamp, WalletVersionToken, WorkerError,
+        WrappedFunctionType,
     };
     use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
     use golem_rust::wasip3::clocks::system_clock::Instant;
@@ -1171,6 +1188,41 @@ mod tests {
             attributes: vec![attribute("name", "embedded")],
             kind: SpanKind::Client,
         }
+    }
+
+    #[test]
+    fn fuel_after_the_result_is_exported_with_the_fuel_up_to_the_result() {
+        let mut state = state();
+        let OplogEntry::AgentInvocationFinished(mut finished) = invocation_finished() else {
+            unreachable!()
+        };
+        finished.consumed_fuel = 5;
+        let output = process_entries(
+            &mut state,
+            vec![
+                OplogEntry::AgentInvocationFinished(finished),
+                OplogEntry::AgentInvocationSettled(RawAgentInvocationSettledParameters {
+                    timestamp: instant(21, 0),
+                    invocation_id: Uuid {
+                        high_bits: 0,
+                        low_bits: 1,
+                    },
+                    consumed_fuel: 7,
+                }),
+            ],
+        );
+        let fuel: Vec<_> = output
+            .metrics
+            .iter()
+            .filter(|metric| metric.name == "golem.invocation.fuel_consumed")
+            .map(|metric| {
+                metric.sum.as_ref().unwrap().data_points[0]
+                    .as_int
+                    .clone()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(fuel, vec!["5".to_string(), "7".to_string()]);
     }
 
     #[test]
@@ -1309,6 +1361,7 @@ mod tests {
             agent_id: AgentId { uuid: uuid(1) },
             agent_type_name: Some("Agent".to_string()),
             owner_kind: OwnerKind::ComponentAgent,
+            standalone_tool: None,
             agent_mode: AgentMode::Durable,
             component_revision: 1,
             env: Vec::new(),
@@ -1435,6 +1488,7 @@ mod tests {
         OplogEntry::AgentInvocationStarted(RawAgentInvocationStartedParameters {
             timestamp: instant(12, 0),
             invocation_id,
+            operation: RawInvocationRequestOperation::AgentMethod("run".to_string()),
             payload: OplogPayload::Inline(Vec::new()),
             trace_id: trace_id.to_string(),
             trace_states: Vec::new(),
@@ -1454,11 +1508,112 @@ mod tests {
         OplogEntry::AgentInvocationFinished(RawAgentInvocationFinishedParameters {
             timestamp: instant(20, 0),
             invocation_id: INVOCATION,
-            result: OplogPayload::Inline(Vec::new()),
+            result: golem_rust::bindings::golem::api::oplog::FinishedResult::Payload(
+                OplogPayload::Inline(Vec::new()),
+            ),
             method_name: None,
             consumed_fuel: 0,
             component_revision: 0,
         })
+    }
+
+    #[test]
+    fn caller_remote_results_count_once_each_but_scalar_results_do_not() {
+        use golem_rust::bindings::golem::api::oplog::RawDurableStreamRecordParameters;
+        let mut state = state();
+        let output = process_entries(
+            &mut state,
+            vec![
+                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                    timestamp: instant(12, 0),
+                    record: OplogPayload::Inline(vec![17, 29]),
+                    summary: Some(DurableStreamEventSummary::SessionResult),
+                }),
+                invocation_finished(),
+                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                    timestamp: instant(14, 0),
+                    record: OplogPayload::Inline(vec![31, 43]),
+                    summary: Some(DurableStreamEventSummary::SessionResult),
+                }),
+            ],
+        );
+        let events: Vec<_> = output
+            .metrics
+            .iter()
+            .filter(|metric| metric.name == "golem.durable_stream.event_count")
+            .collect();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let point = &event.sum.as_ref().unwrap().data_points[0];
+            assert_eq!(point.as_int.as_deref(), Some("1"));
+            assert_eq!(point.attributes.len(), 1);
+            assert_eq!(point.attributes[0].key, "event");
+            assert_eq!(point.attributes[0].value.string_value, "session-result");
+        }
+    }
+
+    #[test]
+    fn an_early_return_does_not_finish_or_count_the_invocation_twice() {
+        use golem_rust::bindings::golem::api::oplog::{
+            FinishedResult, RawAgentInvocationReturnedParameters,
+        };
+        let mut state = state();
+        process_entries(&mut state, vec![invocation_started("trace-a", vec![])]);
+        let returned = process_entries(
+            &mut state,
+            vec![OplogEntry::AgentInvocationReturned(
+                RawAgentInvocationReturnedParameters {
+                    timestamp: instant(15, 0),
+                    invocation_id: INVOCATION,
+                    result: OplogPayload::Inline(vec![17, 29]),
+                    method_name: Some("run".into()),
+                    component_revision: 0,
+                },
+            )],
+        );
+        assert!(returned.spans.is_empty());
+        assert_eq!(returned.metrics.len(), 1);
+        let result_event = &returned.metrics[0];
+        assert_eq!(result_event.name, "golem.durable_stream.event_count");
+        let point = &result_event.sum.as_ref().unwrap().data_points[0];
+        assert_eq!(point.as_int.as_deref(), Some("1"));
+        assert_eq!(point.attributes.len(), 1);
+        assert_eq!(point.attributes[0].key, "event");
+        assert_eq!(point.attributes[0].value.string_value, "session-result");
+        assert!(state.invocation_start_ns.is_some());
+        let OplogEntry::AgentInvocationFinished(mut finished) = invocation_finished() else {
+            unreachable!()
+        };
+        finished.result = FinishedResult::Returned(7);
+        finished.consumed_fuel = 43;
+        let output = process_entries(
+            &mut state,
+            vec![OplogEntry::AgentInvocationFinished(finished)],
+        );
+        assert!(state.invocation_start_ns.is_none());
+        assert!(
+            !output
+                .metrics
+                .iter()
+                .any(|metric| metric.name == "golem.durable_stream.event_count")
+        );
+        assert_eq!(
+            output
+                .metrics
+                .iter()
+                .filter(|metric| metric.name == "golem.invocation.duration_ns")
+                .count(),
+            1
+        );
+        let fuel = output
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "golem.invocation.fuel_consumed")
+            .unwrap();
+        assert_eq!(
+            fuel.sum.as_ref().unwrap().data_points[0].as_int.as_deref(),
+            Some("43")
+        );
     }
 
     fn revert_original_start() -> OplogEntry {

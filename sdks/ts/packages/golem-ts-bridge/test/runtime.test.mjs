@@ -6,6 +6,8 @@ import { createServer as createHttpServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import {
   agentStream,
+  assertJsonValue,
+  stringifyJsonValue,
   createAgent,
   createStreamingRemoteMethod,
   decodeStreamSessionEnd,
@@ -14,6 +16,8 @@ import {
   encodeStreamSessionBinaryEnvelope,
   encodeStreamSessionTextFrame,
   getAgent,
+  GolemConflictError,
+  GolemServiceError,
   invokeAgent,
   lookupAgent,
   parseStreamSessionTextFrame,
@@ -1441,7 +1445,7 @@ test('createAgent posts keyed, config and env to the agents of the agent type', 
   ]);
 });
 
-test('createAgent reports a keyed conflict as a GolemServiceError', async () => {
+test('createAgent reports a keyed conflict as a GolemConflictError', async () => {
   await withFetch(
     async () =>
       Response.json(
@@ -1453,11 +1457,27 @@ test('createAgent reports a keyed conflict as a GolemServiceError', async () => 
         () => assert.fail('a conflicting keyed create succeeded'),
         (error) => error,
       );
-      assert.equal(error.name, 'GolemServiceError');
+      assert.ok(error instanceof GolemConflictError);
+      assert.ok(error instanceof GolemServiceError);
+      assert.equal(error._tag, 'GolemConflictError');
       assert.equal(error.operation, 'createAgent');
       assert.equal(error.status, 409);
       assert.deepEqual(error.body, { code: 'conflict', error: 'the keyed agent exists' });
       assert.match(error.message, /^Agent creation failed: 409 Conflict/u);
+    },
+  );
+});
+
+test('createAgent does not classify an idempotency conflict as a keyed conflict', async () => {
+  await withFetch(
+    async () => Response.json({ code: 'idempotency-conflict' }, { status: 422 }),
+    async () => {
+      await assert.rejects(createAgent(restServer, { ...agentKey, keyed: true }), (error) => {
+        assert.ok(error instanceof GolemServiceError);
+        assert.ok(!(error instanceof GolemConflictError));
+        assert.equal(error.status, 422);
+        return true;
+      });
     },
   );
 });
@@ -1802,7 +1822,7 @@ const descriptor = {
   application: 'app',
   environment: 'env',
   agentType: 'agent',
-  constructorParameters: {},
+  target: { kind: 'key', constructorParameters: {} },
   config: [],
   method: 'run',
 };
@@ -1850,6 +1870,7 @@ function accepted(start, mappings = [], idempotencyKey = start.idempotencyKey) {
     version: 1,
     type: 'invocationAccepted',
     attemptId: start.attemptId,
+    invocationId: `${TEST_AGENT_ID}.${idempotencyKey}`,
     agentId: TEST_AGENT_ID,
     idempotencyKey,
     sessionToken: 'session',
@@ -1875,9 +1896,33 @@ test('a session opens on the environment of its descriptor and selects the agent
       application: 'app',
       environment: 'env',
       agentType: 'agent',
-      constructorParameters: {},
+      target: { kind: 'key', constructorParameters: {} },
       method: 'run',
     });
+  } finally {
+    await local.close();
+  }
+});
+
+test('a session targets an ID and fingerprint without constructor parameters', async () => {
+  let start;
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      start = JSON.parse(data);
+      finishWith(socket, start, 7);
+    });
+  });
+  const target = { kind: 'id', agentId: TEST_AGENT_ID, expectedFingerprint: TEST_FINGERPRINT };
+  try {
+    const invoke = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => ({ ...descriptor, target }),
+      () => ({}),
+      (value) => value.value.value,
+    );
+    assert.equal(await invoke(), 7);
+    assert.deepEqual(start.selector.target, target);
+    assert.ok(!('constructorParameters' in start.selector));
   } finally {
     await local.close();
   }
@@ -1980,9 +2025,10 @@ test('packed u8 input uses native nodes and a v1 binary envelope', async () => {
     socket.once('message', (data) => {
       const start = JSON.parse(data);
       const provisionalRef = start.methodParameters.input.value.provisionalRef;
+      socket.send(JSON.stringify(accepted(start)));
       socket.send(
-        JSON.stringify(
-          accepted(start, [
+        JSON.stringify({
+          ...accepted(start, [
             {
               channel: 1,
               direction: 'input',
@@ -1991,7 +2037,8 @@ test('packed u8 input uses native nodes and a v1 binary envelope', async () => {
               inputHighWater: { sequence: '0', terminal: false },
             },
           ]),
-        ),
+          type: 'invocationReady',
+        }),
       );
       socket.send(
         JSON.stringify({
@@ -2635,6 +2682,102 @@ function codec(body) {
   return publicValueCodec({ defs: new Map(), root: schemaType(body) });
 }
 
+test('JSON native acceptance uses the host depth boundary', () => {
+  const json = codec({ tag: 'json' });
+  for (const depth of [126, 127, 128, 200]) {
+    for (const empty of [false, true]) {
+      let value = empty ? [] : 'quoted \\" [{}] \\ brackets'.repeat(200);
+      for (let i = empty ? 1 : 0; i < depth; i++) value = i % 2 === 0 ? [value] : { child: value };
+      const text = JSON.stringify(value);
+      const wire = { kind: 'json', value: text };
+      if (depth <= 127) {
+        assert.equal(stringifyJsonValue(value), text);
+        assert.deepEqual(json.validate(wire, 'none'), wire);
+        assert.deepEqual(json.application(wire), value);
+      } else {
+        assert.throws(() => stringifyJsonValue(value), /maximum depth of 127/);
+        assert.throws(() => json.validate(wire, 'none'), /maximum depth of 127/);
+        assert.throws(() => json.application(wire), /maximum depth of 127/);
+      }
+    }
+  }
+});
+
+test('JSON projection preserves native values and rejects malformed text and wrong tags', () => {
+  const json = codec({ tag: 'json' });
+  const overwritten = (depth) => ({
+    kind: 'json',
+    value: `{"x":${'['.repeat(depth)}0${']'.repeat(depth)},"x":0}`,
+  });
+  assert.deepEqual(json.application(overwritten(126)), { x: 0 });
+  assert.throws(() => json.application(overwritten(127)), /maximum depth of 127/);
+  for (const value of [
+    { b: [1, null, { x: 'y' }], a: false },
+    [null, true],
+    'text 😀',
+    1.5,
+    false,
+    null,
+  ]) {
+    const wire = { kind: 'json', value: JSON.stringify(value) };
+    assert.deepEqual(json.validate(wire, 'none'), wire);
+    assert.deepEqual(json.application(wire), value);
+  }
+  for (const value of [
+    '{',
+    '',
+    'null trailing',
+    '1e400',
+    '"\\ud800"',
+    '{"key":"\\udfff"}',
+    '{"\\ud800":true}',
+    null,
+    1,
+  ]) {
+    assert.throws(() => json.validate({ kind: 'json', value }, 'none'));
+  }
+  assert.throws(() => json.validate({ kind: 'string', value: '{}' }, 'none'));
+  const proxied = new Proxy(
+    { x: [1, null, { y: 'nested' }] },
+    {
+      get() {
+        throw new Error('Property getters must not run');
+      },
+    },
+  );
+  assert.deepEqual(JSON.parse(stringifyJsonValue(proxied)), { x: [1, null, { y: 'nested' }] });
+  const disguisedSparse = new Array(1);
+  Object.defineProperty(disguisedSparse, '4294967295', { value: 7, enumerable: true });
+  assert.throws(() => assertJsonValue(disguisedSparse));
+  class HookedArray extends Array {
+    toJSON() {
+      assert.fail('JSON serialization hooks must not run');
+    }
+  }
+  assert.throws(() => assertJsonValue(new HookedArray(1, 2)), /serialization hooks/);
+  const original = Object.getOwnPropertyDescriptor(Array.prototype, 'toJSON');
+  let hookCalls = 0;
+  let rejected = false;
+  try {
+    Object.defineProperty(Array.prototype, 'toJSON', {
+      configurable: true,
+      value() {
+        hookCalls++;
+        return 'replaced';
+      },
+    });
+    try {
+      assertJsonValue([1, 2]);
+    } catch {
+      rejected = true;
+    }
+  } finally {
+    if (original) Object.defineProperty(Array.prototype, 'toJSON', original);
+    else Reflect.deleteProperty(Array.prototype, 'toJSON');
+  }
+  assert.deepEqual({ rejected, hookCalls }, { rejected: true, hookCalls: 0 });
+});
+
 test('public value codec enforces canonical values, restrictions, and strict shapes', () => {
   const u64 = codec({
     tag: 'u64',
@@ -2694,6 +2837,12 @@ test('public value codec enforces canonical values, restrictions, and strict sha
   assert.throws(() => binary.validate({ kind: 'binary', value: { bytes: [256] } }, 'none'), {
     code: 'validation-error',
   });
+  // Only the server checks restrictions; the bridge checks the wire form.
+  const outsideRestrictions = {
+    kind: 'binary',
+    value: { bytes: [1, 2, 3], mimeType: 'image/png' },
+  };
+  assert.deepEqual(binary.validate(outsideRestrictions, 'none'), outsideRestrictions);
   assert.throws(() => binary.validate({ bytes: '+/8=', mimeType: 'image/png' }, 'none'), {
     code: 'validation-error',
   });
@@ -3173,6 +3322,133 @@ test('mapping installation rejects duplicate channels without accepting the sess
   }
 });
 
+for (const outcome of [
+  {
+    kind: 'failed',
+    error: { kind: 'interrupted', message: 'input item 1 does not satisfy the element schema' },
+  },
+  { kind: 'consumer-cancelled', details: 'consumer-drop' },
+]) {
+  test(`a resumed client gets the input outcome that the server selected: ${outcome.kind}`, async () => {
+    let connection = 0;
+    let idempotencyKey;
+    let returned = 0;
+    const local = await server((socket) => {
+      connection += 1;
+      socket.once('message', (data) => {
+        const operation = JSON.parse(data);
+        if (connection === 1) {
+          idempotencyKey = operation.idempotencyKey;
+          const provisionalRef = operation.methodParameters.input.value.provisionalRef;
+          socket.send(
+            JSON.stringify(
+              accepted(operation, [
+                {
+                  channel: 1,
+                  direction: 'input',
+                  streamToken: 'input',
+                  provisionalRef,
+                  inputHighWater: { sequence: '0', terminal: false },
+                },
+              ]),
+            ),
+          );
+          let items = 0;
+          socket.on('message', (message) => {
+            if (JSON.parse(message).type !== 'inputStreamItem') return;
+            items += 1;
+            if (items === 1)
+              socket.send(
+                JSON.stringify({
+                  version: 1,
+                  type: 'inputStreamAck',
+                  channel: 1,
+                  highestContiguousSequence: '1',
+                  mappings: [],
+                  terminal: false,
+                }),
+              );
+            // The server ends the input at item 1, and the connection is lost
+            // before its stream-end reaches the client.
+            else socket.terminate();
+          });
+          return;
+        }
+        assert.equal(operation.type, 'resumeAttach');
+        socket.send(
+          JSON.stringify(
+            accepted(
+              operation,
+              [
+                {
+                  channel: 9,
+                  direction: 'input',
+                  streamToken: 'input',
+                  inputHighWater: { sequence: '1', terminal: true, outcome },
+                },
+              ],
+              idempotencyKey,
+            ),
+          ),
+        );
+        if (outcome.kind !== 'failed') {
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationResult',
+              mappings: [],
+              result: { kind: 'none' },
+            }),
+          );
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationFinished',
+              outcome: { kind: 'success' },
+            }),
+          );
+        }
+      });
+    });
+    try {
+      let pulls = 0;
+      const source = agentStream({
+        [Symbol.asyncIterator]() {
+          return {
+            next: async () => {
+              pulls += 1;
+              if (pulls <= 2) return { done: false, value: { kind: 'u32', value: pulls } };
+              return new Promise(() => {});
+            },
+            return: async () => {
+              returned += 1;
+              return { done: true };
+            },
+          };
+        },
+      });
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        ([input], register) => ({ input: register(input, (value) => value) }),
+        () => undefined,
+      );
+      if (outcome.kind === 'failed')
+        await assert.rejects(method(source), (error) => {
+          assert.ok(error instanceof StreamingProtocolError);
+          assert.equal(error.code, 'interrupted');
+          assert.match(error.message, /item 1: input item 1 does not satisfy the element schema/u);
+          return true;
+        });
+      else await method(source);
+      assert.equal(connection, 2);
+      assert.ok(returned >= 1);
+    } finally {
+      await local.close();
+    }
+  });
+}
+
 test('input source failure terminal is replayed on the remapped channel after reconnect', async () => {
   const cancellations = [];
   let connection = 0;
@@ -3490,7 +3766,15 @@ for (const outcome of [
         ([input], register) => ({ input: register(input, (value) => value) }),
         () => undefined,
       );
-      await method(source);
+      if (outcome.kind === 'failed')
+        // A failed input end is at an item the caller sent, so the call fails with it.
+        await assert.rejects(method(source), (error) => {
+          assert.ok(error instanceof StreamingProtocolError);
+          assert.equal(error.code, outcome.error.kind);
+          assert.deepEqual(error.outcome, outcome);
+          return true;
+        });
+      else await method(source);
       await new Promise((resolve) => setTimeout(resolve, 10));
       assert.equal(returned, 1);
       assert.deepEqual(frames, []);
@@ -3499,6 +3783,81 @@ for (const outcome of [
     }
   });
 }
+
+test('an input that the server ends with a failure fails the call with that failure', async () => {
+  const local = await server((socket) => {
+    let items = 0;
+    socket.on('message', (data) => {
+      const message = JSON.parse(data);
+      if (message.type === 'invocationStart') {
+        const provisionalRef = message.methodParameters.input.value.provisionalRef;
+        socket.send(
+          JSON.stringify(
+            accepted(message, [
+              {
+                channel: 1,
+                direction: 'input',
+                streamToken: 'input',
+                provisionalRef,
+                inputHighWater: { sequence: '0', terminal: false },
+              },
+            ]),
+          ),
+        );
+      } else if (message.type === 'inputStreamItem' && ++items === 1) {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'inputStreamAck',
+            channel: 1,
+            highestContiguousSequence: '1',
+            mappings: [],
+            terminal: false,
+          }),
+        );
+      } else if (message.type === 'inputStreamItem') {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            channel: 1,
+            direction: 'input',
+            sequence: '1',
+            outcome: {
+              kind: 'failed',
+              error: {
+                kind: 'interrupted',
+                message: 'input item 1 does not satisfy the element schema',
+              },
+            },
+          }),
+        );
+      }
+    });
+  });
+  try {
+    const source = agentStream(
+      (async function* () {
+        yield { kind: 'u32', value: 1 };
+        yield { kind: 'u32', value: 2 };
+      })(),
+    );
+    const method = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => descriptor,
+      ([input], register) => ({ input: register(input, (value) => value) }),
+      () => undefined,
+    );
+    await assert.rejects(method(source), (error) => {
+      assert.ok(error instanceof StreamingProtocolError);
+      assert.equal(error.code, 'interrupted');
+      assert.match(error.message, /item 1: input item 1 does not satisfy the element schema/u);
+      return true;
+    });
+  } finally {
+    await local.close();
+  }
+});
 
 test('consumer drop sends cancellation and remains distinct from protocol terminal', async () => {
   let cancellation;
@@ -4676,7 +5035,7 @@ const lookupDescriptor = {
   application: 'app',
   environment: 'env',
   agentType: 'agent',
-  constructorParameters: {},
+  target: { kind: 'key', constructorParameters: {} },
   config: [],
   method: 'run',
 };

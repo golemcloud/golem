@@ -1,7 +1,5 @@
+use super::super::ToolExecution;
 use super::super::attachment::{AttachmentMemory, ToolAttachmentModeMetadata, attachment_pair};
-use super::super::{
-    FutureToolInvokeGet, ToolExecution, ToolExecutionState, capable_result_await_cohort,
-};
 use super::*;
 use crate::preview2::golem::tool::host::ByteStreamFailure;
 use crate::services::active_agents::MemoryGrant;
@@ -20,6 +18,7 @@ use golem_common::model::tool::{
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use test_r::{test, timeout};
 
 fn parent() -> OwnerInvocationId {
@@ -71,6 +70,7 @@ fn activation(filesystem: FilesystemCapability) -> Arc<EntityActivation> {
                             "tools".to_string(),
                         ),
                     },
+                    shell: false,
                 }),
             },
             filesystem,
@@ -148,7 +148,7 @@ pub(crate) fn replay_operation(start: u64) -> OwnerToolOperation {
 }
 
 fn accepted_operation(
-    lane: &OwnerLane,
+    owner_id: &golem_common::model::OwnedAgentId,
     call_mode: EntityCallMode,
     start: u64,
 ) -> (
@@ -158,13 +158,13 @@ fn accepted_operation(
 ) {
     let operations = OwnerToolOperations::new();
     let operation = operations.create(context_for(
-        lane.owner_id(),
+        owner_id,
         FilesystemCapability::Capable,
         call_mode,
     ));
     let invocation_id = EntityInvocationId::new(
         golem_common::model::entity::OwnedAgentEntityId {
-            owner: lane.owner_id().clone(),
+            owner: owner_id.clone(),
             entity: AgentEntity::Tool(ToolName::try_from("search").unwrap()),
         },
         OplogIndex::from_u64(start),
@@ -172,29 +172,6 @@ fn accepted_operation(
     .unwrap();
     let operation = operation.accept(invocation_id.clone()).unwrap();
     (operations, operation, invocation_id)
-}
-
-fn tool_execution(
-    operation: OwnerToolOperation,
-    parent: OwnerInvocationId,
-    start: u64,
-) -> Arc<ToolExecution> {
-    Arc::new(ToolExecution {
-        parent,
-        invocation: operation.invocation_id().unwrap(),
-        start: OplogIndex::from_u64(start),
-        filesystem: FilesystemCapability::Capable,
-        operation,
-        cancellable: true,
-        state: Mutex::new(ToolExecutionState {
-            result: None,
-            failure: None,
-        }),
-        changed: Notify::new(),
-        get_active: AtomicBool::new(false),
-        cancel: tokio_util::sync::CancellationToken::new(),
-        producer: None,
-    })
 }
 
 #[test]
@@ -344,7 +321,8 @@ async fn attachment_admission_rejection_preselects_ordinary_terminal() {
             golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                 "limit".to_string(),
             ),
-        ),
+        )
+        .into(),
     });
     operation
         .resolve_ordinary(terminal, TerminalResolution::Committed)
@@ -795,7 +773,7 @@ async fn empty_incomplete_activation_does_not_skip_later_capable_attachments() {
                 golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                     "limit".to_string(),
                 ),
-            ),
+            ).into(),
         }),
         TerminalResolution::Committed,
     ).await.unwrap();
@@ -867,7 +845,7 @@ async fn owner_failure_during_capable_attachment_activation_rolls_back_the_batch
     assert!(stdin_controller.metadata().owner_fenced);
     assert!(stdout_controller.metadata().owner_fenced);
 
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     operation.settle().await.unwrap();
 }
 
@@ -1060,7 +1038,7 @@ async fn owner_failure_drain_removes_a_handleless_operation_and_wakes_parent_wai
             ))
             .await
     );
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
 
     waiting.await.unwrap();
     assert_eq!(owner.operation_count(), 0);
@@ -1148,7 +1126,7 @@ async fn metadata_exposes_mode_backpressure_and_sanitized_owner_failure() {
     assert!(stdout_metadata.owner_fenced);
     assert!(!stdout_metadata.backpressured);
 
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     operation.settle().await.unwrap();
 }
 
@@ -1175,7 +1153,7 @@ async fn attaching_to_a_fenced_operation_fences_and_clears_local_attachments() {
     assert_eq!(metadata.buffered_bytes, 0);
     assert_eq!(metadata.charged_bytes, 0);
 
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     operation.settle().await.unwrap();
 }
 
@@ -1195,7 +1173,7 @@ async fn accepted_operation_gates_parent_settlement_until_owner_settlement() {
             ))
             .await
     );
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     assert!(!waiting.is_finished());
     operation.settle().await.unwrap();
 
@@ -1227,7 +1205,7 @@ async fn owner_failure_becomes_interruptible_only_after_operation_cleanup() {
         sibling.winner_if_active(),
         Some(ToolOperationWinner::FencedByOwner)
     ));
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     assert_eq!(owner.operation_count(), 2);
     assert!(owner.interruptible_owner_failure().is_none());
 
@@ -1457,51 +1435,6 @@ async fn owner_failure_seals_operation_creation_through_cleanup_completion() {
 }
 
 #[test]
-#[timeout("30s")]
-async fn settlement_wakes_parent_waiters_before_cancellable_lane_drain() {
-    let owner = OwnerToolOperations::new();
-    let operation = accept_provisional(owner.create(context()), 2);
-    let acquisition = tokio::spawn(std::future::pending::<()>());
-    {
-        let mut state = owner.state.lock().unwrap();
-        state.operations.get_mut(&operation.id).unwrap().state = OperationState::acquiring_for_test(
-            operation._winner.clone(),
-            AcquisitionControl {
-                abort: acquisition.abort_handle(),
-                drained: Arc::new(AcquisitionDrain::default()),
-            },
-        );
-    }
-    assert!(
-        owner
-            .select_owner_failure(OwnerFailureWinner::Infrastructure(
-                WorkerExecutorError::runtime("owner failed"),
-            ))
-            .await
-    );
-
-    let waiting_owner = owner.clone();
-    let waiting = tokio::spawn(async move { waiting_owner.wait_parent_settled(&parent()).await });
-    tokio::task::yield_now().await;
-    assert!(!waiting.is_finished());
-
-    let settlement = tokio::spawn(operation.settle());
-    while owner.operation_count() != 0 {
-        tokio::task::yield_now().await;
-    }
-    assert!(!settlement.is_finished());
-    tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
-        .await
-        .unwrap()
-        .unwrap();
-
-    settlement.abort();
-    assert!(settlement.await.unwrap_err().is_cancelled());
-    assert!(acquisition.await.unwrap_err().is_cancelled());
-    assert_eq!(owner.operation_removal_count(), 1);
-}
-
-#[test]
 async fn owner_failure_waits_for_non_interleavable_terminal_selection() {
     let owner = OwnerToolOperations::new();
     let operation = accept_provisional(owner.create(context()), 2);
@@ -1609,7 +1542,7 @@ async fn nonterminal_unload_fences_operations_without_electing_a_terminal_cause(
             ByteStreamFailure::Cancelled
         )
     ));
-    owner.drain_owner_failure_lanes().await;
+    owner.remove_owner_failure_operations();
     assert!(owner.begin_generation().is_err());
 
     let accepted = InterruptKind::Interrupt(golem_common::model::Timestamp::now_utc());
@@ -1651,7 +1584,7 @@ async fn nonterminal_unload_preserves_independent_owner_failures() {
                 .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Restart))
                 .await
         );
-        owner.drain_owner_failure_lanes().await;
+        owner.remove_owner_failure_operations();
         operation.settle().await.unwrap();
     }
 }
@@ -1836,54 +1769,6 @@ async fn guest_trap_atomically_fences_siblings_and_preserves_exact_owner_winner(
 }
 
 #[test]
-async fn guest_trap_drains_a_sibling_blocked_on_lane_acquisition() {
-    let owner_id =
-        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 3));
-    let lane = OwnerLane::new(owner_id.clone());
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let operations = OwnerToolOperations::new();
-    let accept = |start| {
-        let provisional = operations.create(context_for(
-            &owner_id,
-            FilesystemCapability::Capable,
-            EntityCallMode::Asynchronous,
-        ));
-        let invocation_id = EntityInvocationId::new(
-            golem_common::model::entity::OwnedAgentEntityId {
-                owner: owner_id.clone(),
-                entity: provisional.context().activation.entity(),
-            },
-            OplogIndex::from_u64(start),
-        )
-        .unwrap();
-        provisional.accept(invocation_id).unwrap()
-    };
-    let trapped = accept(2);
-    let sibling = accept(3);
-    assert!(sibling.mark_body_ready());
-    assert!(sibling.register_body(&lane).unwrap());
-    let acquiring_sibling = sibling.clone();
-    let acquiring = tokio::spawn(async move { acquiring_sibling.acquire_registered_body().await });
-    while sibling.is_acquiring_lane_if_active() != Some(true) {
-        tokio::task::yield_now().await;
-    }
-
-    assert!(trapped.select_trap(TrapType::Exit).await);
-    operations.drain_owner_failure_lanes().await;
-
-    assert!(!acquiring.await.unwrap().unwrap());
-    assert_eq!(lane.holder(), Some(parent()));
-    trapped.settle().await.unwrap();
-    sibling.settle().await.unwrap();
-    primary.complete();
-}
-
-#[test]
 async fn later_trap_preserves_committed_sibling_terminals() {
     let owner = OwnerToolOperations::new();
     let trapped = accept_provisional(owner.create(context()), 2);
@@ -1897,7 +1782,8 @@ async fn later_trap_preserves_committed_sibling_terminals() {
             golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
                 "limit".to_string(),
             ),
-        ),
+        )
+        .into(),
     });
 
     assert!(ordinary.begin_ordinary());
@@ -1929,416 +1815,11 @@ async fn later_trap_preserves_committed_sibling_terminals() {
 }
 
 #[test]
-async fn cancellation_before_registration_owns_no_lane_value() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 4),
-    ));
-    let (_operations, operation, _) = accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-
-    assert!(operation.begin_cancel());
-    operation
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-    assert!(matches!(
-        operation.winner_if_active(),
-        Some(ToolOperationWinner::Cancelled)
-    ));
-}
-
-#[test]
-async fn cancellation_drops_a_queued_lane_ticket_without_starting_the_body() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 5),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (_operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-    assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-
-    assert!(operation.begin_cancel());
-    operation
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-    assert_eq!(lane.holder(), Some(parent()));
-    assert_eq!(lane.metadata().active_invocation_count, 1);
-    lane.await_invocations(&parent(), [OwnerInvocationId::Entity(invocation_id)])
-        .unwrap()
-        .wait()
-        .await;
-    primary.complete();
-}
-
-#[test]
-async fn cancellation_after_grant_releases_permit_before_the_first_guest_poll() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 6),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (_operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-    let wait = lane
-        .await_invocations(
-            &parent(),
-            [OwnerInvocationId::Entity(invocation_id.clone())],
-        )
-        .unwrap();
-    assert!(operation.acquire_registered_body().await.unwrap());
-    assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-    assert_eq!(
-        lane.holder(),
-        Some(OwnerInvocationId::Entity(invocation_id))
-    );
-
-    assert!(operation.begin_cancel());
-    operation
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-    wait.wait().await;
-    assert_eq!(lane.holder(), Some(parent()));
-    primary.complete();
-}
-
-#[test]
-#[timeout("10s")]
-async fn capable_terminal_commit_returns_lane_before_completion_publication() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 7),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (_operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    let (stdout, _reader, _observer) = attachment_pair(16, AttachmentMemory::inert());
-    let stdout_controller = stdout.controller();
-    assert!(operation.attach(None, Some(stdout_controller.clone()), None));
-    assert!(stdout.configure_completion());
-    stdout.write(b"staged".to_vec()).await.unwrap();
-    stdout.finish().unwrap();
-
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-    let wait = lane
-        .await_invocations(
-            &parent(),
-            [OwnerInvocationId::Entity(invocation_id.clone())],
-        )
-        .unwrap();
-    assert!(operation.acquire_registered_body().await.unwrap());
-    assert_eq!(
-        lane.holder(),
-        Some(OwnerInvocationId::Entity(invocation_id))
-    );
-    assert_eq!(
-        stdout_controller.metadata().mode,
-        ToolAttachmentModeMetadata::CompletionStaged
-    );
-    assert_eq!(stdout_controller.metadata().delivered_bytes, 0);
-
-    let terminal = Arc::new(SerializableToolOperationTerminal {
-        admission_refusal: None,
-        body_execution:
-            golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Skipped,
-        result: Err(
-            golem_common::model::oplog::payload::types::SerializableToolRpcError::ResourceExhausted(
-                "limit".to_string(),
-            ),
-        ),
-    });
-    let sibling = accept_provisional(_operations.create(context()), 3);
-    assert!(sibling.begin_ordinary());
-    assert!(operation.begin_ordinary());
-    operation
-        .resolve_ordinary_with_cleanup(terminal.clone(), async {
-            assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-            assert_ne!(lane.holder(), Some(parent()));
-            // A committed operation cannot elect a trap, even while a sibling is
-            // selecting. Waiting for that sibling could depend on releasing this lane.
-            assert!(!operation.select_trap(TrapType::Exit).await);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    sibling
-        .resolve_ordinary(terminal, TerminalResolution::Committed)
-        .await
-        .unwrap();
-    sibling.settle().await.unwrap();
-    wait.wait().await;
-
-    assert!(matches!(
-        operation.winner_if_active(),
-        Some(ToolOperationWinner::Ordinary { .. })
-    ));
-    assert_eq!(lane.holder(), Some(parent()));
-    assert_eq!(
-        stdout_controller.metadata().mode,
-        ToolAttachmentModeMetadata::CompletionStaged
-    );
-    assert_eq!(stdout_controller.metadata().delivered_bytes, 0);
-
-    operation.settle().await.unwrap();
-    assert!(stdout_controller.publish_completion());
-    assert_eq!(
-        stdout_controller.metadata().mode,
-        ToolAttachmentModeMetadata::CompletionPublished
-    );
-    primary.complete();
-}
-
-#[test]
-#[timeout("10s")]
-async fn committed_terminal_cleanup_failure_retains_lane_until_owner_drain() {
-    for cancelled in [false, true] {
-        let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-            EnvironmentId::new(),
-            &AgentId::from_parts(7, 8),
-        ));
-        let primary = lane
-            .enter_primary(OplogIndex::from_u64(1))
-            .unwrap()
-            .acquire()
-            .await
-            .unwrap();
-        let (operations, operation, invocation_id) =
-            accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-        assert!(operation.mark_body_ready());
-        assert!(operation.register_body(&lane).unwrap());
-        let wait = lane
-            .await_invocations(
-                &parent(),
-                [OwnerInvocationId::Entity(invocation_id.clone())],
-            )
-            .unwrap();
-        assert!(operation.acquire_registered_body().await.unwrap());
-        let cleanup = async {
-            assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-            assert!(!operation.select_trap(TrapType::Exit).await);
-            Err(WorkerExecutorError::Interrupted {
-                kind: InterruptKind::ShardLost,
-            })
-        };
-        let result = if cancelled {
-            assert!(operation.begin_cancel());
-            operation.resolve_cancel_with_cleanup(cleanup).await
-        } else {
-            assert!(operation.begin_ordinary());
-            operation.resolve_ordinary_with_cleanup(Arc::new(SerializableToolOperationTerminal {
-                admission_refusal: None,
-                body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-                result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
-            }), cleanup).await
-        };
-        assert!(matches!(
-            result,
-            Err(WorkerExecutorError::Interrupted {
-                kind: InterruptKind::ShardLost
-            })
-        ));
-        assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-        assert_eq!(
-            lane.holder(),
-            Some(OwnerInvocationId::Entity(invocation_id))
-        );
-        assert!(
-            operation
-                .select_failure(OwnerFailureWinner::Lifecycle(InterruptKind::ShardLost))
-                .await
-        );
-        assert!(matches!(
-            operations.selected_owner_failure(),
-            Some(OwnerFailureWinner::Lifecycle(InterruptKind::ShardLost))
-        ));
-        assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-        operations.drain_owner_failure_lanes().await;
-        wait.wait().await;
-        assert_eq!(lane.holder(), Some(parent()));
-        operation.settle().await.unwrap();
-        primary.complete();
-    }
-}
-
-#[test]
-async fn owner_fence_keeps_granted_lane_until_sidecar_drain() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 9),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-    let wait = lane
-        .await_invocations(
-            &parent(),
-            [OwnerInvocationId::Entity(invocation_id.clone())],
-        )
-        .unwrap();
-    assert!(operation.acquire_registered_body().await.unwrap());
-
-    assert!(
-        operations
-            .select_owner_failure(OwnerFailureWinner::Infrastructure(
-                WorkerExecutorError::runtime("owner failed"),
-            ))
-            .await
-    );
-    assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-    assert_eq!(
-        lane.holder(),
-        Some(OwnerInvocationId::Entity(invocation_id))
-    );
-
-    operations.drain_owner_failure_lanes().await;
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-    wait.wait().await;
-    assert_eq!(lane.holder(), Some(parent()));
-    drop(operation);
-    assert_eq!(operations.operation_count(), 0);
-    primary.complete();
-}
-
-#[test]
-async fn cancellation_drains_a_blocked_in_flight_lane_acquisition() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 10),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (_operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-
-    let acquiring_operation = operation.clone();
-    let acquiring =
-        tokio::spawn(async move { acquiring_operation.acquire_registered_body().await });
-    while operation.is_acquiring_lane_if_active() != Some(true) {
-        tokio::task::yield_now().await;
-    }
-
-    assert!(operation.begin_cancel());
-    operation
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    assert!(!acquiring.await.unwrap().unwrap());
-    assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-    assert_eq!(lane.metadata().active_invocation_count, 1);
-    lane.await_invocations(&parent(), [OwnerInvocationId::Entity(invocation_id)])
-        .unwrap()
-        .wait()
-        .await;
-    assert_eq!(lane.holder(), Some(parent()));
-    primary.complete();
-}
-
-#[test]
-async fn rolled_back_cancellation_preserves_a_permit_granted_during_selection() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 11),
-    ));
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let (_operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    assert!(operation.register_body(&lane).unwrap());
-
-    let acquiring_operation = operation.clone();
-    let acquiring =
-        tokio::spawn(async move { acquiring_operation.acquire_registered_body().await });
-    while operation.is_acquiring_lane_if_active() != Some(true) {
-        tokio::task::yield_now().await;
-    }
-    assert!(operation.begin_cancel());
-    let wait = lane
-        .await_invocations(
-            &parent(),
-            [OwnerInvocationId::Entity(invocation_id.clone())],
-        )
-        .unwrap();
-    tokio::task::yield_now().await;
-    assert!(!acquiring.is_finished());
-
-    operation
-        .resolve_cancel(TerminalResolution::RolledBack)
-        .await
-        .unwrap();
-    assert!(acquiring.await.unwrap().unwrap());
-    assert_eq!(operation.owns_lane_value_if_active(), Some(true));
-    assert_eq!(
-        operation.admission_if_active(),
-        Some(BodyAdmissionState::Running)
-    );
-    assert_eq!(
-        lane.holder(),
-        Some(OwnerInvocationId::Entity(invocation_id))
-    );
-
-    assert!(operation.begin_cancel());
-    operation
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    wait.wait().await;
-    assert_eq!(lane.holder(), Some(parent()));
-    primary.complete();
-}
-
-#[test]
 async fn cancellation_selection_is_idempotent_until_its_terminal_commits() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 12),
-    ));
+    let owner_id =
+        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 12));
     let (_operations, operation, _invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
+        accepted_operation(&owner_id, EntityCallMode::Asynchronous, 2);
 
     assert!(operation.begin_cancel());
     assert!(operation.begin_cancel());
@@ -2524,7 +2005,7 @@ async fn cancellation_does_not_mask_trap_election_waiting_on_a_sibling() {
     sibling.resolve_ordinary(Arc::new(SerializableToolOperationTerminal {
         admission_refusal: None,
         body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-        result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
+        result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
     }), TerminalResolution::Committed).await.unwrap();
     assert!(election.await.unwrap());
     assert!(matches!(
@@ -2663,12 +2144,10 @@ async fn owner_failure_supersedes_its_own_uncommitted_cancellation() {
 
 #[test]
 async fn local_cancellation_interruption_does_not_enter_trap_election() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 13),
-    ));
+    let owner_id =
+        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 13));
     let (operations, operation, _invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
+        accepted_operation(&owner_id, EntityCallMode::Asynchronous, 2);
 
     assert!(operation.claim_local_cancellation_interruption());
     operation
@@ -2691,7 +2170,7 @@ async fn wrong_terminal_kind_and_duplicate_resolution_preserve_the_winner() {
         let terminal = Arc::new(SerializableToolOperationTerminal {
             admission_refusal: None,
             body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-            result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
+            result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
         });
         if cancelled {
             assert!(operation.begin_cancel());
@@ -2803,7 +2282,7 @@ async fn nonterminal_settlement_preserves_registration_and_allows_later_resoluti
             operation.resolve_ordinary(Arc::new(SerializableToolOperationTerminal {
                 admission_refusal: None,
                 body_execution: golem_common::model::oplog::payload::types::SerializableEntityBodyExecution::Executed,
-                result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled),
+                result: Err(golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled).into(),
             }), TerminalResolution::RolledBack).await.unwrap();
         }
     }
@@ -2814,12 +2293,10 @@ async fn nonterminal_settlement_preserves_registration_and_allows_later_resoluti
 
 #[test]
 async fn retained_clone_has_only_optional_state_after_settlement() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 14),
-    ));
+    let owner_id =
+        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 14));
     let (_operations, operation, _invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
+        accepted_operation(&owner_id, EntityCallMode::Asynchronous, 2);
     let retained = operation.clone();
     let invocation_id = operation.invocation_id().unwrap();
     let observer = retained.subscribe();
@@ -2831,11 +2308,8 @@ async fn retained_clone_has_only_optional_state_after_settlement() {
     operation.settle().await.unwrap();
 
     assert_eq!(retained.invocation_id(), None);
-    assert_eq!(retained.admission_if_active(), None);
     assert!(retained.winner_if_active().is_none());
     assert!(!retained.cancellation_selected_if_active());
-    assert_eq!(retained.owns_lane_value_if_active(), None);
-    assert_eq!(retained.is_acquiring_lane_if_active(), None);
     let _ = retained.context();
     assert!(matches!(*observer.borrow(), ToolOperationWinner::Cancelled));
     assert!(matches!(
@@ -2854,502 +2328,6 @@ async fn retained_clone_has_only_optional_state_after_settlement() {
     );
     retained.clone().settle().await.unwrap();
     retained.settle().await.unwrap();
-}
-
-#[test]
-fn completed_future_observation_is_repeatable_without_an_active_cohort() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 15),
-    ));
-    let (_operations, operation, _invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    let execution = tool_execution(operation, parent(), 2);
-    execution.complete(Ok(Err(
-        golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled,
-    )));
-
-    for _ in 0..2 {
-        assert!(matches!(
-            execution.get_plan(),
-            FutureToolInvokeGet::Active(_)
-        ));
-        assert!(matches!(
-            execution.result_snapshot(),
-            Some(Ok(Err(
-                golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled
-            )))
-        ));
-    }
-    assert!(capable_result_await_cohort(&[execution.get_plan()], &parent()).is_none());
-}
-
-#[test]
-fn mixed_completed_and_current_futures_only_cohort_the_active_parent() {
-    let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId::from_parts(7, 16),
-    ));
-    let (_old_operations, old_operation, _old_invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    let (_current_operations, current_operation, _current_invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 3);
-    let old_parent = OwnerInvocationId::Agent(OplogIndex::from_u64(1));
-    let current_parent = OwnerInvocationId::Agent(OplogIndex::from_u64(10));
-    let old = tool_execution(old_operation, old_parent, 2);
-    let current = tool_execution(current_operation, current_parent.clone(), 3);
-    old.complete(Ok(Err(
-        golem_common::model::oplog::payload::types::SerializableToolRpcError::Cancelled,
-    )));
-
-    let cohort =
-        capable_result_await_cohort(&[old.get_plan(), current.get_plan()], &current_parent)
-            .unwrap();
-    assert_eq!(cohort, vec![OplogIndex::from_u64(3)]);
-}
-
-#[test]
-#[timeout("30s")]
-async fn result_await_batch_promotes_before_parent_end_in_start_order() {
-    let owner_id =
-        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 17));
-    let lane = OwnerLane::new(owner_id.clone());
-    let primary = lane
-        .enter_primary(OplogIndex::from_u64(1))
-        .unwrap()
-        .acquire()
-        .await
-        .unwrap();
-    let operations = OwnerToolOperations::new();
-    let accept = |start| {
-        let provisional = operations.create(context_for(
-            &owner_id,
-            FilesystemCapability::Capable,
-            EntityCallMode::Asynchronous,
-        ));
-        let invocation_id = EntityInvocationId::new(
-            golem_common::model::entity::OwnedAgentEntityId {
-                owner: owner_id.clone(),
-                entity: provisional.context().activation.entity(),
-            },
-            OplogIndex::from_u64(start),
-        )
-        .unwrap();
-        (
-            provisional.accept(invocation_id.clone()).unwrap(),
-            invocation_id,
-        )
-    };
-    let (earlier, earlier_id) = accept(7);
-    let (later, later_id) = accept(19);
-    assert!(later.mark_body_ready());
-    assert!(earlier.mark_body_ready());
-
-    assert!(
-        operations
-            .register_ready_bodies(
-                &lane,
-                &[
-                    OplogIndex::from_u64(19),
-                    OplogIndex::from_u64(7),
-                    OplogIndex::from_u64(19),
-                ],
-                Some(&parent()),
-            )
-            .is_err()
-    );
-    for operation in [&earlier, &later] {
-        assert_eq!(
-            operation.admission_if_active(),
-            Some(BodyAdmissionState::Ready)
-        );
-        assert_eq!(operation.owns_lane_value_if_active(), Some(false));
-        assert!(matches!(
-            operation.winner_if_active(),
-            Some(ToolOperationWinner::Open)
-        ));
-    }
-    assert_eq!(lane.holder(), Some(parent()));
-    assert_eq!(lane.metadata().active_invocation_count, 1);
-
-    let registration_operation = earlier.clone();
-    let registration_waiter = registration_operation.wait_until_registered();
-    tokio::pin!(registration_waiter);
-    assert!(futures::poll!(registration_waiter.as_mut()).is_pending());
-    let (registered, wait) = operations
-        .register_ready_bodies(
-            &lane,
-            &[OplogIndex::from_u64(19), OplogIndex::from_u64(7)],
-            Some(&parent()),
-        )
-        .unwrap();
-    assert_eq!(
-        futures::poll!(registration_waiter.as_mut()),
-        std::task::Poll::Ready(true)
-    );
-    assert_eq!(
-        registered,
-        vec![
-            OwnerInvocationId::Entity(earlier_id.clone()),
-            OwnerInvocationId::Entity(later_id.clone()),
-        ]
-    );
-    let wait = wait.expect("result-await registration must return its causal barrier");
-
-    let earlier_for_acquire = earlier.clone();
-    let earlier_acquire =
-        tokio::spawn(async move { earlier_for_acquire.acquire_registered_body().await });
-    let later_for_acquire = later.clone();
-    let later_acquire =
-        tokio::spawn(async move { later_for_acquire.acquire_registered_body().await });
-    assert!(earlier_acquire.await.unwrap().unwrap());
-    assert_eq!(
-        lane.holder(),
-        Some(OwnerInvocationId::Entity(earlier_id.clone()))
-    );
-    assert!(!later_acquire.is_finished());
-    while later.is_acquiring_lane_if_active() != Some(true) {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..2 {
-        assert!(later.acquire_registered_body().await.is_err());
-        assert_eq!(
-            later.admission_if_active(),
-            Some(BodyAdmissionState::Registered)
-        );
-        assert_eq!(later.is_acquiring_lane_if_active(), Some(true));
-        assert_eq!(later.owns_lane_value_if_active(), Some(true));
-        assert!(!earlier.acquire_registered_body().await.unwrap());
-        assert_eq!(
-            earlier.admission_if_active(),
-            Some(BodyAdmissionState::Running)
-        );
-        assert_eq!(earlier.owns_lane_value_if_active(), Some(true));
-        assert_eq!(
-            lane.holder(),
-            Some(OwnerInvocationId::Entity(earlier_id.clone()))
-        );
-        assert_eq!(lane.metadata().active_invocation_count, 3);
-    }
-
-    assert!(earlier.begin_cancel());
-    earlier
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    assert!(later_acquire.await.unwrap().unwrap());
-    assert_eq!(lane.holder(), Some(OwnerInvocationId::Entity(later_id)));
-    assert!(later.begin_cancel());
-    later
-        .resolve_cancel(TerminalResolution::Committed)
-        .await
-        .unwrap();
-    wait.wait().await;
-    assert_eq!(lane.holder(), Some(parent()));
-
-    earlier.settle().await.unwrap();
-    later.settle().await.unwrap();
-    primary.complete();
-}
-
-#[test]
-fn generation_reset_clears_closed_parents_but_rejects_staged_admissions() {
-    let table = DeferredAdmissionTable::default();
-    let closed = parent();
-    assert_eq!(table.close_parent_and_snapshot(&closed), Some(Vec::new()));
-    table
-        .begin_generation()
-        .expect("closed parents from the fenced generation can be cleared");
-    assert!(!table.closed_parents.lock().unwrap().contains(&closed));
-
-    let staged_parent = parent();
-    assert!(table.insert(staged_parent, OplogIndex::from_u64(2)));
-    assert!(table.begin_generation().is_err());
-}
-
-#[test]
-fn deferred_cohort_waits_for_earlier_eligible_staging_and_releases_in_start_order() {
-    let table = DeferredAdmissionTable::default();
-    let parent = parent();
-    let first = OplogIndex::from_u64(2);
-    let second = OplogIndex::from_u64(3);
-    let third = OplogIndex::from_u64(4);
-    assert!(table.insert(parent.clone(), first));
-    assert!(table.insert(parent.clone(), second));
-    assert!(table.insert(parent.clone(), third));
-    assert!(table.settle_staging(&parent, second, DeferredAdmissionReadiness::Ready));
-    assert!(table.settle_staging(&parent, third, DeferredAdmissionReadiness::Ready));
-
-    let first_cohort = DeferredAdmissionCohort::ResultAwait(first);
-    let second_cohort = DeferredAdmissionCohort::ResultAwait(third);
-    assert_eq!(
-        table.release_cohort(&parent, first_cohort, [first, second]),
-        None
-    );
-    assert_eq!(table.release_cohort(&parent, second_cohort, [third]), None);
-    assert!(table.settle_staging(&parent, first, DeferredAdmissionReadiness::Ready));
-    assert_eq!(
-        table.release_cohort(&parent, first_cohort, [first, second]),
-        Some(vec![first, second])
-    );
-    assert_eq!(
-        table.release_cohort(&parent, second_cohort, [third]),
-        Some(vec![third])
-    );
-}
-
-#[test]
-fn no_body_members_settle_a_cohort_without_lane_registration() {
-    let table = DeferredAdmissionTable::default();
-    let parent = parent();
-    let skipped = OplogIndex::from_u64(2);
-    let ready = OplogIndex::from_u64(3);
-    assert!(table.insert(parent.clone(), skipped));
-    assert!(table.insert(parent.clone(), ready));
-    assert!(table.settle_staging(
-        &parent,
-        skipped,
-        DeferredAdmissionReadiness::SettledWithoutBody
-    ));
-    assert!(table.settle_staging(&parent, ready, DeferredAdmissionReadiness::Ready));
-
-    assert_eq!(
-        table.release_cohort(
-            &parent,
-            DeferredAdmissionCohort::ResultAwait(ready),
-            [ready, skipped]
-        ),
-        Some(vec![ready])
-    );
-}
-
-#[test]
-async fn result_await_skips_a_member_released_after_planning_without_losing_survivors() {
-    let table = Arc::new(DeferredAdmissionTable::default());
-    let parent = parent();
-    let released = OplogIndex::from_u64(2);
-    let survivor = OplogIndex::from_u64(3);
-    assert!(table.insert(parent.clone(), released));
-    assert!(table.insert(parent.clone(), survivor));
-    assert!(table.settle_staging(&parent, released, DeferredAdmissionReadiness::Ready));
-    assert!(table.settle_staging(&parent, survivor, DeferredAdmissionReadiness::Ready));
-
-    let release_barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let cohort_table = table.clone();
-    let cohort_parent = parent.clone();
-    let cohort_barrier = release_barrier.clone();
-    let cohort = tokio::spawn(async move {
-        cohort_barrier.wait().await;
-        cohort_table.release_cohort(
-            &cohort_parent,
-            DeferredAdmissionCohort::ResultAwait(released),
-            [released, survivor],
-        )
-    });
-
-    assert!(table.remove(&parent, released));
-    release_barrier.wait().await;
-    assert_eq!(cohort.await.unwrap(), Some(vec![survivor]));
-}
-
-#[test]
-fn cohort_claim_holds_parent_close_lock_through_lane_registration() {
-    let owner_id =
-        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 18));
-    let lane = OwnerLane::new(owner_id);
-    let _primary = lane.enter_primary(OplogIndex::from_u64(1)).unwrap();
-    let (operations, operation, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(operation.mark_body_ready());
-    let table = Arc::new(DeferredAdmissionTable::default());
-    let parent = parent();
-    let start = OplogIndex::from_u64(2);
-    assert!(table.insert(parent.clone(), start));
-    assert!(table.settle_staging(&parent, start, DeferredAdmissionReadiness::Ready));
-
-    let (claim_entered_tx, claim_entered_rx) = std::sync::mpsc::channel();
-    let (continue_claim_tx, continue_claim_rx) = std::sync::mpsc::channel();
-    let claim_table = table.clone();
-    let claim_operations = operations.clone();
-    let claim_lane = lane.clone();
-    let claim_parent = parent.clone();
-    let claim = std::thread::spawn(move || {
-        claim_table
-            .try_claim_cohort(
-                &claim_parent,
-                DeferredAdmissionCohort::ResultAwait(start),
-                [start],
-                |ready| {
-                    claim_entered_tx.send(()).unwrap();
-                    continue_claim_rx.recv().unwrap();
-                    let (invocations, _wait) = claim_operations.register_ready_bodies(
-                        &claim_lane,
-                        ready,
-                        Some(&claim_parent),
-                    )?;
-                    Ok::<_, WorkerExecutorError>(invocations)
-                },
-            )
-            .unwrap()
-            .unwrap()
-    });
-
-    claim_entered_rx.recv().unwrap();
-    assert!(table.closed_parents.try_lock().is_err());
-    continue_claim_tx.send(()).unwrap();
-    assert_eq!(
-        claim.join().unwrap(),
-        vec![OwnerInvocationId::Entity(invocation_id)]
-    );
-    assert_eq!(
-        operation.admission_if_active(),
-        Some(BodyAdmissionState::Registered)
-    );
-    assert_eq!(table.close_parent_and_snapshot(&parent), Some(Vec::new()));
-}
-
-#[test]
-fn ready_cancellation_and_lane_registration_have_one_winner() {
-    let owner_id =
-        golem_common::model::OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 19));
-    let lane = OwnerLane::new(owner_id);
-    let _primary = lane.enter_primary(OplogIndex::from_u64(1)).unwrap();
-    let parent = parent();
-    let start = OplogIndex::from_u64(2);
-
-    let (cancelled_operations, cancelled, _) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 2);
-    assert!(cancelled.mark_body_ready());
-    let cancelled_table = DeferredAdmissionTable::default();
-    assert!(cancelled_table.insert(parent.clone(), start));
-    assert!(cancelled_table.settle_staging(&parent, start, DeferredAdmissionReadiness::Ready));
-    assert!(cancelled_table.settle_operation_without_body(
-        &parent,
-        start,
-        DeferredAdmissionReadiness::Ready,
-        &cancelled,
-        BodyAdmissionState::Ready,
-    ));
-    assert_eq!(
-        cancelled.admission_if_active(),
-        Some(BodyAdmissionState::SettledWithoutBody)
-    );
-    assert_eq!(
-        cancelled_table.release_cohort(
-            &parent,
-            DeferredAdmissionCohort::ResultAwait(start),
-            [start]
-        ),
-        Some(Vec::new())
-    );
-    drop(cancelled_operations);
-
-    let (registered_operations, registered, invocation_id) =
-        accepted_operation(&lane, EntityCallMode::Asynchronous, 3);
-    let registered_start = OplogIndex::from_u64(3);
-    assert!(registered.mark_body_ready());
-    let registered_table = DeferredAdmissionTable::default();
-    assert!(registered_table.insert(parent.clone(), registered_start));
-    assert!(registered_table.settle_staging(
-        &parent,
-        registered_start,
-        DeferredAdmissionReadiness::Ready
-    ));
-    assert_eq!(
-        registered_table
-            .try_claim_cohort(
-                &parent,
-                DeferredAdmissionCohort::ResultAwait(registered_start),
-                [registered_start],
-                |ready| {
-                    let (invocations, _wait) =
-                        registered_operations.register_ready_bodies(&lane, ready, Some(&parent))?;
-                    Ok::<_, WorkerExecutorError>(invocations)
-                },
-            )
-            .unwrap()
-            .unwrap(),
-        vec![OwnerInvocationId::Entity(invocation_id)]
-    );
-    assert!(!registered_table.settle_operation_without_body(
-        &parent,
-        registered_start,
-        DeferredAdmissionReadiness::Ready,
-        &registered,
-        BodyAdmissionState::Ready,
-    ));
-    assert_eq!(
-        registered.admission_if_active(),
-        Some(BodyAdmissionState::Registered)
-    );
-}
-
-#[test]
-fn parent_end_closes_admission_and_consumes_the_atomic_snapshot() {
-    let table = DeferredAdmissionTable::default();
-    let parent = parent();
-    let ready = OplogIndex::from_u64(2);
-    let skipped = OplogIndex::from_u64(3);
-    assert!(table.insert(parent.clone(), ready));
-    assert!(table.insert(parent.clone(), skipped));
-    assert!(table.settle_staging(&parent, ready, DeferredAdmissionReadiness::Ready));
-    assert!(table.settle_staging(
-        &parent,
-        skipped,
-        DeferredAdmissionReadiness::SettledWithoutBody
-    ));
-
-    assert_eq!(
-        table.close_parent_and_snapshot(&parent),
-        Some(vec![ready, skipped])
-    );
-    assert!(!table.insert(parent.clone(), OplogIndex::from_u64(4)));
-    assert_eq!(
-        table.release_cohort(
-            &parent,
-            DeferredAdmissionCohort::ParentEnd,
-            [ready, skipped]
-        ),
-        Some(vec![ready])
-    );
-    assert!(table.clear_closed_parent(&parent));
-}
-
-#[test]
-fn parent_end_supersedes_an_unfinished_result_await_cohort() {
-    let table = DeferredAdmissionTable::default();
-    let parent = parent();
-    let first = OplogIndex::from_u64(2);
-    let second = OplogIndex::from_u64(3);
-    assert!(table.insert(parent.clone(), first));
-    assert!(table.insert(parent.clone(), second));
-    assert_eq!(
-        table.release_cohort(
-            &parent,
-            DeferredAdmissionCohort::ResultAwait(second),
-            [second]
-        ),
-        None
-    );
-    assert_eq!(
-        table.close_parent_and_snapshot(&parent),
-        Some(vec![first, second])
-    );
-    assert!(table.settle_staging(&parent, first, DeferredAdmissionReadiness::Ready));
-    assert!(table.settle_staging(&parent, second, DeferredAdmissionReadiness::Ready));
-    assert_eq!(
-        table.release_cohort(
-            &parent,
-            DeferredAdmissionCohort::ResultAwait(second),
-            [second]
-        ),
-        Some(Vec::new())
-    );
-    assert_eq!(
-        table.release_cohort(&parent, DeferredAdmissionCohort::ParentEnd, [first, second]),
-        Some(vec![first, second])
-    );
-    assert!(table.clear_closed_parent(&parent));
 }
 
 // The trailing receipt runs after the real Wasmtime Store destructor has returned, not merely
@@ -3428,7 +2406,9 @@ fn probed_entity_invocation(
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
-    use crate::worker::entity_invocation::{RetainedEntityStore, start_native_entity_invocation};
+    use crate::worker::entity_invocation::{
+        RetainedEntityStore, start_registered_native_entity_invocation,
+    };
     use crate::worker::entity_slot::EntitySlot;
     use golem_common::model::entity::{
         EntityInvocationScope, InvocationExecutionMode, OwnedAgentEntityId,
@@ -3470,14 +2450,24 @@ fn probed_entity_invocation(
         pending_preparation,
         pending_settlement,
     };
-    let handle = start_native_entity_invocation(
+    let lane = crate::worker::owner_lane::OwnerLane::new(owner);
+    let primary = lane.enter_primary(OplogIndex::from_u64(1)).unwrap();
+    let graph_registration = lane
+        .register_entity(
+            primary.invocation().clone(),
+            scope.invocation_id().clone(),
+            EntityCallMode::Asynchronous,
+        )
+        .unwrap();
+    drop(primary);
+    let handle = start_registered_native_entity_invocation(
         slot.clone(),
-        OwnerLane::new(owner),
+        lane,
         crate::worker::suspension::OwnerSuspension::new(),
         executor.clone(),
-        None,
         scope,
         EntityCallMode::Asynchronous,
+        graph_registration,
         move |_, _, _| {
             Box::pin(async move {
                 (

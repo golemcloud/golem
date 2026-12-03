@@ -86,7 +86,7 @@ struct CachedAgentTypes {
     >,
     cached_agent_types_by_type_id:
         Cache<(EnvironmentId, TypeId), (), FetchedAgentType, WorkerExecutorError>,
-    generations: Arc<InvalidationGenerations>,
+    generations: Arc<InvalidationGenerations<EnvironmentId>>,
 }
 
 #[derive(Clone)]
@@ -123,6 +123,7 @@ impl CachedAgentTypes {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl AgentTypesService for CachedAgentTypes {
     async fn get_all(
         &self,
@@ -280,6 +281,7 @@ mod grpc {
     }
 
     #[async_trait]
+    #[golem_async_trait::region_simple]
     impl AgentTypesService for AgentTypesServiceGrpc {
         async fn get_all(
             &self,
@@ -429,6 +431,7 @@ mod cache_tests {
                     methods: vec![],
                     dependencies: vec![],
                     mode: golem_common::model::agent::AgentMode::Durable,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                     config: vec![],
@@ -573,6 +576,7 @@ mod local {
     }
 
     #[async_trait]
+    #[golem_async_trait::region_simple]
     impl AgentTypesService for AgentTypesServiceLocal {
         async fn get_all(
             &self,

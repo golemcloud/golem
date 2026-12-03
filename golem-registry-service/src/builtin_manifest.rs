@@ -69,6 +69,13 @@ pub(crate) struct ManifestEntry {
     pub sha256: String,
 }
 
+#[cfg_attr(
+    all(feature = "embed-builtin-artifacts", not(test)),
+    allow(
+        dead_code,
+        reason = "Embedded builds read the release manifest in build.rs"
+    )
+)]
 pub(crate) fn parse_manifest(contents: &str) -> anyhow::Result<BTreeMap<String, ManifestEntry>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]

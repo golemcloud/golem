@@ -26,11 +26,14 @@ pub const GITHUB_ISSUER: &str = "https://github.com";
 /// normalizes a trailing slash or Unicode text: OpenID Connect compares both as exact strings,
 /// so a normalization would merge two users or split one.
 ///
-/// The text form, from [`Display`] and [`FromStr`], is `("<issuer>","<subject>")` with no spaces.
+/// The text form is `("<issuer>","<subject>")` with no spaces.
 /// Each string is escaped as RFC 8785 serializes JSON strings, and the parser refuses every other
 /// spelling, so two texts are equal exactly when their pairs are equal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
 #[cfg_attr(feature = "full", desert(evolution()))]
 pub struct Pair {
     pub issuer: String,
@@ -65,7 +68,7 @@ impl Display for Pair {
 /// Writes `value` as a quoted string, escaped as RFC 8785 (section 3.2.2.2) serializes JSON
 /// strings: `\"` and `\\`; `\b`, `\t`, `\n`, `\f` and `\r`; every other control character as
 /// `\u00xx` in lowercase hex; every other character, `/` and non-ASCII text included, as it is.
-fn write_string(f: &mut Formatter<'_>, value: &str) -> std::fmt::Result {
+pub(crate) fn write_string(f: &mut Formatter<'_>, value: &str) -> std::fmt::Result {
     f.write_char('"')?;
     for character in value.chars() {
         match character {
@@ -101,6 +104,19 @@ impl FromStr for Pair {
         }
         Ok(Pair { issuer, subject })
     }
+}
+
+/// Reads one quoted string in the canonical form that [`write_string`] writes, and refuses
+/// any text after it.
+pub(crate) fn read_string(text: &str) -> Result<String, TextFormError> {
+    let mut parser = Parser { text, position: 0 };
+    let value = parser.string()?;
+    if parser.position < text.len() {
+        return Err(TextFormError::TrailingText {
+            position: parser.position,
+        });
+    }
+    Ok(value)
 }
 
 struct Parser<'a> {

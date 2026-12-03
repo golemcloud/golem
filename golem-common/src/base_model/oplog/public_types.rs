@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::caller::PublicCaller;
 use crate::base_model::card::{CardHolder, CardId, PublicCardHolder, StoredCard};
 use crate::base_model::component::{ComponentRevision, PluginPriority};
 use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
@@ -28,6 +29,40 @@ use golem_schema_derive::{FromSchema, IntoSchema};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
+
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicStandaloneToolInvocation {
+    pub tool_name: crate::base_model::tool::ToolName,
+    pub command_path: Vec<String>,
+    pub invocation_id: InvocationId,
+    pub caller: PublicCaller,
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinarySerializer for PublicStandaloneToolInvocation {
+    fn serialize<Output: desert_rust::BinaryOutput>(
+        &self,
+        context: &mut desert_rust::SerializationContext<Output>,
+    ) -> desert_rust::Result<()> {
+        let json = serde_json::to_string(self)
+            .map_err(|error| desert_rust::Error::SerializationFailure(error.to_string()))?;
+        desert_rust::BinarySerializer::serialize(&json, context)
+    }
+}
+
+#[cfg(feature = "full")]
+impl desert_rust::BinaryDeserializer for PublicStandaloneToolInvocation {
+    fn deserialize(
+        context: &mut desert_rust::DeserializationContext<'_>,
+    ) -> desert_rust::Result<Self> {
+        let json: String = desert_rust::BinaryDeserializer::deserialize(context)?;
+        serde_json::from_str(&json)
+            .map_err(|error| desert_rust::Error::DeserializationFailure(error.to_string()))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -152,6 +187,19 @@ fn redact_typed_value(value: &mut TypedSchemaValue) {
 }
 
 impl PublicAgentInvocation {
+    /// The caller of the invocation. A manual update has none: it has a requester instead.
+    pub fn caller(&self) -> Option<&PublicCaller> {
+        match self {
+            Self::AgentInitialization(params) => Some(&params.caller),
+            Self::AgentMethodInvocation(params) => Some(&params.caller),
+            Self::ExternalTool(params) => Some(&params.caller),
+            Self::SaveSnapshot(params) => Some(&params.caller),
+            Self::LoadSnapshot(params) => Some(&params.caller),
+            Self::ProcessOplogEntries(params) => Some(&params.caller),
+            Self::ManualUpdate(_) => None,
+        }
+    }
+
     fn redact_host_managed_values_for_external(&mut self) {
         match self {
             Self::AgentInitialization(params) => {
@@ -248,7 +296,7 @@ mod host_managed_redaction_tests {
     use crate::schema::{
         SchemaGraph, SchemaType, SchemaValue, SecretValuePayload, find_host_managed_value,
     };
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp as JiffTimestamp;
     use test_r::test;
 
     fn secret() -> TypedSchemaValue {
@@ -258,7 +306,7 @@ mod host_managed_redaction_tests {
                 secret_id: uuid::Uuid::nil(),
                 config_key: Some(vec!["credential".to_string()]),
                 version: 7,
-                resolved_at: Utc.timestamp_opt(0, 0).unwrap(),
+                resolved_at: JiffTimestamp::UNIX_EPOCH,
                 category: None,
             }),
         )
@@ -824,6 +872,7 @@ pub struct AgentInitializationParameters {
     pub trace_id: TraceId,
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
+    pub caller: PublicCaller,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -833,10 +882,14 @@ pub struct AgentInitializationParameters {
 pub struct AgentMethodInvocationParameters {
     pub invocation_id: InvocationId,
     pub method_name: String,
+    /// Component-independent original-method-input diagnostic envelope, not the executed
+    /// method's input schema. Captured JSON fields include rejected values; native
+    /// host capabilities are redacted before encoding.
     pub function_input: TypedSchemaValue,
     pub trace_id: TraceId,
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
+    pub caller: PublicCaller,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -845,6 +898,15 @@ pub struct AgentMethodInvocationParameters {
 #[serde(rename_all = "camelCase")]
 pub struct LoadSnapshotParameters {
     pub snapshot: PublicSnapshotData,
+    pub caller: PublicCaller,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSnapshotParameters {
+    pub caller: PublicCaller,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -853,6 +915,7 @@ pub struct LoadSnapshotParameters {
 #[serde(rename_all = "camelCase")]
 pub struct ProcessOplogEntriesParameters {
     pub invocation_id: InvocationId,
+    pub caller: PublicCaller,
     // TODO
 }
 
@@ -862,6 +925,8 @@ pub struct ProcessOplogEntriesParameters {
 #[serde(rename_all = "camelCase")]
 pub struct ManualUpdateParameters {
     pub target_revision: ComponentRevision,
+    /// Who asked for the update. It is not the caller of the update's snapshot save.
+    pub requester: PublicCaller,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -876,6 +941,19 @@ pub struct ExternalToolInvocationParameters {
     pub trace_id: TraceId,
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
+    pub caller: PublicCaller,
+}
+
+/// What a reader of an oplog asks to include beyond the default public form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Enum))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+#[display(rename_all = "camelCase")]
+pub enum OplogInclude {
+    /// The verified claims of the users among the callers. Only a reader that may read the oplog
+    /// gets them.
+    Claims,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -886,7 +964,7 @@ pub enum PublicAgentInvocation {
     AgentInitialization(AgentInitializationParameters),
     AgentMethodInvocation(AgentMethodInvocationParameters),
     ExternalTool(ExternalToolInvocationParameters),
-    SaveSnapshot(Empty),
+    SaveSnapshot(SaveSnapshotParameters),
     LoadSnapshot(LoadSnapshotParameters),
     ProcessOplogEntries(ProcessOplogEntriesParameters),
     ManualUpdate(ManualUpdateParameters),

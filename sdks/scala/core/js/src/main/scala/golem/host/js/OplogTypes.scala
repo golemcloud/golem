@@ -238,16 +238,18 @@ sealed trait JsJumpParameters extends js.Object {
 
 @js.native
 sealed trait JsSetRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime      = js.native
-  def policy: JsNamedRetryPolicy = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def policy: JsNamedRetryPolicy                      = js.native
 }
 
 // --- RemoveRetryPolicyParameters ---
 
 @js.native
 sealed trait JsRemoveRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def name: String          = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def name: String                                    = js.native
 }
 
 // --- EndRemoteWriteParameters ---
@@ -256,6 +258,65 @@ sealed trait JsRemoveRetryPolicyParameters extends js.Object {
 sealed trait JsEndRemoteWriteParameters extends js.Object {
   def timestamp: JsDatetime = js.native
   def beginIndex: js.BigInt = js.native
+}
+
+// --- PublicCaller ---
+
+@js.native
+sealed trait JsPublicPrincipalRef extends js.Object {
+  def issuer: String  = js.native
+  def subject: String = js.native
+}
+
+@js.native
+sealed trait JsPublicUserPrincipal extends js.Object {
+  def pair: JsPublicPrincipalRef  = js.native
+  def authenticatedAt: JsDatetime = js.native
+}
+
+@js.native
+sealed trait JsPublicAccountPrincipal extends js.Object {
+  def pair: JsPublicPrincipalRef = js.native
+  def accountId: JsAccountId     = js.native
+  def authentication: String     = js.native
+}
+
+@js.native
+sealed trait JsPublicAgentPrincipal extends js.Object {
+  def pair: JsPublicPrincipalRef     = js.native
+  def agentId: JsAgentId             = js.native
+  def agentType: String              = js.native
+  def environmentId: JsEnvironmentId = js.native
+}
+
+@js.native
+sealed trait JsPublicToolPrincipal extends js.Object {
+  def pair: JsPublicPrincipalRef     = js.native
+  def environmentId: JsEnvironmentId = js.native
+  def toolName: String               = js.native
+}
+
+@js.native
+sealed trait JsPublicPrincipal extends js.Object {
+  def tag: String = js.native
+}
+
+@js.native
+sealed trait JsPublicPrincipalWithValue extends JsPublicPrincipal {
+  @JSName("val") def value: js.Any = js.native
+}
+
+@js.native
+sealed trait JsPublicTokenProvenance extends js.Object {
+  def id: JsUuid                              = js.native
+  def maker: js.UndefOr[JsPublicPrincipalRef] = js.native
+}
+
+@js.native
+sealed trait JsPublicCaller extends js.Object {
+  def original: JsPublicPrincipal               = js.native
+  def immediate: JsPublicPrincipal              = js.native
+  def tokens: js.Array[JsPublicTokenProvenance] = js.native
 }
 
 // --- AgentInitializationParameters ---
@@ -267,6 +328,7 @@ sealed trait JsAgentInitializationParameters extends js.Object {
   def traceId: String                                   = js.native
   def traceStates: js.Array[String]                     = js.native
   def invocationContext: js.Array[js.Array[JsSpanData]] = js.native
+  def caller: JsPublicCaller                            = js.native
 }
 
 // --- AgentMethodInvocationParameters ---
@@ -279,6 +341,7 @@ sealed trait JsAgentMethodInvocationParameters extends js.Object {
   def traceId: String                                   = js.native
   def traceStates: js.Array[String]                     = js.native
   def invocationContext: js.Array[js.Array[JsSpanData]] = js.native
+  def caller: JsPublicCaller                            = js.native
 }
 
 @js.native
@@ -289,20 +352,30 @@ sealed trait JsExternalToolInvocationParameters extends js.Object {
   def traceId: String                                   = js.native
   def traceStates: js.Array[String]                     = js.native
   def invocationContext: js.Array[js.Array[JsSpanData]] = js.native
+  def caller: JsPublicCaller                            = js.native
+}
+
+// --- SaveSnapshotParameters ---
+
+@js.native
+sealed trait JsSaveSnapshotParameters extends js.Object {
+  def caller: JsPublicCaller = js.native
 }
 
 // --- LoadSnapshotParameters ---
 
 @js.native
 sealed trait JsLoadSnapshotParameters extends js.Object {
-  def snapshot: JsSnapshot = js.native
+  def snapshot: JsSnapshot   = js.native
+  def caller: JsPublicCaller = js.native
 }
 
 // --- ProcessOplogEntriesParameters ---
 
 @js.native
 sealed trait JsProcessOplogEntriesParameters extends js.Object {
-  def invocationId: JsUuid = js.native
+  def invocationId: JsUuid   = js.native
+  def caller: JsPublicCaller = js.native
 }
 
 // --- ManualUpdateParameters ---
@@ -310,6 +383,7 @@ sealed trait JsProcessOplogEntriesParameters extends js.Object {
 @js.native
 sealed trait JsManualUpdateParameters extends js.Object {
   def targetRevision: js.BigInt = js.native
+  def requester: JsPublicCaller = js.native
 }
 
 // --- AgentInvocation  –  tagged union ---
@@ -331,8 +405,8 @@ object JsAgentInvocation {
   def agentMethodInvocation(params: JsAgentMethodInvocationParameters): JsAgentInvocation =
     JsShape.tagged[JsAgentInvocation]("agent-method-invocation", params)
 
-  def saveSnapshot: JsAgentInvocation =
-    JsShape.tagOnly[JsAgentInvocation]("save-snapshot")
+  def saveSnapshot(params: JsSaveSnapshotParameters): JsAgentInvocation =
+    JsShape.tagged[JsAgentInvocation]("save-snapshot", params)
 
   def loadSnapshot(params: JsLoadSnapshotParameters): JsAgentInvocation =
     JsShape.tagged[JsAgentInvocation]("load-snapshot", params)
@@ -403,6 +477,17 @@ sealed trait JsAgentInvocationStartedParameters extends js.Object {
   def walletPin: JsPublicInvocationWalletPin = js.native
 }
 
+// --- AgentInvocationReturnedParameters ---
+
+@js.native
+sealed trait JsAgentInvocationReturnedParameters extends js.Object {
+  def timestamp: JsDatetime          = js.native
+  def invocationId: JsUuid           = js.native
+  def result: JsTypedSchemaValue     = js.native
+  def methodName: js.UndefOr[String] = js.native
+  def componentRevision: js.BigInt   = js.native
+}
+
 // --- AgentInvocationFinishedParameters ---
 
 @js.native
@@ -420,6 +505,13 @@ sealed trait JsAgentInvocationFailedParameters extends js.Object {
   def invocationId: JsUuid  = js.native
   def error: String         = js.native
   def startIndex: js.BigInt = js.native
+}
+
+@js.native
+sealed trait JsAgentInvocationSettledParameters extends js.Object {
+  def timestamp: JsDatetime   = js.native
+  def invocationId: JsUuid    = js.native
+  def consumedFuel: js.BigInt = js.native
 }
 
 // --- PendingAgentInvocationParameters ---
@@ -477,6 +569,7 @@ sealed trait JsPendingUpdateParameters extends js.Object {
   def timestamp: JsDatetime            = js.native
   def targetRevision: js.BigInt        = js.native
   def description: JsUpdateDescription = js.native
+  def requester: JsPublicCaller        = js.native
 }
 
 // --- SuccessfulUpdateParameters ---
@@ -629,6 +722,15 @@ sealed trait JsSpanClosedParameters extends js.Object {
   def timestamp: JsDatetime                     = js.native
   def resourceStartIndex: js.UndefOr[js.BigInt] = js.native
   def spanFinished: JsSpanFinished              = js.native
+}
+
+// --- FilesystemOrderingPointParameters ---
+
+@js.native
+sealed trait JsFilesystemOrderingPointParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def anchor: js.BigInt     = js.native
+  def point: js.BigInt      = js.native
 }
 
 // --- OplogProcessorCheckpointParameters ---

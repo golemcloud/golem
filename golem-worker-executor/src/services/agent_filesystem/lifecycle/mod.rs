@@ -264,6 +264,7 @@ struct FilesystemGeneration<Adapter: SandboxFilesystemAdapter> {
     limits: Mutex<ResolvedStorageLimits>,
     initial_files: Mutex<Arc<InitialFileState>>,
     initial_file_updates: tokio::sync::Mutex<()>,
+    effect_order: Arc<tokio::sync::Mutex<()>>,
     pressure_recovery: Option<FilesystemWriteRecovery>,
     accounting: AgentAccounting,
     namespace: Arc<NamespaceCoordinator>,
@@ -654,7 +655,7 @@ enum Counted {
     Installed,
     /// The change puts an existing or a chosen modification time at a path outside an install.
     Chosen,
-    /// The times that a stat recorded are put back at a path, live or in a replay. A start from
+    /// The times that a stat recorded are put back at a path in a replay. A start from
     /// initial files does not hold such a time, but the agent did not choose it either: a replay
     /// of the same history puts it back again, so it does not count as a chosen time.
     Replayed,
@@ -665,7 +666,7 @@ enum Counted {
 enum TimeOrigin {
     /// A call of the agent.
     Call,
-    /// The times that a stat recorded, put back live or in a replay.
+    /// The times that a stat recorded, put back in a replay.
     Replay,
 }
 

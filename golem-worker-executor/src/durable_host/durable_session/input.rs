@@ -653,6 +653,35 @@ impl StreamSession {
         Ok(result)
     }
 
+    /// Returns the input terminals that the host or the session protocol selected, by transport
+    /// stream. A client that resumes gets them with its high-waters.
+    pub async fn input_server_terminals(
+        &self,
+    ) -> Result<HashMap<u64, StreamTerminal>, SessionError> {
+        let mappings = self
+            .mappings
+            .read()
+            .expect("durable stream mapping lock poisoned")
+            .clone();
+        let mut result = HashMap::new();
+        for (transport_stream_id, mapping) in mappings {
+            if mapping.role.direction() != SessionStreamRole::Input
+                || !self.producer.owns_handle_identity(&mapping.handle)
+            {
+                continue;
+            }
+            if let Some(terminal) = self
+                .producer
+                .input_server_terminal(mapping.handle.stream_id)
+                .await
+                .map_err(SessionError::from)?
+            {
+                result.insert(transport_stream_id, terminal);
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn retain_input_recording(
         value: &SchemaValue,
         graph: &SchemaGraph,
@@ -1026,7 +1055,7 @@ impl StreamSession {
             .is_none_or(|binding| matches!(binding.source, StreamRecordReference::Foreign(_)));
         let reader = if self.producer.owns_handle_identity(&handle) {
             DurableStreamReader::Owned {
-                source_wait_can_suspend: self.producer.source_wait_can_suspend(&handle).await?,
+                source_wait_wake: self.producer.source_wait_wake(&handle).await?,
                 reader: Box::new(
                     self.producer
                         .catch_up(handle.clone(), after)

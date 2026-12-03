@@ -21,10 +21,12 @@ use crate::services::{HasActiveAgents, HasWorker};
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::card::{CardId, ScopeCard, StoredCard};
+use golem_common::model::entity::OwnerRuntime;
 use golem_common::model::oplog::UpdateDescription;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
@@ -112,7 +114,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
         let worker = ctx.public_state.worker();
         let baseline_role = ctx.state.baseline_role.clone();
         let linear_memory = ctx.linear_memory_tracker();
-        let scope = ctx.current_invocation_scope_card();
+        let scope = installed_invocation_scope_card(ctx);
         let interest = ctx.state.card_interest_index.clone();
         let cards = ctx.state.card_service.clone();
         // Registration captures the exact generation before this work becomes independently
@@ -140,7 +142,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
             let _application = task_application;
             let result = async {
                 let _admission = admission.ok_or(WorkerExecutorError::Interrupted {
-                    kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                    kind: golem_common::model::InterruptKind::Jump,
                 })?;
                 if let Some(predecessor) = predecessor {
                     predecessor.result.clone().await?;
@@ -345,7 +347,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 active.fence_entity_bodies(winner).await;
                             } else {
                                 cleanup_operations.close_failed_attachments();
-                                cleanup_operations.drain_owner_failure_lanes().await;
+                                cleanup_operations.remove_owner_failure_operations();
                             }
                             Ok(())
                         },
@@ -373,7 +375,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
             drop(order);
             worker.recover_wallet_generation();
             return Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                kind: golem_common::model::InterruptKind::Jump,
             });
         }
         order.tail = Arc::downgrade(&application);
@@ -383,6 +385,23 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
         ctx.state.replay_applications.push_back(application);
     }
     Ok(())
+}
+
+/// The scope card installed for the Store's current invocation: the primary Store's admitted
+/// scope, also while the export's return hides it from the calls made after it, or the scope an
+/// entity Store inherited. A replay application maintains the roots of the installed card for
+/// every call, so it must not depend on which call applies it.
+fn installed_invocation_scope_card<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Option<ScopeCard> {
+    match &ctx.runtime {
+        OwnerRuntime::Agent => ctx.state.authority().admitted_scope_card().cloned(),
+        OwnerRuntime::Entity(_) => ctx
+            .state
+            .inherited_invocation_scope
+            .as_ref()
+            .map(|scope| scope.card.clone()),
+    }
 }
 
 pub(super) fn apply<Ctx: WorkerCtx>(
@@ -418,7 +437,7 @@ pub(super) fn apply<Ctx: WorkerCtx>(
     if prepared.finalized_update {
         ctx.state.automatic_update_unsettled = false;
     }
-    if ctx.current_invocation_scope_card() == prepared.scope
+    if installed_invocation_scope_card(ctx) == prepared.scope
         && let Some(roots) = &prepared.live_scope_roots
     {
         let authority = ctx.state.authority_mut();

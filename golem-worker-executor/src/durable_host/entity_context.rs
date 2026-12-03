@@ -16,14 +16,13 @@ use super::*;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
-    pub(crate) fn invocation(&self) -> Option<&crate::worker::owner_lane::OwnerInvocationId> {
-        self.permit.as_ref().map(OwnerInvocationPermit::invocation)
+    pub(crate) fn invocation(&self) -> &crate::worker::owner_lane::OwnerInvocationId {
+        self.registration.invocation()
     }
 
-    pub(crate) fn complete(mut self) {
-        if let Some(permit) = self.permit.take() {
-            permit.complete();
-        }
+    /// Ends the primary invocation in the owner's call graph.
+    pub(crate) fn complete(self) {
+        drop(self.registration);
     }
 }
 
@@ -137,20 +136,59 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.entity_tool_operation.clone()
     }
 
-    /// Sets the caller of the export call the invocation loop runs.
+    /// Installs the caller of the export call the invocation loop runs. Removing it also removes
+    /// the tool that a running middleware layer wraps.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
-        self.state.loop_invocation_state_mut().caller = caller;
+        let state = self.state.loop_invocation_state_mut();
+        if caller.is_none() {
+            state.middleware_wrapped_tool = None;
+        }
+        state.caller = caller;
+    }
+
+    /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
+    /// calls carry.
+    pub(crate) fn set_middleware_wrapped_tool(
+        &mut self,
+        binding: Option<golem_common::model::tool::CompiledToolBinding>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .middleware_wrapped_tool = binding.map(Box::new);
     }
 
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.
-    pub(crate) fn set_invocation_id(&mut self, running: bool) {
+    pub(crate) fn set_invocation_id(&mut self, running: bool) -> Result<(), WorkerExecutorError> {
         let invocation_id = running
             .then(|| self.state.invocations.loop_key().invocation_id())
             .flatten()
             .map(|key| {
-                golem_common::model::OwnedInvocationId::new(self.state.owned_agent_id.agent_id, key)
-            });
+                let metadata = self.public_state.worker().get_initial_worker_metadata();
+                let owner = if metadata.owner_kind
+                    == golem_common::model::agent::OwnerKind::StandaloneTool
+                {
+                    golem_common::model::InvocationOwner::Tool(
+                        metadata
+                            .standalone_tool
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WorkerExecutorError::runtime(
+                                    "standalone owner is missing its Create identity",
+                                )
+                            })?
+                            .tool_name
+                            .clone(),
+                    )
+                } else {
+                    golem_common::model::InvocationOwner::Agent(self.state.owned_agent_id.agent_id)
+                };
+                Ok::<_, WorkerExecutorError>(golem_common::model::OwnedInvocationId::new(
+                    owner, key,
+                ))
+            })
+            .transpose()?;
         self.state.loop_invocation_state_mut().invocation_id = invocation_id;
+        Ok(())
     }
 
     /// The invocation that the invocation loop runs, or last ran, in this Store. The loop arms
@@ -183,11 +221,69 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .unwrap_or_else(|| Caller::entry(self.self_principal()))
     }
 
-    /// This agent as a principal. It is the only builder of an agent principal in the executor.
+    /// This agent as a principal.
     pub(crate) fn self_principal(&self) -> Principal {
         self.public_state
             .worker()
             .self_principal(self.state.config.resolved_golem_issuer())
+    }
+
+    /// The caller that a call made now by the code of this Store gets: an agent call, a create,
+    /// a schedule, a fork or a tool call. Compute it when the call is made, never inside a task
+    /// that the call spawns, so that every retry of the call carries the same caller.
+    pub(crate) fn outgoing_caller(&self) -> Caller {
+        outgoing_caller::outgoing_caller(&self.invocation_caller(), &self.calling_code())
+    }
+
+    /// How the code of this Store appears to what it calls: the agent in its own Store, the tool
+    /// in a tool body, the wrapped tool in a middleware layer, and the shell rule for the
+    /// built-in shell.
+    fn calling_code(&self) -> outgoing_caller::CallingCode {
+        use golem_common::model::entity::{AgentEntity, EntityActivationPolicy};
+        use outgoing_caller::CallingCode;
+
+        let tool = match &self.runtime {
+            OwnerRuntime::Agent => None,
+            OwnerRuntime::Entity(AgentEntity::Tool(tool_name)) => {
+                match self
+                    .entity_invocation_scope
+                    .as_ref()
+                    .map(|scope| scope.activation().policy())
+                {
+                    Some(EntityActivationPolicy::Tool { binding, .. }) => {
+                        Some((binding.tool_name.clone(), binding.shell))
+                    }
+                    _ => Some((tool_name.clone(), false)),
+                }
+            }
+            OwnerRuntime::Entity(AgentEntity::ToolMiddleware(_)) => self
+                .state
+                .invocation_state()
+                .middleware_wrapped_tool
+                .as_ref()
+                .map(|binding| (binding.tool_name.clone(), binding.shell)),
+        };
+        match tool {
+            None => CallingCode::Agent(self.self_principal()),
+            Some((_, true)) => {
+                let standalone = self
+                    .public_state
+                    .worker()
+                    .get_initial_worker_metadata()
+                    .owner_kind
+                    == golem_common::model::agent::OwnerKind::EphemeralExternalTool;
+                CallingCode::Shell {
+                    host: (!standalone).then(|| self.self_principal()),
+                }
+            }
+            Some((tool_name, false)) => {
+                CallingCode::Tool(golem_common::model::caller::ToolPrincipal {
+                    issuer: self.state.config.resolved_golem_issuer().to_string(),
+                    environment_id: self.state.owned_agent_id.environment_id,
+                    tool_name,
+                })
+            }
+        }
     }
 
     pub(crate) fn set_entity_cancellation(
@@ -228,6 +324,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The observation of a guest read of a durable stream that this Store makes: the entity body
+    /// that encloses it, or, in the primary Store, the agent invocation that makes it.
+    pub fn guest_stream_observation(
+        &self,
+    ) -> golem_common::model::durable_stream::StreamConsumerObservation {
+        let parent_start_index = self.entity_parent_start_index();
+        golem_common::model::durable_stream::StreamConsumerObservation::Guest {
+            parent_start_index,
+            invocation: parent_start_index
+                .is_none()
+                .then(|| self.invocation_anchor())
+                .flatten(),
+        }
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
         self.invocation_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
@@ -249,6 +360,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Some(root) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
+                ordinals: self.state.invocation_state().import_ordinals.clone(),
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -279,7 +391,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root)?
+            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
             .invocation_id())
     }
 
@@ -321,22 +433,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let start_index = if self.state.snapshotting_mode {
             self.state.oplog.current_oplog_index().await
         } else {
-            match self.owner_invocation_id()? {
-                OwnerInvocationId::Agent(index) => index,
-                OwnerInvocationId::Entity(_) => unreachable!(),
-            }
+            self.state
+                .invocation_state()
+                .start_index
+                .filter(|index| *index != OplogIndex::NONE)
+                .ok_or_else(|| {
+                    WorkerExecutorError::runtime("Primary Store has no active invocation Start")
+                })?
         };
-        let ticket = self
+        let registration = self
             .owner_execution
             .lane()
             .enter_primary(start_index)
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-        let permit = ticket
-            .acquire()
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-        Ok(Some(PrimaryInvocationBody {
-            permit: Some(permit),
-        }))
+        Ok(Some(PrimaryInvocationBody { registration }))
     }
 }

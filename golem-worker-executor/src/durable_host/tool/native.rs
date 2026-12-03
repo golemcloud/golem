@@ -21,15 +21,14 @@ use super::{
     IntoTypedSchemaValue, LiveStreamEndpoint, NativeToolInvocation, NativeToolKey, NativeToolTask,
     Resource, RetainedEntityStore, RetainedNativeContext, SchemaGraph, SchemaType,
     SchemaValueStream, SerializableEntityBodyExecution, SerializableToolOperationTerminal,
-    SerializableToolRpcError, SessionError, SessionStreamRole, StreamSession,
-    ToolAttachmentCounterparty, ToolBodyStdin, ToolCallDispatch, ToolCallStdin, ToolCallTarget,
-    ToolInvocationAttempt, ToolInvocationInput, ToolInvocationOutput, ToolOutputWriterEntry,
-    ToolSidecarInvocation, Weak, WorkerCtx, WorkerCtxExecutable, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, cleanup_failed_tool_dispatch, close_stdin,
-    create_native_underlying_stdin, create_output_attachment, dispatch_tool_attempt, durability,
-    encode_tool_operation_terminal, encode_tool_terminal, first_output_limit_error, mcp,
-    native_output_handles, operation, reject_output, spawn_tool_execution,
-    tool_rpc_for_current_owner, validate_native_tool_output,
+    SerializableToolRpcError, SessionError, SessionStreamRole, StreamSession, ToolBodyStdin,
+    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolInvocationAttempt, ToolInvocationInput,
+    ToolInvocationOutput, ToolOutputWriterEntry, ToolSidecarInvocation, Weak, WorkerCtx,
+    WorkerCtxExecutable, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
+    cleanup_failed_tool_dispatch, close_stdin, create_native_underlying_stdin,
+    create_output_attachment, dispatch_tool_attempt, durability, encode_tool_operation_terminal,
+    encode_tool_terminal, first_output_limit_error, mcp, native_output_handles, operation,
+    reject_output, spawn_tool_execution, tool_rpc_for_current_owner, validate_native_tool_output,
 };
 use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
 use crate::durable_host::stream_transport::{
@@ -490,7 +489,8 @@ pub(super) fn resource_exhausted_terminal(
         admission_refusal: None,
         result: Err(SerializableToolRpcError::ResourceExhausted(
             "tool stdin exceeded the attachment byte limit".to_string(),
-        )),
+        ))
+        .into(),
     }
 }
 
@@ -656,6 +656,7 @@ impl NativeToolTask {
             .map_err(wasmtime::Error::from_anyhow)?;
         let stdout_rep = stdout.as_ref().map(Resource::rep);
         let stderr_rep = stderr.as_ref().map(Resource::rep);
+        let parent_start_index = parent.start_index();
         let execute = async {
             let dispatch = dispatch_tool_attempt(
                 accessor,
@@ -674,8 +675,7 @@ impl NativeToolTask {
                 has_stderr,
                 EntityCallMode::Synchronous,
                 Some(activation),
-                Some(caller),
-                ToolAttachmentCounterparty::SessionJournal,
+                caller,
             )
             .await
             .map_err(|error| {
@@ -708,10 +708,21 @@ impl NativeToolTask {
                         }
                         stdin => stdin,
                     };
-                    spawn_tool_execution(accessor, *accepted, stdout, stderr)
-                        .await?
-                        .result()
-                        .await?
+                    let execution =
+                        spawn_tool_execution(accessor, *accepted, stdout, stderr).await?;
+                    let responses = super::execution::await_tool_invoke_plans(
+                        accessor,
+                        vec![execution.get_plan()],
+                    )
+                    .await?;
+                    let [response]: [_; 1] =
+                        responses.try_into().map_err(|responses: Vec<_>| {
+                            anyhow::anyhow!(
+                                "one tool execution returned {} results instead of one",
+                                responses.len()
+                            )
+                        })?;
+                    response
                 }
             };
             Ok::<_, anyhow::Error>(response)
@@ -744,6 +755,7 @@ impl NativeToolTask {
             accessor,
             response,
             crate::durable_host::concurrent::InvocationIdSource::HostTask,
+            Some(parent_start_index),
         )
         .await
         .map_err(wasmtime::Error::from_anyhow)?;

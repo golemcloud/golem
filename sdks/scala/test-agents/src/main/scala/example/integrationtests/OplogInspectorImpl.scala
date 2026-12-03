@@ -96,9 +96,15 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         val reqCount = p.request.size
         s"EXPORT @ $ts func=${p.functionName} params=$reqCount inv=${p.invocationId}"
 
+      case OplogApi.OplogEntry.AgentInvocationReturned(p) =>
+        s"RETURNED @ $ts inv=${p.invocationId} result=${summarizeTyped(p.result)}"
+
       case OplogApi.OplogEntry.AgentInvocationFinished(p) =>
         val resp = p.response.map(summarizeTyped).getOrElse("void")
         s"COMPLETED @ $ts response=$resp fuel=${p.consumedFuel}"
+
+      case OplogApi.OplogEntry.AgentInvocationSettled(p) =>
+        s"SETTLED @ $ts inv=${p.invocationId} fuel=${p.consumedFuel}"
 
       case OplogApi.OplogEntry.Suspend(t) => s"SUSPEND @ ${t.seconds}s"
       case OplogApi.OplogEntry.Error(p)   =>
@@ -113,13 +119,13 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.EndRemoteWrite(p)         => s"END_REMOTE_WRITE @ $ts begin=${p.beginIndex}"
       case OplogApi.OplogEntry.PendingAgentInvocation(p) =>
         val invDesc = p.invocation match {
-          case OplogApi.AgentInvocation.ExportedFunction(params) => s"func(${params.functionName})"
-          case OplogApi.AgentInvocation.AgentInitialization(key) => s"agent-init(key=$key)"
-          case OplogApi.AgentInvocation.ExternalTool(id)         => s"external-tool(id=$id)"
-          case OplogApi.AgentInvocation.SaveSnapshot             => "save-snapshot"
-          case OplogApi.AgentInvocation.LoadSnapshot             => "load-snapshot"
-          case OplogApi.AgentInvocation.ProcessOplogEntries(key) => s"process-oplog(key=$key)"
-          case OplogApi.AgentInvocation.ManualUpdate(rev)        => s"manual-update(rev=$rev)"
+          case OplogApi.AgentInvocation.ExportedFunction(params)    => s"func(${params.functionName})"
+          case OplogApi.AgentInvocation.AgentInitialization(key, _) => s"agent-init(key=$key)"
+          case OplogApi.AgentInvocation.ExternalTool(id, _)         => s"external-tool(id=$id)"
+          case OplogApi.AgentInvocation.SaveSnapshot(_)             => "save-snapshot"
+          case OplogApi.AgentInvocation.LoadSnapshot(_)             => "load-snapshot"
+          case OplogApi.AgentInvocation.ProcessOplogEntries(key, _) => s"process-oplog(key=$key)"
+          case OplogApi.AgentInvocation.ManualUpdate(rev, _)        => s"manual-update(rev=$rev)"
         }
         s"PENDING_INVOCATION @ $ts $invDesc"
       case OplogApi.OplogEntry.PendingUpdate(p) =>
@@ -164,6 +170,8 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
       case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
+      case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
+        s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"
       case OplogApi.OplogEntry.OplogProcessorCheckpoint(p) =>
         s"OPLOG_CHECKPOINT @ $ts plugin=${p.plugin.name} confirmed=${p.confirmedUpTo}"
     }

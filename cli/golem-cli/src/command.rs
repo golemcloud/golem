@@ -22,6 +22,7 @@ use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
 use crate::command::environment::EnvironmentSubcommand;
 use crate::command::exec::ExecSubcommand;
+use crate::command::invocation::InvocationSubcommand;
 use crate::command::mcp::McpSubcommand;
 use crate::command::plugin::PluginSubcommand;
 use crate::command::profile::ProfileSubcommand;
@@ -699,12 +700,15 @@ pub enum GolemCliSubcommand {
         #[command(subcommand)]
         subcommand: PackageSubcommand,
     },
-    /// Install and pin a local package archive without running its code
+    /// Install and pin a package without running its code
     Install {
-        /// Path to the package archive
-        file: PathBuf,
+        /// Archive path, HTTP(S) URL, or oci:// registry reference
+        source: String,
+        /// Replace the bundled OCI signer trust store with this PEM public key file
+        #[arg(long, value_name = "PATH")]
+        trust_store: Option<PathBuf>,
     },
-    /// Preview a package's OCI manifest digest without contacting a server
+    /// Preview a package's OCI manifest digest and omitted exports without contacting a server
     Publish {
         /// Compute the digest locally without saving an archive or publishing it
         #[arg(long, required = true)]
@@ -957,6 +961,11 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: AgentSubcommand,
     },
+    /// Inspect and cancel agent invocations
+    Invocation {
+        #[clap(subcommand)]
+        subcommand: InvocationSubcommand,
+    },
     /// Manage deployed agent types
     AgentType {
         #[clap(subcommand)]
@@ -1042,6 +1051,8 @@ pub enum GolemCliSubcommand {
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum PackageSubcommand {
     /// Pack the application's built components into a local OCI archive
+    ///
+    /// HTTP API and MCP deployments are omitted and reported by kind and domain.
     Pack {
         /// Destination tar file
         #[arg(short, long, default_value = "golem-package.tar")]
@@ -1151,7 +1162,9 @@ pub mod shared_args {
     pub struct OplogExportArgs {
         /// Export an obfuscated report: customer values become tokens. Tokens are equal only inside
         /// one export, because each CLI process draws a new random key. The report is for reading,
-        /// not for replay.
+        /// not for replay. Agent IDs, the agent type name of the exported agent and fingerprints
+        /// are shown in clear. A reader who knows the environment ID can test a guessed key of a
+        /// keyed agent against its agent ID.
         #[arg(long)]
         pub obfuscate: bool,
         /// Show numbers, bools, datetimes, durations and the mantissa, scale and unit of quantities
@@ -1341,7 +1354,6 @@ pub mod environment {
 
 pub mod tool {
     use crate::model::agent::RawAgentId;
-    use chrono::{DateTime, Utc};
     use clap::{ArgGroup, Args, Subcommand};
     use golem_common::base_model::account::{AccountEmail, AccountId};
     use golem_common::base_model::environment_tool_grant::EnvironmentToolGrantId;
@@ -1352,6 +1364,7 @@ pub mod tool {
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
     use golem_common::model::component::ComponentName;
+    use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
     pub enum ToolSubcommand {
@@ -1476,10 +1489,10 @@ pub mod tool {
     #[derive(Debug, Args)]
     #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent; for --lookup use the receipt's agent ID
+        /// Existing agent
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used to create a fresh ephemeral invocation owner without constructing an agent
+        /// Component used as the baseline of a standalone tool invocation
         #[arg(long)]
         pub component: Option<ComponentName>,
         /// Deployed tool name
@@ -1503,15 +1516,12 @@ pub mod tool {
         #[arg(long, requires = "stderr")]
         pub stderr_output: Option<std::path::PathBuf>,
         /// Enqueue without waiting
-        #[arg(long, conflicts_with_all = ["lookup", "stdin", "stdout", "output", "stderr", "stderr_output"])]
+        #[arg(long, conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
         pub trigger: bool,
-        /// Look up the receipt's final invocation UUID and owner without starting execution or input
-        #[arg(long, conflicts_with_all = ["trigger", "schedule_at", "stdin", "stdout", "output", "stderr", "stderr_output"])]
-        pub lookup: bool,
         /// Schedule execution at an RFC 3339 timestamp
         #[arg(long, requires = "trigger", conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
-        pub schedule_at: Option<DateTime<Utc>>,
-        /// Request seed; `-` generates a fresh seed. With --lookup, the receipt's final invocation UUID
+        pub schedule_at: Option<Timestamp>,
+        /// Idempotency key; `-` generates a fresh key
         #[arg(long, short)]
         pub idempotency_key: Option<IdempotencyKey>,
     }
@@ -1636,6 +1646,10 @@ pub mod component {
         ManifestTrace {
             #[command(flatten)]
             component_name: OptionalComponentNames,
+            /// Build the selected components first, so that the trace includes the agent types of
+            /// every component. Up-to-date components are not rebuilt.
+            #[clap(long, default_value = "false")]
+            build: bool,
         },
     }
 }
@@ -1649,13 +1663,13 @@ pub mod worker {
         PostDeployArgs, StreamArgs,
     };
     use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
-    use chrono::{DateTime, Utc};
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
     use golem_common::model::agent::AgentTypeName;
     use golem_common::model::component::{ComponentName, ComponentRevision};
     use golem_common::model::oplog::OplogCursor;
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1760,7 +1774,7 @@ pub mod worker {
             post_deploy_args: Option<PostDeployArgs>,
             /// Schedule the invocation at a specific time (ISO 8601 / RFC 3339 format, e.g. 2026-03-15T10:30:00Z)
             #[clap(long, requires = "trigger")]
-            schedule_at: Option<DateTime<Utc>>,
+            schedule_at: Option<Timestamp>,
             /// Fail, and run nothing, unless the agent is the incarnation with this fingerprint
             #[clap(long)]
             expected_fingerprint: Option<Uuid>,
@@ -1833,16 +1847,18 @@ pub mod worker {
             scan_cursor: Option<AgentListCursor>,
             /// The maximum number of returned agents; returns all values if not specified.
             /// When multiple agent types are listed, the limit is applied to each separately.
-            /// With `--page`, the limit is the size of the page; see `--page` for Redis.
+            /// With `--page`, the limit is the size of the page.
             #[arg(long, short)]
             max_count: Option<u64>,
             /// Read one page of agents: at most `--max-count` agents (default: the HTTP batch
-            /// size, 50), from the selected components in the order of their names. On a server
-            /// whose indexed storage is Redis, `--max-count` is a target: Redis `SCAN` treats its
-            /// count as a hint, so a page can have more agents. The output has the `cursor` of the
-            /// next page when there can be more agents; pass it back as `--scan-cursor`. A page
-            /// ends early when the server's scan budget ends a component's scan, so a page with a
-            /// cursor can have fewer agents, or none.
+            /// size, 50), from the selected components in the order of their names. The output
+            /// has the `cursor` of the next page when there can be more agents; pass it back as
+            /// `--scan-cursor`. One page
+            /// shares one scan budget of the server across its agent types: it makes at most the
+            /// server's configured number of page calls, each with a share of the keys of the
+            /// budget, within the server's scan time. So a page with a cursor can have fewer
+            /// agents, or none; follow the cursor. A page call is not retried: a page that failed
+            /// can be read again with the same cursor.
             ///
             /// Mutually exclusive with `--refresh`.
             #[arg(long, conflicts_with = "refresh")]
@@ -1943,6 +1959,11 @@ pub mod worker {
             /// response. By default the CLI reads each omitted entry in full.
             #[arg(long, conflicts_with = "obfuscate")]
             omit_payloads: bool,
+            /// Show the verified claims of the users among the callers of each invocation. The
+            /// server shows them only to a reader who may read the oplog. An obfuscated export
+            /// never shows claims.
+            #[arg(long, conflicts_with = "obfuscate")]
+            show_claims: bool,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page. A search page ends early when the server's scan budget ends
@@ -1983,14 +2004,6 @@ pub mod worker {
                 required_unless_present = "last_oplog_index"
             )]
             number_of_invocations: Option<u64>,
-        },
-        /// Cancels an enqueued invocation if it has not started yet
-        #[command(after_help = crate::command_examples::AGENT_CANCEL_INVOCATION)]
-        CancelInvocation {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-            /// Idempotency key of the invocation to be cancelled
-            idempotency_key: IdempotencyKey,
         },
         /// List files in an agent's directory.
         ///
@@ -2691,6 +2704,122 @@ pub mod resource_definition {
     }
 }
 
+pub mod invocation {
+    use crate::model::agent::RawAgentId;
+    use clap::{Args, Subcommand, ValueEnum};
+    use jiff::Timestamp;
+
+    #[derive(Debug, Subcommand)]
+    pub enum InvocationSubcommand {
+        /// Show an invocation, its state and its result
+        ///
+        /// Select the invocation by its ID, or by its agent and idempotency key. Exits with code
+        /// 130 when the invocation was cancelled.
+        #[command(after_help = crate::command_examples::INVOCATION_GET)]
+        Get {
+            #[command(flatten)]
+            selector: InvocationSelector,
+        },
+        /// List the invocations of an agent, newest change first
+        #[command(after_help = crate::command_examples::INVOCATION_LIST)]
+        List {
+            /// The agent whose invocations are listed
+            #[arg(
+                long,
+                help = crate::command_glossary::AGENT_ID_SHORT,
+                long_help = crate::command_glossary::AGENT_ID_LONG,
+                verbatim_doc_comment,
+            )]
+            agent: RawAgentId,
+            /// Only invocations of this method name, or of `tool:<tool>/<command path>`
+            #[arg(long)]
+            operation: Option<String>,
+            /// Only invocations in one of these states; can be repeated
+            #[arg(long, value_enum)]
+            status: Vec<InvocationStateArg>,
+            /// Only invocations of this kind
+            #[arg(long, value_enum)]
+            kind: Option<InvocationKindArg>,
+            /// Only invocations whose last change is at or after this time (RFC 3339)
+            #[arg(long)]
+            since: Option<Timestamp>,
+            /// Only invocations whose last change is at or before this time (RFC 3339)
+            #[arg(long)]
+            until: Option<Timestamp>,
+            /// Invocations per page, at most 1000; the server default is 100
+            #[arg(long)]
+            page_size: Option<u32>,
+            /// Continue from the cursor printed by an earlier page
+            #[arg(long)]
+            cursor: Option<String>,
+        },
+        /// Cancel a pending or scheduled invocation
+        ///
+        /// Select the invocation by its ID, or by its agent and idempotency key. A running
+        /// invocation cannot be cancelled. Prints the invocation's state after the cancel.
+        #[command(after_help = crate::command_examples::INVOCATION_CANCEL)]
+        Cancel {
+            #[command(flatten)]
+            selector: InvocationSelector,
+        },
+    }
+
+    #[derive(Debug, Args)]
+    pub struct InvocationSelector {
+        /// Invocation ID, `<agent ID>.<UUID>` or `<tool name>.<UUID>`.
+        /// It is resolved in the current environment; select another one with
+        /// `--environment`. Mutually exclusive with `--agent` and `--idempotency-key`.
+        #[arg(
+            required_unless_present_any = ["agent", "tool"],
+            conflicts_with_all = ["agent", "tool", "idempotency_key", "method", "command"]
+        )]
+        pub invocation_id: Option<String>,
+        /// The agent that received the invocation; requires `--idempotency-key`
+        #[arg(
+            long,
+            requires = "idempotency_key",
+            help = crate::command_glossary::AGENT_ID_SHORT,
+            long_help = crate::command_glossary::AGENT_ID_LONG,
+            verbatim_doc_comment,
+        )]
+        pub agent: Option<RawAgentId>,
+        /// The tool; with `--agent`, finds invocations hosted on that agent
+        #[arg(long, requires = "idempotency_key", conflicts_with = "method")]
+        pub tool: Option<String>,
+        /// The tool command path, for example `x y`; without it, finds every matching command
+        #[arg(long, requires = "tool")]
+        pub command: Option<String>,
+        /// The idempotency key the invocation was made with
+        #[arg(long)]
+        pub idempotency_key: Option<String>,
+        /// The method or `tool:<tool>/<command path>`, when the same key was used for more than
+        /// one operation on the agent
+        #[arg(long, requires = "idempotency_key")]
+        pub method: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum InvocationStateArg {
+        Scheduled,
+        Pending,
+        Running,
+        Waiting,
+        Retrying,
+        Interrupted,
+        Completed,
+        BackgroundFailed,
+        Failed,
+        Cancelled,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum InvocationKindArg {
+        Method,
+        Constructor,
+        Tool,
+    }
+}
+
 pub mod retry_policy {
     use clap::Subcommand;
     use golem_common::model::retry_policy::RetryPolicyId;
@@ -2957,9 +3086,9 @@ pub mod profile {
 
 pub mod api_token {
     use crate::args::parse_instant;
-    use chrono::{DateTime, Utc};
     use clap::Subcommand;
     use golem_common::model::auth::TokenId;
+    use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
     pub enum ApiTokenSubcommand {
@@ -2975,7 +3104,7 @@ pub mod api_token {
             /// relative durations like `30d` are NOT accepted. Defaults to
             /// the year-2100 sentinel below.
             #[arg(long, value_parser = parse_instant, default_value = "2100-01-01T00:00:00Z")]
-            expires_at: DateTime<Utc>,
+            expires_at: Timestamp,
         },
         /// Delete an existing token
         #[command(after_help = crate::command_examples::API_TOKEN_DELETE)]
@@ -3246,16 +3375,16 @@ pub mod server {
 
     #[derive(Debug, Args, Default)]
     pub struct RunArgs {
-        /// TOML configuration file for the server. It has a `router` section and one section per
-        /// service (`registry_service`, `shard_manager`, `worker_service`, `worker_executor`,
-        /// `component_compilation_service`) with the same shape as that service's own config.
-        /// `GOLEM__<SECTION>__<FIELD>` environment variables override the file, and the flags
-        /// below override both.
+        /// TOML configuration file with the common server settings. Unsupported settings go
+        /// under `advanced.<service>`, with their service paths unchanged.
+        /// `GOLEM__<SETTING>` and `GOLEM_ADVANCED__<SERVICE>__<PATH>` environment variables
+        /// override the file within their channel. Advanced settings override supported settings,
+        /// even when the advanced value comes from the file. The flags below override both.
         #[clap(long, value_name = "FILE")]
         pub config: Option<PathBuf>,
 
         /// Override detected system memory for agent admission and eviction (e.g. 2GiB or 500MB).
-        /// Overrides worker_executor.memory.system_memory_override and
+        /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
         #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]
@@ -3515,6 +3644,24 @@ mod test {
     }
 
     #[test]
+    fn oplog_show_claims_conflicts_only_with_obfuscate() {
+        // An obfuscated export never shows claims.
+        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // Every other output of the oplog takes the flag: the text and structured output, one
+        // page, a search, the HTML export and the live viewer.
+        for allowed in [
+            vec!["--show-claims"],
+            vec!["--show-claims", "--page"],
+            vec!["--show-claims", "--query", "error"],
+            vec!["--show-claims", "--html", "report.html"],
+            vec!["--show-claims", "--serve"],
+        ] {
+            assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
+        }
+    }
+
+    #[test]
     fn oplog_obfuscate_parses_with_from_query_html_serve() {
         for extra in [
             vec!["--from", "5"],
@@ -3599,9 +3746,7 @@ mod test {
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
             &["--trigger", "--stderr"][..],
-            &["--lookup", "--input", "{}"][..],
-            &["--lookup", "--stdin", "-"][..],
-            &["--lookup", "--stderr-output", "errors.bin"][..],
+            &["--lookup"][..],
             &["--output", "result.bin"][..],
             &["--stderr-output", "errors.bin"][..],
         ] {

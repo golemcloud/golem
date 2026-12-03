@@ -43,7 +43,8 @@ fn increment(idempotency_key: InvocationId) -> AgentInvocation {
     AgentInvocation::AgentMethod {
         idempotency_key,
         method_name: "increment".into(),
-        input: data_value!().value().clone(),
+        allow_streams: false,
+        input: data_value!().value().clone().try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
         scope_card: None,
@@ -248,7 +249,7 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
         "the same-key caller received a result before commit"
     );
     assert!(
-        matches!(lookup_while_held, Err(_) | Ok(LookupResult::Pending)),
+        matches!(lookup_while_held, Err(_) | Ok(Ok(LookupResult::Pending))),
         "lookup must block or report Pending before commit, got {lookup_while_held:?}"
     );
     let held = executor.stored_oplog(&id).await;
@@ -269,7 +270,7 @@ async fn finished_commit_receipt_gates_success_and_same_key_result_survives_reco
         }
     );
     assert_eq!(follower?, original);
-    let lookup = worker.lookup_invocation_result(&key).await;
+    let lookup = worker.lookup_invocation_result(&key).await?;
     assert!(matches!(lookup, LookupResult::Complete(Ok(ref result)) if *result == original));
 
     // Phase 5: discard the resident Worker and executor after completion is delivered.
@@ -327,6 +328,15 @@ async fn commit_gate_observes_either_entry_from_both_pair_append_apis(
         .invoke_and_await_agent(&component, &name, "increment", data_value!())
         .await?;
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
+    // The result is delivered at the export's return; the invocation's `AgentInvocationSettled`
+    // follows, and only then does the oplog stay still.
+    executor
+        .wait_for_status(
+            &owned,
+            golem_common::model::AgentStatus::Idle,
+            Duration::from_secs(20),
+        )
+        .await?;
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let oplog = worker.oplog();
 

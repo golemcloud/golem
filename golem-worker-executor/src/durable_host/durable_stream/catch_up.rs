@@ -106,11 +106,12 @@ impl DurableStreamStore {
             .ok_or_else(|| StreamStoreError::CorruptHistory("registered stream has no role".into()))
     }
 
-    /// External ingress and its nested registrations must keep their owner resident.
-    pub(crate) async fn source_wait_can_suspend(
+    /// External ingress and its nested registrations wake their suspended owner when input is
+    /// appended; every other source is produced elsewhere, so its reader rechecks it.
+    pub async fn source_wait_wake(
         &self,
         handle: &DurableStreamHandle,
-    ) -> Result<bool, StreamStoreError> {
+    ) -> Result<SourceWaitWake, StreamStoreError> {
         self.validate_handle(handle).await?;
         let mut stream = handle.stream_id;
         loop {
@@ -127,11 +128,11 @@ impl DurableStreamStore {
                 (
                     StreamSourceKind::ExternalInlineInput,
                     StreamRegistrationRecordCoordinate::Root { .. },
-                ) => return Ok(false),
+                ) => return Ok(SourceWaitWake::OnInput),
                 (
                     StreamSourceKind::AgentHostedInput | StreamSourceKind::InvocationOutput,
                     StreamRegistrationRecordCoordinate::Root { .. },
-                ) => return Ok(true),
+                ) => return Ok(SourceWaitWake::Recheck),
                 (
                     StreamSourceKind::Nested,
                     StreamRegistrationRecordCoordinate::Nested {
@@ -194,6 +195,7 @@ impl DurableStreamStore {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamSegmentSource for DurableStreamStore {
     #[tracing::instrument(name = "durable_stream.read_segment", level = "debug", skip_all)]
     async fn read_segment(
@@ -407,6 +409,7 @@ impl StreamSegmentSource for DurableStreamStore {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl AttachedStreamSegmentSource for DurableStreamStore {
     async fn journal_lag_events(
         &self,
@@ -502,6 +505,15 @@ impl AttachedStreamSegmentSource for DurableStreamStore {
         self.read_attached_segment(attachment, handle, now_millis, after, None)
             .await
     }
+}
+
+/// How a suspended consumer learns that the stream source it waits on has new items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceWaitWake {
+    /// The consumer's own producer appends the external input, and the append wakes the owner.
+    OnInput,
+    /// Another producer writes the source, so the suspended owner resumes to check it again.
+    Recheck,
 }
 
 /// Resumable reader that deduplicates committed history against the subscribed live tail.
