@@ -25,7 +25,6 @@ use golem_common::model::diff::Hash;
 use golem_common::model::environment::EnvironmentId;
 use golem_service_base::grpc::client::GrpcClient;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::codec::CompressionEncoding;
@@ -54,10 +53,45 @@ pub fn configured(config: &ComponentCompilationConfig) -> Arc<dyn ComponentCompi
     }
 }
 
+struct Compilation {
+    environment_id: EnvironmentId,
+    component_id: ComponentId,
+    component_revision: ComponentRevision,
+    wasm_hash: Hash,
+}
+
+enum State {
+    WaitingForPort { pending: Vec<Compilation> },
+    Ready { port: u16 },
+}
+
+enum Event {
+    Enqueue(Compilation),
+    SetPort(u16),
+}
+
+fn transition(state: &mut State, event: Event) -> Vec<(Compilation, u16)> {
+    match event {
+        Event::Enqueue(request) => match state {
+            State::WaitingForPort { pending } => {
+                pending.push(request);
+                Vec::new()
+            }
+            State::Ready { port } => vec![(request, *port)],
+        },
+        Event::SetPort(port) => {
+            let pending = match std::mem::replace(state, State::Ready { port }) {
+                State::WaitingForPort { pending } => pending,
+                State::Ready { .. } => Vec::new(),
+            };
+            pending.into_iter().map(|request| (request, port)).collect()
+        }
+    }
+}
+
 pub struct GrpcComponentCompilationService {
     client: GrpcClient<ComponentCompilationServiceClient<OtelGrpcService<Channel>>>,
-    own_grpc_port: AtomicU16,
-    pending: Mutex<Vec<(EnvironmentId, ComponentId, ComponentRevision, Hash)>>,
+    state: Mutex<State>,
     enqueue_timeout: Duration,
 }
 
@@ -77,42 +111,21 @@ impl GrpcComponentCompilationService {
         );
         Self {
             client,
-            own_grpc_port: AtomicU16::new(0),
-            pending: Mutex::new(Vec::new()),
+            state: Mutex::new(State::WaitingForPort {
+                pending: Vec::new(),
+            }),
             enqueue_timeout: config.enqueue_timeout,
         }
     }
-}
 
-impl Debug for GrpcComponentCompilationService {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ComponentCompilationServiceDefault")
-            .finish()
-    }
-}
-
-#[async_trait]
-#[golem_async_trait::region_simple]
-impl ComponentCompilationService for GrpcComponentCompilationService {
-    async fn enqueue_compilation(
-        &self,
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
-        wasm_hash: Hash,
-    ) {
-        {
-            let mut pending = self.pending.lock().unwrap();
-            if self.own_grpc_port.load(Ordering::Acquire) == 0 {
-                pending.push((environment_id, component_id, component_revision, wasm_hash));
-                return;
-            }
-        }
-        let component_service_port = match self.own_grpc_port.load(Ordering::Acquire) {
-            0 => None,
-            port => Some(port as u32),
-        };
-
+    async fn send_compilation(&self, request: Compilation, port: u16) {
+        let Compilation {
+            environment_id,
+            component_id,
+            component_revision,
+            wasm_hash,
+        } = request;
+        let component_service_port = Some(port as u32);
         let call = self.client.call("enqueue-compilation", move |client| {
             Box::pin(async move {
                 let request = ComponentCompilationRequest {
@@ -159,16 +172,43 @@ impl ComponentCompilationService for GrpcComponentCompilationService {
             .with_label_values(&[outcome])
             .inc();
     }
+}
+
+impl Debug for GrpcComponentCompilationService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentCompilationServiceDefault")
+            .finish()
+    }
+}
+
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl ComponentCompilationService for GrpcComponentCompilationService {
+    async fn enqueue_compilation(
+        &self,
+        environment_id: EnvironmentId,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+        wasm_hash: Hash,
+    ) {
+        let ready = transition(
+            &mut self.state.lock().unwrap(),
+            Event::Enqueue(Compilation {
+                environment_id,
+                component_id,
+                component_revision,
+                wasm_hash,
+            }),
+        );
+        for (request, port) in ready {
+            self.send_compilation(request, port).await;
+        }
+    }
 
     async fn set_own_grpc_port(&self, grpc_port: u16) {
-        let pending = {
-            let mut pending = self.pending.lock().unwrap();
-            self.own_grpc_port.store(grpc_port, Ordering::Release);
-            std::mem::take(&mut *pending)
-        };
-        for (environment_id, component_id, component_revision, wasm_hash) in pending {
-            self.enqueue_compilation(environment_id, component_id, component_revision, wasm_hash)
-                .await;
+        let ready = transition(&mut self.state.lock().unwrap(), Event::SetPort(grpc_port));
+        for (request, port) in ready {
+            self.send_compilation(request, port).await;
         }
     }
 }

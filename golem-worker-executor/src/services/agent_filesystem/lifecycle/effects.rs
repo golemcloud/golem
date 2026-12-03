@@ -110,8 +110,52 @@ fn unreported_usage_goes_to_pressure_recovery(accounting: AgentAccounting) -> bo
     }
 }
 
-/// A failed usage observation returns its own error so startup can retain the permanent cause.
 pub(super) async fn decide_write_effect<Adapter: SandboxFilesystemAdapter>(
+    generation: &FilesystemGeneration<Adapter>,
+    error: &FilesystemStorageError,
+    evidence: EffectEvidence,
+    budget: RetryBudget,
+) -> EffectDecision {
+    try_decide_write_effect(generation, error, evidence, budget)
+        .await
+        .unwrap_or(EffectDecision::Invalidate)
+}
+
+pub(super) enum SeedDecision {
+    Retry(FilesystemStorageError),
+    Fail(Error),
+}
+
+pub(super) async fn decide_seed_failure<Adapter: SandboxFilesystemAdapter>(
+    generation: &FilesystemGeneration<Adapter>,
+    error: FilesystemStorageError,
+    budget: &mut RetryBudget,
+) -> SeedDecision {
+    match try_decide_write_effect(generation, &error, EffectEvidence::NoEffect, *budget).await {
+        Err(source) => SeedDecision::Fail(classify_startup_error(generation, source)),
+        Ok(EffectDecision::RetryAfterProvenNoEffect) if budget.consume() => {
+            SeedDecision::Retry(error)
+        }
+        Ok(EffectDecision::ReturnFailure(cause)) => {
+            SeedDecision::Fail(classified_error(cause, error))
+        }
+        Ok(EffectDecision::ReclaimCapacityThenRetry) => {
+            SeedDecision::Fail(Error::PhysicalCapacity(error))
+        }
+        Ok(
+            EffectDecision::Invalidate
+            | EffectDecision::RetryAfterProvenNoEffect
+            | EffectDecision::RetryUnwrittenSuffix
+            | EffectDecision::Succeed,
+        ) => {
+            generation.invalidate();
+            SeedDecision::Fail(Error::Sandbox(error))
+        }
+    }
+}
+
+/// A failed usage observation returns its own error so seeding can retain the permanent cause.
+async fn try_decide_write_effect<Adapter: SandboxFilesystemAdapter>(
     generation: &FilesystemGeneration<Adapter>,
     error: &FilesystemStorageError,
     evidence: EffectEvidence,
@@ -189,9 +233,7 @@ pub(super) async fn decide_resize_effect<Adapter: SandboxFilesystemAdapter>(
     growing: bool,
 ) -> EffectDecision {
     if growing {
-        decide_write_effect(generation, error, evidence, budget)
-            .await
-            .unwrap_or(EffectDecision::Invalidate)
+        decide_write_effect(generation, error, evidence, budget).await
     } else {
         decide_generation_effect(generation, error, evidence, budget).await
     }
