@@ -510,11 +510,21 @@ impl BenchmarkSuite {
     pub fn fixture_names(&self) -> std::collections::BTreeSet<&'static str> {
         let mut fixtures = std::collections::BTreeSet::new();
         for benchmark in &self.benchmarks {
+            if benchmark.name == "postgres-uuidv8" {
+                continue;
+            }
             if benchmark.name == "throughput-large-input-effect" {
                 fixtures.insert(super::languages::EFFECT.fixture);
                 continue;
             }
             if let Some(sdk) = super::languages::Sdk::for_entry(&benchmark.name) {
+                if benchmark.name.starts_with("recovery-")
+                    || benchmark.name.starts_with("warm-start-")
+                    || benchmark.name.starts_with("deploy-api-cached-")
+                {
+                    fixtures.insert(sdk.recovery_fixture().0);
+                    continue;
+                }
                 fixtures.insert(sdk.language().fixture);
                 if benchmark.name.starts_with("streaming-tool-") {
                     fixtures.insert("golem_it_tool_streaming_rust_provider_release");

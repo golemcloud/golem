@@ -34,6 +34,36 @@ Regression/history/waiver/Slack policy belongs to the results reader, not the me
 harness. See
 [CI analysis](ci-benchmark-analysis.md) and [paired comparisons](paired-benchmarks.md).
 
+## Opt-in lifecycle and Postgres suites
+
+`recovery.yaml` defines workload version 1 on one spawned executor with cached compilation
+and Postgres primary oplog storage. Per SDK it contains five restart points for each of
+full replay, application snapshot, and application plus filesystem snapshot; one unload
+at the center point for each source; a warm start; and a cached API deploy. The SDK suffix
+uses the existing selection mechanism. The recovery setup raises the primary oplog archive
+threshold above the largest point and inspects committed records without reading snapshot
+payloads. Unload uses real measured memory admission with an isolated process RSS probe,
+a logical 2 GiB shared module reservation, and a ceiling pinned between the observed
+one- and two-agent reservations. The case will not start its timer unless the sibling
+displaces exactly one idle resident and releases its own reservation before target demand.
+
+Only run measurements in a separately approved GitHub Actions job, without publication.
+Use the usual benchmark bundle and spawned-suite arguments, replacing `ci.yaml` with the
+opt-in suite. Invoke the whole recovery suite through `bash
+integration-tests/benchmark_suites/with-recovery-xfs.sh` followed by the benchmark binary
+and its arguments. The Linux runner needs `xfsprogs`, `sudo`, and loop mounts. The wrapper
+requires a real reflink clone before starting the harness and unmounts on exit; it does not
+substitute another filesystem if preflight fails. The durable snapshot repository uses
+the spawned benchmark's blob root outside the mount. For an authorized single replay,
+application, warm, or deploy entry, the XFS mount is not required.
+
+`postgres-uuidv8.yaml` is separate. It creates an isolated Postgres 17 instance and loads
+ten million entries through the production `IndexedStorage` adapter before recording
+samples. Leave it out of any periodic suite until an authorized run establishes its runtime
+and disk budget. Use `--run-deadline-secs` to set a job-appropriate bound for the first
+iteration, which includes the untimed preload. A failed or cancelled preload invalidates
+that context. Neither opt-in suite changes daily scheduling or publication.
+
 ## Acceptance sequence
 
 Complete offline verification and merge the schema-2 reader, converted history and writer

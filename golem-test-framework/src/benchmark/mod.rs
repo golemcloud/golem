@@ -256,6 +256,14 @@ pub trait Benchmark: Send + Sync + Sized + 'static {
     fn name() -> &'static str;
     fn description() -> &'static str;
 
+    fn result_name(_item: &BenchmarkSuiteItem) -> &str {
+        Self::name()
+    }
+
+    fn validate_item(_item: &BenchmarkSuiteItem) -> BenchmarkResultValue {
+        Ok(())
+    }
+
     async fn create_benchmark_context(
         mode: &TestMode,
         verbosity: Level,
@@ -455,13 +463,17 @@ impl<B: Benchmark> BenchmarkApi for B {
                 &recorder,
                 "setup-context",
                 Duration::from_secs(300),
-                B::create_benchmark_context(
-                    mode,
-                    verbosity,
-                    cluster_size,
-                    item.disable_compilation_cache.unwrap_or_default(),
-                    otlp,
-                ),
+                async {
+                    B::validate_item(item)?;
+                    B::create_benchmark_context(
+                        mode,
+                        verbosity,
+                        cluster_size,
+                        item.disable_compilation_cache.unwrap_or_default(),
+                        otlp,
+                    )
+                    .await
+                },
             )
             .await;
             let Some(context) = context else {
@@ -511,9 +523,9 @@ impl<B: Benchmark> BenchmarkApi for B {
             measurement_environment,
             ceiling: None,
             name: if item.disable_compilation_cache.unwrap_or_default() {
-                format!("{}-no-cache", B::name())
+                format!("{}-no-cache", B::result_name(item))
             } else {
-                B::name().to_string()
+                B::result_name(item).to_string()
             },
             description: B::description().to_string(),
             runs,
