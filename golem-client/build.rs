@@ -45,6 +45,14 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::account::AccountCreation",
             ),
             (
+                "AccountDeletionHold",
+                "golem_common::model::account::AccountDeletionHold",
+            ),
+            (
+                "AccountDeletionHoldCreation",
+                "golem_common::model::account::AccountDeletionHoldCreation",
+            ),
+            (
                 "AccountSetPlan",
                 "golem_common::model::account::AccountSetPlan",
             ),
@@ -249,6 +257,12 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "RetryPolicyUpdate",
                 "golem_common::model::retry_policy::RetryPolicyUpdate",
             ),
+            ("Volume", "golem_common::base_model::volume::Volume"),
+            ("VolumeConfig", "golem_common::base_model::volume::VolumeConfig"),
+            ("VolumeConfigInput", "golem_common::base_model::volume::VolumeConfigInput"),
+            ("VolumeKind", "golem_common::base_model::volume::VolumeKind"),
+            ("VolumeCreation", "golem_common::base_model::volume::VolumeCreation"),
+            ("VolumeUpdate", "golem_common::base_model::volume::VolumeUpdate"),
             // auth
             ("Token", "golem_common::model::auth::Token"),
             ("TokenCreation", "golem_common::model::auth::TokenCreation"),
