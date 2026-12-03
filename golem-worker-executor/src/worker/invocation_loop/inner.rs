@@ -574,6 +574,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         {
             return outcome;
         }
+        let completed_before = self
+            .parent
+            .get_last_known_status()
+            .await
+            .invocations_since_snapshot;
         let start = async {
             let mut store = self.store.lock().await;
             let mut invocation = Invocation {
@@ -605,7 +610,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         if start_in != StartIn::Serial && self.busy.is_empty() {
             self.store.lock().await.data().set_suspended();
         }
-        self.after_external_invocation(outcome).await
+        let completed = self
+            .parent
+            .get_last_known_status()
+            .await
+            .invocations_since_snapshot
+            > completed_before;
+        self.after_external_invocation(outcome, completed).await
     }
 
     /// What the loop does after an external durable invocation ended with `outcome`: counts it
@@ -614,10 +625,18 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub(super) async fn after_external_invocation(
         &mut self,
         outcome: CommandOutcome,
+        completed: bool,
     ) -> CommandOutcome {
         match outcome {
             CommandOutcome::Continue => {
-                self.on_external_invocation_completed().await;
+                if completed
+                    || !matches!(
+                        self.parent.snapshot_policy(),
+                        SnapshotPolicy::EveryNInvocation { .. }
+                    )
+                {
+                    self.on_external_invocation_completed().await;
+                }
                 // Fairness: after completing one external durable
                 // invocation, yield to the scheduler so other same-account
                 // agents get a chance to run. The worker will self-wake
