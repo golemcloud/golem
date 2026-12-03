@@ -349,8 +349,11 @@ test("real shell cold/warm/check cycles cover every language, benchmarks and fai
     [...m[1]!.matchAll(/"([^"]+)"/g)].map((v) => v[1]!)
   )
   for (const app of declarations.flat()) await write(`test-components/${app}/golem.yaml`, `app: ${app}`)
-  for (const sdk of ["scala", "moonbit", "go"]) {
-    await write(`test-components/benchmarks/benchmark-agent-${sdk}/golem.yaml`, `app: benchmark-agent-${sdk}`)
+  const benchmarkApps = ["agent", "recovery"].flatMap((kind) =>
+    ["scala", "moonbit", "go"].map((sdk) => `benchmark-${kind}-${sdk}`)
+  )
+  for (const app of benchmarkApps) {
+    await write(`test-components/benchmarks/${app}/golem.yaml`, `app: ${app}`)
   }
   for (
     const directory of [
@@ -378,8 +381,8 @@ if [[ "$*" == *"--skip-check"* ]]; then
 fi
 if [[ "$*" == *"exec copy"* ]]; then
  printf 'compiled:%s' "\${PWD##*/}" > "../\${PWD##*/}.wasm"
- if [[ "$*" =~ benchmark-agent-(scala|moonbit|go) ]]; then
-  printf 'compiled:%s' "\${BASH_REMATCH[1]}" > "../benchmark_agent_\${BASH_REMATCH[1]}.wasm"
+ if [[ "$*" =~ benchmark-(agent|recovery)-(scala|moonbit|go) ]]; then
+  printf 'compiled:%s' "\${BASH_REMATCH[2]}" > "../benchmark_\${BASH_REMATCH[1]}_\${BASH_REMATCH[2]}.wasm"
  fi
  case "\${PWD##*/}" in *scala*|*moonbit*)
   name="golem_it_\${PWD##*/}"
@@ -435,6 +438,9 @@ fi
   await shell("benchmarks", "rebuild")
   const cold = await exports()
   expect(Object.keys(cold).length).toBeGreaterThan(30)
+  for (const app of benchmarkApps) {
+    expect(cold[`${app.replaceAll("-", "_")}.wasm`]).toBe(`compiled:${app.split("-").at(-1)}`)
+  }
   expect(cold["golem_it_agent_sdk_moonbit.wasm"]).toBe("compiled")
   expect(cold["golem_it_agent_sdk_moonbit_gc.wasm"]).toBe("compiled-gc")
   for (
@@ -453,8 +459,12 @@ fi
   await shell("check")
   await shell("benchmarks", "check")
   const lines = (await fs.readFile(events, "utf8")).trim().split("\n")
-  expect(lines.length).toBe(declarations.flat().length + 9)
+  expect(lines.length).toBe(declarations.flat().length + 2 * benchmarkApps.length + 3)
   expect(lines.every((line) => line.includes("--step check"))).toBe(true)
+  for (const app of benchmarkApps) {
+    const call = `benchmarks:-A ${app}/golem.yaml build --step check --yes`
+    expect(lines.filter((line) => line === call)).toEqual([call, call])
+  }
   await write("test-components/agent-sdk-go/golem.yaml", "changed")
   env.FAIL_APP = "agent-sdk-go"
   await expect(shell("go", "rebuild")).rejects.toThrow("(7)")

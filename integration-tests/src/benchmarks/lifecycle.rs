@@ -317,155 +317,6 @@ fn expected_checksum(size: u32, turn: u32) -> u32 {
     hash
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-    use golem_test_framework::benchmark::{BenchmarkApi, BenchmarkSuite, MeasurementEnvironment};
-    use golem_test_framework::config::BenchmarkCliParameters;
-    use std::collections::BTreeSet;
-    use test_r::test;
-
-    #[test]
-    fn recovery_suite_covers_each_sdk_and_matches_series_identity() {
-        let suite: BenchmarkSuite =
-            serde_yaml::from_str(include_str!("../../benchmark_suites/recovery.yaml")).unwrap();
-        suite.validate_entry_names().unwrap();
-        assert_eq!(suite.benchmarks.len(), 120);
-        assert_eq!(
-            suite.fixture_names(),
-            Sdk::ALL
-                .into_iter()
-                .map(|sdk| sdk.recovery_fixture().0)
-                .collect::<BTreeSet<_>>()
-        );
-        for sdk in Sdk::ALL {
-            let items = suite
-                .benchmarks
-                .iter()
-                .filter(|item| Sdk::for_entry(&item.name) == Some(sdk))
-                .collect::<Vec<_>>();
-            assert_eq!(items.len(), 20);
-            for source in ["app", "replay", "filesystem"] {
-                let unload = format!(
-                    "recovery-unload-{source}-oplog1000-state1024-{}",
-                    sdk.suffix()
-                );
-                assert!(items.iter().any(|item| item.name == unload
-                    && item.size == [1024]
-                    && item.length == [1000]));
-                for (length, size) in [
-                    (100, 1024),
-                    (1000, 1024),
-                    (10000, 1024),
-                    (1000, 1_048_576),
-                    (1000, 16_777_216),
-                ] {
-                    let name = format!(
-                        "recovery-restart-{source}-oplog{length}-state{size}-{}",
-                        sdk.suffix()
-                    );
-                    assert!(items.iter().any(|item| item.name == name
-                        && item.size == [size]
-                        && item.length == [length]));
-                }
-            }
-            assert!(
-                items
-                    .iter()
-                    .all(|item| item.version == 1 && item.cluster_size == [1])
-            );
-        }
-    }
-
-    #[test]
-    async fn result_keeps_declared_lifecycle_name() {
-        let cli =
-            BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "unused", "spawned"]);
-        let mode = cli.benchmark_config.mode();
-        let mut item: BenchmarkSuiteItem = serde_yaml::from_str(
-            "{name: recovery-unload-app-oplog1000-state1024-go, version: 1, iterations: 3, clusterSize: [1], size: [1024], length: [1000]}",
-        ).unwrap();
-        // Exercise result construction without starting services or recording samples.
-        item.cluster_size.clear();
-        let environment = MeasurementEnvironment::for_mode(mode).unwrap();
-        let result = Lifecycle::<1, 5, true>::run_benchmark_internal(
-            mode,
-            Level::ERROR,
-            &item,
-            environment,
-            false,
-        )
-        .await;
-        assert_eq!(result.name, item.name);
-        assert_eq!(result.entry_version, 1);
-        assert!(result.runs.is_empty());
-    }
-
-    #[test]
-    fn checkpoint_cadence_rejects_short_suffix_from_wrong_policy() {
-        use golem_common::model::oplog::OplogPayload;
-        use golem_common::model::{InvocationId, Timestamp};
-
-        let constructor = InvocationId(uuid::Uuid::new_v4());
-        let history = |cadence| {
-            let mut entries = vec![OplogEntry::AgentInvocationSettled {
-                timestamp: Timestamp::now_utc(),
-                invocation_id: constructor,
-                consumed_fuel: 0,
-            }];
-            for n in 1..=25 {
-                entries.push(OplogEntry::AgentInvocationSettled {
-                    timestamp: Timestamp::now_utc(),
-                    invocation_id: InvocationId(uuid::Uuid::from_u128(n as u128)),
-                    consumed_fuel: 0,
-                });
-                if (n + 1) % cadence == 0 {
-                    entries.push(OplogEntry::Snapshot {
-                        timestamp: Timestamp::now_utc(),
-                        data: OplogPayload::Inline(Box::new(vec![42])),
-                        mime_type: "application/octet-stream".into(),
-                        active_cards: vec![],
-                        wallet_generation: 0,
-                        filesystem_snapshot: None,
-                        bootstrap: None,
-                    });
-                }
-            }
-            (1..).zip(entries).collect::<Vec<_>>()
-        };
-        let valid = history(10);
-        assert!(matches!(
-            ReplaySpan::from_history(&valid, 1, 25, constructor),
-            Ok(Some(ReplaySpan::Snapshot { cut: 22, .. }))
-        ));
-        assert!(ReplaySpan::from_history(&history(5), 1, 25, constructor).is_err());
-        assert!(ReplaySpan::from_history(&valid[1..], 1, 25, constructor).is_err());
-    }
-
-    #[test]
-    fn replay_scan_evidence_rejects_bootstrap_only_and_full_fallback() {
-        let span = ReplaySpan::Snapshot {
-            cut: 87,
-            bootstrap_initial: 1,
-            bootstrap_snapshot: 0,
-        };
-        let mut observed = RecoveryCounts {
-            initial_entries: 1,
-            snapshot_entries: 14,
-            compilations: 0,
-            filesystem_restored: 0,
-            filesystem_failed: 0,
-        };
-        assert!(span.check(&observed, 100, 104).is_ok());
-        observed.snapshot_entries = 0;
-        assert!(span.check(&observed, 100, 104).is_err());
-        observed.initial_entries = 102;
-        assert!(span.check(&observed, 100, 104).is_err());
-        assert!(ReplaySpan::Full.check(&observed, 100, 104).is_ok());
-    }
-}
-
 #[async_trait]
 impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
     for Lifecycle<SOURCE, SDK, UNLOAD>
@@ -482,6 +333,36 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
 
     fn result_name(item: &BenchmarkSuiteItem) -> &str {
         &item.name
+    }
+
+    fn validate_item(item: &BenchmarkSuiteItem) -> BenchmarkResultValue {
+        if SOURCE >= 3 || UNLOAD {
+            return Ok(());
+        }
+        let point = item.name.split('-').collect::<Vec<_>>();
+        let expected = match point.as_slice() {
+            ["recovery", "restart", _, length, size, _] => length
+                .strip_prefix("oplog")
+                .and_then(|length| length.parse::<usize>().ok())
+                .zip(
+                    size.strip_prefix("state")
+                        .and_then(|size| size.parse::<usize>().ok()),
+                ),
+            _ => None,
+        };
+        if let Some((length, size)) = expected
+            && item.length == [length]
+            && item.size == [size]
+        {
+            return Ok(());
+        }
+        Err(error(
+            "setup-context",
+            format_args!(
+                "{} requires the oplog length and state size in its series name",
+                item.name
+            ),
+        ))
     }
 
     async fn create_benchmark_context(
@@ -1147,5 +1028,179 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
         );
         recorder.duration(&ResultKey::primary("upload-to-first-response"), elapsed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use golem_test_framework::benchmark::{BenchmarkApi, BenchmarkSuite, MeasurementEnvironment};
+    use golem_test_framework::config::BenchmarkCliParameters;
+    use std::collections::BTreeSet;
+    use test_r::test;
+
+    #[test]
+    async fn restart_rejects_another_valid_point_under_the_wrong_name() {
+        let cli =
+            BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "unused", "spawned"]);
+        let mode = cli.benchmark_config.mode();
+        let mut item: BenchmarkSuiteItem = serde_yaml::from_str(
+            "{name: recovery-restart-replay-oplog100-state1024-rust, version: 1, iterations: 1, clusterSize: [1], size: [1024], length: [100]}",
+        ).unwrap();
+        assert!(Lifecycle::<0>::validate_item(&item).is_ok());
+        item.length = vec![10_000];
+        let environment = MeasurementEnvironment::for_mode(mode).unwrap();
+        let result =
+            Lifecycle::<0>::run_benchmark_internal(mode, Level::ERROR, &item, environment, false)
+                .await;
+        let run = &result.results[0];
+        assert!(run.duration_results.is_empty());
+        assert!(
+            run.failures
+                .values()
+                .flat_map(|failure| &failure.samples)
+                .any(|sample| sample
+                    .contains("requires the oplog length and state size in its series name"))
+        );
+    }
+
+    #[test]
+    fn recovery_suite_covers_each_sdk_and_matches_series_identity() {
+        let suite: BenchmarkSuite =
+            serde_yaml::from_str(include_str!("../../benchmark_suites/recovery.yaml")).unwrap();
+        suite.validate_entry_names().unwrap();
+        assert_eq!(suite.benchmarks.len(), 120);
+        assert_eq!(
+            suite.fixture_names(),
+            Sdk::ALL
+                .into_iter()
+                .map(|sdk| sdk.recovery_fixture().0)
+                .collect::<BTreeSet<_>>()
+        );
+        for sdk in Sdk::ALL {
+            let items = suite
+                .benchmarks
+                .iter()
+                .filter(|item| Sdk::for_entry(&item.name) == Some(sdk))
+                .collect::<Vec<_>>();
+            assert_eq!(items.len(), 20);
+            for source in ["app", "replay", "filesystem"] {
+                let unload = format!(
+                    "recovery-unload-{source}-oplog1000-state1024-{}",
+                    sdk.suffix()
+                );
+                assert!(items.iter().any(|item| item.name == unload
+                    && item.size == [1024]
+                    && item.length == [1000]));
+                for (length, size) in [
+                    (100, 1024),
+                    (1000, 1024),
+                    (10000, 1024),
+                    (1000, 1_048_576),
+                    (1000, 16_777_216),
+                ] {
+                    let name = format!(
+                        "recovery-restart-{source}-oplog{length}-state{size}-{}",
+                        sdk.suffix()
+                    );
+                    assert!(items.iter().any(|item| item.name == name
+                        && item.size == [size]
+                        && item.length == [length]));
+                }
+            }
+            assert!(
+                items
+                    .iter()
+                    .all(|item| item.version == 1 && item.cluster_size == [1])
+            );
+        }
+    }
+
+    #[test]
+    async fn result_keeps_declared_lifecycle_name() {
+        let cli =
+            BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "unused", "spawned"]);
+        let mode = cli.benchmark_config.mode();
+        let mut item: BenchmarkSuiteItem = serde_yaml::from_str(
+            "{name: recovery-unload-app-oplog1000-state1024-go, version: 1, iterations: 3, clusterSize: [1], size: [1024], length: [1000]}",
+        ).unwrap();
+        // Exercise result construction without starting services or recording samples.
+        item.cluster_size.clear();
+        let environment = MeasurementEnvironment::for_mode(mode).unwrap();
+        let result = Lifecycle::<1, 5, true>::run_benchmark_internal(
+            mode,
+            Level::ERROR,
+            &item,
+            environment,
+            false,
+        )
+        .await;
+        assert_eq!(result.name, item.name);
+        assert_eq!(result.entry_version, 1);
+        assert!(result.runs.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_cadence_rejects_short_suffix_from_wrong_policy() {
+        use golem_common::model::oplog::OplogPayload;
+        use golem_common::model::{InvocationId, Timestamp};
+
+        let constructor = InvocationId(uuid::Uuid::new_v4());
+        let history = |cadence| {
+            let mut entries = vec![OplogEntry::AgentInvocationSettled {
+                timestamp: Timestamp::now_utc(),
+                invocation_id: constructor,
+                consumed_fuel: 0,
+            }];
+            for n in 1..=25 {
+                entries.push(OplogEntry::AgentInvocationSettled {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: InvocationId(uuid::Uuid::from_u128(n as u128)),
+                    consumed_fuel: 0,
+                });
+                if (n + 1) % cadence == 0 {
+                    entries.push(OplogEntry::Snapshot {
+                        timestamp: Timestamp::now_utc(),
+                        data: OplogPayload::Inline(Box::new(vec![42])),
+                        mime_type: "application/octet-stream".into(),
+                        active_cards: vec![],
+                        wallet_generation: 0,
+                        filesystem_snapshot: None,
+                        bootstrap: None,
+                    });
+                }
+            }
+            (1..).zip(entries).collect::<Vec<_>>()
+        };
+        let valid = history(10);
+        assert!(matches!(
+            ReplaySpan::from_history(&valid, 1, 25, constructor),
+            Ok(Some(ReplaySpan::Snapshot { cut: 22, .. }))
+        ));
+        assert!(ReplaySpan::from_history(&history(5), 1, 25, constructor).is_err());
+        assert!(ReplaySpan::from_history(&valid[1..], 1, 25, constructor).is_err());
+    }
+
+    #[test]
+    fn replay_scan_evidence_rejects_bootstrap_only_and_full_fallback() {
+        let span = ReplaySpan::Snapshot {
+            cut: 87,
+            bootstrap_initial: 1,
+            bootstrap_snapshot: 0,
+        };
+        let mut observed = RecoveryCounts {
+            initial_entries: 1,
+            snapshot_entries: 14,
+            compilations: 0,
+            filesystem_restored: 0,
+            filesystem_failed: 0,
+        };
+        assert!(span.check(&observed, 100, 104).is_ok());
+        observed.snapshot_entries = 0;
+        assert!(span.check(&observed, 100, 104).is_err());
+        observed.initial_entries = 102;
+        assert!(span.check(&observed, 100, 104).is_err());
+        assert!(ReplaySpan::Full.check(&observed, 100, 104).is_ok());
     }
 }
