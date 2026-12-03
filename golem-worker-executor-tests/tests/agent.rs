@@ -39,7 +39,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentMetadata, AgentStatus, IdempotencyKey,
-    InvocationId, InvocationRequestKey, OwnedAgentId, ShardAssignment, ShardId,
+    InvocationId, InvocationRequestKey, NUMBER_OF_SHARDS, OwnedAgentId, ShardAssignment, ShardId,
 };
 use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
 use golem_common::schema::multimodal::{self, StandardPart};
@@ -1988,7 +1988,10 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
 
     tokio::time::sleep(DELAYED_SCHEDULE_WINDOW).await;
     assert_eq!(executor.get_worker_metadata_opt(&worker_id).await?, None);
-    let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
+    let assignment = ShardAssignment::unexpiring(
+        NUMBER_OF_SHARDS,
+        (0..NUMBER_OF_SHARDS as i64).map(ShardId::new),
+    );
     assert_eq!(
         scheduler
             .count_due(jiff::Timestamp::now() + SCHEDULER_HORIZON, &assignment)
