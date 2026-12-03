@@ -161,6 +161,32 @@ export const requireTables = (tables: ReadonlyArray<string>): Effect.Effect<void
   })
 
 /**
+ * Fails unless the role of the app can read every table of `tables` in the schema of the app. A
+ * table that `migrate` created after the last run of the grants of the roles exists, but the role
+ * has no privilege on it. Without this check, the app starts and then fails at each query of it.
+ */
+export const requireReadable = (tables: ReadonlyArray<string>): Effect.Effect<void, SchemaError, Database> =>
+  Effect.gen(function* () {
+    const { pool, schema } = yield* Database
+    const result = yield* Effect.tryPromise({
+      try: () =>
+        pool.query<{ table_name: string }>(
+          `SELECT t AS table_name FROM unnest($2::text[]) AS t
+            WHERE NOT has_table_privilege(format('%I.%I', $1::text, t), 'SELECT')
+            ORDER BY t`,
+          [schema, tables]
+        ),
+      catch: (error) => new SchemaError({ reason: error instanceof Error ? error.message : String(error) })
+    })
+    const unreadable = result.rows.map((row) => row.table_name)
+    if (unreadable.length > 0) {
+      return yield* new SchemaError({
+        reason: `the role of the app cannot read ${unreadable.map((table) => `${schema}.${table}`).join(", ")}. Grant the role its privileges on the table first`
+      })
+    }
+  })
+
+/**
  * Fails unless every column of `columns`, a table and a column, exists in the schema of the app.
  * `migrate` creates a table only when it does not exist, so it does not add a column to a table
  * that has one; the owner of the schema changes such a table by hand. The catalog shows every

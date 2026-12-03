@@ -16,7 +16,8 @@ import { migrate, RegistryDatabase, type Workload } from "./registry.ts"
 import { dropSchema, queryPool, testConfig } from "./support.ts"
 
 /**
- * The tables of Better Auth, of the Polar subscriptions, orders and checkouts, of the overage
+ * The tables of Better Auth, of the Polar subscriptions, orders and checkouts, of the settlement
+ * checkouts, of the overage
  * settlements, of the usage push, of the cleanup, of the deletion holds, and of the usage
  * settlements and their history, in the order of their names.
  */
@@ -30,6 +31,7 @@ const appTables = [
   "polar_subscriptions",
   "polar_webhook_deliveries",
   "session",
+  "settlement_checkouts",
   "usage_events",
   "usage_settlement_history",
   "usage_settlements",
@@ -255,6 +257,19 @@ describe("database roles", () => {
       ).rejects.toThrow(/permission denied/)
       await expect(client.query("SELECT 1 FROM usage_settlement_history")).rejects.toThrow(/permission denied/)
     })
+  })
+
+  it("refuses to start the web app and the cleanup when their roles cannot read settlement_checkouts", async () => {
+    const table = `"${registry.ownerConfig.db.schema}".settlement_checkouts`
+    const unreadable = `the role of the app cannot read ${registry.ownerConfig.db.schema}.settlement_checkouts.`
+    await registry.admin.query(`REVOKE ALL ON ${table} FROM "${registry.roles.web}", "${registry.roles.cleanup}"`)
+    try {
+      await expect(startWebApp(registry.configs.web)).rejects.toThrow(unreadable)
+      await expect(cleanup(registry.configs.cleanup)).rejects.toThrow(unreadable)
+    } finally {
+      await registry.admin.query(`GRANT SELECT, INSERT, UPDATE ON ${table} TO "${registry.roles.web}"`)
+      await registry.admin.query(`GRANT SELECT ON ${table} TO "${registry.roles.cleanup}"`)
+    }
   })
 
   it("starts the web app, the usage push and the cleanup with the grants of their roles", async () => {

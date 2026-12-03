@@ -207,19 +207,30 @@ export const makeHandler = Effect.gen(function* () {
       )
     }
     const currency = data.currency
-    if (!isCurrency(currency)) {
-      return unsupportedCurrency("Ignored a settlement order in a currency that the app has no prices for", {
-        golemAccountId: accountId,
-        settlementOrderId: data.id,
-        currency
-      })
-    }
     const listed = String(data.metadata?.[SETTLED_ORDERS_METADATA_KEY] ?? "")
       .split(",")
       .filter((orderId) => orderId !== "")
+    // Polar has the payment, so the settlement checkout of this order takes no payment more. The
+    // app handles it after it records the settlement, or refuses the payment, so that the
+    // settlement route then offers a new checkout of the debt. When a step before fails, Polar
+    // delivers the webhook again, and until then the route waits for it. Only the checkout of this
+    // order: a later checkout of the same orders can still be open.
+    const markHandled =
+      typeof data.checkout_id === "string"
+        ? subscriptions.markSettlementCheckoutHandled(accountId, data.checkout_id)
+        : Effect.logWarning("A paid settlement order has no checkout").pipe(
+            Effect.annotateLogs({ golemAccountId: accountId, settlementOrderId: data.id })
+          )
     return subscriptions.withAccountLock(
       accountId,
       Effect.gen(function* () {
+        if (!isCurrency(currency)) {
+          return yield* unsupportedCurrency("Ignored a settlement order in a currency that the app has no prices for", {
+            golemAccountId: accountId,
+            settlementOrderId: data.id,
+            currency
+          })
+        }
         const accountSubscriptions = yield* subscriptions.ofAccount(accountId, config.polar.productId)
         const unpaid = yield* subscriptions.unpaidOrders(accountId, config.polar.productId)
         const owed = Settlement.owedOrders(accountSubscriptions, unpaid).filter((order) =>
@@ -275,8 +286,11 @@ export const makeHandler = Effect.gen(function* () {
             })
           )
         }
-        yield* settlement.reconcile(accountId, new Date())
-      })
+      }).pipe(
+        Effect.andThen(markHandled),
+        Effect.andThen(Effect.suspend(() => settlement.reconcile(accountId, new Date()))),
+        Effect.asVoid
+      )
     )
   }
 

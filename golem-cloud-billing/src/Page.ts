@@ -185,6 +185,17 @@ export type OverageNotice = "on" | "off" | "not-eligible"
  */
 const usageModeDelay = "5 minutes"
 
+/**
+ * Why the person must wait before a settlement, from the settlement checkouts of the account:
+ * Polar has the payment of one and the app has not handled its webhook (`paid`), one charges other
+ * terms and takes payments until `until` (`stale`), or one is past its expiry and Polar has not
+ * closed it yet (`closing`).
+ */
+export type SettlementWait =
+  | { readonly kind: "paid" }
+  | { readonly kind: "stale"; readonly until: Date }
+  | { readonly kind: "closing" }
+
 export interface SignedInPageOptions {
   readonly email: string
   readonly golemAccountId: string
@@ -207,10 +218,10 @@ export interface SignedInPageOptions {
    */
   readonly planAfterSettlement: "paid" | "free" | undefined
   /**
-   * Polar has redirected back after the payment of a settlement, and the app has not recorded the
-   * settlement of its orders yet.
+   * Why a click cannot start a settlement now, from the settlement checkouts of the account;
+   * `undefined` when it can.
    */
-  readonly settlementPending: boolean
+  readonly settlementWait?: SettlementWait | undefined
   readonly cliCommand: string
   /**
    * The monthly usage mode and the usage of an account on the paid, free or default plan;
@@ -266,10 +277,34 @@ const planHero = (options: SignedInPageOptions) => {
           ${portalForm("Manage billing")}
         </div>`
     case "suspended":
-      if (options.settlementPending) {
+      if (options.settlementWait?.kind === "paid") {
         return html`<span class="eyebrow">Your plan</span>
         <h1>Polar has your payment</h1>
         <p class="lead">Golem records the payment within one minute. Reload the page to see your plan.</p>`
+      }
+      if (
+        options.settlementWait?.kind === "stale" &&
+        options.settlement !== undefined &&
+        canSettle(options.plan, options.settlement)
+      ) {
+        return html`<span class="eyebrow">Your plan</span>
+        <h1>Suspended</h1>
+        <p class="alert" role="alert">An earlier checkout for paid overage is open until ${longDateTime.format(options.settlementWait.until)} UTC. It is for other invoices or another amount than you owe now, so do not pay it. After that time, settle ${minorUnits(options.settlement.currency, options.settlement.amount)} here.</p>
+        <div class="actions">
+          ${portalForm("Billing history")}
+        </div>`
+      }
+      if (
+        options.settlementWait?.kind === "closing" &&
+        options.settlement !== undefined &&
+        canSettle(options.plan, options.settlement)
+      ) {
+        return html`<span class="eyebrow">Your plan</span>
+        <h1>Suspended</h1>
+        <p class="alert" role="alert">An earlier checkout for paid overage has expired, and Polar has not closed it yet. Polar closes it within 15 minutes. Then reload the page to settle ${minorUnits(options.settlement.currency, options.settlement.amount)} here.</p>
+        <div class="actions">
+          ${portalForm("Billing history")}
+        </div>`
       }
       if (options.settlement !== undefined && canSettle(options.plan, options.settlement)) {
         return html`<span class="eyebrow">Your plan</span>
