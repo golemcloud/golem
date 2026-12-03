@@ -1538,13 +1538,14 @@ export const s = {
     if (entries.length === 0) throw new TypeError('A variant requires named cases');
     return marker(
       (input) => {
-        if (input === null || typeof input !== 'object' || !('tag' in input))
-          return fail('Expected { tag, val }');
-        const entry = entries.find(([name]) => name === input.tag);
+        if (!hasDeclaredField(input, 'tag')) return fail('Expected { tag, val }');
+        const entry = entries.find(([name]) => name === readDeclaredField(input, 'tag'));
         if (!entry) return fail('Unknown variant case');
         if (!entry[1])
-          return 'val' in input ? fail('Payloadless case has a payload') : ok(input as never);
-        const result = entry[1]['~standard'].validate('val' in input ? input.val : undefined);
+          return hasDeclaredField(input, 'val')
+            ? fail('Payloadless case has a payload')
+            : ok(input as never);
+        const result = entry[1]['~standard'].validate(readDeclaredField(input, 'val'));
         if (result instanceof Promise) return fail('Variant validation must be synchronous');
         return result.issues ? result : ok({ tag: entry[0], val: result.value } as never);
       },
@@ -1558,11 +1559,11 @@ export const s = {
             ),
           },
           toValue: (input) => {
-            const value = input as { tag: string; val?: unknown };
-            const index = entries.findIndex(([name]) => name === value.tag);
+            const index = entries.findIndex(([name]) => name === readDeclaredField(input, 'tag'));
             if (index < 0) throw new TypeError('Unknown variant case');
-            if (!codecs[index] && 'val' in value) throw new TypeError('Unexpected variant payload');
-            return v.variant(index, codecs[index]?.toValue(value.val));
+            if (!codecs[index] && hasDeclaredField(input, 'val'))
+              throw new TypeError('Unexpected variant payload');
+            return v.variant(index, codecs[index]?.toValue(readDeclaredField(input, 'val')));
           },
           fromValue: (value) => {
             if (
@@ -1588,15 +1589,16 @@ export const s = {
   enum: <const Names extends readonly string[]>(names: Names): MarkerSchema<Names[number]> => {
     if (names.length === 0 || new Set(names).size !== names.length)
       throw new TypeError('An enum requires distinct case names');
+    const cases = [...names];
     return marker(
       (input) =>
-        typeof input === 'string' && names.includes(input)
+        typeof input === 'string' && cases.includes(input)
           ? ok(input as Names[number])
           : fail('Unknown enum case'),
       () => ({
-        graph: { defs: new Map(), root: t.enum([...names]) },
+        graph: { defs: new Map(), root: t.enum([...cases]) },
         toValue: (input) => {
-          const index = names.indexOf(input as string);
+          const index = cases.indexOf(input as string);
           if (index < 0) throw new TypeError('Unknown enum case');
           return v.enum(index);
         },
@@ -1605,10 +1607,10 @@ export const s = {
             value.tag !== 'enum' ||
             !Number.isInteger(value.caseIndex) ||
             value.caseIndex < 0 ||
-            value.caseIndex >= names.length
+            value.caseIndex >= cases.length
           )
             throw new TypeError('Unknown enum case');
-          return names[value.caseIndex];
+          return cases[value.caseIndex];
         },
       }),
     );

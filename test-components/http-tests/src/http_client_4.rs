@@ -119,9 +119,8 @@ pub trait HttpClient4 {
     /// recorded as a `Cancelled` oplog entry.
     async fn post_and_cancel_before_response(&self) -> String;
 
-    /// Like `post_and_cancel_before_response`, but after the cancellation it
-    /// waits for no time. A test that observes the start of that wait knows
-    /// that the guest dropped the pending response future.
+    /// Cancels a bodiless POST and then starts a zero-duration wait. A test that observes
+    /// the start of that wait knows that the guest dropped the pending response future.
     async fn post_and_cancel_before_response_then_checkpoint(&self) -> String;
 
     /// Sends a GET request, reads one response-body chunk, then drops the body
@@ -645,9 +644,38 @@ impl HttpClient4 for HttpClient4Impl {
     }
 
     async fn post_and_cancel_before_response_then_checkpoint(&self) -> String {
-        let result = do_post_and_cancel_before_response().await;
-        golem_rust::wasip3::clocks::monotonic_clock::wait_for(0).await;
-        result
+        use futures_concurrency::future::Race;
+        use golem_rust::wasip3::{clocks::monotonic_clock, http::client, wit_future};
+
+        // A host-produced empty stream keeps guest write acknowledgements out of this probe.
+        // Replay pauses the send before body intake, so cancellation cannot depend on that intake.
+        let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+        let (empty, _) = types::Request::new(types::Fields::new(), None, trailers_reader, None);
+        let (done, done_reader) = wit_future::new(|| Ok(()));
+        let (body, trailers_reader) = types::Request::consume_body(empty, done_reader);
+        drop(done);
+        drop(trailers);
+        let (request, _) =
+            types::Request::new(types::Fields::new(), Some(body), trailers_reader, None);
+        let port = std::env::var("PORT").unwrap();
+        request.set_method(&types::Method::Post).unwrap();
+        request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+        request
+            .set_authority(Some(&format!("localhost:{port}")))
+            .unwrap();
+        request
+            .set_path_with_query(Some("/delayed-response"))
+            .unwrap();
+        let send = async {
+            panic!(
+                "send returned before cancellation: {:?}",
+                client::send(request).await
+            );
+        };
+        let cancel = monotonic_clock::wait_for(250_000_000);
+        (send, cancel).race().await;
+        monotonic_clock::wait_for(0).await;
+        "cancelled-before-response".to_string()
     }
 
     async fn get_and_drop_body_after_first_chunk(&self) -> String {

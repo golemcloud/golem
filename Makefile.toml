@@ -503,26 +503,58 @@ fi
 '''
 
 [tasks.generate-sdk-go-bindings]
-description = "Regenerates the Go SDK's WIT bindings (sdks/go/golem/internal/wit)"
+description = "Generates the Go SDK's WIT bindings (sdks/go/golem/internal/wit, or GO_SDK_BINDINGS_OUTPUT)"
 dependencies = ["wit"]
 cwd = "./sdks/go/golem"
 script_runner = "@duckscript"
 script = '''
-# Imports + the wasmexport glue are generated into internal/wit (wiped each run).
+output = get_env GO_SDK_BINDINGS_OUTPUT
+if is_empty ${output}
+    output = set internal/wit
+end
+generator = set ../../../dev-tools/go-bindgen/Cargo.toml
+
+# The record of the SDK's own bindings lists every input, so current bindings need no new
+# generation (and no Go toolchain). Other outputs, such as the determinism check of
+# validate-sdk-go, are always generated.
+if eq ${output} internal/wit
+    current = exec --get-exit-code cargo run --quiet --locked --manifest-path ${generator} -- check . ${output}
+    if eq ${current} 0
+        echo "The Go SDK bindings in ${output} are current"
+        exit 0
+    end
+end
+
+# Generation goes to a staging directory, which the Go tool ignores because its name starts
+# with a dot. Failures before the swap keep the previous bindings and their record.
+# A build failure after the swap leaves the new bindings without a record; the CLI refuses them.
+parent = dirname ${output}
+name = basename ${output}
+staging = set ${parent}/.${name}-staging
+
+# Imports + the wasmexport glue are generated into the staging directory (wiped each run).
 # Export implementations stay in hand-written internal/exports; the driver points
 # the generated glue there instead of generating implementation stubs.
-exec --fail-on-error cargo run --quiet --locked --manifest-path ../../../dev-tools/go-bindgen/Cargo.toml -- wit internal/wit
-exec --fail-on-error gofmt -w internal/wit
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- wit ${staging}
+exec --fail-on-error gofmt -w ${staging}
 
 # Works around a wit-bindgen crates/go codegen bug; see dev-tools/go-bindgen-fixup.
-exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- internal/wit
-exec --fail-on-error gofmt -w internal/wit
+exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- ${staging}
+exec --fail-on-error gofmt -w ${staging}
+
+rm -r ${output}
+mv ${staging} ${output}
 
 # The generated code is wasm-only (//go:wasmimport declarations have no bodies),
 # so it can only be type-checked for the wasip1 target, not the host.
-set_env GOOS wasip1
-set_env GOARCH wasm
-exec --fail-on-error go build ./internal/wit/...
+if eq ${output} internal/wit
+    set_env GOOS wasip1
+    set_env GOARCH wasm
+    exec --fail-on-error go build ./internal/wit/...
+end
+
+# golem-cli refuses bindings without a current record, so it is written last.
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- stamp . ${output}
 '''
 
 [tasks.clean-sdk-scala]
@@ -1058,7 +1090,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integr
 '''
 
 [tasks.cli-integration-tests]
-dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
+dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
 description = "Runs all CLI integration tests"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1075,7 +1107,7 @@ run_task = "cli-integration-tests"
 # and `#[tag]` declarations under cli/golem-cli/tests). Shards that are a subset of a module-level
 # tag use `--skip` on the more specific tag so every test is in exactly one shard.
 [tasks.cli-integration-tests-agents]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents' shard (agents and short streaming cases, without guest bridges or long streaming drivers)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1084,7 +1116,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-guest-bridge]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_guest_bridge' shard (Rust, TypeScript and Go guest bridges)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1093,7 +1125,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-guest-bridge-sources]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_guest_bridge_sources' shard (MCP, Effect, Scala, and MoonBit)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1102,7 +1134,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-streaming]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_streaming' shard (the two long generated streaming drivers)"
 env = { "RUST_LOG" = "info,golem_worker_executor::durable_host=debug,golem_worker_executor::grpc=debug,golem_worker_service::api::invocation_session=debug", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1111,7 +1143,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-bridge]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'bridge_gen' shard (bridge_gen without bridge_gen::rust)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1129,7 +1161,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-deploy]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'deploy' shard (component and conformance tests)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1138,7 +1170,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-deploy-runtime]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'deploy_runtime' shard (SSH, account, secrets, bash, and templates)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1147,7 +1179,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-core]
-dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
+dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
 description = "Runs the it-cli 'core' shard (untagged application and Git differential tests)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1156,7 +1188,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-update-golden-files]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "UPDATE_GOLDENFILES" = "1" }
 script_runner = "@duckscript"
 script = '''
