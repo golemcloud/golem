@@ -876,10 +876,8 @@ async fn an_environment_invalidation_removes_only_the_cached_revisions_of_that_e
     let other_environment_id = EnvironmentId::new();
     let deleted = make_component(deleted_component_id, deleted_environment_id);
     let other = make_component(other_component_id, other_environment_id);
-    let revisions = [
-        (deleted_component_id, deleted.revision),
-        (other_component_id, other.revision),
-    ];
+    let deleted_revision = deleted.revision;
+    let other_revision = other.revision;
     let service = ComponentServiceDefault::new(
         Arc::new(MockRegistryService::new([deleted, other])),
         1,
@@ -888,12 +886,14 @@ async fn an_environment_invalidation_removes_only_the_cached_revisions_of_that_e
         0,
         Arc::new(CompiledComponentServiceDisabled::new()),
     );
-    for (component_id, revision) in revisions {
-        service
-            .get_metadata(component_id, Some(revision))
-            .await
-            .unwrap();
-    }
+    service
+        .get_metadata(deleted_component_id, Some(deleted_revision))
+        .await
+        .unwrap();
+    service
+        .get_metadata(other_component_id, Some(other_revision))
+        .await
+        .unwrap();
 
     service
         .invalidate_all_metadata_for_environment(deleted_environment_id)
