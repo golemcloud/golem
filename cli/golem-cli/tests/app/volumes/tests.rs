@@ -149,41 +149,9 @@ async fn exercise_catalog(
             auth,
         ]
     };
-    for (app_name, env_name, expected) in [
-        (
-            missing_app,
-            missing_env,
-            format!("Application {missing_app} not found"),
-        ),
-        (
-            app.name.0.as_str(),
-            missing_env,
-            format!("Environment {missing_env} not found"),
-        ),
-    ] {
-        write_manifest(app_name, env_name)?;
-        let list = ["volume", "list"].as_slice();
-        let update = [
-            "volume",
-            "update",
-            "corpus",
-            "--bucket",
-            "next-bucket",
-            "--region",
-            "eu-west-2",
-            "--auth",
-            "aws.corpus-reader",
-        ]
-        .as_slice();
-        let delete = ["volume", "delete", "corpus"].as_slice();
-        for args in [list, update, delete] {
-            let failure = ctx
-                .cli(["-E", env_name].into_iter().chain(args.iter().copied()))
-                .await;
-            assert!(!failure.success());
-            assert!(failure.stdout_contains(expected.as_str()));
-        }
-        let failure = ctx.cli(create_args(env_name, invalid_path)).await;
+    for app_name in [missing_app, app.name.0.as_str()] {
+        write_manifest(app_name, missing_env)?;
+        let failure = ctx.cli(create_args(missing_env, invalid_path)).await;
         assert!(!failure.success());
         assert!(!failure.stdout_contains("fixture-auth"));
         assert!(!failure.stderr_contains("fixture-auth"));
@@ -206,6 +174,14 @@ async fn exercise_catalog(
     }
 
     write_manifest(missing_app, missing_env)?;
+    let qualified = format!("{missing_app}/{missing_env}");
+    let failure = ctx
+        .cli(["--profile", "local", "-E", &qualified, "volume", "list"])
+        .await;
+    assert!(!failure.success());
+    let not_found = format!("Application {missing_app} not found");
+    assert!(failure.stdout_contains(&not_found) || failure.stderr_contains(&not_found));
+
     let created = ctx.cli(create_args(missing_env, "aws.corpusReader")).await;
     assert!(created.success_or_dump());
     let applications = client.list_account_applications(&app.account_id.0).await?;
@@ -223,6 +199,61 @@ async fn exercise_catalog(
             .iter()
             .any(|env| env.name.0 == missing_env)
     );
+
+    let list = ["volume", "list"].as_slice();
+    let update = [
+        "volume",
+        "update",
+        "corpus",
+        "--bucket",
+        "next-bucket",
+        "--region",
+        "eu-west-2",
+        "--auth",
+        "aws.corpus-reader",
+    ]
+    .as_slice();
+    let delete = ["volume", "delete", "corpus"].as_slice();
+    for args in [list, update, delete] {
+        let new_app = format!("volume-parent-{}", args[1]);
+        let new_env = format!("volume-env-{}", args[1]);
+        for (app_name, env_name) in [
+            (new_app.as_str(), missing_env),
+            (app.name.0.as_str(), new_env.as_str()),
+        ] {
+            write_manifest(app_name, env_name)?;
+            let output = ctx
+                .cli(
+                    ["-E", env_name, "--format", "json"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .await;
+            if args == list {
+                assert_eq!(
+                    single_json(output),
+                    json!({"$type": "volume.list", "volumes": []})
+                );
+            } else {
+                assert!(!output.success());
+                assert!(
+                    output.stdout_contains("Volume not found")
+                        || output.stderr_contains("Volume not found")
+                );
+            }
+
+            let apps = client.list_account_applications(&app.account_id.0).await?;
+            let provisioned_app = apps
+                .values
+                .iter()
+                .find(|app| app.name.0 == app_name)
+                .context("volume command did not provision the application")?;
+            let environments = client
+                .list_application_environments(&provisioned_app.id.0)
+                .await?;
+            assert!(environments.values.iter().any(|env| env.name.0 == env_name));
+        }
+    }
 
     write_manifest(&app.name.0, env)?;
     let created = single_json(

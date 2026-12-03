@@ -35,61 +35,93 @@ impl VolumeCommandHandler {
     }
 
     pub async fn handle_command(&self, command: VolumeSubcommand) -> anyhow::Result<()> {
-        let ctx = &self.ctx;
-        let environment_handler = ctx.environment_handler();
-        let resolve_existing = async || {
-            let environment = environment_handler
-                .resolve_existing_environment(EnvironmentResolveMode::Any)
-                .await?;
-            let client = &ctx.golem_clients().await?.environment;
-            Ok::<_, anyhow::Error>((environment.environment_id.0, client))
-        };
         match command {
-            VolumeSubcommand::Create { name, target } => {
-                let creation = VolumeCreation {
-                    name,
-                    config: target.try_into()?,
-                };
-                let environment = environment_handler
-                    .resolve_environment(EnvironmentResolveMode::Any)
-                    .await?;
-                let client = &ctx.golem_clients().await?.environment;
-                let entry = client
-                    .create_volume(&environment.environment_id.0, &creation)
-                    .await
-                    .map_service_error()?;
-                ctx.log_handler().log_output(VolumeEntryView(entry))?;
-            }
-            VolumeSubcommand::Update { name, target } => {
-                let (env, client) = resolve_existing().await?;
-                let entry = client.get_volume(&env, &name).await.map_service_error()?;
-                let entry = client
-                    .update_volume(
-                        &entry.id.0,
-                        &VolumeUpdate {
-                            current_revision: entry.revision,
-                            config: target.try_into()?,
-                        },
-                    )
-                    .await
-                    .map_service_error()?;
-                ctx.log_handler().log_output(VolumeEntryView(entry))?;
-            }
-            VolumeSubcommand::Delete { name } => {
-                let (env, client) = resolve_existing().await?;
-                let entry = client.get_volume(&env, &name).await.map_service_error()?;
-                client
-                    .delete_volume(&entry.id.0, entry.revision.get())
-                    .await
-                    .map_service_error()?;
-                ctx.log_handler().log_output(VolumeDeleteView { name })?;
-            }
-            VolumeSubcommand::List => {
-                let (env, client) = resolve_existing().await?;
-                let volumes = client.list_volumes(&env).await.map_service_error()?;
-                ctx.log_handler().log_output(VolumeListView { volumes })?;
-            }
+            VolumeSubcommand::Create { name, target } => self.cmd_create(name, target).await,
+            VolumeSubcommand::Update { name, target } => self.cmd_update(name, target).await,
+            VolumeSubcommand::Delete { name } => self.cmd_delete(name).await,
+            VolumeSubcommand::List => self.cmd_list().await,
         }
+    }
+
+    async fn cmd_create(&self, name: String, target: VolumeTargetArgs) -> anyhow::Result<()> {
+        let creation = VolumeCreation {
+            name,
+            config: target.try_into()?,
+        };
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let client = &self.ctx.golem_clients().await?.environment;
+        let entry = client
+            .create_volume(&environment.environment_id.0, &creation)
+            .await
+            .map_service_error()?;
+        self.ctx.log_handler().log_output(VolumeEntryView(entry))?;
+        Ok(())
+    }
+
+    async fn cmd_update(&self, name: String, target: VolumeTargetArgs) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let client = &self.ctx.golem_clients().await?.environment;
+        let entry = client
+            .get_volume(&environment.environment_id.0, &name)
+            .await
+            .map_service_error()?;
+        let entry = client
+            .update_volume(
+                &entry.id.0,
+                &VolumeUpdate {
+                    current_revision: entry.revision,
+                    config: target.try_into()?,
+                },
+            )
+            .await
+            .map_service_error()?;
+        self.ctx.log_handler().log_output(VolumeEntryView(entry))?;
+        Ok(())
+    }
+
+    async fn cmd_delete(&self, name: String) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let client = &self.ctx.golem_clients().await?.environment;
+        let entry = client
+            .get_volume(&environment.environment_id.0, &name)
+            .await
+            .map_service_error()?;
+        client
+            .delete_volume(&entry.id.0, entry.revision.get())
+            .await
+            .map_service_error()?;
+        self.ctx
+            .log_handler()
+            .log_output(VolumeDeleteView { name })?;
+        Ok(())
+    }
+
+    async fn cmd_list(&self) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let client = &self.ctx.golem_clients().await?.environment;
+        let volumes = client
+            .list_volumes(&environment.environment_id.0)
+            .await
+            .map_service_error()?;
+        self.ctx
+            .log_handler()
+            .log_output(VolumeListView { volumes })?;
         Ok(())
     }
 }

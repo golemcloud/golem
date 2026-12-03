@@ -35,8 +35,7 @@ use anyhow::{anyhow, bail};
 use golem_client::api::{EnvironmentClient, MeClient};
 use golem_client::model::{EnvironmentCreation, EnvironmentPluginGrantWithDetails};
 use golem_common::cache::SimpleCache;
-use golem_common::model::account::AccountId;
-use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::application::ApplicationId;
 use golem_common::model::diff;
 use golem_common::model::diff::Diffable;
 use golem_common::model::environment::{EnvironmentName, EnvironmentUpdate};
@@ -111,23 +110,6 @@ impl EnvironmentCommandHandler {
         &self,
         mode: EnvironmentResolveMode,
     ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
-        self.resolve_environment_with_manifest_creation(mode, true)
-            .await
-    }
-
-    pub async fn resolve_existing_environment(
-        &self,
-        mode: EnvironmentResolveMode,
-    ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
-        self.resolve_environment_with_manifest_creation(mode, false)
-            .await
-    }
-
-    async fn resolve_environment_with_manifest_creation(
-        &self,
-        mode: EnvironmentResolveMode,
-        allow_create: bool,
-    ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
         if let Some(pinned) = self.ctx.pinned_environment() {
             if let Some(environment_reference) = self.ctx.environment_reference()
                 && !mode.allowed(environment_reference)
@@ -139,10 +121,10 @@ impl EnvironmentCommandHandler {
 
         let resolved = match self.ctx.environment_reference() {
             Some(environment_reference) => {
-                self.resolve_environment_reference(mode, environment_reference, allow_create)
+                self.resolve_environment_reference(mode, environment_reference)
                     .await
             }
-            None => self.resolve_manifest_environment(mode, allow_create).await,
+            None => self.resolve_manifest_environment(mode).await,
         }?;
 
         self.ensure_diff_model_version_compatible(resolved)
@@ -168,7 +150,6 @@ impl EnvironmentCommandHandler {
     async fn resolve_manifest_environment(
         &self,
         mode: EnvironmentResolveMode,
-        allow_create: bool,
     ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
         match self.ctx.manifest_environment() {
             Some(env) => match &env.environment.account {
@@ -205,15 +186,6 @@ impl EnvironmentCommandHandler {
                             },
                         )
                         .await?;
-                    if !allow_create {
-                        return self
-                            .lookup_manifest_environment(
-                                &account.id,
-                                &env.application_name,
-                                &env.environment_name,
-                            )
-                            .await;
-                    }
                     let application = self
                         .ctx
                         .app_handler()
@@ -232,15 +204,6 @@ impl EnvironmentCommandHandler {
                     ))
                 }
                 None => {
-                    if !allow_create {
-                        return self
-                            .lookup_manifest_environment(
-                                &self.ctx.account_id().await?,
-                                &env.application_name,
-                                &env.environment_name,
-                            )
-                            .await;
-                    }
                     let application = self
                         .ctx
                         .app_handler()
@@ -269,32 +232,10 @@ impl EnvironmentCommandHandler {
         }
     }
 
-    async fn lookup_manifest_environment(
-        &self,
-        account: &AccountId,
-        application: &ApplicationName,
-        environment: &EnvironmentName,
-    ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
-        let application = self
-            .ctx
-            .app_handler()
-            .get_server_application_or_err(account, application)
-            .await?;
-        let environment = self
-            .get_server_environment_or_err(&application.id, environment)
-            .await?;
-        Ok(ResolvedEnvironmentIdentity::from_app_and_env(
-            None,
-            application,
-            environment,
-        ))
-    }
-
     async fn resolve_environment_reference(
         &self,
         mode: EnvironmentResolveMode,
         environment_reference: &EnvironmentReference,
-        allow_create: bool,
     ) -> anyhow::Result<ResolvedEnvironmentIdentity> {
         if !mode.allowed(environment_reference) {
             self.environment_is_required_error(mode)?;
@@ -307,7 +248,7 @@ impl EnvironmentCommandHandler {
             //       during context init
             EnvironmentReference::Environment {
                 environment_name: _,
-            } => self.resolve_manifest_environment(mode, allow_create).await,
+            } => self.resolve_manifest_environment(mode).await,
             // NOTE: with app-env references we DO NOT create anything, these are used for
             //       querying without using the manifest
             EnvironmentReference::ApplicationEnvironment {
@@ -387,7 +328,7 @@ impl EnvironmentCommandHandler {
                 None => {
                     self.ctx
                         .environment_handler()
-                        .resolve_environment_reference(mode, environment_reference, true)
+                        .resolve_environment_reference(mode, environment_reference)
                         .await
                 }
             },
@@ -444,7 +385,7 @@ impl EnvironmentCommandHandler {
             bail!(outside());
         }
         let resolved = self
-            .resolve_environment_reference(mode, environment_reference, true)
+            .resolve_environment_reference(mode, environment_reference)
             .await?;
         if resolved.environment_id != current.environment_id {
             bail!(outside());

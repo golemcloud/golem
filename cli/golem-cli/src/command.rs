@@ -1019,6 +1019,10 @@ pub enum GolemCliSubcommand {
         subcommand: RetryPolicySubcommand,
     },
     /// Manage the environment's volume catalog
+    ///
+    /// With a manifest environment, volume commands can create a missing application or
+    /// environment without a deployment. Qualified environment references only look up
+    /// existing records.
     Volume {
         #[clap(subcommand)]
         subcommand: VolumeSubcommand,
