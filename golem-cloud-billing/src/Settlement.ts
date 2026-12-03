@@ -347,7 +347,7 @@ export const holdFor = (
   if (settlementCheckouts.some((checkout) => checkout.status === "open")) {
     reasons.push("openSettlement")
   }
-  if (settlementCheckouts.some((checkout) => checkout.status === "confirmed")) {
+  if (settlementCheckouts.some((checkout) => checkout.status === "confirmed" || checkout.status === "succeeded")) {
     reasons.push("paidSettlement")
   }
   return reasons

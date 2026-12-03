@@ -2235,6 +2235,30 @@ describe("Polar billing", () => {
       expect(upstreams.planOf(accountId).planId).toBe(freePlanId)
     })
 
+    it("sends each click to the payment notice, and holds the account, while the webhook of a paid settlement checkout does not come, with no time limit", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      const expiresAt = upstreams.checkouts.get("polar_c_1")!.expiresAt
+      // Polar collects the order itself, and then takes the payment of the settlement checkout.
+      await deliver("order.paid", order(accountId, { ...lastOrder, ...paidLater }))
+      upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
+      await sweep(new Date(expiresAt.getTime() + 10 * MINUTE))
+      const paidSettlementHold =
+        "Polar has a payment for paid overage, and Golem Cloud billing has not recorded it yet. Try again in an hour. If the delete still fails, contact Golem Cloud at sales@golem.cloud."
+      expect(upstreams.deletionHolds.get(accountId)).toBe(`Golem Cloud billing: ${paidSettlementHold}`)
+
+      // The account owes `order_2` now, and the settlement checkout is 49 hours old.
+      await deliver("order.created", order(accountId, { ...lastOrder, id: "order_2" }))
+      await pool.query(
+        `UPDATE "${config.db.schema}".settlement_checkouts SET created_at = created_at - interval '49 hours'`
+      )
+      const response = await postSettle(jar)
+
+      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+    })
+
     it("shows the page with a settlement_open_until out of the range of a date", async () => {
       const { jar, accountId } = await signedIn()
       await unpaidAfterEnd(accountId)
