@@ -74,6 +74,16 @@ object StaticConfigSpec extends ZIOSpecDefault {
     }
     implicit lazy val schema: Schema[WrappedValues] = Schema[Values].transform(mapping.wrap, mapping.unwrap)
   }
+  final case class UnmappedRoot(value: Values)
+  object UnmappedRoot {
+    implicit lazy val schema: Schema[UnmappedRoot] = Schema[Values].transform(UnmappedRoot(_), _.value)
+  }
+  final case class UnmappedScalar(value: String)
+  object UnmappedScalar {
+    implicit lazy val schema: Schema[UnmappedScalar] = Schema[String].transform(UnmappedScalar(_), _.value)
+  }
+  final case class UnmappedField(limit: UnmappedScalar) derives Schema
+  final case class UnmappedNested(limits: List[Option[UnmappedScalar]]) derives Schema
   enum NativeMode derives Schema {
     case SEND_MAIL, NO_TOKEN
   }
@@ -159,12 +169,19 @@ object StaticConfigSpec extends ZIOSpecDefault {
       val aliased: Config[Alias]    = config
       val aliasedSettings: Settings = aliased.settings
       val wrapped                   = ConfigBuilder[WrappedValues].build(Nil, loader)
+      val unmapped                  = scala.util.Try(ConfigBuilder[UnmappedRoot].build(Nil, loader))
+      def describe[A: ConfigSchema] = ConfigSchema[A].describe(Nil)
+      def build[A: ConfigBuilder]   = ConfigBuilder[A].build(Nil, loader)
+      val forwarded                 = build[WrappedValues]
       currentSettings = Settings("updated", UInt(17L))
       assertTrue(
         settings == supplied.settings,
         aliasedSettings == supplied.settings,
         wrapped.value == supplied,
+        forwarded == wrapped,
+        describe[WrappedValues] == ConfigSchema[Values].describe(Nil),
         ConfigSchema[WrappedValues].describe(Nil) == ConfigSchema[Values].describe(Nil),
+        unmapped.failed.toOption.exists(_.getMessage.contains("WrapperMapping")),
         !enabled,
         config.slots == supplied.slots,
         original == supplied,
@@ -197,6 +214,30 @@ object StaticConfigSpec extends ZIOSpecDefault {
         invalid.isFailure,
         valid.head.defaultValue.contains(SchemaValue.StringValue("valid:value")),
         valid.head.valueType == IntoSchema[CheckedValue].graph
+      )
+    },
+    test("rejects unmapped transforms only in config, including nested static values") {
+      val root   = scala.util.Try(ConfigSchema[UnmappedRoot].describe(Nil))
+      val field  = scala.util.Try(ConfigSchema[UnmappedField].describe(Nil))
+      val nested = scala.util.Try(ConfigSchema[UnmappedNested].describe(Nil))
+      assertTrue(
+        root.failed.toOption.exists(_.getMessage.contains("WrapperMapping")),
+        field.failed.toOption.exists(e => e.getMessage.contains("limit") && e.getMessage.contains("WrapperMapping")),
+        nested.failed.toOption.exists(e => e.getMessage.contains("limits") && e.getMessage.contains("WrapperMapping")),
+        IntoSchema[UnmappedScalar].graph.root.body == SchemaTypeBody.StringType,
+        ConfigSchema[ValueField].describe(Nil).map(_.path) == List(List("value"))
+      )
+    },
+    test("abstract Schema-only helpers require config evidence at compile time") {
+      val schemaErrors: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors(
+        "def describe[A: zio.blocks.schema.Schema] = golem.config.ConfigSchema[A].describe(Nil)"
+      )
+      val builderErrors: List[scala.compiletime.testing.Error] = scala.compiletime.testing.typeCheckErrors(
+        "def builder[A: zio.blocks.schema.Schema] = golem.config.ConfigBuilder[A]"
+      )
+      assertTrue(
+        schemaErrors.exists(_.message.contains("Pass ConfigSchema[A] or ConfigBuilder[A]")),
+        builderErrors.exists(_.message.contains("Pass ConfigSchema[A] or ConfigBuilder[A]"))
       )
     },
     test("projects native config names and recursive values without changing ordinary schemas") {

@@ -482,9 +482,9 @@ class SourceDiscoverySpec extends munit.FunSuite {
     assertEquals(result.traits.size, 1)
     val t = result.traits.head
     assertEquals(t.configFields.size, 3)
-    assertEquals(t.configFields(0), SourceDiscovery.ConfigField(List("appName"), "String"))
-    assertEquals(t.configFields(1), SourceDiscovery.ConfigField(List("db", "host"), "String"))
-    assertEquals(t.configFields(2), SourceDiscovery.ConfigField(List("db", "port"), "Int"))
+    assertEquals(t.configFields(0), SourceDiscovery.ConfigField(List("appName"), "_root_.java.lang.String"))
+    assertEquals(t.configFields(1), SourceDiscovery.ConfigField(List("db", "host"), "_root_.java.lang.String"))
+    assertEquals(t.configFields(2), SourceDiscovery.ConfigField(List("db", "port"), "_root_.scala.Int"))
   }
 
   test("static and recursive config records remain whole override values") {
@@ -505,7 +505,10 @@ class SourceDiscoverySpec extends munit.FunSuite {
       List(
         SourceDiscovery.ConfigField(List("settings"), "_root_.example.Settings"),
         SourceDiscovery.ConfigField(List("recursive"), "_root_.example.Node"),
-        SourceDiscovery.ConfigField(List("slots"), "(Option[Int], Option[Int], String)")
+        SourceDiscovery.ConfigField(
+          List("slots"),
+          "(_root_.scala.Option[_root_.scala.Int], _root_.scala.Option[_root_.scala.Int], _root_.java.lang.String)"
+        )
       )
     )
   }
@@ -573,7 +576,10 @@ class SourceDiscoverySpec extends munit.FunSuite {
     ).foreach { code =>
       val result = SourceDiscovery.discover(Seq(src("Lexical.scala", code)))
       assertEquals(result.errors, Nil)
-      assertEquals(result.traits.head.configFields, List(SourceDiscovery.ConfigField(List("label"), "String")))
+      assertEquals(
+        result.traits.head.configFields,
+        List(SourceDiscovery.ConfigField(List("label"), "_root_.java.lang.String"))
+      )
     }
   }
 
@@ -600,10 +606,14 @@ class SourceDiscoverySpec extends munit.FunSuite {
     assertEquals(
       result.traits.head.configFields,
       List(
-        SourceDiscovery.ConfigField(List("group", "label"), "String"),
-        SourceDiscovery.ConfigField(List("optional"), "Option[_root_.example.Group]"),
-        SourceDiscovery.ConfigField(List("secrets"), "List[_root_.golem.config.Secret[String]]"),
-        SourceDiscovery.ConfigField(List("byName"), "Map[String, _root_.golem.config.Secret[String]]")
+        SourceDiscovery.ConfigField(List("group", "label"), "_root_.java.lang.String"),
+        SourceDiscovery.ConfigField(List("optional"), "_root_.scala.Option[_root_.example.Group]"),
+        SourceDiscovery
+          .ConfigField(List("secrets"), "_root_.scala.List[_root_.golem.config.Secret[_root_.java.lang.String]]"),
+        SourceDiscovery.ConfigField(
+          List("byName"),
+          "_root_.scala.collection.immutable.Map[_root_.java.lang.String, _root_.golem.config.Secret[_root_.java.lang.String]]"
+        )
       )
     )
   }
@@ -626,7 +636,7 @@ class SourceDiscoverySpec extends munit.FunSuite {
         result.traits.head.configFields,
         List(
           SourceDiscovery.ConfigField(List("group", "choice"), "_root_.example.Choice"),
-          SourceDiscovery.ConfigField(List("group", "label"), "String")
+          SourceDiscovery.ConfigField(List("group", "label"), "_root_.java.lang.String")
         )
       )
     }
@@ -685,16 +695,18 @@ class SourceDiscoverySpec extends munit.FunSuite {
     val result = SourceDiscovery.discover(
       Seq(src("Settings.scala", configCode), src("Agent.scala", agentCode))
     )
+    assertEquals(result.errors, Nil)
     assertEquals(
       result.traits.head.configFields,
       List(
         SourceDiscovery.ConfigField(List("detail"), "_root_.settings.Detail"),
-        SourceDiscovery.ConfigField(List("optional"), "Option[_root_.settings.Detail]"),
-        SourceDiscovery.ConfigField(List("many"), "List[_root_.settings.Detail]"),
-        SourceDiscovery.ConfigField(List("pair"), "(_root_.settings.Detail, Option[_root_.settings.Detail])"),
+        SourceDiscovery.ConfigField(List("optional"), "_root_.scala.Option[_root_.settings.Detail]"),
+        SourceDiscovery.ConfigField(List("many"), "_root_.scala.List[_root_.settings.Detail]"),
+        SourceDiscovery
+          .ConfigField(List("pair"), "(_root_.settings.Detail, _root_.scala.Option[_root_.settings.Detail])"),
         SourceDiscovery.ConfigField(
           List("nested"),
-          "Option[List[(_root_.settings.Detail, List[Option[_root_.settings.Detail]])]]"
+          "_root_.scala.Option[_root_.scala.List[(_root_.settings.Detail, _root_.scala.List[_root_.scala.Option[_root_.settings.Detail]])]]"
         )
       )
     )
@@ -731,12 +743,14 @@ class SourceDiscoverySpec extends munit.FunSuite {
     val result = SourceDiscovery.discover(
       Seq(src("Models.scala", models), src("Config.scala", config), src("Agent.scala", agent))
     )
+    assertEquals(result.errors, Nil)
     assertEquals(
       result.traits.head.configFields,
       List(
         SourceDiscovery.ConfigField(List("direct"), "_root_.data.Shapes.Detail"),
         SourceDiscovery.ConfigField(List("aliased"), "_root_.settings.DetailAlias"),
-        SourceDiscovery.ConfigField(List("many"), "_root_.settings.Container[Option[_root_.settings.DetailAlias]]"),
+        SourceDiscovery
+          .ConfigField(List("many"), "_root_.settings.Container[_root_.scala.Option[_root_.settings.DetailAlias]]"),
         SourceDiscovery.ConfigField(List("pair"), "(_root_.data.Shapes.Detail, _root_.data.Shapes.Detail)")
       )
     )
@@ -764,11 +778,117 @@ class SourceDiscoverySpec extends munit.FunSuite {
     val result = SourceDiscovery.discover(
       Seq(src("Models.scala", models), src("Config.scala", config), src("Agent.scala", agent))
     )
+    assertEquals(result.errors, Nil)
     assertEquals(
       result.traits.head.configFields,
       List(
-        SourceDiscovery.ConfigField(List("group", "payload"), "List[Option[_root_.data.Detail]]"),
-        SourceDiscovery.ConfigField(List("own"), "Option[_root_.settings.Detail]")
+        SourceDiscovery
+          .ConfigField(List("group", "payload"), "_root_.scala.List[_root_.scala.Option[_root_.data.Detail]]"),
+        SourceDiscovery.ConfigField(List("own"), "_root_.scala.Option[_root_.settings.Detail]")
+      )
+    )
+  }
+
+  test("static config default imports keep their identity despite agent-package collisions") {
+    val result = SourceDiscovery.discover(
+      Seq(
+        src("Settings.scala", "package settings; case class Values(pair: Tuple2[Int, String], names: List[String])"),
+        src(
+          "Agent.scala",
+          """package demo
+            |case class String(value: Int)
+            |case class List(value: Int)
+            |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+            |""".stripMargin
+        )
+      )
+    )
+    assertEquals(result.errors, Nil)
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("pair"), "_root_.scala.Tuple2[_root_.scala.Int, _root_.java.lang.String]"),
+        SourceDiscovery.ConfigField(List("names"), "_root_.scala.List[_root_.java.lang.String]")
+      )
+    )
+  }
+
+  test("external wildcard static config types report each field path despite agent-package collisions") {
+    List("_", "*").foreach { wildcard =>
+      val result = SourceDiscovery.discover(
+        Seq(
+          src(
+            "Settings.scala",
+            s"""package settings
+               |import com.vendor.limits.$wildcard
+               |case class Group(secret: golem.config.Secret[String], nested: Map[String, List[(Int, Option[RateLimit])]])
+               |case class Values(limit: RateLimit, maybe: Option[RateLimit], group: Group)
+               |""".stripMargin
+          ),
+          src(
+            "Agent.scala",
+            """package demo
+              |case class RateLimit(label: String)
+              |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+              |""".stripMargin
+          )
+        )
+      )
+      assertEquals(result.errors.size, 3)
+      List("limit", "maybe", "group.nested").foreach { path =>
+        assert(
+          result.errors.exists(error =>
+            error.message.contains(s"RateLimit at $path;") &&
+              error.message.contains("explicit import") && error.message.contains("fully qualified")
+          ),
+          result.errors
+        )
+      }
+    }
+  }
+
+  test("external static config types accept explicit imports aliases and fully qualified names") {
+    val result = SourceDiscovery.discover(
+      Seq(
+        src(
+          "Settings.scala",
+          """package settings
+            |import com.vendor.limits.RateLimit
+            |import com.vendor.limits.{RateLimit => Limit}
+            |type LimitAlias = Limit
+            |case class Values(
+            |  limit: RateLimit,
+            |  maybe: Option[Limit],
+            |  nested: Map[String, List[(LimitAlias, com.vendor.limits.RateLimit)]],
+            |  rooted: _root_.com.vendor.limits.RateLimit,
+            |  standard: Either[Int, Vector[Boolean]]
+            |)
+            |""".stripMargin
+        ),
+        src(
+          "Agent.scala",
+          """package demo
+            |case class RateLimit(label: String)
+            |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+            |""".stripMargin
+        )
+      )
+    )
+    assertEquals(result.errors, Nil)
+    assertEquals(
+      result.traits.head.configFields,
+      List(
+        SourceDiscovery.ConfigField(List("limit"), "_root_.com.vendor.limits.RateLimit"),
+        SourceDiscovery.ConfigField(List("maybe"), "_root_.scala.Option[_root_.com.vendor.limits.RateLimit]"),
+        SourceDiscovery.ConfigField(
+          List("nested"),
+          "_root_.scala.collection.immutable.Map[_root_.java.lang.String, _root_.scala.List[(_root_.settings.LimitAlias, _root_.com.vendor.limits.RateLimit)]]"
+        ),
+        SourceDiscovery.ConfigField(List("rooted"), "_root_.com.vendor.limits.RateLimit"),
+        SourceDiscovery.ConfigField(
+          List("standard"),
+          "_root_.scala.Either[_root_.scala.Int, _root_.scala.Vector[_root_.scala.Boolean]]"
+        )
       )
     )
   }
@@ -801,10 +921,13 @@ class SourceDiscoverySpec extends munit.FunSuite {
           result.traits.find(_.name == "ConfigAgent").get.configFields,
           List(
             SourceDiscovery.ConfigField(List("direct"), "Detail"),
-            SourceDiscovery.ConfigField(List("optional"), "Option[Detail]")
+            SourceDiscovery.ConfigField(List("optional"), "_root_.scala.Option[Detail]")
           )
         )
         assertEquals(result.traits.find(_.name == "UnresolvedAgent").get.configFields, Nil)
+        List("direct", "optional").foreach { path =>
+          assert(result.errors.exists(_.message.contains(s"Unresolved static config type Detail at $path;")))
+        }
       }
     }
   }
@@ -856,8 +979,8 @@ class SourceDiscoverySpec extends munit.FunSuite {
     assertEquals(result.traits.size, 1)
     val t = result.traits.head
     assertEquals(t.configFields.size, 2)
-    assertEquals(t.configFields(0), SourceDiscovery.ConfigField(List("host"), "String"))
-    assertEquals(t.configFields(1), SourceDiscovery.ConfigField(List("port"), "Int"))
+    assertEquals(t.configFields(0), SourceDiscovery.ConfigField(List("host"), "_root_.java.lang.String"))
+    assertEquals(t.configFields(1), SourceDiscovery.ConfigField(List("port"), "_root_.scala.Int"))
   }
 
   test("concrete methods with explicit return type are discovered") {

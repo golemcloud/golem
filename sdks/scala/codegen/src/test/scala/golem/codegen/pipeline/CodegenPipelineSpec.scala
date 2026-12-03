@@ -172,12 +172,12 @@ class CodegenPipelineSpec extends munit.FunSuite {
     val content = generated.rpc.files.head.content
     List(
       "detail"   -> "_root_.settings.Detail",
-      "optional" -> "Option[_root_.settings.Detail]",
-      "many"     -> "List[_root_.settings.Detail]",
-      "pair"     -> "(_root_.settings.Detail, Option[_root_.settings.Detail])",
-      "nested"   -> "Option[List[(_root_.settings.Detail, List[Option[_root_.settings.Detail]])]]",
-      "aliased"  -> "List[_root_.settings.DetailAlias]",
-      "infix"    -> "_root_.settings.Pair[Int, String]",
+      "optional" -> "_root_.scala.Option[_root_.settings.Detail]",
+      "many"     -> "_root_.scala.List[_root_.settings.Detail]",
+      "pair"     -> "(_root_.settings.Detail, _root_.scala.Option[_root_.settings.Detail])",
+      "nested"   -> "_root_.scala.Option[_root_.scala.List[(_root_.settings.Detail, _root_.scala.List[_root_.scala.Option[_root_.settings.Detail]])]]",
+      "aliased"  -> "_root_.scala.List[_root_.settings.DetailAlias]",
+      "infix"    -> "_root_.settings.Pair[_root_.scala.Int, _root_.java.lang.String]",
       "wrapped"  -> "_root_.settings.WrappedDetail"
     ).foreach { case (name, tpe) =>
       assert(content.contains(s"$name: _root_.scala.Option[$tpe] = _root_.scala.None"), content)
@@ -186,6 +186,62 @@ class CodegenPipelineSpec extends munit.FunSuite {
     assert(!content.contains("_root_.demo.Detail"), content)
     assert(!content.contains("List[Detail]"), content)
     assert(!content.contains("Option[Detail]"), content)
+  }
+
+  test("external wildcard static config types stop generation before a client can bind a colliding type") {
+    val config = SourceDiscovery.SourceInput(
+      "Settings.scala",
+      """package settings
+        |import com.vendor.limits._
+        |case class Values(limit: RateLimit, maybe: Option[RateLimit], nested: Map[String, List[(Int, RateLimit)]])
+        |""".stripMargin
+    )
+    val agent = SourceDiscovery.SourceInput(
+      "Agent.scala",
+      """package demo
+        |case class RateLimit(label: String)
+        |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id() }
+        |""".stripMargin
+    )
+    val error = intercept[CodegenPipeline.PipelineException] {
+      CodegenPipeline.run(discover(config, agent), Some("demo"), rpcEnabled = true)
+    }
+    List("limit", "maybe", "nested").foreach { path =>
+      assert(error.getMessage.contains(s"Unresolved static config type RateLimit at $path;"), error.getMessage)
+    }
+    assert(error.getMessage.contains("explicit import"), error.getMessage)
+    assert(error.getMessage.contains("fully qualified"), error.getMessage)
+  }
+
+  test("external static config explicit imports and fully qualified names generate rooted overrides") {
+    List("import com.vendor.limits.RateLimit", "import com.vendor.limits.{RateLimit => Limit}").foreach { imported =>
+      val name   = if (imported.contains("=>")) "Limit" else "RateLimit"
+      val config = SourceDiscovery.SourceInput(
+        "Settings.scala",
+        s"""package settings
+           |$imported
+           |case class Values(limit: $name, nested: Option[List[(Int, $name)]], fully: com.vendor.limits.RateLimit)
+           |""".stripMargin
+      )
+      val agent = SourceDiscovery.SourceInput(
+        "Agent.scala",
+        """package demo
+          |case class RateLimit(label: String)
+          |@agentDefinition() trait ConfigAgent extends AgentConfig[settings.Values] { class Id(); def read(): String }
+          |""".stripMargin
+      )
+      val generated = CodegenPipeline.run(discover(config, agent), None, rpcEnabled = true)
+      val content   = generated.rpc.files.head.content
+      List(
+        "limit"  -> "_root_.com.vendor.limits.RateLimit",
+        "nested" -> "_root_.scala.Option[_root_.scala.List[(_root_.scala.Int, _root_.com.vendor.limits.RateLimit)]]",
+        "fully"  -> "_root_.com.vendor.limits.RateLimit"
+      ).foreach { case (field, tpe) =>
+        assert(content.contains(s"$field: _root_.scala.Option[$tpe] = _root_.scala.None"), content)
+        assert(content.contains(s"""ConfigOverride[$tpe](_root_.scala.List("$field"), v)"""), content)
+      }
+      assert(!content.contains("_root_.demo.RateLimit"), content)
+    }
   }
 
   test("unsupported config mapping discovery stops the pipeline before emitting files") {

@@ -108,6 +108,27 @@ Arbitrary `Schema.transform` calls do not declare a compiled representation:
 use `WrapperMapping` for custom wrappers. The compiler reads only mapping types;
 it does not execute conversions or fall back to reflective codecs. Keep native
 schemas lazy so direct-wire use need not initialize their reflective machinery.
+Native config descriptions and builders reject custom transforms without that
+mapping evidence, including inside static records and containers. Ordinary
+schema derivation outside config is unchanged.
+
+Generic native config helpers must accept `ConfigSchema[A]` or `ConfigBuilder[A]`
+evidence rather than derive it from an abstract `Schema[A]`. The concrete caller
+materializes that evidence, so companion wrapper mappings remain available:
+
+```scala
+def describe[A: ConfigSchema] = ConfigSchema[A].describe(Nil)
+def build[A: ConfigBuilder](loader: ConfigFieldLoader): A =
+  ConfigBuilder[A].build(Nil, loader)
+```
+
+Calls such as `describe[MyConfig]` still obtain the evidence automatically.
+Schema-only abstract materialization reports a compile-time error.
+
+Static field types must resolve in their declaring source scope. For a type
+defined in a dependency, use an explicit import or a fully qualified name.
+Discovery reports unresolved types with the config field path; it does not
+resolve external wildcard imports through the classpath.
 
 ## sbt and Mill
 

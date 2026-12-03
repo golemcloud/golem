@@ -157,9 +157,13 @@ object ConfigSchema {
 
   def apply[T](implicit cs: ConfigSchema[T]): ConfigSchema[T] = cs
 
-  implicit def fromSchema[A](implicit schema: Schema[A]): ConfigSchema[A] =
+  implicit inline def fromSchema[A](implicit schema: Schema[A]): ConfigSchema[A] = {
+    val mapped = ConfigIntrospection.mappedWrappers[A]
     new ConfigSchema[A] {
-      def describe(path: List[String]): List[AgentConfigDeclaration] =
+      def describe(path: List[String]): List[AgentConfigDeclaration] = {
+        ConfigIntrospection.checkWrappers(schema.reflect, path, mapped)
         ConfigIntrospection.declarations[A](path)
+      }
     }
+  }
 }

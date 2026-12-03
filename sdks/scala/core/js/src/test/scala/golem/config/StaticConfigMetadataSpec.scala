@@ -91,6 +91,17 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
   final class WrappedImpl(config: Config[WrappedValues]) extends WrappedAgent {
     def checked(): Future[Checked] = Future.successful(Checked("valid:" + config.value.value.settings.label))
   }
+  final case class UnmappedRoot(value: FreshValues)
+  object UnmappedRoot {
+    implicit lazy val schema: Schema[UnmappedRoot] = Schema[FreshValues].transform(UnmappedRoot(_), _.value)
+  }
+  final case class UnmappedScalar(value: String)
+  object UnmappedScalar {
+    implicit lazy val schema: Schema[UnmappedScalar] = Schema[String].transform(UnmappedScalar(_), _.value)
+  }
+  final case class UnmappedFields(limit: UnmappedScalar, many: List[Option[UnmappedScalar]]) derives Schema
+  @agentDefinition() trait UnmappedRootAgent   extends AgentConfig[UnmappedRoot]   { class Id() }
+  @agentDefinition() trait UnmappedFieldsAgent extends AgentConfig[UnmappedFields] { class Id() }
   final case class Plain(value: String) derives Schema
   final case class Group(
     key: Secret[String],
@@ -160,6 +171,28 @@ object StaticConfigMetadataSpec extends ZIOSpecDefault {
         direct.config.map(_.path) == native.config.map(_.path),
         direct.config.map(_.defaultValue) == native.config.map(_.defaultValue),
         sameOutput
+      )
+    },
+    test("unmapped native transforms fail explicitly instead of changing compiled config shapes") {
+      val root   = scala.util.Try(AgentDefinitionMacro.generate[UnmappedRootAgent])
+      val fields = scala.util.Try(AgentDefinitionMacro.generate[UnmappedFieldsAgent])
+      val direct = AgentDefinitionMacro.generateWire[UnmappedRootAgent].reflected
+      val leaves = AgentDefinitionMacro.generateWire[UnmappedFieldsAgent].reflected.config
+      val scalar = leaves.head.valueType
+      val body   = scalar.root.body match {
+        case SchemaTypeBody.RefType(id) => scalar.defs(id).body.body
+        case value                      => value
+      }
+      assertTrue(
+        root.failed.toOption.exists(_.getMessage.contains("WrapperMapping")),
+        fields.failed.toOption.exists(e => e.getMessage.contains("limit") && e.getMessage.contains("WrapperMapping")),
+        direct.config.map(_.path) == List(List("value")),
+        body match {
+          case SchemaTypeBody.RecordType(fields) =>
+            fields.map(f => f.name -> f.body.body) ==
+              List("value" -> SchemaTypeBody.StringType)
+          case _ => false
+        }
       )
     },
     test("compiled config builder decodes whole static captures without consulting defaults") {

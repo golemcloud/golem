@@ -2018,14 +2018,7 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
         assert_eq!(&actual, expected);
     }
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    for entry in &oplog {
-        if let PublicOplogEntry::Start(_) = &entry.entry {
-            assert!(oplog.iter().any(|terminal| matches!(
-                &terminal.entry,
-                PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
-            )));
-        }
-    }
+    OplogShape::of(&oplog).assert_settled();
     assert_eq!(
         oplog
             .iter()

@@ -27,11 +27,15 @@ trait ConfigBuilder[T] {
 object ConfigBuilder {
   def apply[T](implicit cb: ConfigBuilder[T]): ConfigBuilder[T] = cb
 
-  implicit def fromSchema[A](implicit schema: Schema[A]): ConfigBuilder[A] =
+  implicit inline def fromSchema[A](implicit schema: Schema[A]): ConfigBuilder[A] = {
+    val mapped = ConfigIntrospection.mappedWrappers[A]
     new ConfigBuilder[A] {
-      override def build(path: List[String], loader: ConfigFieldLoader): A =
+      override def build(path: List[String], loader: ConfigFieldLoader): A = {
+        ConfigIntrospection.checkWrappers(schema.reflect, path, mapped)
         buildFromReflect(path, schema.reflect, loader, root = true)
+      }
     }
+  }
 
   private val secretFullName: String =
     TypeId.normalize(TypeId.of[Secret[Unit]]).fullName

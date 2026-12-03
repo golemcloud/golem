@@ -1571,7 +1571,63 @@ object SourceDiscovery {
     }
   }
 
-  private def qualifyConfigType(tpe: Type, scope: ConfigScope, index: ConfigTypeIndex): String = {
+  private[codegen] val scalaDefaultTypes: Map[String, String] = Set(
+    "Any",
+    "AnyRef",
+    "AnyVal",
+    "Array",
+    "BigDecimal",
+    "BigInt",
+    "Boolean",
+    "Byte",
+    "Char",
+    "Double",
+    "Either",
+    "Float",
+    "Int",
+    "Iterable",
+    "Iterator",
+    "Left",
+    "List",
+    "Long",
+    "Map",
+    "Matchable",
+    "Nil",
+    "None",
+    "Nothing",
+    "Null",
+    "Numeric",
+    "Option",
+    "Ordered",
+    "Ordering",
+    "PartialFunction",
+    "Product",
+    "Range",
+    "Right",
+    "Seq",
+    "Serializable",
+    "Set",
+    "Short",
+    "Singleton",
+    "Some",
+    "String",
+    "StringBuilder",
+    "Unit",
+    "Vector"
+  ).map(name => name -> s"scala.$name").toMap ++
+    (1 to 22).map(n => s"Tuple$n" -> s"scala.Tuple$n").toMap ++
+    Map(
+      "Map"    -> "scala.collection.immutable.Map",
+      "Set"    -> "scala.collection.immutable.Set",
+      "String" -> "java.lang.String"
+    )
+
+  private def qualifyConfigType(
+    tpe: Type,
+    scope: ConfigScope,
+    index: ConfigTypeIndex,
+    fieldPath: Option[List[String]] = None
+  ): String = {
     def qualify(tpe: Type): Type = tpe match {
       case applied: Type.Apply =>
         applied.copy(tpe = qualify(applied.tpe), argClause = applied.argClause.copy(values = applied.args.map(qualify)))
@@ -1585,9 +1641,19 @@ object SourceDiscovery {
     }
 
     def qualifyReference(ref: Type): Type =
-      resolveConfigTypeName(ref.syntax, scope, index)
-        .flatMap(name => dialects.Scala3(s"_root_.$name").parse[Type].toOption)
-        .getOrElse(ref)
+      resolveConfigTypeName(ref.syntax, scope, index).orElse(scalaDefaultTypes.get(ref.syntax)) match {
+        case Some(name) => dialects.Scala3(s"_root_.$name").parse[Type].toOption.getOrElse(ref)
+        case None       =>
+          fieldPath.foreach { path =>
+            index.errors += Error(
+              None,
+              s"Unresolved static config type ${ref.syntax} at ${path.mkString(".")}; " +
+                "use an explicit import or a fully qualified type name. " +
+                "External wildcard imports are not resolved from the classpath."
+            )
+          }
+          ref
+      }
 
     qualify(tpe).syntax
   }
@@ -1719,7 +1785,7 @@ object SourceDiscovery {
               Nil
             } else if (hasSecret && isRecord(typeStr, classScope))
               extractConfigFields(typeStr, classScope, caseClassIndex, fieldPath, nextGroup).getOrElse(Nil)
-            else List(ConfigField(fieldPath, qualifyConfigType(tpe, classScope, caseClassIndex)))
+            else List(ConfigField(fieldPath, qualifyConfigType(tpe, classScope, caseClassIndex, Some(fieldPath))))
           case None => Nil
         }
       }.toList
