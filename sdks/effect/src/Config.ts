@@ -153,7 +153,10 @@ const validateStaticSchema = (root: SchemaAST.AST, context: string): void => {
   const visit = (ast: SchemaAST.AST): void => {
     if (seen.has(ast)) return
     seen.add(ast)
-    if (ast.context?.constructorDefault !== undefined || ast.encoding !== undefined) {
+    if (
+      (ast.context?.constructorDefault !== undefined && ast._tag !== "Literal") ||
+      ast.encoding !== undefined
+    ) {
       throw new UnsupportedSchemaError(
         `${context}: use Config.static(schema, { defaultValue }) for portable defaults, not schema factories or transformations`,
       )

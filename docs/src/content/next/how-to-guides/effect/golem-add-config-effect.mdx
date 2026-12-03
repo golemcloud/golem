@@ -92,8 +92,26 @@ example above retains `name` as state and yields `MyAgentConfig` from the handle
 invent a config argument; yield the config service from an Effect.
 
 Prefer yielding the service inside a handler when methods should observe configuration changes.
-Non-secret leaves are loaded when their Effects are evaluated, cached within that invocation,
-and read from a fresh config service on the next invocation.
+Non-secret leaves, including `Config.static` values, cache their first read within the service. The dispatcher supplies a fresh service on the next invocation. A retained service retains its cached values. Reads still require the matching agent owner context, including after a cache hit. Secret reads are not cached.
+
+## One Whole Static Value and a Code Default
+
+Wrap a schema in `Config.static` when its record is one value rather than a namespace of config paths:
+
+```typescript
+import { Schema } from "effect";
+import { Config, defineConfig, WitTypes } from "@golemcloud/effect-golem";
+
+export class ClientConfig extends defineConfig("Client.Config", {
+  tuning: Config.static(Schema.Struct({ maxRetries: WitTypes.Int32 }), {
+    defaultValue: { maxRetries: 3 },
+  }),
+}) {}
+```
+
+Read the whole record with `const tuning = yield* config.tuning`. Set it in YAML as `tuning: { maxRetries: 5 }` or with `--config 'tuning={"maxRetries":5}'`. Its fields are not independent config paths. The host uses the portable code default only when deployment and creation values do not supply the value; reads never fall back to it. Omit the options to declare no default.
+
+Use schema-valid data without capabilities, transformations or nonliteral constructor defaults. Literal constructor defaults, including `Schema.TaggedStruct` tags, are permitted but never executed or exported as code defaults. Supplied values must still contain their required tags. Use the shared type-mapping guide for canonical Enum, Variant and Union JSON/YAML; SDK-native tagged objects are not their canonical Variant representation.
 
 ## Providing Config Values
 
@@ -149,7 +167,7 @@ const program = Effect.gen(function* () {
   `server.host`; access each leaf as an Effect such as `yield* config.server.host`.
 - Use `Schema.Option(inner)` for an optional config leaf. Evaluating it yields an Effect
   `Option.Option<T>` rather than trapping when the key is absent.
-- Config keys retain TypeScript camelCase in `golem.yaml` and CLI paths.
+- Config field names, Enum/Variant case names and Union discriminator fields project to lowerCamelCase in exported schemas, examples, defaults and creation values. Native service properties and ordinary method schemas retain their names. Canonical collisions fail; catalog paths remain exact.
 - Config source precedence is `componentTemplates` → `components` → `agents`, with presets
   resolved within each template, component, and agent layer. Agent-creation or RPC overrides take
   precedence over manifest defaults.

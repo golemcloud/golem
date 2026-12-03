@@ -77,6 +77,7 @@ export function compiledConfigRuntime(
           )
           let value: unknown
           if (leaf.static) {
+            const cached = yield* Effect.cached(read)
             value = Effect.gen(function* () {
               const current = yield* ConfigOwner
               if (owner === undefined || current !== owner) {
@@ -87,7 +88,7 @@ export function compiledConfigRuntime(
                   }),
                 )
               }
-              return yield* read
+              return yield* cached
             })
           } else {
             value =

@@ -1,16 +1,43 @@
 import type { SchemaGraph, SchemaType, SchemaTypeBody } from "./schema-model/model.js"
 import { composeSchemaGraphs } from "./schema-model/builder.js"
 import { validateSchemaGraph } from "./schema-model/validation.js"
+import { SchemaRef, type JsonValue } from "../SchemaRef.js"
 
 export const configName = (name: string): string => {
-  const words = name
-    .replace(/([A-Z])([A-Z][a-z])/g, "$1 $2")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .split(/[ _-]+/)
-    .filter(Boolean)
-    .map((word) => word.toLowerCase())
+  const words: string[] = []
+  for (const word of name.split(/[^A-Za-z0-9]+/)) {
+    let start = 0
+    let mode: "boundary" | "lower" | "upper" = "boundary"
+    for (let i = 0; i < word.length; i++) {
+      const char = word[i]!
+      const next = word[i + 1]
+      if (next === undefined) {
+        words.push(word.slice(start))
+        break
+      }
+      const upper = /[A-Z]/.test(char)
+      const nextMode: "boundary" | "lower" | "upper" = /[a-z]/.test(char)
+        ? "lower"
+        : upper
+          ? "upper"
+          : mode
+      if (nextMode === "lower" && /[A-Z]/.test(next)) {
+        words.push(word.slice(start, i + 1))
+        start = i + 1
+        mode = "boundary"
+      } else if (mode === "upper" && upper && /[a-z]/.test(next)) {
+        words.push(word.slice(start, i))
+        start = i
+        mode = "boundary"
+      } else {
+        mode = nextMode
+      }
+    }
+  }
   const canonical = words
-    .map((word, index) => (index === 0 ? word : word[0]!.toUpperCase() + word.slice(1)))
+    .map((word, index) =>
+      index === 0 ? word.toLowerCase() : word[0]!.toUpperCase() + word.slice(1).toLowerCase(),
+    )
     .join("")
   if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(name) || !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(canonical))
     throw new Error(`invalid config field '${name}'`)
@@ -22,6 +49,22 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
   const composed = composeSchemaGraphs([source], scope)
   const graph = { defs: composed.defs, root: composed.roots[0]! }
   const refId = (id: string) => `${id}/config`
+  const examples: Array<{
+    source: SchemaType
+    target: SchemaType
+    texts: ReadonlyArray<string>
+    values: string[]
+  }> = []
+  const metadata = (
+    original: SchemaType["metadata"],
+    source: SchemaType,
+    target: SchemaType,
+  ): SchemaType["metadata"] => {
+    if (original.examples.length === 0) return original
+    const values: string[] = []
+    examples.push({ source, target, texts: original.examples, values })
+    return { ...original, examples: values }
+  }
   const visit = (type: SchemaType): SchemaType => {
     const body = type.body
     let projected: SchemaTypeBody = body
@@ -37,7 +80,8 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
             const name = configName(field.name)
             if (names.has(name)) throw new Error(`duplicate canonical config field '${name}'`)
             names.add(name)
-            return { ...field, name, body: visit(field.body) }
+            const body = visit(field.body)
+            return { ...field, name, body, metadata: metadata(field.metadata, field.body, body) }
           }),
         }
         break
@@ -57,15 +101,41 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
           }),
         }
         break
-      case "variant":
+      case "enum": {
+        const names = new Set<string>()
         projected = {
           ...body,
-          cases: body.cases.map((entry) => ({
-            ...entry,
-            payload: entry.payload && visit(entry.payload),
-          })),
+          cases: body.cases.map((entry) => {
+            const name = configName(entry)
+            if (names.has(name)) throw new Error(`duplicate canonical config case '${name}'`)
+            names.add(name)
+            return name
+          }),
         }
         break
+      }
+      case "variant": {
+        const names = new Set<string>()
+        projected = {
+          ...body,
+          cases: body.cases.map((entry) => {
+            const name = configName(entry.name)
+            if (names.has(name)) throw new Error(`duplicate canonical config case '${name}'`)
+            names.add(name)
+            const payload = entry.payload && visit(entry.payload)
+            return {
+              ...entry,
+              name,
+              payload,
+              metadata:
+                entry.payload && payload
+                  ? metadata(entry.metadata, entry.payload, payload)
+                  : entry.metadata,
+            }
+          }),
+        }
+        break
+      }
       case "tuple":
         projected = { ...body, elements: body.elements.map(visit) }
         break
@@ -81,7 +151,8 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
         projected = { ...body, ok: body.ok && visit(body.ok), err: body.err && visit(body.err) }
         break
     }
-    return { ...type, body: projected }
+    const target = { ...type, body: projected }
+    return { ...target, metadata: metadata(type.metadata, type, target) }
   }
   const projected = {
     root: visit(graph.root),
@@ -94,5 +165,14 @@ export const configGraph = (source: SchemaGraph, scope: string): SchemaGraph => 
   }
   const errors = validateSchemaGraph(projected)
   if (errors.length > 0) throw new Error(errors.map((error) => error.message).join("; "))
+  for (const example of examples) {
+    const original = SchemaRef.fromImmutableGraph(graph, example.source)
+    const target = SchemaRef.fromImmutableGraph(projected, example.target)
+    example.values.push(
+      ...example.texts.map((text) =>
+        JSON.stringify(target.unpackJson(original.packJson(JSON.parse(text) as JsonValue))),
+      ),
+    )
+  }
   return projected
 }

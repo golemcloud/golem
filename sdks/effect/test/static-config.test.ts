@@ -23,9 +23,9 @@ import {
   schemaValueFromWit,
   schemaValueToWit,
 } from "../src/internal/schema-model/wit.js"
-import { DiscriminatedUnion, Int32, Uint32 } from "../src/WitTypes.js"
-import { UnsupportedSchemaError } from "../src/WitCodec.js"
-import { StaticDefaultsConfig } from "../integration-test/components/static-config/src/main.js"
+import { DiscriminatedUnion, Int32, Uint32, Map as MapSchema, metadata } from "../src/WitTypes.js"
+import { compile, UnsupportedSchemaError } from "../src/WitCodec.js"
+import { StaticDefaultsConfig } from "../../../test-components/permissions-effect/src/static-config.js"
 import { __resetGetConfigValueImpl, __setGetConfigValueImpl } from "./mocks/golem-agent-host.js"
 import { __setCaller } from "./mocks/golem-agent-invocation-context.js"
 import { __setEnvironment } from "./mocks/wasi-cli-environment.js"
@@ -343,6 +343,91 @@ describe("portable static config", () => {
     }),
   )
 
+  it.effect(
+    "projects example metadata and case names without changing native schemas or data keys",
+    () =>
+      Effect.gen(function* () {
+        const Child = Schema.Struct({ HTTPServer: Schema.String }).pipe(
+          Schema.annotate({ examples: [{ HTTPServer: "HTTPServer" }] }),
+        )
+        const Example = Schema.Struct({
+          NestedValue: Child,
+          Entries: MapSchema(Schema.String, Child),
+          Mode: Schema.Literals(["SEND_MAIL", "NO_TOKEN"]),
+        })
+        const expected = {
+          nestedValue: { httpServer: "unchanged" },
+          entries: [["API_KEY", { httpServer: "SEND_MAIL" }]],
+          mode: "sendMail",
+        }
+        const CanonicalExample = Example.pipe(
+          metadata({
+            examples: [
+              JSON.stringify({
+                NestedValue: { HTTPServer: "unchanged" },
+                Entries: [["API_KEY", { HTTPServer: "SEND_MAIL" }]],
+                Mode: "SEND_MAIL",
+              }),
+            ],
+          }),
+        )
+        const Variant = Schema.Union([
+          Schema.TaggedStruct("SEND_MAIL", { HTTPServer: Schema.String }),
+          Schema.TaggedStruct("NO_TOKEN", {}),
+        ]).pipe(metadata({ examples: ['{"SEND_MAIL":{"HTTPServer":"SEND_MAIL"}}'] }))
+        const ordinary = yield* compile(CanonicalExample)
+        const before = JSON.stringify(ordinary.graph.root.metadata.examples)
+        const compiled = yield* Config.compileConfig(
+          {
+            HTTP2Server: Config.static(CanonicalExample),
+            delivery: Config.static(Variant),
+          },
+          "examples",
+        )
+        expect(compiled.leaves[0]!.path).toEqual(["http2Server"])
+        const graph = compiled.leaves[0]!.declarationGraph
+        const example = JSON.parse(graph.root.metadata.examples[0]!)
+        expect(example).toEqual(expected)
+        const ref = SchemaRef.fromImmutableGraph(graph, graph.root)
+        expect(ref.validateJson(example).success).toBe(true)
+        if (graph.root.body.tag !== "record") throw new Error("expected a record")
+        const nested = graph.root.body.fields[0]!.body
+        expect(nested.metadata.examples.map((text) => JSON.parse(text))).toEqual([
+          { httpServer: "HTTPServer" },
+        ])
+        expect(
+          SchemaRef.fromImmutableGraph(graph, nested).validateJson(
+            JSON.parse(nested.metadata.examples[0]!),
+          ).success,
+        ).toBe(true)
+        const choice = compiled.leaves[1]!.declarationGraph
+        expect(choice.root.metadata.examples.map((text) => JSON.parse(text))).toEqual([
+          { sendMail: { httpServer: "SEND_MAIL" } },
+        ])
+        expect(
+          SchemaRef.fromImmutableGraph(choice, choice.root).validateJson(
+            JSON.parse(choice.root.metadata.examples[0]!),
+          ).success,
+        ).toBe(true)
+        expect(
+          JSON.stringify((yield* compile(CanonicalExample)).graph.root.metadata.examples),
+        ).toBe(before)
+        for (const schema of [
+          Schema.Literals(["API_KEY", "apiKey"]),
+          Schema.Union([
+            Schema.TaggedStruct("API_KEY", { count: Uint32 }),
+            Schema.TaggedStruct("apiKey", {}),
+          ]),
+        ]) {
+          expect(
+            (yield* Effect.result(
+              Config.compileConfig({ choice: Config.static(schema) }, "case collision"),
+            ))._tag,
+          ).toBe("Failure")
+        }
+      }),
+  )
+
   it.effect("projects config names without changing native values or method schemas", () =>
     Effect.gen(function* () {
       const Delivery = DiscriminatedUnion([
@@ -551,10 +636,14 @@ describe("portable static config", () => {
           Effect.provide(layer),
           Effect.provideService(ConfigOwner, owner),
         )
+        expect(yield* retained.maxChars.pipe(Effect.provideService(ConfigOwner, owner))).toBe(7)
+        supplied = 13
+        expect(yield* retained.maxChars.pipe(Effect.provideService(ConfigOwner, owner))).toBe(7)
         const wrongOwner = yield* Effect.result(
           retained.maxChars.pipe(Effect.provideService(ConfigOwner, other)),
         )
         expect(wrongOwner._tag).toBe("Failure")
+        expect((yield* Effect.result(retained.maxChars))._tag).toBe("Failure")
         expect((yield* Effect.result(get))._tag).toBe("Failure")
       }),
   )
@@ -591,10 +680,84 @@ describe("portable static config", () => {
       }),
   )
 
+  it.effect(
+    "accepts literal constructor defaults without executing them or exporting fallbacks",
+    () =>
+      Effect.gen(function* () {
+        let calls = 0
+        const literal = Schema.Literal("Mail").pipe(
+          Schema.withConstructorDefault(
+            Effect.sync(() => {
+              calls++
+              throw new Error("constructor default must not run")
+            }),
+          ),
+        )
+        for (const tagged of [
+          Schema.TaggedStruct("Mail", { count: Uint32 }),
+          Schema.Struct({ _tag: literal, count: Uint32 }),
+        ]) {
+          const compiled = yield* Config.compileConfig(
+            { delivery: Config.static(tagged) },
+            "tagged",
+          )
+          const leaf = compiled.leaves[0]!
+          expect(leaf.defaultValue).toBeUndefined()
+          const valid = { _tag: "Mail", count: 7 }
+          const tree = yield* leaf.codec.encode(valid) as Effect.Effect<any, Schema.SchemaError>
+          expect(
+            yield* leaf.codec.decode(tree) as Effect.Effect<unknown, Schema.SchemaError>,
+          ).toEqual(valid)
+          for (const invalid of [
+            { count: 7 },
+            { _tag: "Other", count: 7 },
+            { _tag: "Mail", count: "bad" },
+          ]) {
+            expect(
+              (yield* Effect.result(
+                leaf.codec.encode(invalid) as Effect.Effect<any, Schema.SchemaError>,
+              ))._tag,
+            ).toBe("Failure")
+          }
+          const owner = {}
+          let supplied = tree
+          const shape = yield* compiled
+            .buildShape()
+            .pipe(
+              Effect.provideService(ConfigOwner, owner),
+              Effect.provideService(
+                ConfigClient,
+                ConfigClient.of({ getConfigValue: () => supplied }),
+              ),
+            ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
+          expect(yield* shape.delivery.pipe(Effect.provideService(ConfigOwner, owner))).toEqual(
+            valid,
+          )
+          supplied = schemaValueToWit(v.record([v.string("Other"), v.u32(7)]))
+          const fresh = yield* compiled
+            .buildShape()
+            .pipe(
+              Effect.provideService(ConfigOwner, owner),
+              Effect.provideService(
+                ConfigClient,
+                ConfigClient.of({ getConfigValue: () => supplied }),
+              ),
+            ) as Effect.Effect<{ delivery: Effect.Effect<unknown, Config.ConfigError> }>
+          expect(
+            (yield* Effect.result(fresh.delivery.pipe(Effect.provideService(ConfigOwner, owner))))
+              ._tag,
+          ).toBe("Failure")
+        }
+        expect(calls).toBe(0)
+      }),
+  )
+
   it("runs the real fixture's dispatcher with host-supplied corpus captures across owners", async () => {
     const compiled = await Effect.runPromise(StaticDefaultsConfig.__compile())
     let values: Record<string, JsonValue> = corpus.staticCases[0].expected
+    let reads = 0
     __setGetConfigValueImpl((path) => {
+      reads++
       const leaf = compiled.leaves.find((leaf) => leaf.path.join("/") === path.join("/"))!
       return new SchemaRef(leaf.codec.schemaGraph).packJson(values[path[0]!]!)
     })
@@ -612,14 +775,17 @@ describe("portable static config", () => {
     __setEnvironment([["GOLEM_AGENT_TYPE", "EffectStaticDefaultsAgent"]])
     await loadSnapshot.load(snapshot, id())
     expect(await read()).toEqual(corpus.staticCases[0].expected)
+    const materializedReads = reads
     values = corpus.staticCases[3].expected
-    expect(await read()).toEqual(values)
+    expect(await read()).toEqual(corpus.staticCases[0].expected)
+    expect(reads).toBe(materializedReads)
     const constructor = schemaValueFromWit((await guest.invoke("constructorRead", empty()))!)
     if (constructor.tag !== "string") throw new Error("expected JSON string")
     expect(JSON.parse(constructor.value)).toEqual(corpus.staticCases[0].expected)
     await __resetAgents()
     await guest.initialize("EffectStaticDefaultsAgent", id())
     expect(await read()).toEqual(values)
+    expect(reads).toBeGreaterThan(materializedReads)
   })
 
   it("rejects a retained Layer through the public dispatcher after owner replacement", async () => {
