@@ -6,28 +6,29 @@ import { SchemaRef } from "../SchemaRef.js"
 
 const canonicalName = (name: string): string => {
   const words: string[] = []
-  for (const word of name.split(/[^A-Za-z0-9]+/)) {
+  for (const word of name.split(/[^\p{Alphabetic}\p{Number}]+/u)) {
+    const chars = [...word]
     let start = 0
     let mode: "boundary" | "lower" | "upper" = "boundary"
-    for (let i = 0; i < word.length; i++) {
-      const char = word[i]!
-      const next = word[i + 1]
+    for (let i = 0; i < chars.length; i++) {
+      const char = chars[i]!
+      const next = chars[i + 1]
       if (next === undefined) {
-        words.push(word.slice(start))
+        words.push(chars.slice(start).join(""))
         break
       }
-      const upper = /[A-Z]/.test(char)
-      const nextMode: "boundary" | "lower" | "upper" = /[a-z]/.test(char)
+      const upper = /\p{Uppercase}/u.test(char)
+      const nextMode: "boundary" | "lower" | "upper" = /\p{Lowercase}/u.test(char)
         ? "lower"
         : upper
           ? "upper"
           : mode
-      if (nextMode === "lower" && /[A-Z]/.test(next)) {
-        words.push(word.slice(start, i + 1))
+      if (nextMode === "lower" && /\p{Uppercase}/u.test(next)) {
+        words.push(chars.slice(start, i + 1).join(""))
         start = i + 1
         mode = "boundary"
-      } else if (mode === "upper" && upper && /[a-z]/.test(next)) {
-        words.push(word.slice(start, i))
+      } else if (mode === "upper" && upper && /\p{Lowercase}/u.test(next)) {
+        words.push(chars.slice(start, i).join(""))
         start = i
         mode = "boundary"
       } else {
@@ -35,9 +36,18 @@ const canonicalName = (name: string): string => {
       }
     }
   }
+  // Match heck's scalar casing, including its terminal sigma rule.
   return words
     .map((word, index) =>
-      index === 0 ? word.toLowerCase() : word[0]!.toUpperCase() + word.slice(1).toLowerCase(),
+      [...word]
+        .map((char, i, chars) =>
+          index > 0 && i === 0
+            ? char.toUpperCase()
+            : char === "Σ" && i === chars.length - 1
+              ? "ς"
+              : char.toLowerCase(),
+        )
+        .join(""),
     )
     .join("")
 }

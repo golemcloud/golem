@@ -529,6 +529,80 @@ describe("portable static config", () => {
     }),
   )
 
+  it.effect("normalizes Unicode config cases with the canonical lowerCamelCase contract", () =>
+    Effect.gen(function* () {
+      const cases = [
+        ["中文", "中文"],
+        ["日本語", "日本語"],
+        ["ÉTAT_CODE", "étatCode"],
+        ["ПриветМир", "приветМир"],
+        ["HTTP2Server", "http2Server"],
+        ["image/png", "imagePng"],
+        ["1.0", "10"],
+        ["XΣXΣ", "xσxς"],
+        ["Σ", "ς"],
+        ["foo_Σ", "fooΣ"],
+        ["𐐀𐐨Case", "𐐨𐐨Case"],
+        ["İSTANBUL", "i̇stanbul"],
+        ["中文HTTPServer", "中文httpServer"],
+      ] as const
+      const nativeNames = cases.map(([native]) => native)
+      const Choices = Schema.Literals(nativeNames)
+      const Delivery = Schema.Union(
+        nativeNames.map((name) => Schema.TaggedStruct(name, { HTTPServer: Schema.String })),
+      )
+      const ordinary = yield* compile(Delivery)
+      const compiled = yield* Config.compileConfig(
+        {
+          choice: Choices,
+          staticChoice: Config.static(Choices, { defaultValue: "中文" }),
+          delivery: Delivery,
+          staticDelivery: Config.static(Delivery, {
+            defaultValue: { _tag: "日本語", HTTPServer: "unchanged" },
+          }),
+        },
+        "Unicode cases",
+      )
+      for (const [native, canonical] of cases) {
+        const delivery = { _tag: native, HTTPServer: "unchanged" }
+        const entries = yield* Config.encodeOverrides(compiled, {
+          choice: native,
+          staticChoice: native,
+          delivery,
+          staticDelivery: delivery,
+        })
+        expect(
+          entries.map((entry) => new SchemaRef(entry.value.graph).unpackJson(entry.value.value)),
+        ).toEqual([
+          canonical,
+          canonical,
+          { [canonical]: { httpServer: "unchanged" } },
+          { [canonical]: { httpServer: "unchanged" } },
+        ])
+      }
+      expect((yield* compile(Choices)).graph.root.body).toEqual({ tag: "enum", cases: nativeNames })
+      expect((yield* compile(Delivery)).graph).toEqual(ordinary.graph)
+      if (ordinary.graph.root.body.tag !== "variant") throw new Error("expected a variant")
+      expect(ordinary.graph.root.body.cases.map((entry) => entry.name)).toEqual(nativeNames)
+      const invalid: Config.ConfigFields[] = [
+        { 中文: Choices },
+        { group: Schema.Struct({ 日本語: Choices }) },
+        { choice: Schema.Literals(["ÉTAT", "état"]) },
+        {
+          delivery: Schema.Union([
+            Schema.TaggedStruct("ÉTAT", { count: Uint32 }),
+            Schema.TaggedStruct("état", {}),
+          ]),
+        },
+      ]
+      for (const fields of invalid) {
+        expect(
+          (yield* Effect.result(Config.compileConfig(fields, "invalid Unicode names")))._tag,
+        ).toBe("Failure")
+      }
+    }),
+  )
+
   it.effect("bounds static defaults as JSON without rejecting valid values", () =>
     Effect.gen(function* () {
       for (const defaultValue of ["\ud800", "\udc00", "😀"]) {
