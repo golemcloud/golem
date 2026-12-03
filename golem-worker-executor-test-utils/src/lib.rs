@@ -3304,8 +3304,11 @@ impl TestExecutorOverrides {
     /// Points the executor's registry client at `registry`, after any `configure` already set, and
     /// starts the production registry invalidation handler, which handles the events that
     /// `registry` sends. The card service does not change; [`Self::with_registry`] changes it.
-    /// The test executor builds its other registry users from overrides that do not call this
-    /// client.
+    /// The other registry users of the test executor do not call this client. The test bootstrap
+    /// builds most of them without the registry. The agent types service and the resource limits
+    /// call the registry only when a test selects a configuration other than the base one
+    /// (`AgentTypesServiceConfig::Local`, `ResourceLimitsConfig::Disabled`). The
+    /// production-context bootstrap does not start the handler.
     pub fn with_registry_invalidations(self, registry: &EmulatedRegistryService) -> Self {
         let configure = self.configure.clone();
         let port = registry.port();
