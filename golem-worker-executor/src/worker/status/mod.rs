@@ -42,6 +42,7 @@ use execution::calculate_latest_worker_status;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
+use fields::calculate_invocations_since_snapshot;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
 use fields::calculate_plugin_status;
@@ -442,6 +443,12 @@ fn update_status_with_precomputed_regions(
 
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
+    let invocations_since_snapshot = calculate_invocations_since_snapshot(
+        last_known.invocations_since_snapshot,
+        deleted_regions,
+        &new_entries,
+    );
+
     let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
         last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
@@ -509,6 +516,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        invocations_since_snapshot,
         agent_mode,
     })
 }

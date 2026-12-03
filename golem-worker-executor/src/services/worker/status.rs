@@ -31,6 +31,8 @@ mod entity_replay_tests;
 /// Hash field holding the small part of the cached `AgentStatusRecord`. Always present for a cached
 /// status; its absence is treated as a cache miss.
 pub(super) const STATUS_CORE_FIELD: &str = "core";
+/// Required cache-only field. Its absence forces reconstruction from the oplog.
+pub(super) const STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD: &str = "invocations-since-snapshot";
 /// Hash field holding the bounded invocation-result membership. Written only when it changes.
 pub(super) const STATUS_MEMBERSHIP_FIELD: &str = "membership";
 /// Hash field holding `(skipped_regions, deleted_regions)`. Written only when the regions change.
@@ -124,6 +126,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         authoritative_snapshot: status.authoritative_snapshot.clone(),
         last_automatic_snapshot: status.last_automatic_snapshot.clone(),
         previous_usable_automatic_snapshot: status.previous_usable_automatic_snapshot.clone(),
+        invocations_since_snapshot: status.invocations_since_snapshot,
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),
     }
@@ -149,6 +152,15 @@ pub(super) fn compute_status_field_writes(
     let mut dels: Vec<String> = Vec::new();
 
     sets.push((STATUS_CORE_FIELD.to_string(), serialize(core)?));
+
+    if previous.is_none_or(|previous| {
+        previous.invocations_since_snapshot != core.invocations_since_snapshot
+    }) {
+        sets.push((
+            STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD.to_string(),
+            serialize(&core.invocations_since_snapshot)?,
+        ));
+    }
 
     let progress = &parts.entity_replay_progress;
     let previous_progress = previous.map(|status| &status.entity_replay_progress);
@@ -380,6 +392,7 @@ pub(super) fn reassemble_cached_status(
     fields: impl IntoIterator<Item = (String, bytes::Bytes)>,
 ) -> Option<AgentStatusRecord> {
     let mut core: Option<AgentStatusRecord> = None;
+    let mut invocations_since_snapshot: Option<u64> = None;
     let mut invocation_results: Option<InvocationResultMembership> = None;
     let mut regions: Option<(DeletedRegions, DeletedRegions)> = None;
     let mut updates: Option<StatusUpdates> = None;
@@ -393,6 +406,8 @@ pub(super) fn reassemble_cached_status(
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
             core = Some(decode::<AgentStatusRecord>(&bytes).ok()?);
+        } else if name == STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD {
+            invocations_since_snapshot = Some(decode::<u64>(&bytes).ok()?);
         } else if name == STATUS_MEMBERSHIP_FIELD {
             invocation_results = Some(decode::<InvocationResultMembership>(&bytes).ok()?);
         } else if name == STATUS_REGIONS_FIELD {
@@ -451,6 +466,7 @@ pub(super) fn reassemble_cached_status(
     }
 
     let mut status = core?;
+    status.invocations_since_snapshot = invocations_since_snapshot?;
     if !has_entity_replay_progress {
         return None;
     }

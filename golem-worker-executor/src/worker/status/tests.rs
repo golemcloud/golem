@@ -1658,6 +1658,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                         InvocationEnd::Completed,
                         timestamp,
                     );
+                    status.invocations_since_snapshot += 1;
                     status
                 }
             },
@@ -2049,6 +2050,7 @@ async fn invocation_local_failure_finishes_only_its_key_and_keeps_the_agent_idle
             ),
             move |mut status, timestamp| {
                 expect_ended(&mut status, failed, InvocationEnd::Failed, timestamp);
+                status.invocations_since_snapshot += 1;
                 status.status = AgentStatus::Idle;
                 status
             },
@@ -6162,6 +6164,7 @@ impl TestCaseBuilder {
                     InvocationEnd::Completed,
                     timestamp,
                 );
+                status.invocations_since_snapshot += 1;
                 if awaits_settlement {
                     let result = status
                         .invocation_results
@@ -6291,6 +6294,7 @@ impl TestCaseBuilder {
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                     bootstrap: None,
                 });
+                status.invocations_since_snapshot = 0;
                 status
             },
         )
@@ -6361,6 +6365,7 @@ impl TestCaseBuilder {
                 status.component_revision_start_index = old_status.component_revision_start_index;
                 status.authoritative_snapshot = old_status.authoritative_snapshot;
                 status.last_automatic_snapshot = old_status.last_automatic_snapshot;
+                status.invocations_since_snapshot = old_status.invocations_since_snapshot;
                 status.previous_usable_automatic_snapshot =
                     old_status.previous_usable_automatic_snapshot;
                 status.secret_stand_ins = old_status.secret_stand_ins;
@@ -6471,6 +6476,7 @@ impl TestCaseBuilder {
                 );
                 status.status = AgentStatus::Idle;
                 status.current_retry_state.clear();
+                status.invocations_since_snapshot += 1;
                 status
             },
         )

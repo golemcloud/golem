@@ -3414,6 +3414,8 @@ supported"); an entity body's synchronous call into its owner must pass
 
 ## Snapshots and updates
 
+`EveryNInvocation` counts per agent, not per residency. The status fold keeps `invocations_since_snapshot`: `AgentInvocationFinished`, agent-level `AgentInvocationFailed` and pre-execution invocation rejections add one, including constructors and returned method errors; entity-body failures and traps do not count. The counter has a required split-cache field but is transient in serialized metadata. A written `Snapshot` resets it. The loop reads the folded status after completion, so a rebuild, unload or executor restart cannot reset the count. A declined, blocked or failed save writes no `Snapshot` and retries after the next completed invocation, not immediately in an idle loop. A trapped save reconstructs the Store before the next invocation; a decline does not.
+
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).

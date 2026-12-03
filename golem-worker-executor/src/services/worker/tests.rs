@@ -1190,6 +1190,7 @@ fn apply_and_reassemble(
 #[test]
 fn split_status_round_trips_through_fields() {
     let mut full = sample_status();
+    full.invocations_since_snapshot = 7;
     full.status = AgentStatus::Failed;
     full.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
     full.terminal_failure_index = Some(OplogIndex::from_u64(41));
@@ -1219,18 +1220,19 @@ fn borrowed_status_core_matches_split_status_encoding() {
 }
 
 #[test]
-fn missing_core_field_is_a_cache_miss() {
+fn missing_required_field_is_a_cache_miss() {
     let full = sample_status();
     let mut core = full.clone();
     let parts = split_status(&mut core);
     let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
 
-    // Drop the core field; what remains must not reassemble.
-    let without_core = sets
-        .into_iter()
-        .filter(|(name, _)| name != STATUS_CORE_FIELD)
-        .map(|(name, bytes)| (name, Bytes::from(bytes)));
-    assert!(reassemble_cached_status(without_core).is_none());
+    for required in [STATUS_CORE_FIELD, STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD] {
+        let without_required = sets
+            .iter()
+            .filter(|(name, _)| name != required)
+            .map(|(name, bytes)| (name.clone(), Bytes::from(bytes.clone())));
+        assert!(reassemble_cached_status(without_required).is_none());
+    }
 }
 
 #[test]

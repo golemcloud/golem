@@ -617,9 +617,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     ) -> CommandOutcome {
         match outcome {
             CommandOutcome::Continue => {
-                if self.on_external_invocation_completed().await {
-                    return CommandOutcome::Continue;
-                }
+                self.on_external_invocation_completed().await;
                 // Fairness: after completing one external durable
                 // invocation, yield to the scheduler so other same-account
                 // agents get a chance to run. The worker will self-wake

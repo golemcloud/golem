@@ -958,6 +958,35 @@ pub(crate) fn fold_invocation_result_entries(
     running_after
 }
 
+pub(super) fn calculate_invocations_since_snapshot(
+    mut completed: u64,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> u64 {
+    for (index, entry) in entries {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
+        }
+        match entry {
+            OplogEntry::Snapshot { .. } => completed = 0,
+            OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationFailed {
+                entity_parent_start_index: None,
+                ..
+            }
+            | OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(_),
+                entity_parent_start_index: None,
+                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                ..
+            } => completed = completed.saturating_add(1),
+            _ => {}
+        }
+    }
+    completed
+}
+
 pub(super) fn calculate_total_linear_memory_size(
     total: u64,
     skipped_regions: &DeletedRegions,

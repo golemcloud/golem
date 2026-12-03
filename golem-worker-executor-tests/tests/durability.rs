@@ -1830,6 +1830,65 @@ async fn automatic_snapshot_disabled(
 
 #[test]
 #[tracing::instrument]
+#[timeout("120s")]
+async fn automatic_snapshot_counts_across_residency_and_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::EveryNInvocation { count: 3 },
+    )
+    .await?;
+    let agent_id = agent_key!("JsonSnapshotCounter", "every-third-across-restarts");
+    // The constructor is the first completed invocation.
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor.interrupt(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        1
+    );
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 0);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        2
+    );
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 1);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+            .await?,
+        2
+    );
+    assert_snapshot_recovery_loaded(&mut events).await;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn automatic_snapshot_every_2nd_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -3493,7 +3552,7 @@ async fn monotonic_clock_now_replay_parity(
 
 #[test]
 #[timeout("120s")]
-async fn declined_snapshots_continue_until_the_next_due_point(
+async fn declined_snapshots_retry_after_the_next_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
@@ -3516,18 +3575,16 @@ async fn declined_snapshots_continue_until_the_next_due_point(
     let restarts = before.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_)));
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
 
-    for expected in 1..=4 {
+    for expected in 1..=3 {
         assert_eq!(
             executor
                 .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
                 .await?,
             expected
         );
-        if expected % 2 == 1 {
-            output
-                .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
-                .await?;
-        }
+        output
+            .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
+            .await?;
     }
     let declined = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(
@@ -3543,7 +3600,7 @@ async fn declined_snapshots_continue_until_the_next_due_point(
     executor
         .invoke_and_await_agent(&component, &key, "allow", data_value!())
         .await?;
-    // The constructor also counts: allowing is the sixth invocation and the next due point.
+    // Allowing is the fifth invocation, not a multiple of N: a decline must retry on this call.
     executor
         .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
         .await?;
@@ -3570,7 +3627,7 @@ async fn check_declined_snapshot_recovery(
         .invoke_and_await_typed::<u32>(component, key, "increment", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-    assert_eq!(result, 5, "the saved counter must survive reconstruction");
+    assert_eq!(result, 4, "the saved counter must survive reconstruction");
     let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
     OplogShape::of(&oplog).assert_settled();
     Ok(())
