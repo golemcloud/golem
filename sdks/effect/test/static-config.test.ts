@@ -900,8 +900,8 @@ describe("portable static config", () => {
       return new SchemaRef(leaf.codec.schemaGraph).packJson(values[path[0]!]!)
     })
     const id = () => schemaValueToWit(v.record([v.string("owner")]))
-    const read = async () => {
-      const result = schemaValueFromWit((await guest.invoke("read", empty()))!)
+    const read = async (method = "read") => {
+      const result = schemaValueFromWit((await guest.invoke(method, empty()))!)
       if (result.tag !== "string") throw new Error("expected JSON string")
       return JSON.parse(result.value)
     }
@@ -917,6 +917,7 @@ describe("portable static config", () => {
     values = corpus.staticCases[3].expected
     expect(await read()).toEqual(corpus.staticCases[0].expected)
     expect(reads).toBe(materializedReads)
+    expect(await read("freshRead")).toEqual(values)
     const constructor = schemaValueFromWit((await guest.invoke("constructorRead", empty()))!)
     if (constructor.tag !== "string") throw new Error("expected JSON string")
     expect(JSON.parse(constructor.value)).toEqual(corpus.staticCases[0].expected)

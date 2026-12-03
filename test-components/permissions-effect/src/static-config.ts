@@ -11,7 +11,9 @@ import {
 export class StaticDefaultsConfig extends defineConfig("Effect.StaticDefaults", {
   settings: Config.static(
     Schema.Struct({ label: Schema.String, count: WitTypes.Uint32 }),
-    { defaultValue: { label: "code-default", count: 31 } },
+    {
+      defaultValue: { label: "code-default", count: 31 },
+    },
   ),
   choice: Config.static(
     WitTypes.DiscriminatedUnion([
@@ -49,6 +51,7 @@ export const StaticDefaultsAgent = defineAgent({
   }),
   methods: {
     read: method({ input: {}, success: Schema.String }),
+    freshRead: method({ input: {}, success: Schema.String }),
     constructorRead: method({ input: {}, success: Schema.String }),
   },
 }).implement({
@@ -57,6 +60,7 @@ export const StaticDefaultsAgent = defineAgent({
     Effect.gen(function* () {
       const config = yield* StaticDefaultsConfig;
       const read = Effect.gen(function* () {
+        const config = yield* StaticDefaultsConfig;
         return JSON.stringify({
           settings: yield* config.settings,
           choice: yield* config.choice,
@@ -64,7 +68,12 @@ export const StaticDefaultsAgent = defineAgent({
           omitted: yield* config.omitted,
         });
       });
-      const captured = yield* read;
-      return { read: () => read, constructorRead: () => Effect.succeed(captured) };
+      const retainedRead = read.pipe(Effect.provideService(StaticDefaultsConfig, config));
+      const captured = yield* retainedRead;
+      return {
+        read: () => retainedRead,
+        freshRead: () => read,
+        constructorRead: () => Effect.succeed(captured),
+      };
     }),
 });

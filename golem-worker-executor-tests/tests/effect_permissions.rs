@@ -115,7 +115,7 @@ async fn effect_static_config_captures_survive_reconstruction(
             assert_eq!(&serde_json::from_str::<Value>(&actual)?, expected);
         }
     }
-    let mut current_expected = corpus["staticCases"][0]["expected"].clone();
+    let mut current_expected = expected_deployment.clone();
     for (label, count, config) in [
         (
             "new-revision",
@@ -129,6 +129,7 @@ async fn effect_static_config_captures_survive_reconstruction(
         ("new-revision", 0, None),
         ("code-default", 31, Some(vec![])),
     ] {
+        let retained_expected = current_expected.clone();
         component = executor
             .update_component_with(
                 &component.id,
@@ -145,9 +146,9 @@ async fn effect_static_config_captures_survive_reconstruction(
             )
             .await?;
         current_expected["settings"] = json!({"label":label, "count":count});
-        for ((id, expected), worker) in [
-            (&deployed_agent_id, &current_expected),
-            (&agent_id, &expected_creation),
+        for ((id, expected, retained), worker) in [
+            (&deployed_agent_id, &current_expected, &retained_expected),
+            (&agent_id, &expected_creation, &expected_creation),
         ]
         .into_iter()
         .zip([&deployed_worker_id, &worker_id])
@@ -156,10 +157,17 @@ async fn effect_static_config_captures_survive_reconstruction(
                 .auto_update_worker(worker, component.revision, false)
                 .await?;
             let actual = executor
-                .invoke_and_await_agent(&component, id, "read", data_value!())
+                .invoke_and_await_agent(&component, id, "freshRead", data_value!())
                 .await?
                 .into_typed::<String>()?;
             assert_eq!(&serde_json::from_str::<Value>(&actual)?, expected);
+            for method in ["read", "constructorRead"] {
+                let actual = executor
+                    .invoke_and_await_agent(&component, id, method, data_value!())
+                    .await?
+                    .into_typed::<String>()?;
+                assert_eq!(&serde_json::from_str::<Value>(&actual)?, retained);
+            }
             assert_eq!(
                 executor
                     .get_worker_metadata(worker)
@@ -176,11 +184,13 @@ async fn effect_static_config_captures_survive_reconstruction(
         (&deployed_agent_id, &current_expected),
         (&agent_id, &expected_creation),
     ] {
-        let actual = executor
-            .invoke_and_await_agent(&component, id, "read", data_value!())
-            .await?
-            .into_typed::<String>()?;
-        assert_eq!(&serde_json::from_str::<Value>(&actual)?, expected);
+        for method in ["freshRead", "read", "constructorRead"] {
+            let actual = executor
+                .invoke_and_await_agent(&component, id, method, data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(&serde_json::from_str::<Value>(&actual)?, expected);
+        }
     }
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     for entry in &oplog {
@@ -200,7 +210,7 @@ async fn effect_static_config_captures_survive_reconstruction(
             .iter()
             .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
             .count(),
-        9
+        17
     );
     Ok(())
 }
