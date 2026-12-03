@@ -162,5 +162,13 @@ fn a_retry_replaces_a_failed_stop_and_a_shared_call_keeps_it() {
                 succeeds,
                 "{name} awaits a stop that succeeds"
             );
+            assert_eq!(
+                retirement
+                    .current_stop()
+                    .and_then(|stop| stop.now_or_never())
+                    .map(|result| result.is_ok()),
+                Some(succeeds),
+                "{name} leaves the stop it awaits in the slot"
+            );
         });
 }
