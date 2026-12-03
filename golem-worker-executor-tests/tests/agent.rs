@@ -1918,18 +1918,7 @@ async fn check_static_config_reconstruction(
         );
     }
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    for entry in &oplog {
-        if let PublicOplogEntry::Start(_) = &entry.entry {
-            assert!(
-                oplog.iter().any(|terminal| matches!(
-                    &terminal.entry,
-                    PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
-                )),
-                "config call at {} must have its recorded result",
-                entry.oplog_index
-            );
-        }
-    }
+    OplogShape::of(&oplog).assert_settled();
     assert_eq!(
         oplog
             .iter()
@@ -2042,18 +2031,7 @@ async fn rust_static_corpus_values_survive_reconstruction(
                 "{id}/{mode}/reconstructed"
             );
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            for entry in &oplog {
-                if let PublicOplogEntry::Start(_) = &entry.entry {
-                    assert!(
-                        oplog.iter().any(|terminal| matches!(
-                            &terminal.entry,
-                            PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
-                        )),
-                        "{id}/{mode}: unsettled call at {}",
-                        entry.oplog_index
-                    );
-                }
-            }
+            OplogShape::of(&oplog).assert_settled();
             assert_eq!(
                 oplog
                     .iter()

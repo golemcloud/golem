@@ -28,12 +28,12 @@ struct ConfigField<'a> {
 }
 
 fn config_fields(ast: &DeriveInput) -> syn::Result<Vec<ConfigField<'_>>> {
-    let mut rename_all = "camelCase".to_string();
+    let mut rename_all = LitStr::new("camelCase", ast.ident.span());
     for attr in &ast.attrs {
         if attr.path().is_ident("config_schema") {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("rename_all") {
-                    rename_all = meta.value()?.parse::<LitStr>()?.value();
+                    rename_all = meta.value()?.parse::<LitStr>()?;
                     Ok(())
                 } else {
                     Err(meta.error("expected rename_all"))
@@ -41,17 +41,19 @@ fn config_fields(ast: &DeriveInput) -> syn::Result<Vec<ConfigField<'_>>> {
             })?;
         }
     }
-    let rename: fn(&str) -> String = match rename_all.as_str() {
+    let rename: fn(&str) -> String = match rename_all.value().as_str() {
         "preserve" => str::to_string,
         "camelCase" => str::to_lower_camel_case,
         "PascalCase" => str::to_upper_camel_case,
         "snake_case" => str::to_snake_case,
         "kebab-case" => str::to_kebab_case,
         "SCREAMING_SNAKE_CASE" => str::to_shouty_snake_case,
-        _ => {
+        other => {
             return Err(syn::Error::new_spanned(
-                ast,
-                "unsupported config rename_all strategy",
+                &rename_all,
+                format!(
+                    "unknown rename_all strategy `{other}` (expected one of `preserve`, `kebab-case`, `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`)"
+                ),
             ));
         }
     };
@@ -60,14 +62,14 @@ fn config_fields(ast: &DeriveInput) -> syn::Result<Vec<ConfigField<'_>>> {
             Fields::Named(fields) => &fields.named,
             _ => {
                 return Err(syn::Error::new_spanned(
-                    ast,
+                    &ast.ident,
                     "ConfigSchema only supports structs with named fields",
                 ));
             }
         },
         _ => {
             return Err(syn::Error::new_spanned(
-                ast,
+                &ast.ident,
                 "ConfigSchema can only be derived for structs",
             ));
         }
@@ -468,7 +470,7 @@ mod tests {
             ),
             (
                 r#"#[config_schema(rename_all = "unknown")] struct Config {}"#,
-                "unsupported config rename_all",
+                "unknown rename_all strategy `unknown` (expected one of",
             ),
         ] {
             let ast = syn::parse_str(source).unwrap();
