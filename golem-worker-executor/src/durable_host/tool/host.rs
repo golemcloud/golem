@@ -226,6 +226,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         if ctx.state.durability_is_suppressed() {
             // The snapshot hooks run read-only for now, so they refuse the constructor before
             // it creates anything.
+            ctx.state
+                .check_never_live_execution("golem::tool::host::create-stdin-from-stream")?;
             ctx.check_read_only_allows("golem::tool::host::create-stdin-from-stream")
                 .map_err(wasmtime::Error::from)?;
         }
@@ -268,6 +270,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
             // The snapshot hooks run read-only for now, so they refuse the constructor before
             // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            accessor.with(|mut access| {
+                access
+                    .get()
+                    .state
+                    .check_never_live_execution(GolemToolCreateOutput::FQFN)
+            })?;
             accessor
                 .with(|mut access| {
                     access
@@ -865,6 +873,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         if self.state.durability_is_suppressed() {
             // The snapshot hooks run read-only for now, so they refuse the constructor before
             // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            self.state
+                .check_never_live_execution(GolemToolCreateStdin::FQFN)?;
             self.check_read_only_allows(GolemToolCreateStdin::FQFN)
                 .map_err(wasmtime::Error::from)?;
             return allocate_stdin(

@@ -24,7 +24,9 @@ use super::{
 use crate::Tracing;
 use anyhow::anyhow;
 use futures::FutureExt;
-use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
+use golem_common::model::card::{
+    CardId, CardManagedByRuntimeDerived, StoredCard, parse_polymorphic_permission,
+};
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{
     AgentId, NamedRetryPolicy, OplogIndex, OwnedAgentId, Predicate, PredicateValue, RdbmsPoolKey,
@@ -42,9 +44,10 @@ use golem_worker_executor::services::rdbms::{
     DbResult, DbResultStream, DbTransaction, Rdbms, RdbmsError, RdbmsService, RdbmsStatus,
     RdbmsTransactionStatus, RdbmsType,
 };
+use golem_worker_executor::storage::keyvalue::fault_injecting::KeyValueStorageFaults;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestCardService, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies,
+    LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
@@ -76,13 +79,33 @@ fn hook_overrides(base: TestExecutorOverrides) -> TestExecutorOverrides {
     .with_agent_sockets()
 }
 
+/// A [`Fixture`] of host-api-tests with [`hook_overrides`]. `HookEffect` may derive cards, which
+/// the `card` hook does and the tests' default card does not grant.
 async fn hooks(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,
     base: TestExecutorOverrides,
 ) -> anyhow::Result<Fixture> {
-    Fixture::start(last_unique_id, deps, host_api_tests, hook_overrides(base)).await
+    let context = TestContext::new(last_unique_id);
+    let storage = KeyValueStorageFaults::default();
+    let overrides = hook_overrides(base);
+    let executor = Fixture::executor(deps, &context, &storage, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .grant(
+            HOOK_EFFECT,
+            [parse_polymorphic_permission("card(*) @ * : derive : *")?],
+        )
+        .store()
+        .await?;
+    Ok(Fixture {
+        executor,
+        context,
+        component,
+        storage,
+        overrides,
+    })
 }
 
 /// Starts `HookEffect(effect, port)`, runs `method` and waits for the snapshot after it.

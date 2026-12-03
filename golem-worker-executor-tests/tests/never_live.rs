@@ -442,10 +442,16 @@ fn live_entries(oplog: &[PublicOplogEntryWithIndex], after: OplogIndex) -> Vec<S
         .collect()
 }
 
+/// Asserts that `error` refuses `agent` as never-live. An invocation carries the worker error in
+/// its [`InvocationError`](golem_test_framework::dsl::invocation_error::InvocationError); an
+/// update request returns it directly.
 fn assert_never_live_refusal(error: &anyhow::Error, agent: &OwnedAgentId) {
+    use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
     assert!(
         matches!(
-            error.downcast_ref::<WorkerExecutorError>(),
+            error
+                .worker_error()
+                .or_else(|| error.downcast_ref::<WorkerExecutorError>()),
             Some(WorkerExecutorError::AgentNeverLive { agent_id }) if *agent_id == agent.agent_id
         ),
         "{error:?}"
@@ -659,6 +665,86 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
         "{unmarked:?}"
     );
     assert_eq!(storage.calls("get"), reads + 1);
+    Ok(())
+}
+
+/// The load hook of a `ToolStreamingCaller` constructs the tool attachment that its environment
+/// names. Each constructor checks the never-live mark before the read-only rule: a never-live
+/// fork updated to a newer revision with the same code loads the snapshot of its source, and its
+/// update fails as not replayable with the constructor named, before the constructor creates
+/// anything. The unmarked controls are in the tool-streaming snapshot tests, where the same load
+/// hooks fail by the read-only rule.
+#[test]
+#[timeout("4m")]
+async fn a_tool_attachment_constructor_in_the_load_hook_of_a_never_live_fork_is_refused_as_not_replayable(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let Fixture {
+        executor,
+        component,
+        ..
+    } = Fixture::start(last_unique_id, deps, caller, snapshot_every_invocation()).await?;
+    let mut sources = Vec::new();
+    for (mode, constructor) in [
+        ("load-stdin", "golem::tool::host::create-stdin"),
+        ("load-output", "golem::tool::host::create-output"),
+        ("load-stream", "golem::tool::host::create-stdin-from-stream"),
+    ] {
+        let agent = agent_key!("ToolStreamingCaller", format!("never-live-{mode}"));
+        let source_id = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                std::collections::HashMap::from([(
+                    "SNAPSHOT_ATTACHMENTS".to_string(),
+                    mode.to_string(),
+                )]),
+                Vec::new(),
+            )
+            .await?;
+        executor
+            .invoke_and_await_agent(&component, &agent, "replay_probe", data_value!())
+            .await?;
+        executor
+            .wait_for_snapshot_after(
+                &source_id,
+                OplogIndex::INITIAL,
+                golem_test_framework::dsl::SETTLE_TIMEOUT,
+            )
+            .await?;
+        let cut = tip(&executor, &source_id).await?;
+        sources.push((mode, constructor, source_id, cut));
+    }
+    let target = executor
+        .update_component(&component.id, "golem_it_tool_streaming_rust_caller_release")
+        .await?;
+
+    for (mode, constructor, source_id, cut) in sources {
+        let (fork, outcomes) = marked_update(&executor, &source_id, cut, target.revision).await?;
+        let failed = the_failure(&outcomes)?;
+        assert_not_replayable(failed, Some(constructor));
+        assert!(
+            failed.snapshot_assisted_details.is_some(),
+            "{mode}: the snapshot is not the baseline: {failed:?}"
+        );
+        let tool_starts = executor
+            .get_oplog(&fork, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .filter(|entry| entry.oplog_index > cut)
+            .filter(|entry| {
+                matches!(&entry.entry,
+                    PublicOplogEntry::Start(start) if start.function_name.starts_with("golem::tool::"))
+            })
+            .count();
+        assert_eq!(
+            tool_starts, 0,
+            "{mode}: the refused constructor started a call"
+        );
+    }
     Ok(())
 }
 

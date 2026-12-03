@@ -126,6 +126,15 @@ where
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
         ctx.state.p3_http_transmissions.requests.remove(&req.rep())
     });
+    // A never-live owner refuses a send that executes now before the read-only check, so that a
+    // send in its load hook is not replayable rather than a read-only violation.
+    if let Err(error) = store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .state
+            .check_never_live_execution("http::client::send")
+    }) {
+        return Err(HttpError::trap(error));
+    }
     // A read-only invocation refuses the send before the replay leak guard below is spawned.
     // The refusal traps the guest, so the Store never polls that guard again; when the
     // instance stays, as after the save hook of a failed manual update, its tail-work activity
