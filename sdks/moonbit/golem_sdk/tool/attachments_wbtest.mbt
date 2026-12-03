@@ -171,7 +171,8 @@ test "cancelling a stdin producer publishes cancellation and closes its source" 
 }
 
 ///|
-priv suberror UnknownSourceFailure derive(Debug)
+#derive(Debug)
+priv suberror UnknownSourceFailure
 
 ///|
 test "stdin maps unknown source errors to generic failure" {

@@ -39,7 +39,7 @@ use config::ShardManagerConfig;
 use golem_api_grpc::proto;
 use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_server::ShardManagerServiceServer;
 use golem_common::base_model::shard_lease;
-use golem_service_base::clients::registry::GrpcRegistryService;
+use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager_leader::{LeaderAddress, valid_leader_address};
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::tls::server::GrpcServerTls;
@@ -1774,6 +1774,27 @@ pub async fn run(
         let registry_service = Arc::new(GrpcRegistryService::new(
             &shard_manager_config.registry_service,
         ));
+        // Retried until the registry answers: shard placement does not need the registry, so a
+        // registry outage must not stop a leader. Each attempt has the registry client's own
+        // retries; a failed task, such as a lost leadership lease, still ends the wait.
+        let golem_issuer = unless_a_task_fails(join_set, async {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                match registry_service.get_golem_issuer().await {
+                    Ok(golem_issuer) => return anyhow::Ok(golem_issuer),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            retry_in_ms = delay.as_millis(),
+                            "Failed to get the installation's Golem issuer from the registry service"
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
+        })
+        .await?;
 
         let fetcher: Arc<dyn crate::quota::ResourceDefinitionFetcher> =
             Arc::new(GrpcResourceDefinitionFetcher::new(
@@ -1836,6 +1857,7 @@ pub async fn run(
             ShardManagerServiceServer::new(ShardManagerServiceImpl::new(
                 shard_management,
                 quota_service,
+                golem_issuer,
             ))
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip),

@@ -8,26 +8,37 @@
 
 use crate::Tracing;
 use crate::tool_discovery::deployment_state;
-use golem_common::agent_key;
-use golem_common::data_value;
-use golem_common::model::IdempotencyKey;
-use golem_common::model::agent::AgentTypeName;
+use axum::extract::Path;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::mcp_import::{McpImport, McpImportSource};
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::{IdempotencyKey, OwnedAgentId};
+use golem_common::{agent_key, data_value};
 use golem_mcp_import::tool::{Limits, ProjectedTool};
+use golem_mcp_import::transport::PROTOCOL_VERSION;
 use golem_service_base::clients::registry::McpRuntimeCredential;
 use golem_service_base::model::mcp_import::McpImportObservation;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, spin_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -36,6 +47,37 @@ inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
+
+const ATTACHMENT_BYTES: usize = 64 * 1024;
+const NAMES: [&str; 9] = [
+    "crash",
+    "text",
+    "binary",
+    "mixed",
+    "empty",
+    "error",
+    "cancel",
+    "cancel-presence",
+    "cancel-output",
+];
+const DEPLOYMENT_REVISION: u64 = 70;
+
+const MCP_CALL: &str = "golem::tool::mcp::call";
+const MCP_PRESENCE: &str = "golem::tool::mcp::presence";
+const ENTITY_INVOKE: &str = "golem::entity::invoke";
+const COLLECT_STDOUT: &str = "tool_rpc_collect_stdout";
+const CANCEL_AND_COLLECT_STDOUT: &str = "tool_rpc_cancel_and_collect_stdout";
+
+/// How long the completed replay may take before the test reports what it waits on.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the diagnostics of a stalled replay wait for the active entity metadata.
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The checkpoint name the guest reached, and the sender that lets it continue.
+type Arrival = (String, oneshot::Sender<()>);
+
+/// The result of the tool call and the stdout bytes that the guest collected.
+type CollectedStdout = (Result<(), String>, Result<Vec<u8>, String>);
 
 fn projected_tool(name: &str) -> ProjectedTool {
     ProjectedTool::new(
@@ -53,120 +95,23 @@ fn projected_tool(name: &str) -> ProjectedTool {
 fn observation(source: McpImportSource, names: &[&str]) -> McpImportObservation {
     McpImportObservation {
         source,
-        protocol_version: golem_mcp_import::transport::PROTOCOL_VERSION.to_string(),
+        protocol_version: PROTOCOL_VERSION.to_string(),
         tools: names.iter().map(|name| projected_tool(name)).collect(),
         diagnostics: Vec::new(),
     }
 }
 
-#[test]
-#[timeout("2m")]
-async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_content(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    const ATTACHMENT_BYTES: usize = 64 * 1024;
-    const NAMES: [&str; 9] = [
-        "crash",
-        "text",
-        "binary",
-        "mixed",
-        "empty",
-        "error",
-        "cancel",
-        "cancel-presence",
-        "cancel-output",
-    ];
-    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let mcp_port = mcp_listener.local_addr()?.port();
-    let large = (0..65_537).map(|i| format!("{i:06}\n")).collect::<String>();
-    let expected_large = large.as_bytes().to_vec();
-    let mcp_handler = axum::routing::post({
-        let calls = calls.clone();
-        move |axum::Json(body): axum::Json<Value>| {
-            let calls = calls.clone();
-            let large = large.clone();
-            async move {
-                let name = body["params"]["name"].as_str().unwrap().to_string();
-                calls.lock().unwrap().push(name.clone());
-                if name == "cancel" {
-                    std::future::pending::<()>().await;
-                }
-                if name == "cancel-presence" {
-                    return axum::Json(json!({"jsonrpc":"2.0", "id":body["id"],
-                        "error":{"code":-32602,"message":"invalid parameters"}}));
-                }
-                let result = match name.as_str() {
-                    "crash" | "cancel-output" => json!({"content":[{"type":"text","text":large}]}),
-                    "text" => json!({"content":[{"type":"text","text":"hello stdout"}]}),
-                    "binary" => {
-                        json!({"content":[{"type":"image","data":"AP8B","mimeType":"application/octet-stream"}]})
-                    }
-                    "mixed" => {
-                        json!({"content":[{"type":"text","text":"not bytes"},{"type":"image","data":"AA==","mimeType":"application/octet-stream"}]})
-                    }
-                    "empty" => json!({"content":[{"type":"text","text":""}]}),
-                    "error" => {
-                        json!({"isError":true,"content":[{"type":"text","text":"upstream failed"}]})
-                    }
-                    "cancel" => unreachable!(),
-                    _ => unreachable!(),
-                };
-                axum::Json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
-            }
-        }
-    });
-    let mcp_server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(mcp_listener, axum::Router::new().route("/mcp", mcp_handler))
-            .await
-            .unwrap();
-    }));
-
-    let checkpoint_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let checkpoint_port = checkpoint_listener.local_addr()?.port();
-    let (arrived_tx, mut arrived_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(String, tokio::sync::oneshot::Sender<()>)>();
-    let checkpoint_handler = axum::routing::get(
-        move |axum::extract::Path(name): axum::extract::Path<String>| {
-            let arrived_tx = arrived_tx.clone();
-            async move {
-                let (release, wait) = tokio::sync::oneshot::channel();
-                arrived_tx.send((name, release)).unwrap();
-                let _ = wait.await;
-                "ok"
-            }
-        },
-    );
-    let mut checkpoint_server =
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(
-                checkpoint_listener,
-                axum::Router::new().route("/checkpoint/{name}", checkpoint_handler),
-            )
-            .await
-            .unwrap();
-        }));
-
-    let context = TestContext::new(last_unique_id);
-    let service = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(service.clone()),
-        configure: Some(Arc::new(|config| {
-            config.limits.max_tool_attachment_bytes = ATTACHMENT_BYTES;
-        })),
-        ..Default::default()
-    };
-    let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+/// Deploys the MCP server at `mcp_port` as the MCP import of `component`, with the tools in
+/// [`NAMES`] and a credential for each.
+fn install_mcp_import(
+    service: &TestEnvironmentStateService,
+    context: &TestContext,
+    component: &ComponentDto,
+    mcp_port: u16,
+) {
     let mut deployment = deployment_state(
         &AgentTypeName("GolemHostApi".into()),
-        70,
+        DEPLOYMENT_REVISION,
         component.revision,
         &[],
     );
@@ -187,7 +132,7 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
     );
     let source = McpImportSource {
         environment_id: context.default_environment_id,
-        deployment_revision: 70_u64.try_into().unwrap(),
+        deployment_revision: DEPLOYMENT_REVISION.try_into().unwrap(),
         import_index: 0,
         upstream_tool_name: String::new(),
     };
@@ -203,131 +148,197 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
             },
         );
     }
-    let agent_id = agent_key!("GolemHostApi", "mcp-stdout");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([(
-                "MCP_STDOUT_CHECKPOINT_PORT".to_string(),
-                checkpoint_port.to_string(),
-            )]),
-            Vec::new(),
+}
+
+/// The `GolemHostApi` agent that calls the MCP tools, with the test doubles it reaches.
+struct McpStdoutAgent {
+    service: Arc<TestEnvironmentStateService>,
+    calls: Arc<Mutex<Vec<String>>>,
+    arrived: UnboundedReceiver<Arrival>,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+}
+
+impl McpStdoutAgent {
+    /// Starts `tool_rpc_collect_stdout` on the `crash` tool with the `before-read` checkpoint.
+    fn spawn_collect_stdout(
+        &self,
+        executor: &TestWorkerExecutor,
+        key: &IdempotencyKey,
+    ) -> JoinHandle<anyhow::Result<AgentResult>> {
+        executor.spawn_invoke_and_await_with_key(
+            &self.component,
+            &self.agent_id,
+            key,
+            COLLECT_STDOUT,
+            data_value!("crash", Some("before-read".to_string())),
         )
-        .await?;
-    let owned_agent_id = worker_id.clone();
+    }
+
+    async fn oplog(
+        &self,
+        executor: &TestWorkerExecutor,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        executor
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+            .await
+    }
+}
+
+/// Crashes the executor after the MCP response was committed but before the guest read its
+/// stdout; the recovery replays the response without resending `tools/call`. Returns the new
+/// executor.
+async fn crash_before_stdout_read_recovers(
+    mut executor: TestWorkerExecutor,
+    agent: &mut McpStdoutAgent,
+    checkpoint_server: &mut AbortOnDropHandle<()>,
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    overrides: &TestExecutorOverrides,
+    expected_large: &[u8],
+) -> anyhow::Result<TestWorkerExecutor> {
     let key = IdempotencyKey::fresh();
-    let waiter = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent_id,
-                    &key,
-                    "tool_rpc_collect_stdout",
-                    data_value!("crash", Some("before-read".to_string())),
-                )
-                .await
-        })
-    };
+    let waiter = agent.spawn_collect_stdout(&executor, &key);
     let (checkpoint, release) = tokio::select! {
         biased;
-        result = &mut checkpoint_server => {
+        result = &mut *checkpoint_server => {
             panic!("checkpoint server terminated before first checkpoint: {result:?}")
         }
-        arrived = tokio::time::timeout(Duration::from_secs(30), arrived_rx.recv()) => {
+        arrived = within(SETTLE_TIMEOUT, "the first checkpoint", agent.arrived.recv()) => {
             match arrived? {
                 Some(arrived) => arrived,
                 None => {
-                    let result = (&mut checkpoint_server).await;
+                    let result = (&mut *checkpoint_server).await;
                     panic!("checkpoint server stopped before first checkpoint: {result:?}")
                 }
             }
         }
     };
     assert_eq!(checkpoint, "before-read");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await.unwrap();
-            let start = oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::call" => Some(entry.oplog_index),
-                _ => None,
-            });
-            if start.is_some_and(|start| oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start))) {
-                let entity = oplog.iter().find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke")).expect("outer entity Start");
-                assert!(!oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == entity.oplog_index)), "crash must precede entity completion while stdout is backpressured");
-                if let Some(stdout) = executor.active_entity_metadata(&owned_agent_id).await
-                    .and_then(|active| active.tool_operations.operations.into_iter().next())
-                    .and_then(|operation| operation.stdout)
-                    && stdout.buffered_bytes == ATTACHMENT_BYTES
-                {
-                    assert_eq!(stdout.delivered_bytes, 0);
-                    assert!(!stdout.terminal_selected);
-                    break;
+    {
+        let executor = &executor;
+        let worker_id = &agent.worker_id;
+        spin_until(
+            SETTLE_TIMEOUT,
+            "the MCP response to be committed before stdout consumption",
+            || async move {
+                let oplog = executor
+                    .get_oplog(worker_id, OplogIndex::INITIAL)
+                    .await
+                    .unwrap();
+                let start = oplog
+                    .starts_of(MCP_CALL)
+                    .first()
+                    .map(|entry| entry.oplog_index);
+                if start.is_some_and(|start| !oplog.call(start).ends.is_empty()) {
+                    let entity = *oplog
+                        .starts_of(ENTITY_INVOKE)
+                        .first()
+                        .expect("outer entity Start");
+                    assert!(
+                        oplog.call(entity.oplog_index).ends.is_empty(),
+                        "crash must precede entity completion while stdout is backpressured"
+                    );
+                    if let Some(stdout) = executor
+                        .active_entity_metadata(worker_id)
+                        .await
+                        .and_then(|active| active.tool_operations.operations.into_iter().next())
+                        .and_then(|operation| operation.stdout)
+                        && stdout.buffered_bytes == ATTACHMENT_BYTES
+                    {
+                        assert_eq!(stdout.delivered_bytes, 0);
+                        assert!(!stdout.terminal_selected);
+                        return Ok(Ok(()));
+                    }
                 }
-            }
-            tokio::task::yield_now().await;
-        }
-    }).await.expect("MCP response was not committed before stdout consumption");
-    assert_eq!(calls.lock().unwrap().as_slice(), ["crash"]);
+                Ok(Err(
+                    "the MCP response is not committed with a full stdout buffer".to_string(),
+                ))
+            },
+        )
+        .await?;
+    }
+    assert_eq!(agent.calls.lock().unwrap().as_slice(), ["crash"]);
     waiter.abort();
     let _ = waiter.await;
     drop(executor);
     drop(release);
 
-    executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let recovery = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent_id,
-                    &key,
-                    "tool_rpc_collect_stdout",
-                    data_value!("crash", Some("before-read".to_string())),
-                )
-                .await
-        })
-    };
-    let (checkpoint, release) = tokio::time::timeout(Duration::from_secs(30), arrived_rx.recv())
-        .await?
-        .expect("replayed checkpoint server stopped");
+    executor = start_with_overrides(deps, context, overrides.clone()).await?;
+    let recovery = agent.spawn_collect_stdout(&executor, &key);
+    let (checkpoint, release) = within(
+        SETTLE_TIMEOUT,
+        "the replayed checkpoint",
+        agent.arrived.recv(),
+    )
+    .await?
+    .expect("replayed checkpoint server stopped");
     assert_eq!(checkpoint, "before-read");
     release.send(()).expect("replayed checkpoint disconnected");
-    let recovered = recovery
-        .await??
-        .into_typed::<(Result<(), String>, Result<Vec<u8>, String>)>()?;
+    let recovered = recovery.await??.into_typed::<CollectedStdout>()?;
     assert_eq!(recovered.0, Ok(()));
     assert_eq!(recovered.1.map_err(anyhow::Error::msg)?, expected_large);
     assert_eq!(
-        calls.lock().unwrap().as_slice(),
+        agent.calls.lock().unwrap().as_slice(),
         ["crash"],
         "replay resent tools/call"
     );
+    Ok(executor)
+}
 
-    for (name, expected, succeeds) in [
-        ("text", b"hello stdout".to_vec(), true),
-        ("binary", vec![0, 255, 1], true),
-        ("mixed", Vec::new(), true),
-        ("empty", Vec::new(), true),
-        ("error", Vec::new(), false),
+/// A tool whose result the guest collects as stdout.
+struct StdoutCase {
+    name: &'static str,
+    expected: Vec<u8>,
+    succeeds: bool,
+}
+
+/// Only streamable content becomes stdout: text and binary content does, mixed content and an
+/// error result give empty stdout.
+async fn projects_only_streamable_content(
+    executor: &TestWorkerExecutor,
+    agent: &McpStdoutAgent,
+) -> anyhow::Result<()> {
+    for StdoutCase {
+        name,
+        expected,
+        succeeds,
+    } in [
+        StdoutCase {
+            name: "text",
+            expected: b"hello stdout".to_vec(),
+            succeeds: true,
+        },
+        StdoutCase {
+            name: "binary",
+            expected: vec![0, 255, 1],
+            succeeds: true,
+        },
+        StdoutCase {
+            name: "mixed",
+            expected: Vec::new(),
+            succeeds: true,
+        },
+        StdoutCase {
+            name: "empty",
+            expected: Vec::new(),
+            succeeds: true,
+        },
+        StdoutCase {
+            name: "error",
+            expected: Vec::new(),
+            succeeds: false,
+        },
     ] {
         let outcome = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id,
-                "tool_rpc_collect_stdout",
+            .invoke_and_await_typed::<CollectedStdout>(
+                &agent.component,
+                &agent.agent_id,
+                COLLECT_STDOUT,
                 data_value!(name, Option::<String>::None),
             )
-            .await?
-            .into_typed::<(Result<(), String>, Result<Vec<u8>, String>)>()?;
+            .await?;
         assert_eq!(
             outcome.0.is_ok(),
             succeeds,
@@ -340,110 +351,151 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
             "{name} stdout"
         );
     }
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let starts = oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::call")).count();
-    let ends = oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if oplog.iter().any(|candidate| candidate.oplog_index == end.start_index && matches!(&candidate.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::call")))).count();
-    assert_eq!((starts, ends), (6, 6));
+    let oplog = agent.oplog(executor).await?;
+    six_mcp_calls_with_six_ends(&oplog).check();
+    Ok(())
+}
 
-    service.set_mcp_refresh_gate(Arc::new(tokio::sync::Notify::new()));
-    for name in ["cancel", "cancel-presence", "cancel-output"] {
-        let cancelled = {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent_id = agent_id.clone();
-            tokio::spawn(async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &agent_id,
-                        "tool_rpc_cancel_and_collect_stdout",
-                        data_value!(name),
-                    )
-                    .await
-            })
-        };
-        let (checkpoint, release) =
-            tokio::time::timeout(Duration::from_secs(30), arrived_rx.recv())
-                .await?
-                .expect("cancellation checkpoint server stopped");
-        assert_eq!(checkpoint, name);
-        tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let ready = match name {
-                "cancel-presence" => service.mcp_observation_refreshes().contains(&true),
-                "cancel-output" => {
-                    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await.unwrap();
-                    let start = oplog.iter().rev().find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::call"));
-                    let called = calls.lock().unwrap().iter().any(|called| called == name);
-                    called
-                        && start.is_some_and(|start| oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start.oplog_index)))
-                        && executor.active_entity_metadata(&owned_agent_id).await
-                            .and_then(|active| active.tool_operations.operations.into_iter().next())
-                            .and_then(|operation| operation.stdout)
-                            .is_some_and(|stdout| stdout.buffered_bytes == ATTACHMENT_BYTES
-                                && stdout.delivered_bytes == 0 && !stdout.terminal_selected)
-                }
-                _ => calls.lock().unwrap().iter().any(|called| called == name),
-            };
-            if ready {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("MCP invocation did not reach its cancellation checkpoint");
-        release
-            .send(())
-            .expect("cancellation checkpoint disconnected");
-        let cancelled = cancelled
-            .await??
-            .into_typed::<(Result<(), String>, Result<Vec<u8>, String>)>()?;
-        assert!(
-            cancelled
-                .0
-                .as_ref()
-                .is_err_and(|error| error.contains("Cancelled")),
-            "{name}: ordinary ToolRpc cancellation must settle the result: {:?}",
-            cancelled.0
-        );
-        assert_eq!(
-            cancelled.1,
-            Err("ByteStreamFailure::Cancelled".to_string()),
-            "cancelled stdout must settle with the ordinary attachment cancellation"
-        );
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let cancel_start = oplog
-        .iter()
-        .rev()
-        .find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::call"))
-        .expect("cancelled MCP Start");
-        assert!(oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == cancel_start.oplog_index)), "cancelled MCP call must settle durably");
-        if name == "cancel-presence" {
-            let presence = oplog.iter().rev().find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::tool::mcp::presence")).expect("presence Start");
-            assert!(oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == presence.oplog_index)), "cancelled presence must settle durably");
-        }
+/// Six `MCP_CALL` calls, with six `End` entries between them.
+fn six_mcp_calls_with_six_ends(oplog: &[PublicOplogEntryWithIndex]) -> OplogRules<'_> {
+    OplogRules::of(oplog)
+        .count(format!("{MCP_CALL} Start"), Count::exactly(6), |entry| {
+            matches!(entry, PublicOplogEntry::Start(start) if start.function_name == MCP_CALL)
+        })
+        .calls(Calls::named(MCP_CALL))
+        .total(Terminals::exactly(6).ends_only())
+}
+
+/// Cancels the MCP invocation of tool `name` while it is held at its checkpoint; the result
+/// and stdout settle with the ordinary cancellation, and the MCP calls settle durably.
+async fn cancel_at_checkpoint(
+    executor: &TestWorkerExecutor,
+    agent: &mut McpStdoutAgent,
+    name: &'static str,
+) -> anyhow::Result<()> {
+    let cancelled = executor.spawn_invoke_and_await(
+        &agent.component,
+        &agent.agent_id,
+        CANCEL_AND_COLLECT_STDOUT,
+        data_value!(name),
+    );
+    let (checkpoint, release) = within(
+        SETTLE_TIMEOUT,
+        "the cancellation checkpoint",
+        agent.arrived.recv(),
+    )
+    .await?
+    .expect("cancellation checkpoint server stopped");
+    assert_eq!(checkpoint, name);
+    {
+        let service = &agent.service;
+        let calls = &agent.calls;
+        let worker_id = &agent.worker_id;
+        spin_until(
+            SETTLE_TIMEOUT,
+            "the MCP invocation to reach its cancellation checkpoint",
+            || async move {
+                let ready = match name {
+                    "cancel-presence" => service.mcp_observation_refreshes().contains(&true),
+                    "cancel-output" => {
+                        let oplog = executor
+                            .get_oplog(worker_id, OplogIndex::INITIAL)
+                            .await
+                            .unwrap();
+                        let start = oplog.starts_of(MCP_CALL).last().map(|e| e.oplog_index);
+                        let called = calls.lock().unwrap().iter().any(|called| called == name);
+                        called
+                            && start.is_some_and(|start| !oplog.call(start).ends.is_empty())
+                            && executor
+                                .active_entity_metadata(worker_id)
+                                .await
+                                .and_then(|active| {
+                                    active.tool_operations.operations.into_iter().next()
+                                })
+                                .and_then(|operation| operation.stdout)
+                                .is_some_and(|stdout| {
+                                    stdout.buffered_bytes == ATTACHMENT_BYTES
+                                        && stdout.delivered_bytes == 0
+                                        && !stdout.terminal_selected
+                                })
+                    }
+                    _ => calls.lock().unwrap().iter().any(|called| called == name),
+                };
+                Ok(if ready {
+                    Ok(())
+                } else {
+                    Err(format!("{name} has not reached its checkpoint"))
+                })
+            },
+        )
+        .await?;
     }
-    let call_count = calls.lock().unwrap().len();
+    release
+        .send(())
+        .expect("cancellation checkpoint disconnected");
+    let cancelled = cancelled.await??.into_typed::<CollectedStdout>()?;
+    assert!(
+        cancelled
+            .0
+            .as_ref()
+            .is_err_and(|error| error.contains("Cancelled")),
+        "{name}: ordinary ToolRpc cancellation must settle the result: {:?}",
+        cancelled.0
+    );
+    assert_eq!(
+        cancelled.1,
+        Err("ByteStreamFailure::Cancelled".to_string()),
+        "cancelled stdout must settle with the ordinary attachment cancellation"
+    );
+    let oplog = agent.oplog(executor).await?;
+    let cancel_start = *oplog
+        .starts_of(MCP_CALL)
+        .last()
+        .expect("cancelled MCP Start");
+    assert!(
+        !oplog.call(cancel_start.oplog_index).ends.is_empty(),
+        "cancelled MCP call must settle durably"
+    );
+    if name == "cancel-presence" {
+        let presence = *oplog
+            .starts_of(MCP_PRESENCE)
+            .last()
+            .expect("presence Start");
+        assert!(
+            !oplog.call(presence.oplog_index).ends.is_empty(),
+            "cancelled presence must settle durably"
+        );
+    }
+    Ok(())
+}
+
+/// Restarts the executor without MCP observations and credentials: the replay of the completed
+/// cancellations repeats no upstream call, credential request or metadata refresh.
+async fn replay_completed_cancellations(
+    executor: TestWorkerExecutor,
+    agent: &mut McpStdoutAgent,
+) -> anyhow::Result<()> {
+    let service = &agent.service;
+    let call_count = agent.calls.lock().unwrap().len();
     let credential_request_count = service.mcp_credential_requests().len();
     let observation_request_count = service.mcp_observation_requests().len();
     let refresh_count = service.mcp_observation_refreshes().len();
     service.clear_mcp_observations();
     service.clear_mcp_credentials();
-    drop(executor);
-    tracing::info!(agent_id = %owned_agent_id, "Starting executor for completed MCP replay");
-    executor = tokio::time::timeout(
-        Duration::from_secs(30),
-        start_with_overrides(deps, &context, overrides),
+    tracing::info!(agent_id = %agent.worker_id, "Starting executor for completed MCP replay");
+    let executor = within(
+        SETTLE_TIMEOUT,
+        "the executor startup before completed MCP replay",
+        executor.restart(Teardown::Drop),
     )
-    .await
-    .expect("executor startup stalled before completed MCP replay")?;
-    tracing::info!(agent_id = %owned_agent_id, "Replaying completed MCP history");
-    let replayed = tokio::time::timeout(
-        Duration::from_secs(60),
+    .await??;
+    tracing::info!(agent_id = %agent.worker_id, "Replaying completed MCP history");
+    let replayed = within(
+        REPLAY_TIMEOUT,
+        "the completed MCP replay",
         executor.invoke_and_await_agent(
-            &component,
-            &agent_id,
+            &agent.component,
+            &agent.agent_id,
             "get_self_metadata_result",
             data_value!(),
         ),
@@ -452,13 +504,14 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
     let replayed = match replayed {
         Ok(result) => result?.into_typed::<Result<String, String>>()?,
         Err(_) => {
-            let active = tokio::time::timeout(
-                Duration::from_secs(5),
-                executor.active_entity_metadata(&owned_agent_id),
+            let active = within(
+                DIAGNOSTICS_TIMEOUT,
+                "the active entity metadata",
+                executor.active_entity_metadata(&agent.worker_id),
             )
             .await;
-            let checkpoint = arrived_rx.try_recv().map(|(name, _)| name);
-            let replay_calls = calls.lock().unwrap().clone();
+            let checkpoint = agent.arrived.try_recv().map(|(name, _)| name);
+            let replay_calls = agent.calls.lock().unwrap().clone();
             let credentials = service.mcp_credential_requests().len();
             let observations = service.mcp_observation_requests().len();
             panic!(
@@ -471,9 +524,9 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
             );
         }
     };
-    assert_eq!(replayed, Ok(owned_agent_id.agent_id.to_string()));
+    assert_eq!(replayed, Ok(agent.worker_id.agent_id.to_string()));
     assert_eq!(
-        calls.lock().unwrap().len(),
+        agent.calls.lock().unwrap().len(),
         call_count,
         "completed cancellation replay repeated upstream HTTP"
     );
@@ -487,6 +540,134 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
         observation_request_count,
         "completed presence cancellation replay refreshed metadata"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_content(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let large = (0..65_537).map(|i| format!("{i:06}\n")).collect::<String>();
+    let expected_large = large.as_bytes().to_vec();
+    let mcp_handler = post({
+        let calls = calls.clone();
+        move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            let large = large.clone();
+            async move {
+                let name = body["params"]["name"].as_str().unwrap().to_string();
+                calls.lock().unwrap().push(name.clone());
+                if name == "cancel" {
+                    std::future::pending::<()>().await;
+                }
+                if name == "cancel-presence" {
+                    return Json(json!({"jsonrpc":"2.0", "id":body["id"],
+                        "error":{"code":-32602,"message":"invalid parameters"}}));
+                }
+                let result = match name.as_str() {
+                    "crash" | "cancel-output" => json!({"content":[{"type":"text","text":large}]}),
+                    "text" => json!({"content":[{"type":"text","text":"hello stdout"}]}),
+                    "binary" => {
+                        json!({"content":[{"type":"image","data":"AP8B","mimeType":"application/octet-stream"}]})
+                    }
+                    "mixed" => {
+                        json!({"content":[{"type":"text","text":"not bytes"},{"type":"image","data":"AA==","mimeType":"application/octet-stream"}]})
+                    }
+                    "empty" => json!({"content":[{"type":"text","text":""}]}),
+                    "error" => {
+                        json!({"isError":true,"content":[{"type":"text","text":"upstream failed"}]})
+                    }
+                    "cancel" => unreachable!(),
+                    _ => unreachable!(),
+                };
+                Json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+            }
+        }
+    });
+    let mcp_server = LocalHttpServer::serve(Router::new().route("/mcp", mcp_handler)).await?;
+    let mcp_port = mcp_server.port();
+
+    let checkpoint_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let checkpoint_port = checkpoint_listener.local_addr()?.port();
+    let (arrived_tx, arrived_rx) = unbounded_channel::<Arrival>();
+    let checkpoint_handler = get(move |Path(name): Path<String>| {
+        let arrived_tx = arrived_tx.clone();
+        async move {
+            let (release, wait) = oneshot::channel();
+            arrived_tx.send((name, release)).unwrap();
+            let _ = wait.await;
+            "ok"
+        }
+    });
+    let mut checkpoint_server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(
+            checkpoint_listener,
+            Router::new().route("/checkpoint/{name}", checkpoint_handler),
+        )
+        .await
+        .unwrap();
+    }));
+
+    let context = TestContext::new(last_unique_id);
+    let service = Arc::new(TestEnvironmentStateService::default());
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(service.clone()),
+        configure: Some(Arc::new(|config| {
+            config.limits.max_tool_attachment_bytes = ATTACHMENT_BYTES;
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    install_mcp_import(&service, &context, &component, mcp_port);
+    let agent_id = agent_key!("GolemHostApi", "mcp-stdout");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([(
+                "MCP_STDOUT_CHECKPOINT_PORT".to_string(),
+                checkpoint_port.to_string(),
+            )]),
+            Vec::new(),
+        )
+        .await?;
+    let mut agent = McpStdoutAgent {
+        service,
+        calls,
+        arrived: arrived_rx,
+        component,
+        agent_id,
+        worker_id,
+    };
+
+    let executor = crash_before_stdout_read_recovers(
+        executor,
+        &mut agent,
+        &mut checkpoint_server,
+        deps,
+        &context,
+        &overrides,
+        &expected_large,
+    )
+    .await?;
+
+    projects_only_streamable_content(&executor, &agent).await?;
+
+    agent.service.set_mcp_refresh_gate(Arc::new(Notify::new()));
+    for name in ["cancel", "cancel-presence", "cancel-output"] {
+        cancel_at_checkpoint(&executor, &mut agent, name).await?;
+    }
+
+    replay_completed_cancellations(executor, &mut agent).await?;
     drop(mcp_server);
     drop(checkpoint_server);
     Ok(())

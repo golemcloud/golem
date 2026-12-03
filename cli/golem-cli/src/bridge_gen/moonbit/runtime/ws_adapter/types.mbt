@@ -58,16 +58,18 @@ priv struct FrameHeader {
 
 ///|
 /// WebSocket message
+#derive(Debug)
 pub(all) enum MessageKind {
   Binary
   Text
-} derive(Debug)
+}
 
 ///|
 pub extend MessageKind with Debug::{to_repr}
 
 ///|
 /// WebSocket close status codes
+#derive(Debug, Eq)
 pub(all) enum CloseCode {
   Normal // 1000
   GoingAway // 1001
@@ -80,7 +82,7 @@ pub(all) enum CloseCode {
   MissingExtension // 1010
   InternalError // 1011
   Other(UInt16)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend CloseCode with Debug::{to_repr}
@@ -124,12 +126,13 @@ fn CloseCode::from_uint(code : UInt32) -> CloseCode {
 
 ///|
 #warnings("-unused_constructor")
+#derive(Debug)
 pub suberror WebSocketError {
   ConnectionClosed(CloseCode, String?) // Connection was closed
   InvalidHandshake(String) // Handshake failed with specific reason
   HandshakeRejected(String, @http.Response) // Server rejected handshake
   ProtocolError(String)
-} derive(Debug)
+}
 
 ///|
 pub extend WebSocketError with Debug::{to_repr}
