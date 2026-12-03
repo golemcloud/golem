@@ -59,7 +59,7 @@ fn delivered(card: &Card, receiver: &Receiver, via: DeliveryVia) -> DeliveryEven
 }
 
 fn admits(set: &DeliveredCards, running: &Receiver, card: &Card) -> Result<(), HandleRefusal> {
-    set.admit(running, &card.id, None, false)
+    set.admit(running, &card.id, None, None)
 }
 
 #[test]
@@ -106,7 +106,52 @@ fn a_held_card_gives_a_handle_without_a_delivery() {
     let a = agent(1);
     let c = card(10, vec![], None);
     let set = DeliveredCards::new(a.clone());
-    assert_eq!(set.admit(&a, &c.id, None, true), Ok(()));
+    assert_eq!(set.admit(&a, &c.id, None, Some(&c)), Ok(()));
+
+    let other = card(11, vec![], None);
+    assert_eq!(
+        set.admit(&a, &other.id, None, Some(&c)),
+        Err(HandleRefusal::NotHeldOrDelivered)
+    );
+}
+
+#[test]
+fn a_held_confined_card_gives_a_handle_only_in_its_invocation() {
+    let a = agent(1);
+    let c = card(10, vec![], Some(invocation(5)));
+    let set = DeliveredCards::new(a.clone());
+
+    assert_eq!(set.admit(&a, &c.id, Some(&invocation(5)), Some(&c)), Ok(()));
+    assert_eq!(
+        set.admit(&a, &c.id, Some(&invocation(6)), Some(&c)),
+        Err(HandleRefusal::WrongInvocation)
+    );
+    assert_eq!(
+        set.admit(&a, &c.id, None, Some(&c)),
+        Err(HandleRefusal::WrongInvocation)
+    );
+}
+
+#[test]
+fn a_card_delivered_twice_is_recorded_once_and_survives_a_snapshot() {
+    let a = agent(1);
+    let c = card(10, vec![], None);
+    let set = DeliveredCards::fold(
+        a.clone(),
+        [
+            delivered(&c, &a, DeliveryVia::Input),
+            delivered(&c, &a, DeliveryVia::Result),
+        ],
+    );
+    assert_eq!(set.len(), 1);
+    assert_eq!(set.deliveries()[0].via(), DeliveryVia::Input);
+
+    let from_binary: DeliveredCards =
+        desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&set).unwrap()).unwrap();
+    let from_json: DeliveredCards =
+        serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+    assert_eq!(from_binary, set);
+    assert_eq!(from_json, set);
 }
 
 #[test]
@@ -140,7 +185,7 @@ fn forks_views_and_successors_inherit_no_delivery() {
         .parse()
         .unwrap();
     assert_eq!(
-        fork_set.admit(&fork, imported.card_id(), None, false),
+        fork_set.admit(&fork, imported.card_id(), None, None),
         Err(HandleRefusal::NotHeldOrDelivered)
     );
 }
@@ -167,13 +212,13 @@ fn a_confined_delivery_gives_a_handle_only_in_its_invocation() {
     let c = card(10, vec![], Some(invocation(5)));
     let set = DeliveredCards::fold(a.clone(), [delivered(&c, &a, DeliveryVia::Attached)]);
 
-    assert_eq!(set.admit(&a, &c.id, Some(&invocation(5)), false), Ok(()));
+    assert_eq!(set.admit(&a, &c.id, Some(&invocation(5)), None), Ok(()));
     assert_eq!(
-        set.admit(&a, &c.id, Some(&invocation(6)), false),
+        set.admit(&a, &c.id, Some(&invocation(6)), None),
         Err(HandleRefusal::WrongInvocation)
     );
     assert_eq!(
-        set.admit(&a, &c.id, None, false),
+        set.admit(&a, &c.id, None, None),
         Err(HandleRefusal::WrongInvocation)
     );
 }
@@ -200,7 +245,7 @@ fn recovery_and_a_snapshot_load_keep_the_handles() {
         for _ in 0..2 {
             assert_eq!(admits(set, &a, &plain), Ok(()));
             assert_eq!(
-                set.admit(&a, &confined.id, Some(&invocation(5)), false),
+                set.admit(&a, &confined.id, Some(&invocation(5)), None),
                 Ok(())
             );
         }

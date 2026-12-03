@@ -22,9 +22,8 @@ use std::str::FromStr;
 
 const REFERENCE_PREFIX: &str = "card-reference:";
 
-/// Names a card without presenting it. Views, exports, logs, and every copy of a card value
-/// that did not reach its receiver show the card as a reference. Nothing converts a reference
-/// into a card value or a handle.
+/// Names a card by its ID without presenting it. Nothing converts a reference into a card value
+/// or a handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CardReference {
     card_id: CardId,
@@ -234,29 +233,33 @@ impl DeliveredCards {
         }
     }
 
-    /// Decides whether a card value becomes a live handle for the running principal. `held`
-    /// says whether the principal's wallet holds the card. Otherwise this set must belong to
-    /// the running principal and name the card, and a confined card must be confined to the
-    /// invocation that the host attributes the call to.
+    /// Decides whether a card value becomes a live handle for the running principal. `held` is
+    /// the card that a wallet of the running principal holds, if any; a held card with another
+    /// ID counts as not held. Without a held card, this set must belong to the running principal
+    /// and name the card. Either way, a confined card must be confined to the invocation that
+    /// the host attributes the call to.
     pub fn admit(
         &self,
         running: &Receiver,
         card_id: &CardId,
         attributed: Option<&InvocationRef>,
-        held: bool,
+        held: Option<&Card>,
     ) -> Result<(), HandleRefusal> {
-        if held {
-            return Ok(());
-        }
-        if *running != self.receiver {
-            return Err(HandleRefusal::NotHeldOrDelivered);
-        }
-        let delivery = self
-            .deliveries
-            .iter()
-            .find(|delivery| delivery.card_id == *card_id)
-            .ok_or(HandleRefusal::NotHeldOrDelivered)?;
-        match &delivery.confinement {
+        let confinement = match held.filter(|card| card.id == *card_id) {
+            Some(card) => card.confinement.as_ref(),
+            None => {
+                if *running != self.receiver {
+                    return Err(HandleRefusal::NotHeldOrDelivered);
+                }
+                self.deliveries
+                    .iter()
+                    .find(|delivery| delivery.card_id == *card_id)
+                    .ok_or(HandleRefusal::NotHeldOrDelivered)?
+                    .confinement
+                    .as_ref()
+            }
+        };
+        match confinement {
             Some(confinement) if Some(confinement) != attributed => {
                 Err(HandleRefusal::WrongInvocation)
             }
