@@ -23,6 +23,7 @@ use golem_shard_manager::{
     DB_MIGRATIONS, DbRoutingTablePersistence, Deployment, NO_REVISION, RoutingTablePersistence,
     ShardLeaseState,
 };
+use golem_test_framework::dsl::poll_until;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_r::test;
@@ -134,15 +135,19 @@ async fn an_empty_sqlite_store_starts_with_1024_shards() {
     result.expect("A shard manager on an empty store must start");
 
     let persistence = store.persistence().await;
-    let stored = timeout(STARTUP_TIMEOUT, async {
-        loop {
-            let (state, revision) = persistence.read().await.expect("Cannot read the state");
-            if revision != NO_REVISION {
-                return state;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    let stored = poll_until(
+        STARTUP_TIMEOUT,
+        Duration::from_millis(50),
+        "the shard manager to store its state",
+        || async {
+            let (state, revision) = persistence.read().await?;
+            Ok(if revision != NO_REVISION {
+                Ok(state)
+            } else {
+                Err("no stored revision".to_string())
+            })
+        },
+    )
     .await
     .expect("The shard manager did not store its state");
     join_set.abort_all();
