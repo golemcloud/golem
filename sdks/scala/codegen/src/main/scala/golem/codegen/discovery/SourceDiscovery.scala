@@ -1585,42 +1585,29 @@ object SourceDiscovery {
     "Either",
     "Float",
     "Int",
-    "Iterable",
-    "Iterator",
     "Left",
     "List",
     "Long",
     "Map",
-    "Matchable",
-    "Nil",
-    "None",
     "Nothing",
     "Null",
-    "Numeric",
     "Option",
-    "Ordered",
-    "Ordering",
-    "PartialFunction",
-    "Product",
-    "Range",
     "Right",
     "Seq",
-    "Serializable",
     "Set",
     "Short",
-    "Singleton",
     "Some",
-    "String",
-    "StringBuilder",
     "Unit",
     "Vector"
   ).map(name => name -> s"scala.$name").toMap ++
-    (1 to 22).map(n => s"Tuple$n" -> s"scala.Tuple$n").toMap ++
     Map(
       "Map"    -> "scala.collection.immutable.Map",
       "Set"    -> "scala.collection.immutable.Set",
       "String" -> "java.lang.String"
     )
+
+  private val configDefaultTypes = scalaDefaultTypes ++
+    (1 to 22).map(n => s"Tuple$n" -> s"scala.Tuple$n").toMap
 
   private def qualifyConfigType(
     tpe: Type,
@@ -1641,7 +1628,7 @@ object SourceDiscovery {
     }
 
     def qualifyReference(ref: Type): Type =
-      resolveConfigTypeName(ref.syntax, scope, index).orElse(scalaDefaultTypes.get(ref.syntax)) match {
+      resolveConfigTypeName(ref.syntax, scope, index).orElse(configDefaultTypes.get(ref.syntax)) match {
         case Some(name) => dialects.Scala3(s"_root_.$name").parse[Type].toOption.getOrElse(ref)
         case None       =>
           fieldPath.foreach { path =>
