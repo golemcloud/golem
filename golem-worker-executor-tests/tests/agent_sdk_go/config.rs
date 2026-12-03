@@ -172,6 +172,7 @@ async fn go_static_config_defaults_survive_reconstruction(
             );
         }
     }
+    let mut fresh_reads = Vec::new();
     let mut current_expected = reference["expectedDeploymentRead"].clone();
     for (label, count, config) in [
         (
@@ -202,13 +203,7 @@ async fn go_static_config_defaults_survive_reconstruction(
             )
             .await?;
         current_expected["settings"] = serde_json::json!({"label": label, "count": count});
-        for ((id, expected), worker) in [
-            (&deployed_agent_id, &current_expected),
-            (&agent_id, &reference["expectedRead"]),
-        ]
-        .into_iter()
-        .zip([&deployed_worker_id, &worker_id])
-        {
+        for ((id, expected), worker) in reads.into_iter().zip([&deployed_worker_id, &worker_id]) {
             executor
                 .auto_update_worker(worker, component.revision, false)
                 .await?;
@@ -230,14 +225,35 @@ async fn go_static_config_defaults_survive_reconstruction(
                 component.revision,
             );
         }
+        let fresh_id = agent_key!(agent_type, format!("fresh-revision-{}", component.revision));
+        let fresh_worker_id = executor
+            .start_agent(&component.id, fresh_id.clone())
+            .await?;
+        for method in ["read", "constructor-read"] {
+            let actual = executor
+                .invoke_and_await_agent(&component, &fresh_id, method, data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&actual)?,
+                current_expected,
+                "{fresh_id}: {method} at revision {}",
+                component.revision,
+            );
+        }
+        assert_eq!(
+            executor
+                .get_worker_metadata(&fresh_worker_id)
+                .await?
+                .component_revision,
+            component.revision,
+        );
+        fresh_reads.push((fresh_id, current_expected.clone()));
     }
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
     let executor = start(deps, &context).await?;
-    for (id, expected) in [
-        (&deployed_agent_id, &current_expected),
-        (&agent_id, &reference["expectedRead"]),
-    ] {
+    for (id, expected) in reads {
         let actual = executor
             .invoke_and_await_agent(&component, id, "read", data_value!())
             .await?
@@ -246,6 +262,19 @@ async fn go_static_config_defaults_survive_reconstruction(
             &serde_json::from_str::<serde_json::Value>(&actual)?,
             expected
         );
+    }
+    for (id, expected) in &fresh_reads {
+        for method in ["read", "constructor-read"] {
+            let actual = executor
+                .invoke_and_await_agent(&component, id, method, data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(&actual)?,
+                expected,
+                "{id}: {method} after restart",
+            );
+        }
     }
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     for entry in &oplog {
