@@ -317,6 +317,17 @@ pub const AGENT_STREAM: &str = "Examples:
   # In structured formats, each stream event is emitted as a separate document
   golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
 
+pub const AGENT_LOG: &str = "Examples:
+  # Print the recorded stdout / stderr / log output of an agent, also of a failed one
+  golem-cli agent log 'CounterAgent(\"my-counter\")'
+
+  # In structured formats, each recorded entry is emitted as a separate document
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")'
+
+  # Read one page as one `agent.log-page` document; pass its `cursor` back for the next one
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page --cursor '<cursor-of-previous-page>'";
+
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
   golem-cli agent update 'Counter(\"my-counter\")'

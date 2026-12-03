@@ -97,6 +97,12 @@
       "$ref": "#/definitions/agent.list"
     },
     {
+      "$ref": "#/definitions/agent.log"
+    },
+    {
+      "$ref": "#/definitions/agent.log-page"
+    },
+    {
       "$ref": "#/definitions/agent.oplog"
     },
     {
@@ -2195,6 +2201,81 @@
         },
         "value": {
           "$ref": "#/definitions/JsonValue"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.log": {
+      "type": "object",
+      "description": "One document emitted per recorded output entry by `golem agent log` in structured formats: one write to stdout or stderr, or one `wasi:logging` record, as the agent's oplog recorded it. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "stream",
+      "x-golem-command": "agent log",
+      "required": [
+        "$type",
+        "oplogIndex",
+        "timestamp",
+        "kind",
+        "level",
+        "context",
+        "message"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.log"
+        },
+        "oplogIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timestamp": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/AgentLogEntryKind"
+        },
+        "invocationId": {
+          "type": "string",
+          "description": "The invocation that wrote the entry; absent for output written outside any invocation, and for an omitted entry."
+        },
+        "level": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The size in bytes of an entry that the page omitted because it is larger than the server limit. Present only for the `omitted` kind; `golem agent oplog --from <oplogIndex>` reads the entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.log-page": {
+      "type": "object",
+      "description": "One page of an agent's recorded output, emitted by `golem agent log --page`. Each entry is the `agent.log` document that `golem agent log` streams for it. A page can be empty and still have a cursor, when the server's scan budget ended the read before an entry.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent log",
+      "required": [
+        "$type",
+        "entries"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.log-page"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/agent.log"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
         }
       },
       "additionalProperties": false
@@ -8575,6 +8656,15 @@
         { "type": "object", "required": ["type", "first", "second"], "properties": { "type": { "const": "Pair" }, "first": { "$ref": "#/definitions/PublicRetryPolicyState" }, "second": { "$ref": "#/definitions/PublicRetryPolicyState" } }, "additionalProperties": false }
       ]
     },
+    "AgentLogEntryKind": {
+      "type": "string",
+      "enum": [
+        "stdout",
+        "stderr",
+        "log",
+        "omitted"
+      ]
+    },
     "AgentStreamEventKind": {
       "type": "string",
       "enum": [
@@ -12153,6 +12243,14 @@
     {
       "type": "agent.list",
       "rustType": "AgentsMetadataResponseView"
+    },
+    {
+      "type": "agent.log",
+      "rustType": "AgentLogEntryView"
+    },
+    {
+      "type": "agent.log-page",
+      "rustType": "AgentLogPageView"
     },
     {
       "type": "agent.oplog",

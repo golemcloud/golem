@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use super::{
-    GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, HasAll,
-    HasComponentService, HasOplogService, HasWorkerService, OplogIndex, OwnedSemaphorePermit,
+    GetAgentLogRequest, GetAgentLogResponse, GetOplogEntryRequest, GetOplogEntryResponse,
+    GetOplogRequest, GetOplogResponse, HasAll, HasComponentService, HasOplogService,
+    HasWorkerService, LOG_PAGE_CURSOR_QUERY, OplogIndex, OwnedSemaphorePermit,
     PublicOplogPageLimits, SearchOplogRequest, SearchOplogResponse, Status, Stream, UsesAllDeps,
     WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, check_oplog_cursor_query,
-    extract_owned_agent_id, get_public_oplog_entry, get_public_oplog_page,
+    extract_owned_agent_id, get_public_log_page, get_public_oplog_entry, get_public_oplog_page,
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
@@ -288,6 +289,86 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         entries: chunk.entries,
                         next,
                         last_index: chunk.last_index.into(),
+                    },
+                ),
+            ),
+        })
+    }
+
+    /// Reads a page of the agent's recorded output, its `Log` entries, with the scan budget of a
+    /// search. The read uses only the oplog and the agent's identity, so it never loads the
+    /// agent: it reads a running, an unloaded and a failed agent alike.
+    pub(super) async fn get_agent_log_internal(
+        &self,
+        request: GetAgentLogRequest,
+    ) -> Result<GetAgentLogResponse, WorkerExecutorError> {
+        let owned_agent_id =
+            extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
+
+        self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
+        let cursor = request.cursor.map(Into::into);
+        check_oplog_cursor_query(
+            &owned_agent_id,
+            cursor.as_ref(),
+            Some(LOG_PAGE_CURSOR_QUERY),
+        )?;
+
+        let identity = self
+            .worker_service()
+            .resolve_agent_identity(&owned_agent_id)
+            .await?
+            .ok_or_else(|| {
+                WorkerExecutorError::invalid_request(format!(
+                    "agent {owned_agent_id} does not exist"
+                ))
+            })?;
+        let agent_mode = identity.agent_mode;
+
+        let limits = self.oplog_query_limits(request.count)?;
+        let retention = self
+            .oplog_service()
+            .retention(&owned_agent_id, agent_mode)
+            .await?;
+        let (start, start_component_revision) = oplog_page_start(
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            cursor,
+            None,
+        )
+        .await?;
+        let page = get_public_log_page(
+            self.component_service(),
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            identity.create_parameters().component_id,
+            identity.create_parameters().owner_kind,
+            identity.create_parameters().agent_type_name.as_ref(),
+            start_component_revision,
+            start,
+            limits,
+            self.services.config().limits.scan_budget,
+        )
+        .await?;
+
+        let next = oplog_page_cursor(
+            page.next_oplog_index,
+            page.current_component_revision,
+            page.last_index,
+            Some(LOG_PAGE_CURSOR_QUERY),
+        )
+        .map(Into::into);
+
+        Ok(GetAgentLogResponse {
+            result: Some(
+                golem::workerexecutor::v1::get_agent_log_response::Result::Success(
+                    golem::workerexecutor::v1::SearchOplogSuccessResponse {
+                        entries: page.entries,
+                        next,
+                        last_index: page.last_index.into(),
                     },
                 ),
             ),

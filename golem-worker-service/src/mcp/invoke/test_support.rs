@@ -718,6 +718,17 @@ impl WorkerClient for RecordingWorkerClient {
         unimplemented!()
     }
 
+    async fn get_agent_log(
+        &self,
+        _: &AgentId,
+        _: Option<OplogCursor>,
+        _: u64,
+        _: EnvironmentId,
+        _: AuthCtx,
+    ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
+        unimplemented!()
+    }
+
     async fn get_oplog_entry(
         &self,
         _: &AgentId,

@@ -767,6 +767,17 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
+    /// Reads a page of the agent's recorded output: the `Log` entries of its oplog. The read
+    /// never loads the agent.
+    async fn get_agent_log(
+        &self,
+        agent_id: &AgentId,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> Result<GetOplogResponse, WorkerServiceError>;
+
     /// Reads one oplog entry in full. The executor streams the entry in chunks, so the entry
     /// can be larger than the gRPC message size limit. `claims` is as for
     /// [`WorkerClient::get_oplog`].
@@ -1975,6 +1986,69 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             WorkerServiceError::InternalCallError,
         )
             .await
+    }
+
+    async fn get_agent_log(
+        &self,
+        agent_id: &AgentId,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> Result<GetOplogResponse, WorkerServiceError> {
+        let agent_id = *agent_id;
+        self.call_worker_executor(
+            agent_id,
+            "get_agent_log",
+            move |worker_executor_client| {
+                Box::pin(worker_executor_client.get_agent_log(
+                    workerexecutor::v1::GetAgentLogRequest {
+                        agent_id: Some(agent_id.into()),
+                        environment_id: Some(environment_id.into()),
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        cursor: cursor.clone().map(|c| c.into()),
+                        count,
+                    },
+                ))
+            },
+            |response| match response.into_inner().result {
+                Some(workerexecutor::v1::get_agent_log_response::Result::Success(
+                    workerexecutor::v1::SearchOplogSuccessResponse {
+                        entries,
+                        next,
+                        last_index,
+                    },
+                )) => {
+                    let entries: Vec<PublicOplogPageEntry> = entries
+                        .into_iter()
+                        .map(|e| e.try_into())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|err| {
+                            WorkerExecutorError::unknown(format!(
+                                "Unexpected oplog entries in error: {err}"
+                            ))
+                        })?;
+                    let first_index_in_chunk = entries
+                        .first()
+                        .map(|entry| entry.oplog_index())
+                        .unwrap_or(OplogIndex::INITIAL)
+                        .into();
+                    Ok(GetOplogResponse {
+                        entries,
+                        next: next.map(|c| c.into()),
+                        first_index_in_chunk,
+                        last_index,
+                        scan: None,
+                    })
+                }
+                Some(workerexecutor::v1::get_agent_log_response::Result::Failure(err)) => {
+                    Err(err.into())
+                }
+                None => Err("Empty response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
     }
 
     async fn get_file_system_node(
@@ -4491,6 +4565,11 @@ mod rejection_mapping_tests {
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
         unimplemented_unary!(get_oplog, GetOplogRequest, GetOplogResponse);
         unimplemented_unary!(search_oplog, SearchOplogRequest, SearchOplogResponse);
+        unimplemented_unary!(
+            get_agent_log,
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogRequest,
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogResponse
+        );
         unimplemented_unary!(fork_worker, ForkWorkerRequest, ForkWorkerResponse);
         unimplemented_unary!(
             fork_stream_slot,
