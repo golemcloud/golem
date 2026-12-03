@@ -1155,6 +1155,9 @@ type DeactivatePluginParameters struct {
 type RevertParameters struct {
 	Timestamp     wasi_clocks_0_3_0_system_clock.Instant
 	DroppedRegion OplogRegion
+	// The component revision that the agent runs the entries after the revert with: the
+	// revision in effect at the end of the retained history.
+	RestoredRevision uint64
 }
 
 type CancelPendingInvocationParameters struct {
@@ -3401,6 +3404,120 @@ func MakePublicOplogEntrySecretStandInCreated(value SecretStandInCreatedParamete
 }
 
 const (
+	PublicAgentEntityKindTool           uint8 = 0
+	PublicAgentEntityKindToolMiddleware uint8 = 1
+)
+
+// The kind of an entity that runs inside an agent
+type PublicAgentEntityKind = uint8
+
+// An entity that runs inside an agent
+type PublicAgentEntity struct {
+	Kind PublicAgentEntityKind
+	Name string
+}
+
+const (
+	PublicEntityCallModeSynchronous   uint8 = 0
+	PublicEntityCallModeAsynchronous  uint8 = 1
+	PublicEntityCallModeFireAndForget uint8 = 2
+)
+
+// How the agent called an entity
+type PublicEntityCallMode = uint8
+
+// The tool command that an entity invocation ran
+type PublicToolInvocationOperation struct {
+	CommandPath []string
+	// Whether a live stdin attachment was requested
+	HasStdin bool
+	// Whether a live stdout attachment was requested. Stdout bytes are not recorded in the oplog.
+	HasStdout bool
+	// Whether the tool declares stdout support. Stdout bytes are not recorded in the oplog.
+	DeclaresStdout bool
+	// Whether a live stderr attachment was requested. Stderr bytes are not recorded in the oplog.
+	HasStderr bool
+	// Whether the tool declares stderr support. Stderr bytes are not recorded in the oplog.
+	DeclaresStderr bool
+}
+
+const (
+	PublicEntityInvocationOperationTool uint8 = 0
+)
+
+// The operation that an entity invocation ran
+type PublicEntityInvocationOperation struct {
+	tag   uint8
+	value any
+}
+
+func (self PublicEntityInvocationOperation) Tag() uint8 {
+	return self.tag
+}
+
+func (self PublicEntityInvocationOperation) Tool() PublicToolInvocationOperation {
+	if self.tag != PublicEntityInvocationOperationTool {
+		panic("tag mismatch")
+	}
+	return self.value.(PublicToolInvocationOperation)
+}
+
+func MakePublicEntityInvocationOperationTool(value PublicToolInvocationOperation) PublicEntityInvocationOperation {
+	return PublicEntityInvocationOperation{PublicEntityInvocationOperationTool, value}
+}
+
+// One entity invocation in an owner-oplog execution chain
+type PublicEntityInvocation struct {
+	Entity PublicAgentEntity
+	// The index of the `start` entry of the invocation
+	StartIndex uint64
+	CallMode   PublicEntityCallMode
+	Operation  witTypes.Option[PublicEntityInvocationOperation]
+}
+
+// The entity invocation that executed an entry, and its ancestors, ordered from the root
+// entity invocation to the immediate parent of `invocation`
+type PublicEntityInvocationContext struct {
+	Invocation PublicEntityInvocation
+	Ancestors  []PublicEntityInvocation
+}
+
+const (
+	PublicOplogEntryAttributionAgent  uint8 = 0
+	PublicOplogEntryAttributionEntity uint8 = 1
+)
+
+// What executed an oplog entry: the agent itself, or an entity that runs inside it
+type PublicOplogEntryAttribution struct {
+	tag   uint8
+	value any
+}
+
+func (self PublicOplogEntryAttribution) Tag() uint8 {
+	return self.tag
+}
+
+func (self PublicOplogEntryAttribution) Entity() PublicEntityInvocationContext {
+	if self.tag != PublicOplogEntryAttributionEntity {
+		panic("tag mismatch")
+	}
+	return self.value.(PublicEntityInvocationContext)
+}
+
+func MakePublicOplogEntryAttributionAgent() PublicOplogEntryAttribution {
+	return PublicOplogEntryAttribution{PublicOplogEntryAttributionAgent, nil}
+}
+func MakePublicOplogEntryAttributionEntity(value PublicEntityInvocationContext) PublicOplogEntryAttribution {
+	return PublicOplogEntryAttribution{PublicOplogEntryAttributionEntity, value}
+}
+
+// A public oplog entry with what executed it
+type AttributedPublicOplogEntry struct {
+	Attribution PublicOplogEntryAttribution
+	Entry       PublicOplogEntry
+}
+
+const (
 	OplogReadErrorPermissionDenied uint8 = 0
 	OplogReadErrorInternalError    uint8 = 1
 )
@@ -3517,7 +3634,7 @@ func SearchOplogFromBorrowHandle(handleValue int32) *SearchOplog {
 //go:wasmimport golem:api/oplog@1.5.0 enrich-oplog-entries
 func wasm_import_enrich_oplog_entries(arg0 int64, arg1 int64, arg2 int64, arg3 int64, arg4 uintptr, arg5 uint32, arg6 int64, arg7 uintptr)
 
-func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId golem_core_types.AgentId, entries []witTypes.Tuple2[uint64, OplogEntry], componentRevision uint64) witTypes.Result[[]PublicOplogEntry, string] {
+func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId golem_core_types.AgentId, entries []witTypes.Tuple2[uint64, OplogEntry], componentRevision uint64) witTypes.Result[[]AttributedPublicOplogEntry, string] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3533,22 +3650,22 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 	}
 
 	wasm_import_enrich_oplog_entries(int64(((environmentId).Uuid).HighBits), int64(((environmentId).Uuid).LowBits), int64(((agentId).Uuid).HighBits), int64(((agentId).Uuid).LowBits), uintptr(result), length, int64(componentRevision), returnArea)
-	var result2 witTypes.Result[[]PublicOplogEntry, string]
+	var result2 witTypes.Result[[]AttributedPublicOplogEntry, string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		result1 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
+		result1 := make([]AttributedPublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(288+30*4))
-			result0 := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(base), 0))
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(328+38*4))
+			result0 := wasm_lift_1_t458(unsafe.Add(unsafe.Pointer(base), 0))
 
 			result1 = append(result1, result0)
 		}
 
-		result2 = witTypes.Ok[[]PublicOplogEntry, string](result1)
+		result2 = witTypes.Ok[[]AttributedPublicOplogEntry, string](result1)
 	case 1:
 		value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 
-		result2 = witTypes.Err[[]PublicOplogEntry, string](value)
+		result2 = witTypes.Err[[]AttributedPublicOplogEntry, string](value)
 	default:
 		panic("unreachable")
 	}
@@ -3570,39 +3687,39 @@ func MakeGetOplog(agentId golem_core_types.AgentId, start uint64) *GetOplog {
 //go:wasmimport golem:api/oplog@1.5.0 [method]get-oplog.get-next
 func wasm_import_method_get_oplog_get_next(arg0 int32, arg1 uintptr)
 
-func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEntry], OplogReadError] {
+func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]AttributedPublicOplogEntry], OplogReadError] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
 	wasm_import_method_get_oplog_get_next((self).Handle(), returnArea)
-	var result2 witTypes.Result[witTypes.Option[[]PublicOplogEntry], OplogReadError]
+	var result2 witTypes.Result[witTypes.Option[[]AttributedPublicOplogEntry], OplogReadError]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		var option witTypes.Option[[]PublicOplogEntry]
+		var option witTypes.Option[[]AttributedPublicOplogEntry]
 		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))) {
 		case 0:
 
-			option = witTypes.None[[]PublicOplogEntry]()
+			option = witTypes.None[[]AttributedPublicOplogEntry]()
 		case 1:
-			result0 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+			result0 := make([]AttributedPublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
-				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(288+30*4))
-				result := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(base), 0))
+				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(328+38*4))
+				result := wasm_lift_1_t458(unsafe.Add(unsafe.Pointer(base), 0))
 
 				result0 = append(result0, result)
 			}
 
-			option = witTypes.Some[[]PublicOplogEntry](result0)
+			option = witTypes.Some[[]AttributedPublicOplogEntry](result0)
 		default:
 			panic("unreachable")
 		}
 
-		result2 = witTypes.Ok[witTypes.Option[[]PublicOplogEntry], OplogReadError](option)
+		result2 = witTypes.Ok[witTypes.Option[[]AttributedPublicOplogEntry], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t448(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t459(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Err[witTypes.Option[[]PublicOplogEntry], OplogReadError](result1)
+		result2 = witTypes.Err[witTypes.Option[[]AttributedPublicOplogEntry], OplogReadError](result1)
 	default:
 		panic("unreachable")
 	}
@@ -3628,39 +3745,39 @@ func MakeSearchOplog(agentId golem_core_types.AgentId, text string) *SearchOplog
 //go:wasmimport golem:api/oplog@1.5.0 [method]search-oplog.get-next
 func wasm_import_method_search_oplog_get_next(arg0 int32, arg1 uintptr)
 
-func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError] {
+func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]], OplogReadError] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
 	wasm_import_method_search_oplog_get_next((self).Handle(), returnArea)
-	var result2 witTypes.Result[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError]
+	var result2 witTypes.Result[witTypes.Option[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]], OplogReadError]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		var option witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]]
+		var option witTypes.Option[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]]
 		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))) {
 		case 0:
 
-			option = witTypes.None[[]witTypes.Tuple2[uint64, PublicOplogEntry]]()
+			option = witTypes.None[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]]()
 		case 1:
-			result0 := make([]witTypes.Tuple2[uint64, PublicOplogEntry], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+			result0 := make([]witTypes.Tuple2[uint64, AttributedPublicOplogEntry], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
-				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(296+30*4))
-				result := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(base), 8))
+				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(336+38*4))
+				result := wasm_lift_1_t458(unsafe.Add(unsafe.Pointer(base), 8))
 
-				result0 = append(result0, witTypes.Tuple2[uint64, PublicOplogEntry]{F0: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))), F1: result})
+				result0 = append(result0, witTypes.Tuple2[uint64, AttributedPublicOplogEntry]{F0: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))), F1: result})
 			}
 
-			option = witTypes.Some[[]witTypes.Tuple2[uint64, PublicOplogEntry]](result0)
+			option = witTypes.Some[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]](result0)
 		default:
 			panic("unreachable")
 		}
 
-		result2 = witTypes.Ok[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](option)
+		result2 = witTypes.Ok[witTypes.Option[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t448(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t459(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Err[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](result1)
+		result2 = witTypes.Err[witTypes.Option[[]witTypes.Tuple2[uint64, AttributedPublicOplogEntry]], OplogReadError](result1)
 	default:
 		panic("unreachable")
 	}
@@ -3960,298 +4077,15 @@ func wasm_lower_1_t446(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 }
 
 //go:noinline
-func wasm_lift_1_t447(src unsafe.Pointer) PublicOplogEntry {
-	var variant PublicOplogEntry
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t326(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCreate(result)
-
-	case 1:
-		result0 := wasm_lift_1_t264(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryStart(result0)
-
-	case 2:
-		result1 := wasm_lift_1_t270(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryEnd(result1)
-
-	case 3:
-		result2 := wasm_lift_1_t267(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCancelled(result2)
-
-	case 4:
-		result3 := wasm_lift_1_t379(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryAgentInvocationStarted(result3)
-
-	case 5:
-		result4 := wasm_lift_1_t382(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryAgentInvocationFinished(result4)
-
-	case 6:
-		result5 := wasm_lift_1_t283(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryAgentInvocationReturned(result5)
-
-	case 7:
-		result6 := wasm_lift_1_t284(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryAgentInvocationFailed(result6)
-
-	case 8:
-		result7 := wasm_lift_1_t285(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryAgentInvocationSettled(result7)
-
-	case 9:
-		result8 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySuspend(result8)
-
-	case 10:
-		result9 := wasm_lift_1_t290(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryError(result9)
-
-	case 11:
-		result10 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryRecoverySucceeded(result10)
-
-	case 12:
-		result11 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryInterrupted(result11)
-
-	case 13:
-		result12 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryExited(result12)
-
-	case 14:
-		result13 := wasm_lift_1_t383(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryPendingAgentInvocation(result13)
-
-	case 15:
-		result14 := wasm_lift_1_t342(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryPendingUpdate(result14)
-
-	case 16:
-		result15 := wasm_lift_1_t346(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySuccessfulUpdate(result15)
-
-	case 17:
-		result16 := wasm_lift_1_t360(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryFailedUpdate(result16)
-
-	case 18:
-		result17 := wasm_lift_1_t361(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryGrowMemory(result17)
-
-	case 19:
-		result18 := wasm_lift_1_t362(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryMemorySizeReconciled(result18)
-
-	case 20:
-		result19 := wasm_lift_1_t364(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCreateResource(result19)
-
-	case 21:
-		result20 := wasm_lift_1_t365(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryDropResource(result20)
-
-	case 22:
-		result21 := wasm_lift_1_t369(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryLog(result21)
-
-	case 23:
-		result22 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryRestart(result22)
-
-	case 24:
-		result23 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryResumed(result23)
-
-	case 25:
-		result24 := wasm_lift_1_t370(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryActivatePlugin(result24)
-
-	case 26:
-		result25 := wasm_lift_1_t371(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryDeactivatePlugin(result25)
-
-	case 27:
-		result26 := wasm_lift_1_t372(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryRevert(result26)
-
-	case 28:
-		result27 := wasm_lift_1_t373(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCancelPendingInvocation(result27)
-
-	case 29:
-		result28 := wasm_lift_1_t374(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryBeginRemoteTransaction(result28)
-
-	case 30:
-		result29 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryPreCommitRemoteTransaction(result29)
-
-	case 31:
-		result30 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryPreRollbackRemoteTransaction(result30)
-
-	case 32:
-		result31 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCommittedRemoteTransaction(result31)
-
-	case 33:
-		result32 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryRolledBackRemoteTransaction(result32)
-
-	case 34:
-		result33 := wasm_lift_1_t384(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySnapshot(result33)
-
-	case 35:
-		result34 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryOplogProcessorCheckpoint(result34)
-
-	case 36:
-		result35 := wasm_lift_1_t292(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySetRetryPolicy(result35)
-
-	case 37:
-		result36 := wasm_lift_1_t293(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryRemoveRetryPolicy(result36)
-
-	case 38:
-		result37 := wasm_lift_1_t297(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCardEventQueued(result37)
-
-	case 39:
-		result38 := wasm_lift_1_t298(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCardInstalled(result38)
-
-	case 40:
-		result39 := wasm_lift_1_t301(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCardInstallFailed(result39)
-
-	case 41:
-		result40 := wasm_lift_1_t302(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCardRevoked(result40)
-
-	case 42:
-		result41 := wasm_lift_1_t303(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCardExpired(result41)
-
-	case 43:
-		result42 := wasm_lift_1_t305(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryHostStreamFrame(result42)
-
-	case 44:
-		result43 := wasm_lift_1_t307(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryToolAttachmentRead(result43)
-
-	case 45:
-		result44 := wasm_lift_1_t308(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryToolAttachmentControl(result44)
-
-	case 46:
-		result45 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryStreamRegistered(result45)
-
-	case 47:
-		result46 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryStreamItems(result46)
-
-	case 48:
-		result47 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryStreamTerminal(result47)
-
-	case 49:
-		result48 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryStreamSession(result48)
-
-	case 50:
-		result49 := wasm_lift_1_t271(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCompletionDiscarded(result49)
-
-	case 51:
-		result50 := wasm_lift_1_t272(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryCompletionDelivered(result50)
-
-	case 52:
-		result51 := wasm_lift_1_t385(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySnapshotConfirmed(result51)
-
-	case 53:
-		result52 := wasm_lift_1_t386(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySpanClosed(result52)
-
-	case 54:
-		result53 := wasm_lift_1_t273(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntryFilesystemOrderingPoint(result53)
-
-	case 55:
-		result54 := wasm_lift_1_t445(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakePublicOplogEntrySecretStandInCreated(result54)
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
+func wasm_lift_1_t458(src unsafe.Pointer) AttributedPublicOplogEntry {
+	result := wasm_lift_1_t457(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))
+
+	return AttributedPublicOplogEntry{Attribution: result, Entry: result0}
 }
 
 //go:noinline
-func wasm_lift_1_t448(src unsafe.Pointer) OplogReadError {
+func wasm_lift_1_t459(src unsafe.Pointer) OplogReadError {
 	var variant OplogReadError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4985,6 +4819,7 @@ func wasm_lower_1_t439(pinner *runtime.Pinner, value RawDeactivatePluginParamete
 func wasm_lower_1_t372(pinner *runtime.Pinner, value RevertParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t291(nil, (value).DroppedRegion, unsafe.Add(unsafe.Pointer(dst), 16))
+	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 32)) = int64((value).RestoredRevision)
 
 }
 
@@ -5355,813 +5190,314 @@ func wasm_lower_1_t444(pinner *runtime.Pinner, value RawSecretStandInCreatedPara
 }
 
 //go:noinline
-func wasm_lift_1_t326(src unsafe.Pointer) CreateParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 16))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))) {
+func wasm_lift_1_t457(src unsafe.Pointer) PublicOplogEntryAttribution {
+	var variant PublicOplogEntryAttribution
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
 
-		option = witTypes.None[string]()
+		variant = MakePublicOplogEntryAttributionAgent()
+
 	case 1:
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4))))
+		result := wasm_lift_1_t456(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[string](value1)
-	default:
-		panic("unreachable")
-	}
-	result4 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 5*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 5*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 4*4))))), index*(4*4))
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+		variant = MakePublicOplogEntryAttributionEntity(result)
 
-		result4 = append(result4, witTypes.Tuple2[string, string]{F0: value2, F1: value3})
-	}
-
-	result5 := wasm_lift_1_t11(unsafe.Add(unsafe.Pointer(src), (40 + 6*4)))
-	result6 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (56 + 6*4)))
-	var option8 witTypes.Option[golem_core_types.AgentId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 6*4)))) {
-	case 0:
-
-		option8 = witTypes.None[golem_core_types.AgentId]()
-	case 1:
-		result7 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (80 + 6*4)))
-
-		option8 = witTypes.Some[golem_core_types.AgentId](result7)
-	default:
-		panic("unreachable")
-	}
-	result10 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 6*4))))), index*(24+8*4))
-		result9 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result10 = append(result10, result9)
-	}
-
-	result12 := make([]LocalAgentConfigEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 9*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 9*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 8*4))))), index*(10*4))
-		result11 := wasm_lift_1_t250(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result12 = append(result12, result11)
-	}
-
-	result13 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), (112 + 10*4)))
-	var option15 witTypes.Option[StandaloneToolInvocation]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (136 + 10*4)))) {
-	case 0:
-
-		option15 = witTypes.None[StandaloneToolInvocation]()
-	case 1:
-		result14 := wasm_lift_1_t321(unsafe.Add(unsafe.Pointer(src), (144 + 10*4)))
-
-		option15 = witTypes.Some[StandaloneToolInvocation](result14)
 	default:
 		panic("unreachable")
 	}
 
-	return CreateParameters{Timestamp: result, AgentId: result0, AgentTypeName: option, OwnerKind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 3*4))))), AgentMode: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (33 + 3*4))))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 4*4)))), Env: result4, CreatedBy: result5, EnvironmentId: result6, Parent: option8, ComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (96 + 6*4)))), InitialTotalLinearMemorySize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (104 + 6*4)))), InitialActivePlugins: result10, LocalAgentConfig: result12, InstanceId: result13, NeverLive: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (128 + 10*4)))) != 0), StandaloneTool: option15}
+	return variant
 }
 
 //go:noinline
-func wasm_lift_1_t264(src unsafe.Pointer) StartParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+func wasm_lift_1_t447(src unsafe.Pointer) PublicOplogEntry {
+	var variant PublicOplogEntry
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
+		result := wasm_lift_1_t326(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.None[uint64]()
+		variant = MakePublicOplogEntryCreate(result)
+
 	case 1:
+		result0 := wasm_lift_1_t264(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
-	default:
-		panic("unreachable")
-	}
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
-	var option2 witTypes.Option[DurableInvocationId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryStart(result0)
 
-		option2 = witTypes.None[DurableInvocationId]()
-	case 1:
-		result1 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
+	case 2:
+		result1 := wasm_lift_1_t270(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option2 = witTypes.Some[DurableInvocationId](result1)
-	default:
-		panic("unreachable")
-	}
-	var option3 witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryEnd(result1)
 
-		option3 = witTypes.None[uint64]()
-	case 1:
+	case 3:
+		result2 := wasm_lift_1_t267(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 2*4)))))
-	default:
-		panic("unreachable")
-	}
-	var option5 witTypes.Option[golem_core_types.TypedSchemaValue]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryCancelled(result2)
 
-		option5 = witTypes.None[golem_core_types.TypedSchemaValue]()
-	case 1:
-		result4 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (72 + 3*4)))
+	case 4:
+		result3 := wasm_lift_1_t379(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option5 = witTypes.Some[golem_core_types.TypedSchemaValue](result4)
-	default:
-		panic("unreachable")
-	}
-	result6 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), (72 + 11*4)))
-	var option8 witTypes.Option[SpanStarted]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 12*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryAgentInvocationStarted(result3)
 
-		option8 = witTypes.None[SpanStarted]()
-	case 1:
-		result7 := wasm_lift_1_t259(unsafe.Add(unsafe.Pointer(src), (80 + 12*4)))
+	case 5:
+		result4 := wasm_lift_1_t382(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option8 = witTypes.Some[SpanStarted](result7)
-	default:
-		panic("unreachable")
-	}
-	var option10 witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 24*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryAgentInvocationFinished(result4)
 
-		option10 = witTypes.None[string]()
-	case 1:
-		value9 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 25*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 26*4))))
+	case 6:
+		result5 := wasm_lift_1_t283(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option10 = witTypes.Some[string](value9)
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntryAgentInvocationReturned(result5)
 
-	return StartParameters{Timestamp: result, ParentStartIndex: option, FunctionName: value0, InvocationId: option2, ObservationalOwner: option3, Request: option5, DurableFunctionType: result6, SpanStarted: option8, Denial: option10}
-}
+	case 7:
+		result6 := wasm_lift_1_t284(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t270(src unsafe.Pointer) EndParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[golem_core_types.TypedSchemaValue]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
-	case 0:
+		variant = MakePublicOplogEntryAgentInvocationFailed(result6)
 
-		option = witTypes.None[golem_core_types.TypedSchemaValue]()
-	case 1:
-		result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
+	case 8:
+		result7 := wasm_lift_1_t285(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[golem_core_types.TypedSchemaValue](result0)
-	default:
-		panic("unreachable")
-	}
-	var option2 witTypes.Option[SpanFinished]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 10*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryAgentInvocationSettled(result7)
 
-		option2 = witTypes.None[SpanFinished]()
-	case 1:
-		result1 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), (32 + 10*4)))
+	case 9:
+		result8 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option2 = witTypes.Some[SpanFinished](result1)
-	default:
-		panic("unreachable")
-	}
-	var option4 witTypes.Option[SpanAttributes]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 12*4)))) {
-	case 0:
+		variant = MakePublicOplogEntrySuspend(result8)
 
-		option4 = witTypes.None[SpanAttributes]()
-	case 1:
-		result3 := wasm_lift_1_t268(unsafe.Add(unsafe.Pointer(src), (56 + 13*4)))
+	case 10:
+		result9 := wasm_lift_1_t290(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option4 = witTypes.Some[SpanAttributes](result3)
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntryError(result9)
 
-	return EndParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Response: option, ForcedCommit: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 9*4)))) != 0), SpanFinished: option2, SpanAttributes: option4}
-}
+	case 11:
+		result10 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t267(src unsafe.Pointer) CancelledParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[golem_core_types.TypedSchemaValue]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
-	case 0:
+		variant = MakePublicOplogEntryRecoverySucceeded(result10)
 
-		option = witTypes.None[golem_core_types.TypedSchemaValue]()
-	case 1:
-		result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
+	case 12:
+		result11 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[golem_core_types.TypedSchemaValue](result0)
-	default:
-		panic("unreachable")
-	}
-	var option2 witTypes.Option[SpanFinished]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryInterrupted(result11)
 
-		option2 = witTypes.None[SpanFinished]()
-	case 1:
-		result1 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))
+	case 13:
+		result12 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option2 = witTypes.Some[SpanFinished](result1)
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntryExited(result12)
 
-	return CancelledParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Partial: option, SpanFinished: option2}
-}
+	case 14:
+		result13 := wasm_lift_1_t383(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t379(src unsafe.Pointer) AgentInvocationStartedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t378(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t280(unsafe.Add(unsafe.Pointer(src), (120 + 32*4)))
+		variant = MakePublicOplogEntryPendingAgentInvocation(result13)
 
-	return AgentInvocationStartedParameters{Timestamp: result, Invocation: result0, WalletPin: result1}
-}
+	case 15:
+		result14 := wasm_lift_1_t342(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t382(src unsafe.Pointer) AgentInvocationFinishedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t381(unsafe.Add(unsafe.Pointer(src), 32))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 14*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryPendingUpdate(result14)
 
-		option = witTypes.None[string]()
-	case 1:
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 15*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 16*4))))
+	case 16:
+		result15 := wasm_lift_1_t346(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[string](value2)
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntrySuccessfulUpdate(result15)
 
-	return AgentInvocationFinishedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 16*4))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 16*4))))}
-}
+	case 17:
+		result16 := wasm_lift_1_t360(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t283(src unsafe.Pointer) AgentInvocationReturnedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 32))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryFailedUpdate(result16)
 
-		option = witTypes.None[string]()
-	case 1:
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 9*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 10*4))))
+	case 18:
+		result17 := wasm_lift_1_t361(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[string](value2)
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntryGrowMemory(result17)
 
-	return AgentInvocationReturnedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 10*4))))}
-}
+	case 19:
+		result18 := wasm_lift_1_t362(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t284(src unsafe.Pointer) AgentInvocationFailedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
+		variant = MakePublicOplogEntryMemorySizeReconciled(result18)
 
-	return AgentInvocationFailedParameters{Timestamp: result, InvocationId: result0, Error: value1, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4))))}
-}
+	case 20:
+		result19 := wasm_lift_1_t364(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t285(src unsafe.Pointer) AgentInvocationSettledParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+		variant = MakePublicOplogEntryCreateResource(result19)
 
-	return AgentInvocationSettledParameters{Timestamp: result, InvocationId: result0, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), 32))}
-}
+	case 21:
+		result20 := wasm_lift_1_t365(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t388(src unsafe.Pointer) Timestamp {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+		variant = MakePublicOplogEntryDropResource(result20)
 
-	return Timestamp{Timestamp: result}
-}
+	case 22:
+		result21 := wasm_lift_1_t369(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t290(src unsafe.Pointer) ErrorParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[golem_core_types.Uuid]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
-	case 0:
+		variant = MakePublicOplogEntryLog(result21)
 
-		option = witTypes.None[golem_core_types.Uuid]()
-	case 1:
-		result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 32))
+	case 23:
+		result22 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[golem_core_types.Uuid](result0)
-	default:
-		panic("unreachable")
-	}
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 48))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (48 + 1*4))))
-	var option3 witTypes.Option[RetryPolicyState]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryRestart(result22)
 
-		option3 = witTypes.None[RetryPolicyState]()
-	case 1:
-		result2 := wasm_lift_1_t245(unsafe.Add(unsafe.Pointer(src), (56 + 3*4)))
+	case 24:
+		result23 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option3 = witTypes.Some[RetryPolicyState](result2)
-	default:
-		panic("unreachable")
-	}
-	var option5 witTypes.Option[wasi_clocks_0_3_0_system_clock.Instant]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 4*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryResumed(result23)
 
-		option5 = witTypes.None[wasi_clocks_0_3_0_system_clock.Instant]()
-	case 1:
-		result4 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (72 + 4*4)))
+	case 25:
+		result24 := wasm_lift_1_t370(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option5 = witTypes.Some[wasi_clocks_0_3_0_system_clock.Instant](result4)
-	default:
-		panic("unreachable")
-	}
-	var option6 witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (88 + 4*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryActivatePlugin(result24)
 
-		option6 = witTypes.None[uint64]()
-	case 1:
+	case 26:
+		result25 := wasm_lift_1_t371(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option6 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (96 + 4*4)))))
-	default:
-		panic("unreachable")
-	}
+		variant = MakePublicOplogEntryDeactivatePlugin(result25)
 
-	return ErrorParameters{Timestamp: result, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16)))), InvocationId: option, Error: value1, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 2*4)))), RetryPolicyState: option3, RetryAt: option5, RetryingStartIndex: option6}
-}
+	case 27:
+		result26 := wasm_lift_1_t372(unsafe.Add(unsafe.Pointer(src), 8))
 
-//go:noinline
-func wasm_lift_1_t383(src unsafe.Pointer) PendingAgentInvocationParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t378(unsafe.Add(unsafe.Pointer(src), 16))
-	var option witTypes.Option[wasi_clocks_0_3_0_system_clock.Instant]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (120 + 32*4)))) {
-	case 0:
+		variant = MakePublicOplogEntryRevert(result26)
 
-		option = witTypes.None[wasi_clocks_0_3_0_system_clock.Instant]()
-	case 1:
-		result1 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (128 + 32*4)))
+	case 28:
+		result27 := wasm_lift_1_t373(unsafe.Add(unsafe.Pointer(src), 8))
 
-		option = witTypes.Some[wasi_clocks_0_3_0_system_clock.Instant](result1)
+		variant = MakePublicOplogEntryCancelPendingInvocation(result27)
+
+	case 29:
+		result28 := wasm_lift_1_t374(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryBeginRemoteTransaction(result28)
+
+	case 30:
+		result29 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryPreCommitRemoteTransaction(result29)
+
+	case 31:
+		result30 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryPreRollbackRemoteTransaction(result30)
+
+	case 32:
+		result31 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCommittedRemoteTransaction(result31)
+
+	case 33:
+		result32 := wasm_lift_1_t375(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryRolledBackRemoteTransaction(result32)
+
+	case 34:
+		result33 := wasm_lift_1_t384(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySnapshot(result33)
+
+	case 35:
+		result34 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryOplogProcessorCheckpoint(result34)
+
+	case 36:
+		result35 := wasm_lift_1_t292(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySetRetryPolicy(result35)
+
+	case 37:
+		result36 := wasm_lift_1_t293(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryRemoveRetryPolicy(result36)
+
+	case 38:
+		result37 := wasm_lift_1_t297(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCardEventQueued(result37)
+
+	case 39:
+		result38 := wasm_lift_1_t298(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCardInstalled(result38)
+
+	case 40:
+		result39 := wasm_lift_1_t301(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCardInstallFailed(result39)
+
+	case 41:
+		result40 := wasm_lift_1_t302(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCardRevoked(result40)
+
+	case 42:
+		result41 := wasm_lift_1_t303(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCardExpired(result41)
+
+	case 43:
+		result42 := wasm_lift_1_t305(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryHostStreamFrame(result42)
+
+	case 44:
+		result43 := wasm_lift_1_t307(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryToolAttachmentRead(result43)
+
+	case 45:
+		result44 := wasm_lift_1_t308(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryToolAttachmentControl(result44)
+
+	case 46:
+		result45 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryStreamRegistered(result45)
+
+	case 47:
+		result46 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryStreamItems(result46)
+
+	case 48:
+		result47 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryStreamTerminal(result47)
+
+	case 49:
+		result48 := wasm_lift_1_t309(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryStreamSession(result48)
+
+	case 50:
+		result49 := wasm_lift_1_t271(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCompletionDiscarded(result49)
+
+	case 51:
+		result50 := wasm_lift_1_t272(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryCompletionDelivered(result50)
+
+	case 52:
+		result51 := wasm_lift_1_t385(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySnapshotConfirmed(result51)
+
+	case 53:
+		result52 := wasm_lift_1_t386(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySpanClosed(result52)
+
+	case 54:
+		result53 := wasm_lift_1_t273(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryFilesystemOrderingPoint(result53)
+
+	case 55:
+		result54 := wasm_lift_1_t445(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySecretStandInCreated(result54)
+
 	default:
 		panic("unreachable")
 	}
 
-	return PendingAgentInvocationParameters{Timestamp: result, Invocation: result0, NotBefore: option}
-}
-
-//go:noinline
-func wasm_lift_1_t342(src unsafe.Pointer) PendingUpdateParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t341(unsafe.Add(unsafe.Pointer(src), 24))
-	result1 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))
-
-	return PendingUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Description: result0, UpdateAttemptIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (24 + 8*4)))), Requester: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t346(src unsafe.Pointer) SuccessfulUpdateParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result1 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32)))), index*(24+8*4))
-		result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result1 = append(result1, result0)
-	}
-
-	var option witTypes.Option[SnapshotAssistedUpdateDetails]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
-	case 0:
-
-		option = witTypes.None[SnapshotAssistedUpdateDetails]()
-	case 1:
-		result2 := wasm_lift_1_t343(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
-
-		option = witTypes.Some[SnapshotAssistedUpdateDetails](result2)
-	default:
-		panic("unreachable")
-	}
-	var option4 witTypes.Option[OplogRegion]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
-	case 0:
-
-		option4 = witTypes.None[OplogRegion]()
-	case 1:
-		result3 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), (80 + 2*4)))
-
-		option4 = witTypes.Some[OplogRegion](result3)
-	default:
-		panic("unreachable")
-	}
-
-	return SuccessfulUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), NewComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))), NewActivePlugins: result1, SnapshotAssistedDetails: option, Bootstrap: option4}
-}
-
-//go:noinline
-func wasm_lift_1_t360(src unsafe.Pointer) FailedUpdateParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
-	case 0:
-
-		option = witTypes.None[string]()
-	case 1:
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4))))
-
-		option = witTypes.Some[string](value0)
-	default:
-		panic("unreachable")
-	}
-	var option2 witTypes.Option[FailedSnapshotAssistedUpdateDetails]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
-	case 0:
-
-		option2 = witTypes.None[FailedSnapshotAssistedUpdateDetails]()
-	case 1:
-		result1 := wasm_lift_1_t357(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
-
-		option2 = witTypes.Some[FailedSnapshotAssistedUpdateDetails](result1)
-	default:
-		panic("unreachable")
-	}
-	var option3 witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
-	case 0:
-
-		option3 = witTypes.None[uint64]()
-	case 1:
-
-		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 2*4)))))
-	default:
-		panic("unreachable")
-	}
-	var option5 witTypes.Option[ReplayDivergence]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (96 + 2*4)))) {
-	case 0:
-
-		option5 = witTypes.None[ReplayDivergence]()
-	case 1:
-		result4 := wasm_lift_1_t356(unsafe.Add(unsafe.Pointer(src), (104 + 2*4)))
-
-		option5 = witTypes.Some[ReplayDivergence](result4)
-	default:
-		panic("unreachable")
-	}
-
-	return FailedUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Details: option, SnapshotAssistedDetails: option2, UpdateAttemptIndex: option3, FailureClass: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (88 + 2*4))))), Divergence: option5}
-}
-
-//go:noinline
-func wasm_lift_1_t361(src unsafe.Pointer) GrowMemoryParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return GrowMemoryParameters{Timestamp: result, Delta: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
-}
-
-//go:noinline
-func wasm_lift_1_t362(src unsafe.Pointer) MemorySizeReconciledParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return MemorySizeReconciledParameters{Timestamp: result, Bytes: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
-}
-
-//go:noinline
-func wasm_lift_1_t364(src unsafe.Pointer) CreateResourceParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4))))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 3*4))))
-
-	return CreateResourceParameters{Timestamp: result, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Name: value0, Owner: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t365(src unsafe.Pointer) DropResourceParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4))))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 3*4))))
-
-	return DropResourceParameters{Timestamp: result, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Name: value0, Owner: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t369(src unsafe.Pointer) LogParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4))))
-	var option witTypes.Option[LogTraceContext]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))) {
-	case 0:
-
-		option = witTypes.None[LogTraceContext]()
-	case 1:
-		result2 := wasm_lift_1_t367(unsafe.Add(unsafe.Pointer(src), (16 + 6*4)))
-
-		option = witTypes.Some[LogTraceContext](result2)
-	default:
-		panic("unreachable")
-	}
-
-	return LogParameters{Timestamp: result, Level: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16)))), Context: value0, Message: value1, TraceContext: option}
-}
-
-//go:noinline
-func wasm_lift_1_t370(src unsafe.Pointer) ActivatePluginParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return ActivatePluginParameters{Timestamp: result, Plugin: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t371(src unsafe.Pointer) DeactivatePluginParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return DeactivatePluginParameters{Timestamp: result, Plugin: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t372(src unsafe.Pointer) RevertParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return RevertParameters{Timestamp: result, DroppedRegion: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t373(src unsafe.Pointer) CancelPendingInvocationParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return CancelPendingInvocationParameters{Timestamp: result, InvocationId: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t374(src unsafe.Pointer) BeginRemoteTransactionParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-
-	return BeginRemoteTransactionParameters{Timestamp: result, TransactionId: value0}
-}
-
-//go:noinline
-func wasm_lift_1_t375(src unsafe.Pointer) RemoteTransactionParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return RemoteTransactionParameters{Timestamp: result, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
-}
-
-//go:noinline
-func wasm_lift_1_t384(src unsafe.Pointer) SnapshotParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 16))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))) {
-	case 0:
-
-		option = witTypes.None[string]()
-	case 1:
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
-
-		option = witTypes.Some[string](value1)
-	default:
-		panic("unreachable")
-	}
-	var option3 witTypes.Option[OplogRegion]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 6*4)))) {
-	case 0:
-
-		option3 = witTypes.None[OplogRegion]()
-	case 1:
-		result2 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), (32 + 6*4)))
-
-		option3 = witTypes.Some[OplogRegion](result2)
-	default:
-		panic("unreachable")
-	}
-
-	return SnapshotParameters{Timestamp: result, Data: result0, FilesystemSnapshot: option, Bootstrap: option3}
-}
-
-//go:noinline
-func wasm_lift_1_t387(src unsafe.Pointer) OplogProcessorCheckpointParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (48 + 8*4)))
-
-	return OplogProcessorCheckpointParameters{Timestamp: result, Plugin: result0, SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))), TargetAgentId: result1, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (72 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 8*4))))}
-}
-
-//go:noinline
-func wasm_lift_1_t292(src unsafe.Pointer) SetRetryPolicyParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[DurableInvocationId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
-	case 0:
-
-		option = witTypes.None[DurableInvocationId]()
-	case 1:
-		result0 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), 24))
-
-		option = witTypes.Some[DurableInvocationId](result0)
-	default:
-		panic("unreachable")
-	}
-	result1 := wasm_lift_1_t209(unsafe.Add(unsafe.Pointer(src), 40))
-
-	return SetRetryPolicyParameters{Timestamp: result, InvocationId: option, Policy: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t293(src unsafe.Pointer) RemoveRetryPolicyParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[DurableInvocationId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
-	case 0:
-
-		option = witTypes.None[DurableInvocationId]()
-	case 1:
-		result0 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), 24))
-
-		option = witTypes.Some[DurableInvocationId](result0)
-	default:
-		panic("unreachable")
-	}
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 40))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 1*4))))
-
-	return RemoveRetryPolicyParameters{Timestamp: result, InvocationId: option, Name: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t297(src unsafe.Pointer) CardEventQueuedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t296(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return CardEventQueuedParameters{Timestamp: result, Event: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t298(src unsafe.Pointer) CardInstalledParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
-	case 0:
-
-		option = witTypes.None[uint64]()
-	case 1:
-
-		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
-	default:
-		panic("unreachable")
-	}
-	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 32))
-
-	return CardInstalledParameters{Timestamp: result, QueuedEventIndex: option, CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 48)))}
-}
-
-//go:noinline
-func wasm_lift_1_t301(src unsafe.Pointer) CardInstallFailedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 24))
-
-	return CardInstallFailedParameters{Timestamp: result, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), CardId: result0, Reason: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 40))))}
-}
-
-//go:noinline
-func wasm_lift_1_t302(src unsafe.Pointer) CardRevokedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 24))
-
-	return CardRevokedParameters{Timestamp: result, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 40)))}
-}
-
-//go:noinline
-func wasm_lift_1_t303(src unsafe.Pointer) CardExpiredParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return CardExpiredParameters{Timestamp: result, CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 32)))}
-}
-
-//go:noinline
-func wasm_lift_1_t305(src unsafe.Pointer) HostStreamFrameParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
-
-	return HostStreamFrameParameters{Timestamp: result, ParentStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24)))), Payload: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t307(src unsafe.Pointer) ToolAttachmentReadParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
-	var option witTypes.Option[[]uint8]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))) {
-	case 0:
-
-		option = witTypes.None[[]uint8]()
-	case 1:
-		value1 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 9*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4))))
-
-		option = witTypes.Some[[]uint8](value1)
-	default:
-		panic("unreachable")
-	}
-
-	return ToolAttachmentReadParameters{Timestamp: result, Observation: result0, Payload: option}
-}
-
-//go:noinline
-func wasm_lift_1_t308(src unsafe.Pointer) ToolAttachmentControlParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
-	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))
-
-	return ToolAttachmentControlParameters{Timestamp: result, Attachment: result0, Transition: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t309(src unsafe.Pointer) DurableStreamRecordParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return DurableStreamRecordParameters{Timestamp: result, Record: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t271(src unsafe.Pointer) CompletionDiscardedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return CompletionDiscardedParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
-}
-
-//go:noinline
-func wasm_lift_1_t272(src unsafe.Pointer) CompletionDeliveredParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return CompletionDeliveredParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
-}
-
-//go:noinline
-func wasm_lift_1_t385(src unsafe.Pointer) SnapshotConfirmedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-
-	return SnapshotConfirmedParameters{Timestamp: result, FilesystemSnapshot: value0}
-}
-
-//go:noinline
-func wasm_lift_1_t386(src unsafe.Pointer) SpanClosedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
-	case 0:
-
-		option = witTypes.None[uint64]()
-	case 1:
-
-		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
-	default:
-		panic("unreachable")
-	}
-	result0 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), 32))
-
-	return SpanClosedParameters{Timestamp: result, ResourceStartIndex: option, SpanFinished: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t273(src unsafe.Pointer) FilesystemOrderingPointParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return FilesystemOrderingPointParameters{Timestamp: result, Anchor: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Point: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
-}
-
-//go:noinline
-func wasm_lift_1_t445(src unsafe.Pointer) SecretStandInCreatedParameters {
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-
-	return SecretStandInCreatedParameters{Timestamp: result, Secret: value0}
+	return variant
 }
 
 //go:noinline
@@ -6836,453 +6172,827 @@ func wasm_lower_1_t417(pinner *runtime.Pinner, value DurableStreamEventSummary, 
 }
 
 //go:noinline
-func wasm_lift_1_t113(src unsafe.Pointer) wasi_clocks_0_3_0_system_clock.Instant {
+func wasm_lift_1_t456(src unsafe.Pointer) PublicEntityInvocationContext {
+	result := wasm_lift_1_t454(unsafe.Add(unsafe.Pointer(src), 0))
+	result1 := make([]PublicEntityInvocation, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 7*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 7*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 6*4))))), index*(32+6*4))
+		result0 := wasm_lift_1_t454(unsafe.Add(unsafe.Pointer(base), 0))
 
-	return wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(src), 0)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))}
-}
-
-//go:noinline
-func wasm_lift_1_t8(src unsafe.Pointer) golem_core_types.AgentId {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return golem_core_types.AgentId{Uuid: result}
-}
-
-//go:noinline
-func wasm_lift_1_t11(src unsafe.Pointer) golem_core_types.AccountId {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return golem_core_types.AccountId{Uuid: result}
-}
-
-//go:noinline
-func wasm_lift_1_t141(src unsafe.Pointer) golem_api_host.EnvironmentId {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return golem_api_host.EnvironmentId{Uuid: result}
-}
-
-//go:noinline
-func wasm_lift_1_t248(src unsafe.Pointer) PluginInstallationDescription {
-	result := wasm_lift_1_t246(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4))))
-	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
-	result5 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 7*4))))), index*(4*4))
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
-
-		result5 = append(result5, witTypes.Tuple2[string, string]{F0: value3, F1: value4})
+		result1 = append(result1, result0)
 	}
 
-	return PluginInstallationDescription{InstallationId: result, InstallationName: value0, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))), PluginName: value1, PluginVersion: value2, Parameters: result5}
+	return PublicEntityInvocationContext{Invocation: result, Ancestors: result1}
 }
 
 //go:noinline
-func wasm_lift_1_t250(src unsafe.Pointer) LocalAgentConfigEntry {
-	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(2*4))
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result = append(result, value0)
-	}
-
-	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
-
-	return LocalAgentConfigEntry{Path: result, Value: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t4(src unsafe.Pointer) golem_core_types.Uuid {
-
-	return golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
-}
-
-//go:noinline
-func wasm_lift_1_t321(src unsafe.Pointer) StandaloneToolInvocation {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(2*4))
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result = append(result, value1)
-	}
-
-	result2 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-	result3 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))
-
-	return StandaloneToolInvocation{ToolName: value0, CommandPath: result, InvocationId: result2, Caller: result3}
-}
-
-//go:noinline
-func wasm_lift_1_t252(src unsafe.Pointer) DurableInvocationId {
-
-	return DurableInvocationId{Anchor: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Ordinal: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
-}
-
-//go:noinline
-func wasm_lift_1_t81(src unsafe.Pointer) golem_core_types.TypedSchemaValue {
-	result := wasm_lift_1_t61(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t80(unsafe.Add(unsafe.Pointer(src), (5 * 4)))
-
-	return golem_core_types.TypedSchemaValue{Graph: result, Value: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t247(src unsafe.Pointer) WrappedFunctionType {
-	var variant WrappedFunctionType
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-
-		variant = MakeWrappedFunctionTypeReadLocal()
-
-	case 1:
-
-		variant = MakeWrappedFunctionTypeWriteLocal()
-
-	case 2:
-
-		variant = MakeWrappedFunctionTypeReadRemote()
-
-	case 3:
-
-		variant = MakeWrappedFunctionTypeWriteRemote()
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t259(src unsafe.Pointer) SpanStarted {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))), index*(2*4))
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result = append(result, value2)
-	}
-
+func wasm_lift_1_t326(src unsafe.Pointer) CreateParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 16))
 	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (6 * 4)))) {
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))) {
 	case 0:
 
 		option = witTypes.None[string]()
 	case 1:
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (7 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 * 4))))
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4))))
 
-		option = witTypes.Some[string](value3)
+		option = witTypes.Some[string](value1)
 	default:
 		panic("unreachable")
 	}
-	result5 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (10 * 4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (10 * 4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (9 * 4))))), index*(6*4))
-		result4 := wasm_lift_1_t255(unsafe.Add(unsafe.Pointer(base), 0))
+	result4 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 5*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 5*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 4*4))))), index*(4*4))
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
-		result5 = append(result5, result4)
+		result4 = append(result4, witTypes.Tuple2[string, string]{F0: value2, F1: value3})
 	}
 
-	result6 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (8 + 10*4)))
-	result8 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 11*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 11*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 10*4))))), index*(5*4))
-		result7 := wasm_lift_1_t121(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result8 = append(result8, result7)
-	}
-
-	return SpanStarted{SpanId: value0, TraceId: value1, TraceStates: result, ParentSpanId: option, Links: result5, StartedAt: result6, Attributes: result8, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 12*4)))))}
-}
-
-//go:noinline
-func wasm_lift_1_t265(src unsafe.Pointer) SpanFinished {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
-
-	return SpanFinished{SpanId: value0, FinishedAt: result, Outcome: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))))}
-}
-
-//go:noinline
-func wasm_lift_1_t268(src unsafe.Pointer) SpanAttributes {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result1 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(5*4))
-		result := wasm_lift_1_t121(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result1 = append(result1, result)
-	}
-
-	return SpanAttributes{SpanId: value0, Attributes: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t378(src unsafe.Pointer) AgentInvocation {
-	var variant AgentInvocation
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t329(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationAgentInitialization(result)
-
-	case 1:
-		result0 := wasm_lift_1_t330(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationAgentMethodInvocation(result0)
-
-	case 2:
-		result1 := wasm_lift_1_t334(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationExternalTool(result1)
-
-	case 3:
-		result2 := wasm_lift_1_t331(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationSaveSnapshot(result2)
-
-	case 4:
-		result3 := wasm_lift_1_t377(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationLoadSnapshot(result3)
-
-	case 5:
-		result4 := wasm_lift_1_t332(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationProcessOplogEntries(result4)
-
-	case 6:
-		result5 := wasm_lift_1_t333(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeAgentInvocationManualUpdate(result5)
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t280(src unsafe.Pointer) PublicInvocationWalletPin {
-	result := wasm_lift_1_t278(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[golem_core_types.CardId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))) {
+	result5 := wasm_lift_1_t11(unsafe.Add(unsafe.Pointer(src), (40 + 6*4)))
+	result6 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (56 + 6*4)))
+	var option8 witTypes.Option[golem_core_types.AgentId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 6*4)))) {
 	case 0:
 
-		option = witTypes.None[golem_core_types.CardId]()
+		option8 = witTypes.None[golem_core_types.AgentId]()
 	case 1:
-		result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))
+		result7 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (80 + 6*4)))
 
-		option = witTypes.Some[golem_core_types.CardId](result0)
+		option8 = witTypes.Some[golem_core_types.AgentId](result7)
 	default:
 		panic("unreachable")
 	}
+	result10 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 7*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 6*4))))), index*(24+8*4))
+		result9 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(base), 0))
 
-	return PublicInvocationWalletPin{WalletToken: result, ScopeCardId: option}
-}
-
-//go:noinline
-func wasm_lift_1_t381(src unsafe.Pointer) AgentInvocationResult {
-	var variant AgentInvocationResult
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t338(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultAgentInitialization(result)
-
-	case 1:
-		result0 := wasm_lift_1_t338(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultAgentMethod(result0)
-
-	case 2:
-		result1 := wasm_lift_1_t337(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultExternalTool(result1)
-
-	case 3:
-
-		variant = MakeAgentInvocationResultManualUpdate()
-
-	case 4:
-		result2 := wasm_lift_1_t339(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultLoadSnapshot(result2)
-
-	case 5:
-		result3 := wasm_lift_1_t380(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultSaveSnapshot(result3)
-
-	case 6:
-		result4 := wasm_lift_1_t339(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeAgentInvocationResultProcessOplogEntries(result4)
-
-	default:
-		panic("unreachable")
+		result10 = append(result10, result9)
 	}
 
-	return variant
-}
+	result12 := make([]LocalAgentConfigEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 9*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 9*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 8*4))))), index*(10*4))
+		result11 := wasm_lift_1_t250(unsafe.Add(unsafe.Pointer(base), 0))
 
-//go:noinline
-func wasm_lift_1_t245(src unsafe.Pointer) RetryPolicyState {
-	result0 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*16)
-		result := wasm_lift_1_t243(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result0 = append(result0, result)
+		result12 = append(result12, result11)
 	}
 
-	return RetryPolicyState{Nodes: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t341(src unsafe.Pointer) UpdateDescription {
-	var variant UpdateDescription
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	result13 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), (112 + 10*4)))
+	var option15 witTypes.Option[StandaloneToolInvocation]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (136 + 10*4)))) {
 	case 0:
 
-		variant = MakeUpdateDescriptionAutoUpdate()
-
+		option15 = witTypes.None[StandaloneToolInvocation]()
 	case 1:
+		result14 := wasm_lift_1_t321(unsafe.Add(unsafe.Pointer(src), (144 + 10*4)))
 
-		variant = MakeUpdateDescriptionSnapshotAssistedAutomatic()
-
-	case 2:
-		result := wasm_lift_1_t340(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = MakeUpdateDescriptionSnapshotBased(result)
-
+		option15 = witTypes.Some[StandaloneToolInvocation](result14)
 	default:
 		panic("unreachable")
 	}
 
-	return variant
+	return CreateParameters{Timestamp: result, AgentId: result0, AgentTypeName: option, OwnerKind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 3*4))))), AgentMode: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (33 + 3*4))))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 4*4)))), Env: result4, CreatedBy: result5, EnvironmentId: result6, Parent: option8, ComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (96 + 6*4)))), InitialTotalLinearMemorySize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (104 + 6*4)))), InitialActivePlugins: result10, LocalAgentConfig: result12, InstanceId: result13, NeverLive: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (128 + 10*4)))) != 0), StandaloneTool: option15}
 }
 
 //go:noinline
-func wasm_lift_1_t320(src unsafe.Pointer) PublicCaller {
-	result := wasm_lift_1_t316(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t316(unsafe.Add(unsafe.Pointer(src), (40 + 6*4)))
-	result2 := make([]PublicTokenProvenance, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 13*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 13*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 12*4))))), index*(24+4*4))
-		result1 := wasm_lift_1_t318(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result2 = append(result2, result1)
-	}
-
-	return PublicCaller{Original: result, Immediate: result0, Tokens: result2}
-}
-
-//go:noinline
-func wasm_lift_1_t343(src unsafe.Pointer) SnapshotAssistedUpdateDetails {
-
-	return SnapshotAssistedUpdateDetails{PendingUpdateIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))), SourceRevisionStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
-}
-
-//go:noinline
-func wasm_lift_1_t291(src unsafe.Pointer) OplogRegion {
-
-	return OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
-}
-
-//go:noinline
-func wasm_lift_1_t357(src unsafe.Pointer) FailedSnapshotAssistedUpdateDetails {
-
-	return FailedSnapshotAssistedUpdateDetails{PendingUpdateIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))), SourceRevisionStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
-}
-
-//go:noinline
-func wasm_lift_1_t356(src unsafe.Pointer) ReplayDivergence {
-	result := wasm_lift_1_t352(unsafe.Add(unsafe.Pointer(src), 8))
-	result0 := wasm_lift_1_t352(unsafe.Add(unsafe.Pointer(src), (80 + 12*4)))
-	result1 := make([]StartIdentityField, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 25*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 25*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 24*4))))), index*1)
-
-		result1 = append(result1, uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))))
-	}
-
-	var option witTypes.Option[ReplayStart]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 26*4)))) {
+func wasm_lift_1_t264(src unsafe.Pointer) StartParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
 	case 0:
 
-		option = witTypes.None[ReplayStart]()
+		option = witTypes.None[uint64]()
 	case 1:
-		result2 := wasm_lift_1_t350(unsafe.Add(unsafe.Pointer(src), (160 + 26*4)))
 
-		option = witTypes.Some[ReplayStart](result2)
+		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
 	default:
 		panic("unreachable")
 	}
-
-	return ReplayDivergence{OplogIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Expected: result, Actual: result0, Mismatched: result1, ReplayStart: option}
-}
-
-//go:noinline
-func wasm_lift_1_t367(src unsafe.Pointer) LogTraceContext {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-
-	return LogTraceContext{TraceId: value0, SpanId: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t376(src unsafe.Pointer) SnapshotData {
-	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-
-	return SnapshotData{Data: value0, MimeType: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t209(src unsafe.Pointer) golem_api_retry.NamedRetryPolicy {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t195(unsafe.Add(unsafe.Pointer(src), (3 * 4)))
-	result1 := wasm_lift_1_t208(unsafe.Add(unsafe.Pointer(src), (5 * 4)))
-
-	return golem_api_retry.NamedRetryPolicy{Name: value0, Priority: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))), Predicate: result, Policy: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t296(src unsafe.Pointer) QueuedCardEvent {
-	var variant QueuedCardEvent
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
+	var option2 witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
 	case 0:
-		result := wasm_lift_1_t294(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeQueuedCardEventInstall(result)
-
+		option2 = witTypes.None[DurableInvocationId]()
 	case 1:
-		result0 := wasm_lift_1_t295(unsafe.Add(unsafe.Pointer(src), 8))
+		result1 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
 
-		variant = MakeQueuedCardEventRevoke(result0)
+		option2 = witTypes.Some[DurableInvocationId](result1)
+	default:
+		panic("unreachable")
+	}
+	var option3 witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))) {
+	case 0:
 
+		option3 = witTypes.None[uint64]()
+	case 1:
+
+		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 2*4)))))
+	default:
+		panic("unreachable")
+	}
+	var option5 witTypes.Option[golem_core_types.TypedSchemaValue]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
+	case 0:
+
+		option5 = witTypes.None[golem_core_types.TypedSchemaValue]()
+	case 1:
+		result4 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (72 + 3*4)))
+
+		option5 = witTypes.Some[golem_core_types.TypedSchemaValue](result4)
+	default:
+		panic("unreachable")
+	}
+	result6 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), (72 + 11*4)))
+	var option8 witTypes.Option[SpanStarted]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 12*4)))) {
+	case 0:
+
+		option8 = witTypes.None[SpanStarted]()
+	case 1:
+		result7 := wasm_lift_1_t259(unsafe.Add(unsafe.Pointer(src), (80 + 12*4)))
+
+		option8 = witTypes.Some[SpanStarted](result7)
+	default:
+		panic("unreachable")
+	}
+	var option10 witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 24*4)))) {
+	case 0:
+
+		option10 = witTypes.None[string]()
+	case 1:
+		value9 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 25*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (112 + 26*4))))
+
+		option10 = witTypes.Some[string](value9)
 	default:
 		panic("unreachable")
 	}
 
-	return variant
+	return StartParameters{Timestamp: result, ParentStartIndex: option, FunctionName: value0, InvocationId: option2, ObservationalOwner: option3, Request: option5, DurableFunctionType: result6, SpanStarted: option8, Denial: option10}
 }
 
 //go:noinline
-func wasm_lift_1_t12(src unsafe.Pointer) golem_core_types.CardId {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t270(src unsafe.Pointer) EndParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[golem_core_types.TypedSchemaValue]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
+	case 0:
 
-	return golem_core_types.CardId{Uuid: result}
+		option = witTypes.None[golem_core_types.TypedSchemaValue]()
+	case 1:
+		result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
+
+		option = witTypes.Some[golem_core_types.TypedSchemaValue](result0)
+	default:
+		panic("unreachable")
+	}
+	var option2 witTypes.Option[SpanFinished]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 10*4)))) {
+	case 0:
+
+		option2 = witTypes.None[SpanFinished]()
+	case 1:
+		result1 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), (32 + 10*4)))
+
+		option2 = witTypes.Some[SpanFinished](result1)
+	default:
+		panic("unreachable")
+	}
+	var option4 witTypes.Option[SpanAttributes]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 12*4)))) {
+	case 0:
+
+		option4 = witTypes.None[SpanAttributes]()
+	case 1:
+		result3 := wasm_lift_1_t268(unsafe.Add(unsafe.Pointer(src), (56 + 13*4)))
+
+		option4 = witTypes.Some[SpanAttributes](result3)
+	default:
+		panic("unreachable")
+	}
+
+	return EndParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Response: option, ForcedCommit: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 9*4)))) != 0), SpanFinished: option2, SpanAttributes: option4}
+}
+
+//go:noinline
+func wasm_lift_1_t267(src unsafe.Pointer) CancelledParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[golem_core_types.TypedSchemaValue]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
+	case 0:
+
+		option = witTypes.None[golem_core_types.TypedSchemaValue]()
+	case 1:
+		result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
+
+		option = witTypes.Some[golem_core_types.TypedSchemaValue](result0)
+	default:
+		panic("unreachable")
+	}
+	var option2 witTypes.Option[SpanFinished]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))) {
+	case 0:
+
+		option2 = witTypes.None[SpanFinished]()
+	case 1:
+		result1 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))
+
+		option2 = witTypes.Some[SpanFinished](result1)
+	default:
+		panic("unreachable")
+	}
+
+	return CancelledParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Partial: option, SpanFinished: option2}
+}
+
+//go:noinline
+func wasm_lift_1_t379(src unsafe.Pointer) AgentInvocationStartedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t378(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t280(unsafe.Add(unsafe.Pointer(src), (120 + 32*4)))
+
+	return AgentInvocationStartedParameters{Timestamp: result, Invocation: result0, WalletPin: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t382(src unsafe.Pointer) AgentInvocationFinishedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t381(unsafe.Add(unsafe.Pointer(src), 32))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 14*4)))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 15*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 16*4))))
+
+		option = witTypes.Some[string](value2)
+	default:
+		panic("unreachable")
+	}
+
+	return AgentInvocationFinishedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 16*4))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 16*4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t283(src unsafe.Pointer) AgentInvocationReturnedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 32))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 9*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 10*4))))
+
+		option = witTypes.Some[string](value2)
+	default:
+		panic("unreachable")
+	}
+
+	return AgentInvocationReturnedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 10*4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t284(src unsafe.Pointer) AgentInvocationFailedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
+
+	return AgentInvocationFailedParameters{Timestamp: result, InvocationId: result0, Error: value1, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t285(src unsafe.Pointer) AgentInvocationSettledParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return AgentInvocationSettledParameters{Timestamp: result, InvocationId: result0, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), 32))}
+}
+
+//go:noinline
+func wasm_lift_1_t388(src unsafe.Pointer) Timestamp {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return Timestamp{Timestamp: result}
+}
+
+//go:noinline
+func wasm_lift_1_t290(src unsafe.Pointer) ErrorParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[golem_core_types.Uuid]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
+	case 0:
+
+		option = witTypes.None[golem_core_types.Uuid]()
+	case 1:
+		result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 32))
+
+		option = witTypes.Some[golem_core_types.Uuid](result0)
+	default:
+		panic("unreachable")
+	}
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 48))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (48 + 1*4))))
+	var option3 witTypes.Option[RetryPolicyState]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))) {
+	case 0:
+
+		option3 = witTypes.None[RetryPolicyState]()
+	case 1:
+		result2 := wasm_lift_1_t245(unsafe.Add(unsafe.Pointer(src), (56 + 3*4)))
+
+		option3 = witTypes.Some[RetryPolicyState](result2)
+	default:
+		panic("unreachable")
+	}
+	var option5 witTypes.Option[wasi_clocks_0_3_0_system_clock.Instant]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 4*4)))) {
+	case 0:
+
+		option5 = witTypes.None[wasi_clocks_0_3_0_system_clock.Instant]()
+	case 1:
+		result4 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (72 + 4*4)))
+
+		option5 = witTypes.Some[wasi_clocks_0_3_0_system_clock.Instant](result4)
+	default:
+		panic("unreachable")
+	}
+	var option6 witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (88 + 4*4)))) {
+	case 0:
+
+		option6 = witTypes.None[uint64]()
+	case 1:
+
+		option6 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (96 + 4*4)))))
+	default:
+		panic("unreachable")
+	}
+
+	return ErrorParameters{Timestamp: result, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16)))), InvocationId: option, Error: value1, RetryFrom: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 2*4)))), RetryPolicyState: option3, RetryAt: option5, RetryingStartIndex: option6}
+}
+
+//go:noinline
+func wasm_lift_1_t383(src unsafe.Pointer) PendingAgentInvocationParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t378(unsafe.Add(unsafe.Pointer(src), 16))
+	var option witTypes.Option[wasi_clocks_0_3_0_system_clock.Instant]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (120 + 32*4)))) {
+	case 0:
+
+		option = witTypes.None[wasi_clocks_0_3_0_system_clock.Instant]()
+	case 1:
+		result1 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (128 + 32*4)))
+
+		option = witTypes.Some[wasi_clocks_0_3_0_system_clock.Instant](result1)
+	default:
+		panic("unreachable")
+	}
+
+	return PendingAgentInvocationParameters{Timestamp: result, Invocation: result0, NotBefore: option}
+}
+
+//go:noinline
+func wasm_lift_1_t342(src unsafe.Pointer) PendingUpdateParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t341(unsafe.Add(unsafe.Pointer(src), 24))
+	result1 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (32 + 8*4)))
+
+	return PendingUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Description: result0, UpdateAttemptIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (24 + 8*4)))), Requester: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t346(src unsafe.Pointer) SuccessfulUpdateParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result1 := make([]PluginInstallationDescription, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32)))), index*(24+8*4))
+		result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result1 = append(result1, result0)
+	}
+
+	var option witTypes.Option[SnapshotAssistedUpdateDetails]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
+	case 0:
+
+		option = witTypes.None[SnapshotAssistedUpdateDetails]()
+	case 1:
+		result2 := wasm_lift_1_t343(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
+
+		option = witTypes.Some[SnapshotAssistedUpdateDetails](result2)
+	default:
+		panic("unreachable")
+	}
+	var option4 witTypes.Option[OplogRegion]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
+	case 0:
+
+		option4 = witTypes.None[OplogRegion]()
+	case 1:
+		result3 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), (80 + 2*4)))
+
+		option4 = witTypes.Some[OplogRegion](result3)
+	default:
+		panic("unreachable")
+	}
+
+	return SuccessfulUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), NewComponentSize: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))), NewActivePlugins: result1, SnapshotAssistedDetails: option, Bootstrap: option4}
+}
+
+//go:noinline
+func wasm_lift_1_t360(src unsafe.Pointer) FailedUpdateParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4))))
+
+		option = witTypes.Some[string](value0)
+	default:
+		panic("unreachable")
+	}
+	var option2 witTypes.Option[FailedSnapshotAssistedUpdateDetails]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))) {
+	case 0:
+
+		option2 = witTypes.None[FailedSnapshotAssistedUpdateDetails]()
+	case 1:
+		result1 := wasm_lift_1_t357(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))
+
+		option2 = witTypes.Some[FailedSnapshotAssistedUpdateDetails](result1)
+	default:
+		panic("unreachable")
+	}
+	var option3 witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (72 + 2*4)))) {
+	case 0:
+
+		option3 = witTypes.None[uint64]()
+	case 1:
+
+		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 2*4)))))
+	default:
+		panic("unreachable")
+	}
+	var option5 witTypes.Option[ReplayDivergence]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (96 + 2*4)))) {
+	case 0:
+
+		option5 = witTypes.None[ReplayDivergence]()
+	case 1:
+		result4 := wasm_lift_1_t356(unsafe.Add(unsafe.Pointer(src), (104 + 2*4)))
+
+		option5 = witTypes.Some[ReplayDivergence](result4)
+	default:
+		panic("unreachable")
+	}
+
+	return FailedUpdateParameters{Timestamp: result, TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Details: option, SnapshotAssistedDetails: option2, UpdateAttemptIndex: option3, FailureClass: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (88 + 2*4))))), Divergence: option5}
+}
+
+//go:noinline
+func wasm_lift_1_t361(src unsafe.Pointer) GrowMemoryParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return GrowMemoryParameters{Timestamp: result, Delta: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
+}
+
+//go:noinline
+func wasm_lift_1_t362(src unsafe.Pointer) MemorySizeReconciledParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return MemorySizeReconciledParameters{Timestamp: result, Bytes: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
+}
+
+//go:noinline
+func wasm_lift_1_t364(src unsafe.Pointer) CreateResourceParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4))))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 3*4))))
+
+	return CreateResourceParameters{Timestamp: result, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Name: value0, Owner: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t365(src unsafe.Pointer) DropResourceParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 1*4))))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 3*4))))
+
+	return DropResourceParameters{Timestamp: result, Id: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Name: value0, Owner: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t369(src unsafe.Pointer) LogParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4))))
+	var option witTypes.Option[LogTraceContext]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))) {
+	case 0:
+
+		option = witTypes.None[LogTraceContext]()
+	case 1:
+		result2 := wasm_lift_1_t367(unsafe.Add(unsafe.Pointer(src), (16 + 6*4)))
+
+		option = witTypes.Some[LogTraceContext](result2)
+	default:
+		panic("unreachable")
+	}
+
+	return LogParameters{Timestamp: result, Level: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16)))), Context: value0, Message: value1, TraceContext: option}
+}
+
+//go:noinline
+func wasm_lift_1_t370(src unsafe.Pointer) ActivatePluginParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return ActivatePluginParameters{Timestamp: result, Plugin: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t371(src unsafe.Pointer) DeactivatePluginParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return DeactivatePluginParameters{Timestamp: result, Plugin: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t372(src unsafe.Pointer) RevertParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return RevertParameters{Timestamp: result, DroppedRegion: result0, RestoredRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 32)))}
+}
+
+//go:noinline
+func wasm_lift_1_t373(src unsafe.Pointer) CancelPendingInvocationParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return CancelPendingInvocationParameters{Timestamp: result, InvocationId: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t374(src unsafe.Pointer) BeginRemoteTransactionParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+
+	return BeginRemoteTransactionParameters{Timestamp: result, TransactionId: value0}
+}
+
+//go:noinline
+func wasm_lift_1_t375(src unsafe.Pointer) RemoteTransactionParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return RemoteTransactionParameters{Timestamp: result, BeginIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
+}
+
+//go:noinline
+func wasm_lift_1_t384(src unsafe.Pointer) SnapshotParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 16))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
+
+		option = witTypes.Some[string](value1)
+	default:
+		panic("unreachable")
+	}
+	var option3 witTypes.Option[OplogRegion]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 6*4)))) {
+	case 0:
+
+		option3 = witTypes.None[OplogRegion]()
+	case 1:
+		result2 := wasm_lift_1_t291(unsafe.Add(unsafe.Pointer(src), (32 + 6*4)))
+
+		option3 = witTypes.Some[OplogRegion](result2)
+	default:
+		panic("unreachable")
+	}
+
+	return SnapshotParameters{Timestamp: result, Data: result0, FilesystemSnapshot: option, Bootstrap: option3}
+}
+
+//go:noinline
+func wasm_lift_1_t387(src unsafe.Pointer) OplogProcessorCheckpointParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t248(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (48 + 8*4)))
+
+	return OplogProcessorCheckpointParameters{Timestamp: result, Plugin: result0, SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 8*4)))), TargetAgentId: result1, ConfirmedUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (64 + 8*4)))), SendingUpTo: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (72 + 8*4)))), LastBatchStart: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (80 + 8*4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t292(src unsafe.Pointer) SetRetryPolicyParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
+
+		option = witTypes.None[DurableInvocationId]()
+	case 1:
+		result0 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), 24))
+
+		option = witTypes.Some[DurableInvocationId](result0)
+	default:
+		panic("unreachable")
+	}
+	result1 := wasm_lift_1_t209(unsafe.Add(unsafe.Pointer(src), 40))
+
+	return SetRetryPolicyParameters{Timestamp: result, InvocationId: option, Policy: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t293(src unsafe.Pointer) RemoveRetryPolicyParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
+
+		option = witTypes.None[DurableInvocationId]()
+	case 1:
+		result0 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), 24))
+
+		option = witTypes.Some[DurableInvocationId](result0)
+	default:
+		panic("unreachable")
+	}
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 40))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 1*4))))
+
+	return RemoveRetryPolicyParameters{Timestamp: result, InvocationId: option, Name: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t297(src unsafe.Pointer) CardEventQueuedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t296(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return CardEventQueuedParameters{Timestamp: result, Event: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t298(src unsafe.Pointer) CardInstalledParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
+
+		option = witTypes.None[uint64]()
+	case 1:
+
+		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
+	default:
+		panic("unreachable")
+	}
+	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 32))
+
+	return CardInstalledParameters{Timestamp: result, QueuedEventIndex: option, CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 48)))}
+}
+
+//go:noinline
+func wasm_lift_1_t301(src unsafe.Pointer) CardInstallFailedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 24))
+
+	return CardInstallFailedParameters{Timestamp: result, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), CardId: result0, Reason: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 40))))}
+}
+
+//go:noinline
+func wasm_lift_1_t302(src unsafe.Pointer) CardRevokedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 24))
+
+	return CardRevokedParameters{Timestamp: result, QueuedEventIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 40)))}
+}
+
+//go:noinline
+func wasm_lift_1_t303(src unsafe.Pointer) CardExpiredParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return CardExpiredParameters{Timestamp: result, CardId: result0, WalletGeneration: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 32)))}
+}
+
+//go:noinline
+func wasm_lift_1_t305(src unsafe.Pointer) HostStreamFrameParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (24 + 1*4)))
+
+	return HostStreamFrameParameters{Timestamp: result, ParentStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 24)))), Payload: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t307(src unsafe.Pointer) ToolAttachmentReadParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
+	var option witTypes.Option[[]uint8]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))) {
+	case 0:
+
+		option = witTypes.None[[]uint8]()
+	case 1:
+		value1 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 9*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4))))
+
+		option = witTypes.Some[[]uint8](value1)
+	default:
+		panic("unreachable")
+	}
+
+	return ToolAttachmentReadParameters{Timestamp: result, Observation: result0, Payload: option}
+}
+
+//go:noinline
+func wasm_lift_1_t308(src unsafe.Pointer) ToolAttachmentControlParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))
+
+	return ToolAttachmentControlParameters{Timestamp: result, Attachment: result0, Transition: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t309(src unsafe.Pointer) DurableStreamRecordParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return DurableStreamRecordParameters{Timestamp: result, Record: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t271(src unsafe.Pointer) CompletionDiscardedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return CompletionDiscardedParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
+}
+
+//go:noinline
+func wasm_lift_1_t272(src unsafe.Pointer) CompletionDeliveredParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return CompletionDeliveredParameters{Timestamp: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16)))}
+}
+
+//go:noinline
+func wasm_lift_1_t385(src unsafe.Pointer) SnapshotConfirmedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+
+	return SnapshotConfirmedParameters{Timestamp: result, FilesystemSnapshot: value0}
+}
+
+//go:noinline
+func wasm_lift_1_t386(src unsafe.Pointer) SpanClosedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
+
+		option = witTypes.None[uint64]()
+	case 1:
+
+		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24))))
+	default:
+		panic("unreachable")
+	}
+	result0 := wasm_lift_1_t265(unsafe.Add(unsafe.Pointer(src), 32))
+
+	return SpanClosedParameters{Timestamp: result, ResourceStartIndex: option, SpanFinished: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t273(src unsafe.Pointer) FilesystemOrderingPointParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return FilesystemOrderingPointParameters{Timestamp: result, Anchor: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), Point: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
+}
+
+//go:noinline
+func wasm_lift_1_t445(src unsafe.Pointer) SecretStandInCreatedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+
+	return SecretStandInCreatedParameters{Timestamp: result, Secret: value0}
 }
 
 //go:noinline
@@ -7739,48 +7449,150 @@ func wasm_lower_1_t416(pinner *runtime.Pinner, value DurableStreamTerminalSummar
 }
 
 //go:noinline
-func wasm_lift_1_t246(src unsafe.Pointer) PluginInstallationId {
+func wasm_lift_1_t454(src unsafe.Pointer) PublicEntityInvocation {
+	result := wasm_lift_1_t449(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[PublicEntityInvocationOperation]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))) {
+	case 0:
+
+		option = witTypes.None[PublicEntityInvocationOperation]()
+	case 1:
+		result0 := wasm_lift_1_t452(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))
+
+		option = witTypes.Some[PublicEntityInvocationOperation](result0)
+	default:
+		panic("unreachable")
+	}
+
+	return PublicEntityInvocation{Entity: result, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))), CallMode: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))), Operation: option}
+}
+
+//go:noinline
+func wasm_lift_1_t113(src unsafe.Pointer) wasi_clocks_0_3_0_system_clock.Instant {
+
+	return wasi_clocks_0_3_0_system_clock.Instant{Seconds: *(*int64)(unsafe.Add(unsafe.Pointer(src), 0)), Nanoseconds: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))}
+}
+
+//go:noinline
+func wasm_lift_1_t8(src unsafe.Pointer) golem_core_types.AgentId {
 	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
 
-	return PluginInstallationId{Uuid: result}
+	return golem_core_types.AgentId{Uuid: result}
 }
 
 //go:noinline
-func wasm_lift_1_t61(src unsafe.Pointer) golem_core_types.SchemaGraph {
-	result0 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(56+22*4))
-		result := wasm_lift_1_t58(unsafe.Add(unsafe.Pointer(base), 0))
+func wasm_lift_1_t11(src unsafe.Pointer) golem_core_types.AccountId {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
 
-		result0 = append(result0, result)
+	return golem_core_types.AccountId{Uuid: result}
+}
+
+//go:noinline
+func wasm_lift_1_t141(src unsafe.Pointer) golem_api_host.EnvironmentId {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return golem_api_host.EnvironmentId{Uuid: result}
+}
+
+//go:noinline
+func wasm_lift_1_t248(src unsafe.Pointer) PluginInstallationDescription {
+	result := wasm_lift_1_t246(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4))))
+	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 6*4))))
+	result5 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 7*4))))), index*(4*4))
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+
+		result5 = append(result5, witTypes.Tuple2[string, string]{F0: value3, F1: value4})
 	}
 
-	result2 := make([]golem_core_types.SchemaTypeDef, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+	return PluginInstallationDescription{InstallationId: result, InstallationName: value0, PluginPriority: *(*int32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))), PluginName: value1, PluginVersion: value2, Parameters: result5}
+}
+
+//go:noinline
+func wasm_lift_1_t250(src unsafe.Pointer) LocalAgentConfigEntry {
+	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(2*4))
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result = append(result, value0)
+	}
+
+	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
+
+	return LocalAgentConfigEntry{Path: result, Value: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t4(src unsafe.Pointer) golem_core_types.Uuid {
+
+	return golem_core_types.Uuid{HighBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), LowBits: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
+}
+
+//go:noinline
+func wasm_lift_1_t321(src unsafe.Pointer) StandaloneToolInvocation {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(6*4))
-		result1 := wasm_lift_1_t20(unsafe.Add(unsafe.Pointer(base), 0))
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(2*4))
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
-		result2 = append(result2, result1)
+		result = append(result, value1)
 	}
 
-	return golem_core_types.SchemaGraph{TypeNodes: result0, Defs: result2, Root: *(*int32)(unsafe.Add(unsafe.Pointer(src), (4 * 4)))}
+	result2 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+	result3 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))
+
+	return StandaloneToolInvocation{ToolName: value0, CommandPath: result, InvocationId: result2, Caller: result3}
 }
 
 //go:noinline
-func wasm_lift_1_t80(src unsafe.Pointer) golem_core_types.SchemaValueTree {
-	result0 := make([]golem_core_types.SchemaValueNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(16+4*4))
-		result := wasm_lift_1_t78(unsafe.Add(unsafe.Pointer(base), 0))
+func wasm_lift_1_t252(src unsafe.Pointer) DurableInvocationId {
 
-		result0 = append(result0, result)
-	}
-
-	return golem_core_types.SchemaValueTree{ValueNodes: result0, Root: *(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))}
+	return DurableInvocationId{Anchor: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Ordinal: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
 }
 
 //go:noinline
-func wasm_lift_1_t255(src unsafe.Pointer) SpanLink {
+func wasm_lift_1_t81(src unsafe.Pointer) golem_core_types.TypedSchemaValue {
+	result := wasm_lift_1_t61(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t80(unsafe.Add(unsafe.Pointer(src), (5 * 4)))
+
+	return golem_core_types.TypedSchemaValue{Graph: result, Value: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t247(src unsafe.Pointer) WrappedFunctionType {
+	var variant WrappedFunctionType
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = MakeWrappedFunctionTypeReadLocal()
+
+	case 1:
+
+		variant = MakeWrappedFunctionTypeWriteLocal()
+
+	case 2:
+
+		variant = MakeWrappedFunctionTypeReadRemote()
+
+	case 3:
+
+		variant = MakeWrappedFunctionTypeWriteRemote()
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t259(src unsafe.Pointer) SpanStarted {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
 	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4))))
@@ -7791,241 +7603,98 @@ func wasm_lift_1_t255(src unsafe.Pointer) SpanLink {
 		result = append(result, value2)
 	}
 
-	return SpanLink{TraceId: value0, SpanId: value1, TraceStates: result}
-}
-
-//go:noinline
-func wasm_lift_1_t121(src unsafe.Pointer) golem_api_context.Attribute {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t120(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
-
-	return golem_api_context.Attribute{Key: value0, Value: result}
-}
-
-//go:noinline
-func wasm_lift_1_t329(src unsafe.Pointer) AgentInitializationParameters {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 9*4))))
-	result3 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4))))), index*(2*4))
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result3 = append(result3, value2)
-	}
-
-	result6 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4))))), index*(2*4))
-		result5 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
-			result4 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
-
-			result5 = append(result5, result4)
-		}
-
-		result6 = append(result6, result5)
-	}
-
-	result7 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 14*4)))
-
-	return AgentInitializationParameters{InvocationId: result, ConstructorParameters: result0, TraceId: value1, TraceStates: result3, InvocationContext: result6, Caller: result7}
-}
-
-//go:noinline
-func wasm_lift_1_t330(src unsafe.Pointer) AgentMethodInvocationParameters {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))
-	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4))))
-	result4 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4))))), index*(2*4))
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result4 = append(result4, value3)
-	}
-
-	result7 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 14*4))))), index*(2*4))
-		result6 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
-			result5 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
-
-			result6 = append(result6, result5)
-		}
-
-		result7 = append(result7, result6)
-	}
-
-	result8 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 16*4)))
-
-	return AgentMethodInvocationParameters{InvocationId: result, MethodName: value0, FunctionInput: result1, TraceId: value2, TraceStates: result4, InvocationContext: result7, Caller: result8}
-}
-
-//go:noinline
-func wasm_lift_1_t334(src unsafe.Pointer) ExternalToolInvocationParameters {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
-	result2 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))), index*(2*4))
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result2 = append(result2, value1)
-	}
-
-	result3 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))
-	value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
-	result6 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 14*4))))), index*(2*4))
-		value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-
-		result6 = append(result6, value5)
-	}
-
-	result9 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 17*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 17*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 16*4))))), index*(2*4))
-		result8 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
-			result7 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
-
-			result8 = append(result8, result7)
-		}
-
-		result9 = append(result9, result8)
-	}
-
-	result10 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 18*4)))
-
-	return ExternalToolInvocationParameters{InvocationId: result, ToolName: value0, CommandPath: result2, Input: result3, TraceId: value4, TraceStates: result6, InvocationContext: result9, Caller: result10}
-}
-
-//go:noinline
-func wasm_lift_1_t331(src unsafe.Pointer) SaveSnapshotParameters {
-	result := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return SaveSnapshotParameters{Caller: result}
-}
-
-//go:noinline
-func wasm_lift_1_t377(src unsafe.Pointer) LoadSnapshotParameters {
-	result := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-
-	return LoadSnapshotParameters{Snapshot: result, Caller: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t332(src unsafe.Pointer) ProcessOplogEntriesParameters {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 16))
-
-	return ProcessOplogEntriesParameters{InvocationId: result, Caller: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t333(src unsafe.Pointer) ManualUpdateParameters {
-	result := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 8))
-
-	return ManualUpdateParameters{TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Requester: result}
-}
-
-//go:noinline
-func wasm_lift_1_t278(src unsafe.Pointer) WalletVersionToken {
-	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-
-	return WalletVersionToken{WalletIdHash: value0, Generation: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))}
-}
-
-//go:noinline
-func wasm_lift_1_t338(src unsafe.Pointer) AgentInvocationOutputParameters {
-	result := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return AgentInvocationOutputParameters{Output: result}
-}
-
-//go:noinline
-func wasm_lift_1_t337(src unsafe.Pointer) ExternalToolResultParameters {
-	var result1 witTypes.Result[ToolInvocationResult, golem_core_types.ToolRpcError]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t335(unsafe.Add(unsafe.Pointer(src), 4))
-
-		result1 = witTypes.Ok[ToolInvocationResult, golem_core_types.ToolRpcError](result)
-	case 1:
-		result0 := wasm_lift_1_t86(unsafe.Add(unsafe.Pointer(src), 4))
-
-		result1 = witTypes.Err[ToolInvocationResult, golem_core_types.ToolRpcError](result0)
-	default:
-		panic("unreachable")
-	}
-
-	return ExternalToolResultParameters{Result: result1}
-}
-
-//go:noinline
-func wasm_lift_1_t339(src unsafe.Pointer) FallibleResultParameters {
 	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (6 * 4)))) {
 	case 0:
 
 		option = witTypes.None[string]()
 	case 1:
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (7 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 * 4))))
 
-		option = witTypes.Some[string](value0)
+		option = witTypes.Some[string](value3)
 	default:
 		panic("unreachable")
 	}
+	result5 := make([]SpanLink, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (10 * 4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (10 * 4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (9 * 4))))), index*(6*4))
+		result4 := wasm_lift_1_t255(unsafe.Add(unsafe.Pointer(base), 0))
 
-	return FallibleResultParameters{Error: option}
+		result5 = append(result5, result4)
+	}
+
+	result6 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (8 + 10*4)))
+	result8 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 11*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 11*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 10*4))))), index*(5*4))
+		result7 := wasm_lift_1_t121(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result8 = append(result8, result7)
+	}
+
+	return SpanStarted{SpanId: value0, TraceId: value1, TraceStates: result, ParentSpanId: option, Links: result5, StartedAt: result6, Attributes: result8, Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 12*4)))))}
 }
 
 //go:noinline
-func wasm_lift_1_t380(src unsafe.Pointer) SaveSnapshotResultParameters {
-	result := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t265(src unsafe.Pointer) SpanFinished {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
 
-	return SaveSnapshotResultParameters{Snapshot: result}
+	return SpanFinished{SpanId: value0, FinishedAt: result, Outcome: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))))}
 }
 
 //go:noinline
-func wasm_lift_1_t243(src unsafe.Pointer) StateNode {
-	var variant StateNode
+func wasm_lift_1_t268(src unsafe.Pointer) SpanAttributes {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result1 := make([]golem_api_context.Attribute, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(5*4))
+		result := wasm_lift_1_t121(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result1 = append(result1, result)
+	}
+
+	return SpanAttributes{SpanId: value0, Attributes: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t378(src unsafe.Pointer) AgentInvocation {
+	var variant AgentInvocation
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
+		result := wasm_lift_1_t329(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodeCounter(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4))))
+		variant = MakeAgentInvocationAgentInitialization(result)
 
 	case 1:
+		result0 := wasm_lift_1_t330(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodeTerminal()
+		variant = MakeAgentInvocationAgentMethodInvocation(result0)
 
 	case 2:
+		result1 := wasm_lift_1_t334(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodeWrapper(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4)))
+		variant = MakeAgentInvocationExternalTool(result1)
 
 	case 3:
-		result := wasm_lift_1_t240(unsafe.Add(unsafe.Pointer(src), 4))
+		result2 := wasm_lift_1_t331(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodeCountBox(result)
+		variant = MakeAgentInvocationSaveSnapshot(result2)
 
 	case 4:
-		result0 := wasm_lift_1_t241(unsafe.Add(unsafe.Pointer(src), 4))
+		result3 := wasm_lift_1_t377(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodeAndThen(result0)
+		variant = MakeAgentInvocationLoadSnapshot(result3)
 
 	case 5:
-		result1 := wasm_lift_1_t242(unsafe.Add(unsafe.Pointer(src), 4))
+		result4 := wasm_lift_1_t332(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeStateNodePair(result1)
+		variant = MakeAgentInvocationProcessOplogEntries(result4)
+
+	case 6:
+		result5 := wasm_lift_1_t333(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakeAgentInvocationManualUpdate(result5)
 
 	default:
 		panic("unreachable")
@@ -8035,52 +7704,61 @@ func wasm_lift_1_t243(src unsafe.Pointer) StateNode {
 }
 
 //go:noinline
-func wasm_lift_1_t340(src unsafe.Pointer) SnapshotBasedUpdateParameters {
-	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4)))) {
+func wasm_lift_1_t280(src unsafe.Pointer) PublicInvocationWalletPin {
+	result := wasm_lift_1_t278(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[golem_core_types.CardId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))) {
 	case 0:
 
-		option = witTypes.None[string]()
+		option = witTypes.None[golem_core_types.CardId]()
 	case 1:
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (6 * 4))))
+		result0 := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))
 
-		option = witTypes.Some[string](value2)
+		option = witTypes.Some[golem_core_types.CardId](result0)
 	default:
 		panic("unreachable")
 	}
 
-	return SnapshotBasedUpdateParameters{Payload: value0, MimeType: value1, FilesystemSnapshot: option}
+	return PublicInvocationWalletPin{WalletToken: result, ScopeCardId: option}
 }
 
 //go:noinline
-func wasm_lift_1_t316(src unsafe.Pointer) PublicPrincipal {
-	var variant PublicPrincipal
+func wasm_lift_1_t381(src unsafe.Pointer) AgentInvocationResult {
+	var variant AgentInvocationResult
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
-		result := wasm_lift_1_t312(unsafe.Add(unsafe.Pointer(src), 8))
+		result := wasm_lift_1_t338(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = MakePublicPrincipalUser(result)
+		variant = MakeAgentInvocationResultAgentInitialization(result)
 
 	case 1:
-		result0 := wasm_lift_1_t313(unsafe.Add(unsafe.Pointer(src), 8))
+		result0 := wasm_lift_1_t338(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = MakePublicPrincipalAccount(result0)
+		variant = MakeAgentInvocationResultAgentMethod(result0)
 
 	case 2:
-		result1 := wasm_lift_1_t314(unsafe.Add(unsafe.Pointer(src), 8))
+		result1 := wasm_lift_1_t337(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = MakePublicPrincipalAgent(result1)
+		variant = MakeAgentInvocationResultExternalTool(result1)
 
 	case 3:
-		result2 := wasm_lift_1_t315(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakePublicPrincipalTool(result2)
+		variant = MakeAgentInvocationResultManualUpdate()
 
 	case 4:
+		result2 := wasm_lift_1_t339(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = MakePublicPrincipalAnonymous()
+		variant = MakeAgentInvocationResultLoadSnapshot(result2)
+
+	case 5:
+		result3 := wasm_lift_1_t380(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = MakeAgentInvocationResultSaveSnapshot(result3)
+
+	case 6:
+		result4 := wasm_lift_1_t339(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = MakeAgentInvocationResultProcessOplogEntries(result4)
 
 	default:
 		panic("unreachable")
@@ -8090,45 +7768,34 @@ func wasm_lift_1_t316(src unsafe.Pointer) PublicPrincipal {
 }
 
 //go:noinline
-func wasm_lift_1_t318(src unsafe.Pointer) PublicTokenProvenance {
-	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
-	var option witTypes.Option[PublicPrincipalRef]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
-	case 0:
+func wasm_lift_1_t245(src unsafe.Pointer) RetryPolicyState {
+	result0 := make([]StateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*16)
+		result := wasm_lift_1_t243(unsafe.Add(unsafe.Pointer(base), 0))
 
-		option = witTypes.None[PublicPrincipalRef]()
-	case 1:
-		result0 := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), (16 + 1*4)))
-
-		option = witTypes.Some[PublicPrincipalRef](result0)
-	default:
-		panic("unreachable")
+		result0 = append(result0, result)
 	}
 
-	return PublicTokenProvenance{Id: result, Maker: option}
+	return RetryPolicyState{Nodes: result0}
 }
 
 //go:noinline
-func wasm_lift_1_t352(src unsafe.Pointer) ReplayStep {
-	var variant ReplayStep
+func wasm_lift_1_t341(src unsafe.Pointer) UpdateDescription {
+	var variant UpdateDescription
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
-		result := wasm_lift_1_t351(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeReplayStepHostCall(result)
+		variant = MakeUpdateDescriptionAutoUpdate()
 
 	case 1:
 
-		variant = MakeReplayStepInvocationEnd()
+		variant = MakeUpdateDescriptionSnapshotAssistedAutomatic()
 
 	case 2:
+		result := wasm_lift_1_t340(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = MakeReplayStepEndOfHistory()
-
-	case 3:
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-
-		variant = MakeReplayStepOther(value0)
+		variant = MakeUpdateDescriptionSnapshotBased(result)
 
 	default:
 		panic("unreachable")
@@ -8138,23 +7805,103 @@ func wasm_lift_1_t352(src unsafe.Pointer) ReplayStep {
 }
 
 //go:noinline
-func wasm_lift_1_t350(src unsafe.Pointer) ReplayStart {
-	var variant ReplayStart
+func wasm_lift_1_t320(src unsafe.Pointer) PublicCaller {
+	result := wasm_lift_1_t316(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t316(unsafe.Add(unsafe.Pointer(src), (40 + 6*4)))
+	result2 := make([]PublicTokenProvenance, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 13*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 13*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (80 + 12*4))))), index*(24+4*4))
+		result1 := wasm_lift_1_t318(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result2 = append(result2, result1)
+	}
+
+	return PublicCaller{Original: result, Immediate: result0, Tokens: result2}
+}
+
+//go:noinline
+func wasm_lift_1_t343(src unsafe.Pointer) SnapshotAssistedUpdateDetails {
+
+	return SnapshotAssistedUpdateDetails{PendingUpdateIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))), SourceRevisionStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
+}
+
+//go:noinline
+func wasm_lift_1_t291(src unsafe.Pointer) OplogRegion {
+
+	return OplogRegion{Start: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), End: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))}
+}
+
+//go:noinline
+func wasm_lift_1_t357(src unsafe.Pointer) FailedSnapshotAssistedUpdateDetails {
+
+	return FailedSnapshotAssistedUpdateDetails{PendingUpdateIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), SourceComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))), SourceRevisionStartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 16))), SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 24)))}
+}
+
+//go:noinline
+func wasm_lift_1_t356(src unsafe.Pointer) ReplayDivergence {
+	result := wasm_lift_1_t352(unsafe.Add(unsafe.Pointer(src), 8))
+	result0 := wasm_lift_1_t352(unsafe.Add(unsafe.Pointer(src), (80 + 12*4)))
+	result1 := make([]StartIdentityField, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 25*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 25*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 24*4))))), index*1)
+
+		result1 = append(result1, uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))))
+	}
+
+	var option witTypes.Option[ReplayStart]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (152 + 26*4)))) {
+	case 0:
+
+		option = witTypes.None[ReplayStart]()
+	case 1:
+		result2 := wasm_lift_1_t350(unsafe.Add(unsafe.Pointer(src), (160 + 26*4)))
+
+		option = witTypes.Some[ReplayStart](result2)
+	default:
+		panic("unreachable")
+	}
+
+	return ReplayDivergence{OplogIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Expected: result, Actual: result0, Mismatched: result1, ReplayStart: option}
+}
+
+//go:noinline
+func wasm_lift_1_t367(src unsafe.Pointer) LogTraceContext {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+
+	return LogTraceContext{TraceId: value0, SpanId: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t376(src unsafe.Pointer) SnapshotData {
+	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+
+	return SnapshotData{Data: value0, MimeType: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t209(src unsafe.Pointer) golem_api_retry.NamedRetryPolicy {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := wasm_lift_1_t195(unsafe.Add(unsafe.Pointer(src), (3 * 4)))
+	result1 := wasm_lift_1_t208(unsafe.Add(unsafe.Pointer(src), (5 * 4)))
+
+	return golem_api_retry.NamedRetryPolicy{Name: value0, Priority: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))), Predicate: result, Policy: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t296(src unsafe.Pointer) QueuedCardEvent {
+	var variant QueuedCardEvent
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
-		result := wasm_lift_1_t349(unsafe.Add(unsafe.Pointer(src), 8))
+		result := wasm_lift_1_t294(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = MakeReplayStartSnapshot(result)
+		variant = MakeQueuedCardEventInstall(result)
 
 	case 1:
-		result0 := make([]uint64, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*8)
+		result0 := wasm_lift_1_t295(unsafe.Add(unsafe.Pointer(src), 8))
 
-			result0 = append(result0, uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))))
-		}
-
-		variant = MakeReplayStartFullReplay(result0)
+		variant = MakeQueuedCardEventRevoke(result0)
 
 	default:
 		panic("unreachable")
@@ -8164,43 +7911,10 @@ func wasm_lift_1_t350(src unsafe.Pointer) ReplayStart {
 }
 
 //go:noinline
-func wasm_lift_1_t195(src unsafe.Pointer) golem_api_retry.RetryPredicate {
-	result0 := make([]golem_api_retry.PredicateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(16+4*4))
-		result := wasm_lift_1_t193(unsafe.Add(unsafe.Pointer(base), 0))
+func wasm_lift_1_t12(src unsafe.Pointer) golem_core_types.CardId {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
 
-		result0 = append(result0, result)
-	}
-
-	return golem_api_retry.RetryPredicate{Nodes: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t208(src unsafe.Pointer) golem_api_retry.RetryPolicy {
-	result0 := make([]golem_api_retry.PolicyNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*32)
-		result := wasm_lift_1_t206(unsafe.Add(unsafe.Pointer(base), 0))
-
-		result0 = append(result0, result)
-	}
-
-	return golem_api_retry.RetryPolicy{Nodes: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t294(src unsafe.Pointer) QueuedCardEventInstall {
-	result := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return QueuedCardEventInstall{CardId: result}
-}
-
-//go:noinline
-func wasm_lift_1_t295(src unsafe.Pointer) QueuedCardEventRevoke {
-	result := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 0))
-
-	return QueuedCardEventRevoke{CardId: result}
+	return golem_core_types.CardId{Uuid: result}
 }
 
 //go:noinline
@@ -8834,244 +8548,445 @@ func wasm_lower_1_t20(pinner *runtime.Pinner, value golem_core_types.SchemaTypeD
 }
 
 //go:noinline
-func wasm_lift_1_t58(src unsafe.Pointer) golem_core_types.SchemaTypeNode {
-	result := wasm_lift_1_t57(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t24(unsafe.Add(unsafe.Pointer(src), (56 + 8*4)))
+func wasm_lift_1_t449(src unsafe.Pointer) PublicAgentEntity {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 
-	return golem_core_types.SchemaTypeNode{Body: result, Metadata: result0}
+	return PublicAgentEntity{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), Name: value0}
 }
 
 //go:noinline
-func wasm_lift_1_t20(src unsafe.Pointer) golem_core_types.SchemaTypeDef {
+func wasm_lift_1_t452(src unsafe.Pointer) PublicEntityInvocationOperation {
+	var variant PublicEntityInvocationOperation
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t451(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = MakePublicEntityInvocationOperationTool(result)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t246(src unsafe.Pointer) PluginInstallationId {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return PluginInstallationId{Uuid: result}
+}
+
+//go:noinline
+func wasm_lift_1_t61(src unsafe.Pointer) golem_core_types.SchemaGraph {
+	result0 := make([]golem_core_types.SchemaTypeNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(56+22*4))
+		result := wasm_lift_1_t58(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result0 = append(result0, result)
+	}
+
+	result2 := make([]golem_core_types.SchemaTypeDef, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))), index*(6*4))
+		result1 := wasm_lift_1_t20(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result2 = append(result2, result1)
+	}
+
+	return golem_core_types.SchemaGraph{TypeNodes: result0, Defs: result2, Root: *(*int32)(unsafe.Add(unsafe.Pointer(src), (4 * 4)))}
+}
+
+//go:noinline
+func wasm_lift_1_t80(src unsafe.Pointer) golem_core_types.SchemaValueTree {
+	result0 := make([]golem_core_types.SchemaValueNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(16+4*4))
+		result := wasm_lift_1_t78(unsafe.Add(unsafe.Pointer(base), 0))
+
+		result0 = append(result0, result)
+	}
+
+	return golem_core_types.SchemaValueTree{ValueNodes: result0, Root: *(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))}
+}
+
+//go:noinline
+func wasm_lift_1_t255(src unsafe.Pointer) SpanLink {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))), index*(2*4))
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result = append(result, value2)
+	}
+
+	return SpanLink{TraceId: value0, SpanId: value1, TraceStates: result}
+}
+
+//go:noinline
+func wasm_lift_1_t121(src unsafe.Pointer) golem_api_context.Attribute {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := wasm_lift_1_t120(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
+
+	return golem_api_context.Attribute{Key: value0, Value: result}
+}
+
+//go:noinline
+func wasm_lift_1_t329(src unsafe.Pointer) AgentInitializationParameters {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 16))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 8*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 9*4))))
+	result3 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4))))), index*(2*4))
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result3 = append(result3, value2)
+	}
+
+	result6 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4))))), index*(2*4))
+		result5 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
+			result4 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
+
+			result5 = append(result5, result4)
+		}
+
+		result6 = append(result6, result5)
+	}
+
+	result7 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 14*4)))
+
+	return AgentInitializationParameters{InvocationId: result, ConstructorParameters: result0, TraceId: value1, TraceStates: result3, InvocationContext: result6, Caller: result7}
+}
+
+//go:noinline
+func wasm_lift_1_t330(src unsafe.Pointer) AgentMethodInvocationParameters {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+	result1 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))
+	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 10*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 11*4))))
+	result4 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4))))), index*(2*4))
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result4 = append(result4, value3)
+	}
+
+	result7 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 14*4))))), index*(2*4))
+		result6 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
+			result5 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
+
+			result6 = append(result6, result5)
+		}
+
+		result7 = append(result7, result6)
+	}
+
+	result8 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 16*4)))
+
+	return AgentMethodInvocationParameters{InvocationId: result, MethodName: value0, FunctionInput: result1, TraceId: value2, TraceStates: result4, InvocationContext: result7, Caller: result8}
+}
+
+//go:noinline
+func wasm_lift_1_t334(src unsafe.Pointer) ExternalToolInvocationParameters {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+	result2 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 3*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4))))), index*(2*4))
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result2 = append(result2, value1)
+	}
+
+	result3 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))
+	value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 12*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 13*4))))
+	result6 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 15*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 14*4))))), index*(2*4))
+		value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result6 = append(result6, value5)
+	}
+
+	result9 := make([][]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 17*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 17*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 16*4))))), index*(2*4))
+		result8 := make([]SpanData, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), index*(56+6*4))
+			result7 := wasm_lift_1_t277(unsafe.Add(unsafe.Pointer(base), 0))
+
+			result8 = append(result8, result7)
+		}
+
+		result9 = append(result9, result8)
+	}
+
+	result10 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (16 + 18*4)))
+
+	return ExternalToolInvocationParameters{InvocationId: result, ToolName: value0, CommandPath: result2, Input: result3, TraceId: value4, TraceStates: result6, InvocationContext: result9, Caller: result10}
+}
+
+//go:noinline
+func wasm_lift_1_t331(src unsafe.Pointer) SaveSnapshotParameters {
+	result := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return SaveSnapshotParameters{Caller: result}
+}
+
+//go:noinline
+func wasm_lift_1_t377(src unsafe.Pointer) LoadSnapshotParameters {
+	result := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+
+	return LoadSnapshotParameters{Snapshot: result, Caller: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t332(src unsafe.Pointer) ProcessOplogEntriesParameters {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return ProcessOplogEntriesParameters{InvocationId: result, Caller: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t333(src unsafe.Pointer) ManualUpdateParameters {
+	result := wasm_lift_1_t320(unsafe.Add(unsafe.Pointer(src), 8))
+
+	return ManualUpdateParameters{TargetRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), Requester: result}
+}
+
+//go:noinline
+func wasm_lift_1_t278(src unsafe.Pointer) WalletVersionToken {
+	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+
+	return WalletVersionToken{WalletIdHash: value0, Generation: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t338(src unsafe.Pointer) AgentInvocationOutputParameters {
+	result := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return AgentInvocationOutputParameters{Output: result}
+}
+
+//go:noinline
+func wasm_lift_1_t337(src unsafe.Pointer) ExternalToolResultParameters {
+	var result1 witTypes.Result[ToolInvocationResult, golem_core_types.ToolRpcError]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t335(unsafe.Add(unsafe.Pointer(src), 4))
+
+		result1 = witTypes.Ok[ToolInvocationResult, golem_core_types.ToolRpcError](result)
+	case 1:
+		result0 := wasm_lift_1_t86(unsafe.Add(unsafe.Pointer(src), 4))
+
+		result1 = witTypes.Err[ToolInvocationResult, golem_core_types.ToolRpcError](result0)
+	default:
+		panic("unreachable")
+	}
+
+	return ExternalToolResultParameters{Result: result1}
+}
+
+//go:noinline
+func wasm_lift_1_t339(src unsafe.Pointer) FallibleResultParameters {
 	var option witTypes.Option[string]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))) {
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
 
 		option = witTypes.None[string]()
 	case 1:
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 
-		option = witTypes.Some[string](value1)
+		option = witTypes.Some[string](value0)
 	default:
 		panic("unreachable")
 	}
 
-	return golem_core_types.SchemaTypeDef{Id: value0, Name: option, Body: *(*int32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))}
+	return FallibleResultParameters{Error: option}
 }
 
 //go:noinline
-func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
-	var variant golem_core_types.SchemaValueNode
+func wasm_lift_1_t380(src unsafe.Pointer) SaveSnapshotResultParameters {
+	result := wasm_lift_1_t376(unsafe.Add(unsafe.Pointer(src), 0))
+
+	return SaveSnapshotResultParameters{Snapshot: result}
+}
+
+//go:noinline
+func wasm_lift_1_t243(src unsafe.Pointer) StateNode {
+	var variant StateNode
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
 
-		variant = golem_core_types.MakeSchemaValueNodeBoolValue((uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) != 0))
+		variant = MakeStateNodeCounter(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4))))
 
 	case 1:
 
-		variant = golem_core_types.MakeSchemaValueNodeS8Value(int8(int8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+		variant = MakeStateNodeTerminal()
 
 	case 2:
 
-		variant = golem_core_types.MakeSchemaValueNodeS16Value(int16(int16(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+		variant = MakeStateNodeWrapper(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4)))
 
 	case 3:
+		result := wasm_lift_1_t240(unsafe.Add(unsafe.Pointer(src), 4))
 
-		variant = golem_core_types.MakeSchemaValueNodeS32Value(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))
+		variant = MakeStateNodeCountBox(result)
+
+	case 4:
+		result0 := wasm_lift_1_t241(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = MakeStateNodeAndThen(result0)
+
+	case 5:
+		result1 := wasm_lift_1_t242(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = MakeStateNodePair(result1)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t340(src unsafe.Pointer) SnapshotBasedUpdateParameters {
+	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4)))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (6 * 4))))
+
+		option = witTypes.Some[string](value2)
+	default:
+		panic("unreachable")
+	}
+
+	return SnapshotBasedUpdateParameters{Payload: value0, MimeType: value1, FilesystemSnapshot: option}
+}
+
+//go:noinline
+func wasm_lift_1_t316(src unsafe.Pointer) PublicPrincipal {
+	var variant PublicPrincipal
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t312(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicPrincipalUser(result)
+
+	case 1:
+		result0 := wasm_lift_1_t313(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicPrincipalAccount(result0)
+
+	case 2:
+		result1 := wasm_lift_1_t314(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicPrincipalAgent(result1)
+
+	case 3:
+		result2 := wasm_lift_1_t315(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicPrincipalTool(result2)
 
 	case 4:
 
-		variant = golem_core_types.MakeSchemaValueNodeS64Value(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))
+		variant = MakePublicPrincipalAnonymous()
 
-	case 5:
+	default:
+		panic("unreachable")
+	}
 
-		variant = golem_core_types.MakeSchemaValueNodeU8Value(uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+	return variant
+}
 
-	case 6:
+//go:noinline
+func wasm_lift_1_t318(src unsafe.Pointer) PublicTokenProvenance {
+	result := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 0))
+	var option witTypes.Option[PublicPrincipalRef]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))) {
+	case 0:
 
-		variant = golem_core_types.MakeSchemaValueNodeU16Value(uint16(uint16(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+		option = witTypes.None[PublicPrincipalRef]()
+	case 1:
+		result0 := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), (16 + 1*4)))
 
-	case 7:
+		option = witTypes.Some[PublicPrincipalRef](result0)
+	default:
+		panic("unreachable")
+	}
 
-		variant = golem_core_types.MakeSchemaValueNodeU32Value(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
+	return PublicTokenProvenance{Id: result, Maker: option}
+}
 
-	case 8:
+//go:noinline
+func wasm_lift_1_t352(src unsafe.Pointer) ReplayStep {
+	var variant ReplayStep
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t351(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = golem_core_types.MakeSchemaValueNodeU64Value(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
+		variant = MakeReplayStepHostCall(result)
 
-	case 9:
+	case 1:
 
-		variant = golem_core_types.MakeSchemaValueNodeF32Value(*(*float32)(unsafe.Add(unsafe.Pointer(src), 8)))
+		variant = MakeReplayStepInvocationEnd()
 
-	case 10:
+	case 2:
 
-		variant = golem_core_types.MakeSchemaValueNodeF64Value(*(*float64)(unsafe.Add(unsafe.Pointer(src), 8)))
+		variant = MakeReplayStepEndOfHistory()
 
-	case 11:
-
-		variant = golem_core_types.MakeSchemaValueNodeCharValue(rune(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
-
-	case 12:
+	case 3:
 		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
 
-		variant = golem_core_types.MakeSchemaValueNodeStringValue(value0)
+		variant = MakeReplayStepOther(value0)
 
-	case 13:
-		result := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
+	default:
+		panic("unreachable")
+	}
 
-			result = append(result, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
-		}
+	return variant
+}
 
-		variant = golem_core_types.MakeSchemaValueNodeRecordValue(result)
+//go:noinline
+func wasm_lift_1_t350(src unsafe.Pointer) ReplayStart {
+	var variant ReplayStart
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t349(unsafe.Add(unsafe.Pointer(src), 8))
 
-	case 14:
-		result1 := wasm_lift_1_t63(unsafe.Add(unsafe.Pointer(src), 8))
+		variant = MakeReplayStartSnapshot(result)
 
-		variant = golem_core_types.MakeSchemaValueNodeVariantValue(result1)
-
-	case 15:
-
-		variant = golem_core_types.MakeSchemaValueNodeEnumValue(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
-
-	case 16:
-		result2 := make([]bool, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*1)
-
-			result2 = append(result2, (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) != 0))
-		}
-
-		variant = golem_core_types.MakeSchemaValueNodeFlagsValue(result2)
-
-	case 17:
-		result3 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
-
-			result3 = append(result3, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
-		}
-
-		variant = golem_core_types.MakeSchemaValueNodeTupleValue(result3)
-
-	case 18:
-		result4 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
-
-			result4 = append(result4, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
-		}
-
-		variant = golem_core_types.MakeSchemaValueNodeListValue(result4)
-
-	case 19:
-		result5 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
-
-			result5 = append(result5, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
-		}
-
-		variant = golem_core_types.MakeSchemaValueNodeFixedListValue(result5)
-
-	case 20:
-		result7 := make([]golem_core_types.MapEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+	case 1:
+		result0 := make([]uint64, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*8)
-			result6 := wasm_lift_1_t64(unsafe.Add(unsafe.Pointer(base), 0))
 
-			result7 = append(result7, result6)
+			result0 = append(result0, uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))))
 		}
 
-		variant = golem_core_types.MakeSchemaValueNodeMapValue(result7)
-
-	case 21:
-		var option witTypes.Option[int32]
-		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) {
-		case 0:
-
-			option = witTypes.None[int32]()
-		case 1:
-
-			option = witTypes.Some[int32](*(*int32)(unsafe.Add(unsafe.Pointer(src), 12)))
-		default:
-			panic("unreachable")
-		}
-
-		variant = golem_core_types.MakeSchemaValueNodeOptionValue(option)
-
-	case 22:
-		result8 := wasm_lift_1_t65(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeResultValue(result8)
-
-	case 23:
-		result9 := wasm_lift_1_t66(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeTextValue(result9)
-
-	case 24:
-		result10 := wasm_lift_1_t68(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeBinaryValue(result10)
-
-	case 25:
-		value11 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-
-		variant = golem_core_types.MakeSchemaValueNodePathValue(value11)
-
-	case 26:
-		value12 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-
-		variant = golem_core_types.MakeSchemaValueNodeUrlValue(value12)
-
-	case 27:
-		result13 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeUuidValue(result13)
-
-	case 28:
-		value14 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-
-		variant = golem_core_types.MakeSchemaValueNodeJsonValue(value14)
-
-	case 29:
-		result15 := wasm_lift_1_t5(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeDatetimeValue(result15)
-
-	case 30:
-		result16 := wasm_lift_1_t69(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeDurationValue(result16)
-
-	case 31:
-		result17 := wasm_lift_1_t42(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeQuantityValueNode(result17)
-
-	case 32:
-		result18 := wasm_lift_1_t70(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_core_types.MakeSchemaValueNodeUnionValue(result18)
-
-	case 33:
-
-		variant = golem_core_types.MakeSchemaValueNodeSecretValue(golem_core_types.SecretFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
-
-	case 34:
-
-		variant = golem_core_types.MakeSchemaValueNodeQuotaTokenHandle(golem_core_types.QuotaTokenFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
-
-	case 35:
-
-		variant = golem_core_types.MakeSchemaValueNodePermissionCardHandle(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
-
-	case 36:
-
-		variant = golem_core_types.MakeSchemaValueNodeStreamValue(golem_core_types.SchemaValueStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+		variant = MakeReplayStartFullReplay(result0)
 
 	default:
 		panic("unreachable")
@@ -9081,391 +8996,43 @@ func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
 }
 
 //go:noinline
-func wasm_lift_1_t120(src unsafe.Pointer) golem_api_context.AttributeValue {
-	var variant golem_api_context.AttributeValue
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+func wasm_lift_1_t195(src unsafe.Pointer) golem_api_retry.RetryPredicate {
+	result0 := make([]golem_api_retry.PredicateNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(16+4*4))
+		result := wasm_lift_1_t193(unsafe.Add(unsafe.Pointer(base), 0))
 
-		variant = golem_api_context.MakeAttributeValueString(value0)
-
-	default:
-		panic("unreachable")
+		result0 = append(result0, result)
 	}
 
-	return variant
+	return golem_api_retry.RetryPredicate{Nodes: result0}
 }
 
 //go:noinline
-func wasm_lift_1_t277(src unsafe.Pointer) SpanData {
-	var variant SpanData
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t275(unsafe.Add(unsafe.Pointer(src), 8))
+func wasm_lift_1_t208(src unsafe.Pointer) golem_api_retry.RetryPolicy {
+	result0 := make([]golem_api_retry.PolicyNode, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*32)
+		result := wasm_lift_1_t206(unsafe.Add(unsafe.Pointer(base), 0))
 
-		variant = MakeSpanDataLocalSpan(result)
-
-	case 1:
-		result0 := wasm_lift_1_t276(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = MakeSpanDataExternalSpan(result0)
-
-	default:
-		panic("unreachable")
+		result0 = append(result0, result)
 	}
 
-	return variant
+	return golem_api_retry.RetryPolicy{Nodes: result0}
 }
 
 //go:noinline
-func wasm_lift_1_t335(src unsafe.Pointer) ToolInvocationResult {
-	var option witTypes.Option[golem_core_types.TypedSchemaValue]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
+func wasm_lift_1_t294(src unsafe.Pointer) QueuedCardEventInstall {
+	result := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 0))
 
-		option = witTypes.None[golem_core_types.TypedSchemaValue]()
-	case 1:
-		result := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 4))
-
-		option = witTypes.Some[golem_core_types.TypedSchemaValue](result)
-	default:
-		panic("unreachable")
-	}
-
-	return ToolInvocationResult{Result: option}
+	return QueuedCardEventInstall{CardId: result}
 }
 
 //go:noinline
-func wasm_lift_1_t86(src unsafe.Pointer) golem_core_types.ToolRpcError {
-	var variant golem_core_types.ToolRpcError
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+func wasm_lift_1_t295(src unsafe.Pointer) QueuedCardEventRevoke {
+	result := wasm_lift_1_t12(unsafe.Add(unsafe.Pointer(src), 0))
 
-		variant = golem_core_types.MakeToolRpcErrorProtocolError(value0)
-
-	case 1:
-		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
-
-		variant = golem_core_types.MakeToolRpcErrorDenied(value1)
-
-	case 2:
-		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
-
-		variant = golem_core_types.MakeToolRpcErrorNotFound(value2)
-
-	case 3:
-		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
-
-		variant = golem_core_types.MakeToolRpcErrorRemoteInternalError(value3)
-
-	case 4:
-		result := wasm_lift_1_t85(unsafe.Add(unsafe.Pointer(src), 4))
-
-		variant = golem_core_types.MakeToolRpcErrorRemoteToolError(result)
-
-	case 5:
-
-		variant = golem_core_types.MakeToolRpcErrorCancelled()
-
-	case 6:
-		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
-
-		variant = golem_core_types.MakeToolRpcErrorResourceExhausted(value4)
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t240(src unsafe.Pointer) CountBoxState {
-
-	return CountBoxState{Attempts: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 0))), Inner: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4))}
-}
-
-//go:noinline
-func wasm_lift_1_t241(src unsafe.Pointer) AndThenState {
-
-	return AndThenState{Left: *(*int32)(unsafe.Add(unsafe.Pointer(src), 0)), Right: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4)), OnRight: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) != 0)}
-}
-
-//go:noinline
-func wasm_lift_1_t242(src unsafe.Pointer) PairState {
-
-	return PairState{Left: *(*int32)(unsafe.Add(unsafe.Pointer(src), 0)), Right: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4))}
-}
-
-//go:noinline
-func wasm_lift_1_t312(src unsafe.Pointer) PublicUserPrincipal {
-	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-
-	return PublicUserPrincipal{Pair: result, AuthenticatedAt: result0}
-}
-
-//go:noinline
-func wasm_lift_1_t313(src unsafe.Pointer) PublicAccountPrincipal {
-	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t11(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-
-	return PublicAccountPrincipal{Pair: result, AccountId: result0, Authentication: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))}
-}
-
-//go:noinline
-func wasm_lift_1_t314(src unsafe.Pointer) PublicAgentPrincipal {
-	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4))))
-	result2 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (16 + 6*4)))
-
-	return PublicAgentPrincipal{Pair: result, AgentId: result0, AgentType: value1, EnvironmentId: result2}
-}
-
-//go:noinline
-func wasm_lift_1_t315(src unsafe.Pointer) PublicToolPrincipal {
-	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
-	result0 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4))))
-
-	return PublicToolPrincipal{Pair: result, EnvironmentId: result0, ToolName: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t310(src unsafe.Pointer) PublicPrincipalRef {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
-
-	return PublicPrincipalRef{Issuer: value0, Subject: value1}
-}
-
-//go:noinline
-func wasm_lift_1_t351(src unsafe.Pointer) ReplayHostCall {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
-	var option witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))) {
-	case 0:
-
-		option = witTypes.None[uint64]()
-	case 1:
-
-		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))))
-	default:
-		panic("unreachable")
-	}
-	var option2 witTypes.Option[DurableInvocationId]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))) {
-	case 0:
-
-		option2 = witTypes.None[DurableInvocationId]()
-	case 1:
-		result1 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))
-
-		option2 = witTypes.Some[DurableInvocationId](result1)
-	default:
-		panic("unreachable")
-	}
-	var option3 witTypes.Option[uint64]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (48 + 2*4)))) {
-	case 0:
-
-		option3 = witTypes.None[uint64]()
-	case 1:
-
-		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))))
-	default:
-		panic("unreachable")
-	}
-	var option5 witTypes.Option[golem_core_types.TypedSchemaValue]
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 3*4)))) {
-	case 0:
-
-		option5 = witTypes.None[golem_core_types.TypedSchemaValue]()
-	case 1:
-		result4 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (64 + 4*4)))
-
-		option5 = witTypes.Some[golem_core_types.TypedSchemaValue](result4)
-	default:
-		panic("unreachable")
-	}
-
-	return ReplayHostCall{FunctionName: value0, DurableFunctionType: result, ParentStartIndex: option, InvocationId: option2, ObservationalOwner: option3, CarriesRequest: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 2*4)))) != 0), Request: option5}
-}
-
-//go:noinline
-func wasm_lift_1_t349(src unsafe.Pointer) ReplaySnapshotStart {
-	result := make([]uint64, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
-		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*8)
-
-		result = append(result, uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))))
-	}
-
-	return ReplaySnapshotStart{SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), RejectedSnapshots: result}
-}
-
-//go:noinline
-func wasm_lift_1_t193(src unsafe.Pointer) golem_api_retry.PredicateNode {
-	var variant golem_api_retry.PredicateNode
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-		result := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropEq(result)
-
-	case 1:
-		result0 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropNeq(result0)
-
-	case 2:
-		result1 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropGt(result1)
-
-	case 3:
-		result2 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropGte(result2)
-
-	case 4:
-		result3 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropLt(result3)
-
-	case 5:
-		result4 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropLte(result4)
-
-	case 6:
-		value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
-
-		variant = golem_api_retry.MakePredicateNodePropExists(value5)
-
-	case 7:
-		result6 := wasm_lift_1_t190(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropIn(result6)
-
-	case 8:
-		result7 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropMatches(result7)
-
-	case 9:
-		result8 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropStartsWith(result8)
-
-	case 10:
-		result9 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePredicateNodePropContains(result9)
-
-	case 11:
-
-		variant = golem_api_retry.MakePredicateNodePredAnd(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
-
-	case 12:
-
-		variant = golem_api_retry.MakePredicateNodePredOr(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
-
-	case 13:
-
-		variant = golem_api_retry.MakePredicateNodePredNot(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))
-
-	case 14:
-
-		variant = golem_api_retry.MakePredicateNodePredTrue()
-
-	case 15:
-
-		variant = golem_api_retry.MakePredicateNodePredFalse()
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t206(src unsafe.Pointer) golem_api_retry.PolicyNode {
-	var variant golem_api_retry.PolicyNode
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-
-		variant = golem_api_retry.MakePolicyNodePeriodic(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
-
-	case 1:
-		result := wasm_lift_1_t197(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeExponential(result)
-
-	case 2:
-		result0 := wasm_lift_1_t198(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeFibonacci(result0)
-
-	case 3:
-
-		variant = golem_api_retry.MakePolicyNodeImmediate()
-
-	case 4:
-
-		variant = golem_api_retry.MakePolicyNodeNever()
-
-	case 5:
-		result1 := wasm_lift_1_t199(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeCountBox(result1)
-
-	case 6:
-		result2 := wasm_lift_1_t200(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeTimeBox(result2)
-
-	case 7:
-		result3 := wasm_lift_1_t201(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeClampDelay(result3)
-
-	case 8:
-		result4 := wasm_lift_1_t202(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeAddDelay(result4)
-
-	case 9:
-		result5 := wasm_lift_1_t203(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeJitter(result5)
-
-	case 10:
-		result6 := wasm_lift_1_t204(unsafe.Add(unsafe.Pointer(src), 8))
-
-		variant = golem_api_retry.MakePolicyNodeFilteredOn(result6)
-
-	case 11:
-
-		variant = golem_api_retry.MakePolicyNodeAndThen(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
-
-	case 12:
-
-		variant = golem_api_retry.MakePolicyNodePolicyUnion(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
-
-	case 13:
-
-		variant = golem_api_retry.MakePolicyNodePolicyIntersect(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
+	return QueuedCardEventRevoke{CardId: result}
 }
 
 //go:noinline
@@ -10199,6 +9766,1218 @@ func wasm_lower_1_t24(pinner *runtime.Pinner, value golem_core_types.MetadataEnv
 }
 
 //go:noinline
+func wasm_lift_1_t451(src unsafe.Pointer) PublicToolInvocationOperation {
+	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(2*4))
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+
+		result = append(result, value0)
+	}
+
+	return PublicToolInvocationOperation{CommandPath: result, HasStdin: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))) != 0), HasStdout: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (1 + 2*4)))) != 0), DeclaresStdout: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 + 2*4)))) != 0), HasStderr: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 + 2*4)))) != 0), DeclaresStderr: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 + 2*4)))) != 0)}
+}
+
+//go:noinline
+func wasm_lift_1_t58(src unsafe.Pointer) golem_core_types.SchemaTypeNode {
+	result := wasm_lift_1_t57(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t24(unsafe.Add(unsafe.Pointer(src), (56 + 8*4)))
+
+	return golem_core_types.SchemaTypeNode{Body: result, Metadata: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t20(src unsafe.Pointer) golem_core_types.SchemaTypeDef {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	var option witTypes.Option[string]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))) {
+	case 0:
+
+		option = witTypes.None[string]()
+	case 1:
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))
+
+		option = witTypes.Some[string](value1)
+	default:
+		panic("unreachable")
+	}
+
+	return golem_core_types.SchemaTypeDef{Id: value0, Name: option, Body: *(*int32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))}
+}
+
+//go:noinline
+func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
+	var variant golem_core_types.SchemaValueNode
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = golem_core_types.MakeSchemaValueNodeBoolValue((uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) != 0))
+
+	case 1:
+
+		variant = golem_core_types.MakeSchemaValueNodeS8Value(int8(int8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+
+	case 2:
+
+		variant = golem_core_types.MakeSchemaValueNodeS16Value(int16(int16(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+
+	case 3:
+
+		variant = golem_core_types.MakeSchemaValueNodeS32Value(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 4:
+
+		variant = golem_core_types.MakeSchemaValueNodeS64Value(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 5:
+
+		variant = golem_core_types.MakeSchemaValueNodeU8Value(uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+
+	case 6:
+
+		variant = golem_core_types.MakeSchemaValueNodeU16Value(uint16(uint16(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))))
+
+	case 7:
+
+		variant = golem_core_types.MakeSchemaValueNodeU32Value(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 8:
+
+		variant = golem_core_types.MakeSchemaValueNodeU64Value(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 9:
+
+		variant = golem_core_types.MakeSchemaValueNodeF32Value(*(*float32)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 10:
+
+		variant = golem_core_types.MakeSchemaValueNodeF64Value(*(*float64)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 11:
+
+		variant = golem_core_types.MakeSchemaValueNodeCharValue(rune(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 12:
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+
+		variant = golem_core_types.MakeSchemaValueNodeStringValue(value0)
+
+	case 13:
+		result := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
+
+			result = append(result, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeRecordValue(result)
+
+	case 14:
+		result1 := wasm_lift_1_t63(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeVariantValue(result1)
+
+	case 15:
+
+		variant = golem_core_types.MakeSchemaValueNodeEnumValue(uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 16:
+		result2 := make([]bool, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*1)
+
+			result2 = append(result2, (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) != 0))
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeFlagsValue(result2)
+
+	case 17:
+		result3 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
+
+			result3 = append(result3, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeTupleValue(result3)
+
+	case 18:
+		result4 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
+
+			result4 = append(result4, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeListValue(result4)
+
+	case 19:
+		result5 := make([]int32, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*4)
+
+			result5 = append(result5, *(*int32)(unsafe.Add(unsafe.Pointer(base), 0)))
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeFixedListValue(result5)
+
+	case 20:
+		result7 := make([]golem_core_types.MapEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*8)
+			result6 := wasm_lift_1_t64(unsafe.Add(unsafe.Pointer(base), 0))
+
+			result7 = append(result7, result6)
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeMapValue(result7)
+
+	case 21:
+		var option witTypes.Option[int32]
+		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) {
+		case 0:
+
+			option = witTypes.None[int32]()
+		case 1:
+
+			option = witTypes.Some[int32](*(*int32)(unsafe.Add(unsafe.Pointer(src), 12)))
+		default:
+			panic("unreachable")
+		}
+
+		variant = golem_core_types.MakeSchemaValueNodeOptionValue(option)
+
+	case 22:
+		result8 := wasm_lift_1_t65(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeResultValue(result8)
+
+	case 23:
+		result9 := wasm_lift_1_t66(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeTextValue(result9)
+
+	case 24:
+		result10 := wasm_lift_1_t68(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeBinaryValue(result10)
+
+	case 25:
+		value11 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+
+		variant = golem_core_types.MakeSchemaValueNodePathValue(value11)
+
+	case 26:
+		value12 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+
+		variant = golem_core_types.MakeSchemaValueNodeUrlValue(value12)
+
+	case 27:
+		result13 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeUuidValue(result13)
+
+	case 28:
+		value14 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+
+		variant = golem_core_types.MakeSchemaValueNodeJsonValue(value14)
+
+	case 29:
+		result15 := wasm_lift_1_t5(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeDatetimeValue(result15)
+
+	case 30:
+		result16 := wasm_lift_1_t69(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeDurationValue(result16)
+
+	case 31:
+		result17 := wasm_lift_1_t42(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeQuantityValueNode(result17)
+
+	case 32:
+		result18 := wasm_lift_1_t70(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_core_types.MakeSchemaValueNodeUnionValue(result18)
+
+	case 33:
+
+		variant = golem_core_types.MakeSchemaValueNodeSecretValue(golem_core_types.SecretFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	case 34:
+
+		variant = golem_core_types.MakeSchemaValueNodeQuotaTokenHandle(golem_core_types.QuotaTokenFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	case 35:
+
+		variant = golem_core_types.MakeSchemaValueNodePermissionCardHandle(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	case 36:
+
+		variant = golem_core_types.MakeSchemaValueNodeStreamValue(golem_core_types.SchemaValueStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t120(src unsafe.Pointer) golem_api_context.AttributeValue {
+	var variant golem_api_context.AttributeValue
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_api_context.MakeAttributeValueString(value0)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t277(src unsafe.Pointer) SpanData {
+	var variant SpanData
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t275(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakeSpanDataLocalSpan(result)
+
+	case 1:
+		result0 := wasm_lift_1_t276(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakeSpanDataExternalSpan(result0)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t335(src unsafe.Pointer) ToolInvocationResult {
+	var option witTypes.Option[golem_core_types.TypedSchemaValue]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		option = witTypes.None[golem_core_types.TypedSchemaValue]()
+	case 1:
+		result := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), 4))
+
+		option = witTypes.Some[golem_core_types.TypedSchemaValue](result)
+	default:
+		panic("unreachable")
+	}
+
+	return ToolInvocationResult{Result: option}
+}
+
+//go:noinline
+func wasm_lift_1_t86(src unsafe.Pointer) golem_core_types.ToolRpcError {
+	var variant golem_core_types.ToolRpcError
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_core_types.MakeToolRpcErrorProtocolError(value0)
+
+	case 1:
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_core_types.MakeToolRpcErrorDenied(value1)
+
+	case 2:
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_core_types.MakeToolRpcErrorNotFound(value2)
+
+	case 3:
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_core_types.MakeToolRpcErrorRemoteInternalError(value3)
+
+	case 4:
+		result := wasm_lift_1_t85(unsafe.Add(unsafe.Pointer(src), 4))
+
+		variant = golem_core_types.MakeToolRpcErrorRemoteToolError(result)
+
+	case 5:
+
+		variant = golem_core_types.MakeToolRpcErrorCancelled()
+
+	case 6:
+		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_core_types.MakeToolRpcErrorResourceExhausted(value4)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t240(src unsafe.Pointer) CountBoxState {
+
+	return CountBoxState{Attempts: uint32(*(*int32)(unsafe.Add(unsafe.Pointer(src), 0))), Inner: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4))}
+}
+
+//go:noinline
+func wasm_lift_1_t241(src unsafe.Pointer) AndThenState {
+
+	return AndThenState{Left: *(*int32)(unsafe.Add(unsafe.Pointer(src), 0)), Right: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4)), OnRight: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) != 0)}
+}
+
+//go:noinline
+func wasm_lift_1_t242(src unsafe.Pointer) PairState {
+
+	return PairState{Left: *(*int32)(unsafe.Add(unsafe.Pointer(src), 0)), Right: *(*int32)(unsafe.Add(unsafe.Pointer(src), 4))}
+}
+
+//go:noinline
+func wasm_lift_1_t312(src unsafe.Pointer) PublicUserPrincipal {
+	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+
+	return PublicUserPrincipal{Pair: result, AuthenticatedAt: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t313(src unsafe.Pointer) PublicAccountPrincipal {
+	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t11(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+
+	return PublicAccountPrincipal{Pair: result, AccountId: result0, Authentication: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))}
+}
+
+//go:noinline
+func wasm_lift_1_t314(src unsafe.Pointer) PublicAgentPrincipal {
+	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4))))
+	result2 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (16 + 6*4)))
+
+	return PublicAgentPrincipal{Pair: result, AgentId: result0, AgentType: value1, EnvironmentId: result2}
+}
+
+//go:noinline
+func wasm_lift_1_t315(src unsafe.Pointer) PublicToolPrincipal {
+	result := wasm_lift_1_t310(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 4*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 5*4))))
+
+	return PublicToolPrincipal{Pair: result, EnvironmentId: result0, ToolName: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t310(src unsafe.Pointer) PublicPrincipalRef {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
+
+	return PublicPrincipalRef{Issuer: value0, Subject: value1}
+}
+
+//go:noinline
+func wasm_lift_1_t351(src unsafe.Pointer) ReplayHostCall {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
+	var option witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))) {
+	case 0:
+
+		option = witTypes.None[uint64]()
+	case 1:
+
+		option = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (16 + 2*4)))))
+	default:
+		panic("unreachable")
+	}
+	var option2 witTypes.Option[DurableInvocationId]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 2*4)))) {
+	case 0:
+
+		option2 = witTypes.None[DurableInvocationId]()
+	case 1:
+		result1 := wasm_lift_1_t252(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))
+
+		option2 = witTypes.Some[DurableInvocationId](result1)
+	default:
+		panic("unreachable")
+	}
+	var option3 witTypes.Option[uint64]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (48 + 2*4)))) {
+	case 0:
+
+		option3 = witTypes.None[uint64]()
+	case 1:
+
+		option3 = witTypes.Some[uint64](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (56 + 2*4)))))
+	default:
+		panic("unreachable")
+	}
+	var option5 witTypes.Option[golem_core_types.TypedSchemaValue]
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 3*4)))) {
+	case 0:
+
+		option5 = witTypes.None[golem_core_types.TypedSchemaValue]()
+	case 1:
+		result4 := wasm_lift_1_t81(unsafe.Add(unsafe.Pointer(src), (64 + 4*4)))
+
+		option5 = witTypes.Some[golem_core_types.TypedSchemaValue](result4)
+	default:
+		panic("unreachable")
+	}
+
+	return ReplayHostCall{FunctionName: value0, DurableFunctionType: result, ParentStartIndex: option, InvocationId: option2, ObservationalOwner: option3, CarriesRequest: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (64 + 2*4)))) != 0), Request: option5}
+}
+
+//go:noinline
+func wasm_lift_1_t349(src unsafe.Pointer) ReplaySnapshotStart {
+	result := make([]uint64, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4)))); index++ {
+		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8)))), index*8)
+
+		result = append(result, uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))))
+	}
+
+	return ReplaySnapshotStart{SnapshotIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 0))), RejectedSnapshots: result}
+}
+
+//go:noinline
+func wasm_lift_1_t193(src unsafe.Pointer) golem_api_retry.PredicateNode {
+	var variant golem_api_retry.PredicateNode
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		result := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropEq(result)
+
+	case 1:
+		result0 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropNeq(result0)
+
+	case 2:
+		result1 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropGt(result1)
+
+	case 3:
+		result2 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropGte(result2)
+
+	case 4:
+		result3 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropLt(result3)
+
+	case 5:
+		result4 := wasm_lift_1_t188(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropLte(result4)
+
+	case 6:
+		value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
+
+		variant = golem_api_retry.MakePredicateNodePropExists(value5)
+
+	case 7:
+		result6 := wasm_lift_1_t190(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropIn(result6)
+
+	case 8:
+		result7 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropMatches(result7)
+
+	case 9:
+		result8 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropStartsWith(result8)
+
+	case 10:
+		result9 := wasm_lift_1_t191(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePredicateNodePropContains(result9)
+
+	case 11:
+
+		variant = golem_api_retry.MakePredicateNodePredAnd(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
+
+	case 12:
+
+		variant = golem_api_retry.MakePredicateNodePredOr(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
+
+	case 13:
+
+		variant = golem_api_retry.MakePredicateNodePredNot(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 14:
+
+		variant = golem_api_retry.MakePredicateNodePredTrue()
+
+	case 15:
+
+		variant = golem_api_retry.MakePredicateNodePredFalse()
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t206(src unsafe.Pointer) golem_api_retry.PolicyNode {
+	var variant golem_api_retry.PolicyNode
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = golem_api_retry.MakePolicyNodePeriodic(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 1:
+		result := wasm_lift_1_t197(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeExponential(result)
+
+	case 2:
+		result0 := wasm_lift_1_t198(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeFibonacci(result0)
+
+	case 3:
+
+		variant = golem_api_retry.MakePolicyNodeImmediate()
+
+	case 4:
+
+		variant = golem_api_retry.MakePolicyNodeNever()
+
+	case 5:
+		result1 := wasm_lift_1_t199(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeCountBox(result1)
+
+	case 6:
+		result2 := wasm_lift_1_t200(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeTimeBox(result2)
+
+	case 7:
+		result3 := wasm_lift_1_t201(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeClampDelay(result3)
+
+	case 8:
+		result4 := wasm_lift_1_t202(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeAddDelay(result4)
+
+	case 9:
+		result5 := wasm_lift_1_t203(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeJitter(result5)
+
+	case 10:
+		result6 := wasm_lift_1_t204(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = golem_api_retry.MakePolicyNodeFilteredOn(result6)
+
+	case 11:
+
+		variant = golem_api_retry.MakePolicyNodeAndThen(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
+
+	case 12:
+
+		variant = golem_api_retry.MakePolicyNodePolicyUnion(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
+
+	case 13:
+
+		variant = golem_api_retry.MakePolicyNodePolicyIntersect(witTypes.Tuple2[int32, int32]{F0: *(*int32)(unsafe.Add(unsafe.Pointer(src), 8)), F1: *(*int32)(unsafe.Add(unsafe.Pointer(src), 12))})
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lower_1_t186(pinner *runtime.Pinner, value golem_api_retry.PredicateValue, dst unsafe.Pointer) {
+
+	switch value.Tag() {
+	case golem_api_retry.PredicateValueText:
+		payload := value.Text()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+		utf8 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf8)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (8 + 1*4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 8)) = uint32(uintptr(uintptr(utf8)))
+
+	case golem_api_retry.PredicateValueInteger:
+		payload := value.Integer()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = payload
+
+	case golem_api_retry.PredicateValueBoolean:
+		payload := value.Boolean()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
+		var result int32
+		if payload {
+			result = 1
+		} else {
+			result = 0
+		}
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(result)
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t33(pinner *runtime.Pinner, value golem_core_types.NumericRestrictions, dst unsafe.Pointer) {
+
+	switch (value).Min.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Min.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		wasm_lower_1_t31(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).Max.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Max.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(1))
+		wasm_lower_1_t31(nil, payload, unsafe.Add(unsafe.Pointer(dst), 32))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).Unit.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 48)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Unit.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 48)) = int8(int32(1))
+		utf8 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf8)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (48 + 2*4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (48 + 1*4))) = uint32(uintptr(uintptr(utf8)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t25(pinner *runtime.Pinner, value golem_core_types.NamedFieldType, dst unsafe.Pointer) {
+	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
+	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Name)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = (value).Body
+	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (3*4)))
+
+}
+
+//go:noinline
+func wasm_lower_1_t27(pinner *runtime.Pinner, value golem_core_types.VariantCaseType, dst unsafe.Pointer) {
+	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
+	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Name)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
+
+	switch (value).Payload.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Payload.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 2*4))) = payload
+
+	default:
+		panic("unreachable")
+	}
+	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (8+2*4)))
+
+}
+
+//go:noinline
+func wasm_lower_1_t28(pinner *runtime.Pinner, value golem_core_types.FixedListSpec, dst unsafe.Pointer) {
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Element
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = int32((value).Length)
+
+}
+
+//go:noinline
+func wasm_lower_1_t29(pinner *runtime.Pinner, value golem_core_types.MapSpec, dst unsafe.Pointer) {
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Key
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = (value).Value
+
+}
+
+//go:noinline
+func wasm_lower_1_t30(pinner *runtime.Pinner, value golem_core_types.ResultSpec, dst unsafe.Pointer) {
+
+	switch (value).Ok.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Ok.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = payload
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).Err.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Err.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 12)) = payload
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t36(pinner *runtime.Pinner, value golem_core_types.TextRestrictions, dst unsafe.Pointer) {
+
+	switch (value).Languages.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Languages.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		slice := payload
+		length := uint32(len(slice))
+		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
+		for index, element := range slice {
+			base := unsafe.Add(result, index*(2*4))
+			utf8 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf8)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).MinLength.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).MinLength.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 3*4))) = int32(payload)
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).MaxLength.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).MaxLength.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (12 + 3*4))) = int32(payload)
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).Regex.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (16 + 3*4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Regex.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (16 + 3*4))) = int8(int32(1))
+		utf80 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf80)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 5*4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 4*4))) = uint32(uintptr(uintptr(utf80)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t37(pinner *runtime.Pinner, value golem_core_types.BinaryRestrictions, dst unsafe.Pointer) {
+
+	switch (value).MimeTypes.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).MimeTypes.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		slice := payload
+		length := uint32(len(slice))
+		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
+		for index, element := range slice {
+			base := unsafe.Add(result, index*(2*4))
+			utf8 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf8)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).MinBytes.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).MinBytes.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 3*4))) = int32(payload)
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).MaxBytes.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).MaxBytes.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(1))
+		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (12 + 3*4))) = int32(payload)
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t40(pinner *runtime.Pinner, value golem_core_types.PathSpec, dst unsafe.Pointer) {
+	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32((value).Direction))
+	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 1)) = int8(int32((value).Kind))
+
+	switch (value).AllowedMimeTypes.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).AllowedMimeTypes.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(1))
+		slice := payload
+		length := uint32(len(slice))
+		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
+		for index, element := range slice {
+			base := unsafe.Add(result, index*(2*4))
+			utf8 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf8)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(length)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(result)))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).AllowedExtensions.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).AllowedExtensions.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(1))
+		slice1 := payload
+		length3 := uint32(len(slice1))
+		result2 := witRuntime.Allocate(pinner, uintptr(length3*(2*4)), 4)
+		for index, element := range slice1 {
+			base := unsafe.Add(result2, index*(2*4))
+			utf80 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf80)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (6 * 4))) = uint32(length3)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (5 * 4))) = uint32(uintptr(uintptr(result2)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t41(pinner *runtime.Pinner, value golem_core_types.UrlRestrictions, dst unsafe.Pointer) {
+
+	switch (value).AllowedSchemes.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).AllowedSchemes.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		slice := payload
+		length := uint32(len(slice))
+		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
+		for index, element := range slice {
+			base := unsafe.Add(result, index*(2*4))
+			utf8 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf8)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).AllowedHosts.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).AllowedHosts.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
+		slice1 := payload
+		length3 := uint32(len(slice1))
+		result2 := witRuntime.Allocate(pinner, uintptr(length3*(2*4)), 4)
+		for index, element := range slice1 {
+			base := unsafe.Add(result2, index*(2*4))
+			utf80 := unsafe.Pointer(unsafe.StringData(element))
+			pinner.Pin(utf80)
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
+
+		}
+
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (5 * 4))) = uint32(length3)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = uint32(uintptr(uintptr(result2)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t44(pinner *runtime.Pinner, value golem_core_types.QuantitySpec, dst unsafe.Pointer) {
+	utf8 := unsafe.Pointer(unsafe.StringData((value).BaseUnit))
+	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).BaseUnit)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
+	slice := (value).AllowedSuffixes
+	length := uint32(len(slice))
+	result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
+	for index, element := range slice {
+		base := unsafe.Add(result, index*(2*4))
+		utf80 := unsafe.Pointer(unsafe.StringData(element))
+		pinner.Pin(utf80)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
+
+	}
+
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(result)))
+
+	switch (value).Min.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Min.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(1))
+		wasm_lower_1_t42(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (8+4*4)))
+
+	default:
+		panic("unreachable")
+	}
+
+	switch (value).Max.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (24 + 6*4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Max.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (24 + 6*4))) = int8(int32(1))
+		wasm_lower_1_t42(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (32+6*4)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t49(pinner *runtime.Pinner, value golem_core_types.UnionSpec, dst unsafe.Pointer) {
+	slice := (value).Branches
+	length := uint32(len(slice))
+	result := witRuntime.Allocate(pinner, uintptr(length*(23*4)), 4)
+	for index, element := range slice {
+		base := unsafe.Add(result, index*(23*4))
+		wasm_lower_1_t47(pinner, element, unsafe.Add(unsafe.Pointer(base), 0))
+
+	}
+
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(result)))
+
+}
+
+//go:noinline
+func wasm_lower_1_t50(pinner *runtime.Pinner, value golem_core_types.SecretSpec, dst unsafe.Pointer) {
+	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Inner
+
+	switch (value).Category.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Category.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(1))
+		utf8 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf8)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(utf8)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t51(pinner *runtime.Pinner, value golem_core_types.QuotaTokenSpec, dst unsafe.Pointer) {
+
+	switch (value).ResourceName.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).ResourceName.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+		utf8 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf8)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(utf8)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
+func wasm_lower_1_t52(pinner *runtime.Pinner, value golem_core_types.PermissionCardSpec, dst unsafe.Pointer) {
+	var result int32
+	if (value).Polymorphic {
+		result = 1
+	} else {
+		result = 0
+	}
+	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(result)
+
+}
+
+//go:noinline
+func wasm_lower_1_t21(pinner *runtime.Pinner, value golem_core_types.Role, dst unsafe.Pointer) {
+
+	switch value.Tag() {
+	case golem_core_types.RoleMultimodal:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
+
+	case golem_core_types.RoleUnstructuredText:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
+
+	case golem_core_types.RoleUnstructuredBinary:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
+
+	case golem_core_types.RoleStandardMultimodal:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
+
+	case golem_core_types.RoleTaskUpdate:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(4))
+
+	case golem_core_types.RoleOther:
+		payload := value.Other()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(5))
+		utf8 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf8)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(utf8)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
 func wasm_lift_1_t57(src unsafe.Pointer) golem_core_types.SchemaTypeBody {
 	var variant golem_core_types.SchemaTypeBody
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
@@ -10911,79 +11690,23 @@ func wasm_lift_1_t204(src unsafe.Pointer) golem_api_retry.FilteredConfig {
 }
 
 //go:noinline
-func wasm_lower_1_t186(pinner *runtime.Pinner, value golem_api_retry.PredicateValue, dst unsafe.Pointer) {
+func wasm_lower_1_t31(pinner *runtime.Pinner, value golem_core_types.NumericBound, dst unsafe.Pointer) {
 
 	switch value.Tag() {
-	case golem_api_retry.PredicateValueText:
-		payload := value.Text()
+	case golem_core_types.NumericBoundSigned:
+		payload := value.Signed()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-		utf8 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf8)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (8 + 1*4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 8)) = uint32(uintptr(uintptr(utf8)))
-
-	case golem_api_retry.PredicateValueInteger:
-		payload := value.Integer()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
 		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = payload
 
-	case golem_api_retry.PredicateValueBoolean:
-		payload := value.Boolean()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-		var result int32
-		if payload {
-			result = 1
-		} else {
-			result = 0
-		}
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(result)
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t33(pinner *runtime.Pinner, value golem_core_types.NumericRestrictions, dst unsafe.Pointer) {
-
-	switch (value).Min.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Min.Some()
+	case golem_core_types.NumericBoundUnsigned:
+		payload := value.Unsigned()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		wasm_lower_1_t31(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64(payload)
 
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).Max.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Max.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(1))
-		wasm_lower_1_t31(nil, payload, unsafe.Add(unsafe.Pointer(dst), 32))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).Unit.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 48)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Unit.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 48)) = int8(int32(1))
-		utf8 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf8)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (48 + 2*4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (48 + 1*4))) = uint32(uintptr(uintptr(utf8)))
+	case golem_core_types.NumericBoundFloatBits:
+		payload := value.FloatBits()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
+		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64(payload)
 
 	default:
 		panic("unreachable")
@@ -10992,485 +11715,14 @@ func wasm_lower_1_t33(pinner *runtime.Pinner, value golem_core_types.NumericRest
 }
 
 //go:noinline
-func wasm_lower_1_t25(pinner *runtime.Pinner, value golem_core_types.NamedFieldType, dst unsafe.Pointer) {
-	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
+func wasm_lower_1_t47(pinner *runtime.Pinner, value golem_core_types.UnionBranch, dst unsafe.Pointer) {
+	utf8 := unsafe.Pointer(unsafe.StringData((value).Tag))
 	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Name)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Tag)))
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
 	*(*int32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = (value).Body
-	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (3*4)))
-
-}
-
-//go:noinline
-func wasm_lower_1_t27(pinner *runtime.Pinner, value golem_core_types.VariantCaseType, dst unsafe.Pointer) {
-	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
-	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Name)))
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
-
-	switch (value).Payload.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Payload.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 2*4))) = payload
-
-	default:
-		panic("unreachable")
-	}
-	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (8+2*4)))
-
-}
-
-//go:noinline
-func wasm_lower_1_t28(pinner *runtime.Pinner, value golem_core_types.FixedListSpec, dst unsafe.Pointer) {
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Element
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = int32((value).Length)
-
-}
-
-//go:noinline
-func wasm_lower_1_t29(pinner *runtime.Pinner, value golem_core_types.MapSpec, dst unsafe.Pointer) {
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Key
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = (value).Value
-
-}
-
-//go:noinline
-func wasm_lower_1_t30(pinner *runtime.Pinner, value golem_core_types.ResultSpec, dst unsafe.Pointer) {
-
-	switch (value).Ok.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Ok.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 4)) = payload
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).Err.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Err.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 8)) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 12)) = payload
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t36(pinner *runtime.Pinner, value golem_core_types.TextRestrictions, dst unsafe.Pointer) {
-
-	switch (value).Languages.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Languages.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		slice := payload
-		length := uint32(len(slice))
-		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
-		for index, element := range slice {
-			base := unsafe.Add(result, index*(2*4))
-			utf8 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf8)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).MinLength.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).MinLength.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 3*4))) = int32(payload)
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).MaxLength.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).MaxLength.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (12 + 3*4))) = int32(payload)
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).Regex.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (16 + 3*4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Regex.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (16 + 3*4))) = int8(int32(1))
-		utf80 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf80)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 5*4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 4*4))) = uint32(uintptr(uintptr(utf80)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t37(pinner *runtime.Pinner, value golem_core_types.BinaryRestrictions, dst unsafe.Pointer) {
-
-	switch (value).MimeTypes.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).MimeTypes.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		slice := payload
-		length := uint32(len(slice))
-		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
-		for index, element := range slice {
-			base := unsafe.Add(result, index*(2*4))
-			utf8 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf8)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).MinBytes.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).MinBytes.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (4 + 3*4))) = int32(payload)
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).MaxBytes.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).MaxBytes.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (8 + 3*4))) = int8(int32(1))
-		*(*int32)(unsafe.Add(unsafe.Pointer(dst), (12 + 3*4))) = int32(payload)
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t40(pinner *runtime.Pinner, value golem_core_types.PathSpec, dst unsafe.Pointer) {
-	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32((value).Direction))
-	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 1)) = int8(int32((value).Kind))
-
-	switch (value).AllowedMimeTypes.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).AllowedMimeTypes.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(1))
-		slice := payload
-		length := uint32(len(slice))
-		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
-		for index, element := range slice {
-			base := unsafe.Add(result, index*(2*4))
-			utf8 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf8)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(length)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(result)))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).AllowedExtensions.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).AllowedExtensions.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(1))
-		slice1 := payload
-		length3 := uint32(len(slice1))
-		result2 := witRuntime.Allocate(pinner, uintptr(length3*(2*4)), 4)
-		for index, element := range slice1 {
-			base := unsafe.Add(result2, index*(2*4))
-			utf80 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf80)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (6 * 4))) = uint32(length3)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (5 * 4))) = uint32(uintptr(uintptr(result2)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t41(pinner *runtime.Pinner, value golem_core_types.UrlRestrictions, dst unsafe.Pointer) {
-
-	switch (value).AllowedSchemes.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).AllowedSchemes.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		slice := payload
-		length := uint32(len(slice))
-		result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
-		for index, element := range slice {
-			base := unsafe.Add(result, index*(2*4))
-			utf8 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf8)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf8)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(length)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(result)))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).AllowedHosts.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).AllowedHosts.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = int8(int32(1))
-		slice1 := payload
-		length3 := uint32(len(slice1))
-		result2 := witRuntime.Allocate(pinner, uintptr(length3*(2*4)), 4)
-		for index, element := range slice1 {
-			base := unsafe.Add(result2, index*(2*4))
-			utf80 := unsafe.Pointer(unsafe.StringData(element))
-			pinner.Pin(utf80)
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-			*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
-
-		}
-
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (5 * 4))) = uint32(length3)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = uint32(uintptr(uintptr(result2)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t44(pinner *runtime.Pinner, value golem_core_types.QuantitySpec, dst unsafe.Pointer) {
-	utf8 := unsafe.Pointer(unsafe.StringData((value).BaseUnit))
-	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).BaseUnit)))
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
-	slice := (value).AllowedSuffixes
-	length := uint32(len(slice))
-	result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
-	for index, element := range slice {
-		base := unsafe.Add(result, index*(2*4))
-		utf80 := unsafe.Pointer(unsafe.StringData(element))
-		pinner.Pin(utf80)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)) = uint32(uint32(len(element)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)) = uint32(uintptr(uintptr(utf80)))
-
-	}
-
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(length)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(result)))
-
-	switch (value).Min.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Min.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = int8(int32(1))
-		wasm_lower_1_t42(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (8+4*4)))
-
-	default:
-		panic("unreachable")
-	}
-
-	switch (value).Max.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (24 + 6*4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Max.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (24 + 6*4))) = int8(int32(1))
-		wasm_lower_1_t42(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (32+6*4)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t49(pinner *runtime.Pinner, value golem_core_types.UnionSpec, dst unsafe.Pointer) {
-	slice := (value).Branches
-	length := uint32(len(slice))
-	result := witRuntime.Allocate(pinner, uintptr(length*(23*4)), 4)
-	for index, element := range slice {
-		base := unsafe.Add(result, index*(23*4))
-		wasm_lower_1_t47(pinner, element, unsafe.Add(unsafe.Pointer(base), 0))
-
-	}
-
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(length)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(result)))
-
-}
-
-//go:noinline
-func wasm_lower_1_t50(pinner *runtime.Pinner, value golem_core_types.SecretSpec, dst unsafe.Pointer) {
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Inner
-
-	switch (value).Category.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Category.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 4)) = int8(int32(1))
-		utf8 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf8)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uintptr(uintptr(utf8)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t51(pinner *runtime.Pinner, value golem_core_types.QuotaTokenSpec, dst unsafe.Pointer) {
-
-	switch (value).ResourceName.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).ResourceName.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		utf8 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf8)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(utf8)))
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t52(pinner *runtime.Pinner, value golem_core_types.PermissionCardSpec, dst unsafe.Pointer) {
-	var result int32
-	if (value).Polymorphic {
-		result = 1
-	} else {
-		result = 0
-	}
-	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(result)
-
-}
-
-//go:noinline
-func wasm_lower_1_t21(pinner *runtime.Pinner, value golem_core_types.Role, dst unsafe.Pointer) {
-
-	switch value.Tag() {
-	case golem_core_types.RoleMultimodal:
-
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-
-	case golem_core_types.RoleUnstructuredText:
-
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-
-	case golem_core_types.RoleUnstructuredBinary:
-
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-
-	case golem_core_types.RoleStandardMultimodal:
-
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
-
-	case golem_core_types.RoleTaskUpdate:
-
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(4))
-
-	case golem_core_types.RoleOther:
-		payload := value.Other()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(5))
-		utf8 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf8)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uintptr(uintptr(utf8)))
-
-	default:
-		panic("unreachable")
-	}
+	wasm_lower_1_t46(pinner, (value).Discriminator, unsafe.Add(unsafe.Pointer(dst), (3*4)))
+	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (9*4)))
 
 }
 
@@ -11934,75 +12186,6 @@ func wasm_lift_1_t186(src unsafe.Pointer) golem_api_retry.PredicateValue {
 }
 
 //go:noinline
-func wasm_lower_1_t31(pinner *runtime.Pinner, value golem_core_types.NumericBound, dst unsafe.Pointer) {
-
-	switch value.Tag() {
-	case golem_core_types.NumericBoundSigned:
-		payload := value.Signed()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = payload
-
-	case golem_core_types.NumericBoundUnsigned:
-		payload := value.Unsigned()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64(payload)
-
-	case golem_core_types.NumericBoundFloatBits:
-		payload := value.FloatBits()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-		*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64(payload)
-
-	default:
-		panic("unreachable")
-	}
-
-}
-
-//go:noinline
-func wasm_lower_1_t47(pinner *runtime.Pinner, value golem_core_types.UnionBranch, dst unsafe.Pointer) {
-	utf8 := unsafe.Pointer(unsafe.StringData((value).Tag))
-	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Tag)))
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
-	*(*int32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = (value).Body
-	wasm_lower_1_t46(pinner, (value).Discriminator, unsafe.Add(unsafe.Pointer(dst), (3*4)))
-	wasm_lower_1_t24(pinner, (value).Metadata, unsafe.Add(unsafe.Pointer(dst), (9*4)))
-
-}
-
-//go:noinline
-func wasm_lift_1_t31(src unsafe.Pointer) golem_core_types.NumericBound {
-	var variant golem_core_types.NumericBound
-	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
-	case 0:
-
-		variant = golem_core_types.MakeNumericBoundSigned(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))
-
-	case 1:
-
-		variant = golem_core_types.MakeNumericBoundUnsigned(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
-
-	case 2:
-
-		variant = golem_core_types.MakeNumericBoundFloatBits(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
-
-	default:
-		panic("unreachable")
-	}
-
-	return variant
-}
-
-//go:noinline
-func wasm_lift_1_t47(src unsafe.Pointer) golem_core_types.UnionBranch {
-	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t46(unsafe.Add(unsafe.Pointer(src), (3 * 4)))
-	result1 := wasm_lift_1_t24(unsafe.Add(unsafe.Pointer(src), (9 * 4)))
-
-	return golem_core_types.UnionBranch{Tag: value0, Body: *(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))), Discriminator: result, Metadata: result1}
-}
-
-//go:noinline
 func wasm_lower_1_t46(pinner *runtime.Pinner, value golem_core_types.DiscriminatorRule, dst unsafe.Pointer) {
 
 	switch value.Tag() {
@@ -12058,6 +12241,63 @@ func wasm_lower_1_t46(pinner *runtime.Pinner, value golem_core_types.Discriminat
 }
 
 //go:noinline
+func wasm_lift_1_t31(src unsafe.Pointer) golem_core_types.NumericBound {
+	var variant golem_core_types.NumericBound
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = golem_core_types.MakeNumericBoundSigned(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8)))
+
+	case 1:
+
+		variant = golem_core_types.MakeNumericBoundUnsigned(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	case 2:
+
+		variant = golem_core_types.MakeNumericBoundFloatBits(uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), 8))))
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t47(src unsafe.Pointer) golem_core_types.UnionBranch {
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+	result := wasm_lift_1_t46(unsafe.Add(unsafe.Pointer(src), (3 * 4)))
+	result1 := wasm_lift_1_t24(unsafe.Add(unsafe.Pointer(src), (9 * 4)))
+
+	return golem_core_types.UnionBranch{Tag: value0, Body: *(*int32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))), Discriminator: result, Metadata: result1}
+}
+
+//go:noinline
+func wasm_lower_1_t45(pinner *runtime.Pinner, value golem_core_types.FieldDiscriminator, dst unsafe.Pointer) {
+	utf8 := unsafe.Pointer(unsafe.StringData((value).FieldName))
+	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).FieldName)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
+
+	switch (value).Literal.Tag() {
+	case witTypes.OptionNone:
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(0))
+
+	case witTypes.OptionSome:
+		payload := (value).Literal.Some()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(1))
+		utf80 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf80)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(uintptr(uintptr(utf80)))
+
+	default:
+		panic("unreachable")
+	}
+
+}
+
+//go:noinline
 func wasm_lift_1_t46(src unsafe.Pointer) golem_core_types.DiscriminatorRule {
 	var variant golem_core_types.DiscriminatorRule
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
@@ -12096,31 +12336,6 @@ func wasm_lift_1_t46(src unsafe.Pointer) golem_core_types.DiscriminatorRule {
 	}
 
 	return variant
-}
-
-//go:noinline
-func wasm_lower_1_t45(pinner *runtime.Pinner, value golem_core_types.FieldDiscriminator, dst unsafe.Pointer) {
-	utf8 := unsafe.Pointer(unsafe.StringData((value).FieldName))
-	pinner.Pin(utf8)
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).FieldName)))
-	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 0)) = uint32(uintptr(uintptr(utf8)))
-
-	switch (value).Literal.Tag() {
-	case witTypes.OptionNone:
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(0))
-
-	case witTypes.OptionSome:
-		payload := (value).Literal.Some()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = int8(int32(1))
-		utf80 := unsafe.Pointer(unsafe.StringData(payload))
-		pinner.Pin(utf80)
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (4 * 4))) = uint32(uint32(len(payload)))
-		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (3 * 4))) = uint32(uintptr(uintptr(utf80)))
-
-	default:
-		panic("unreachable")
-	}
-
 }
 
 //go:noinline
