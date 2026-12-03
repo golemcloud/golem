@@ -1770,8 +1770,8 @@ fn removed_server_settings_are_rejected_by_both_loaders() {
     });
 }
 
-/// The shard count is fixed, so the key that set it in 1.6 is refused, also with the value of
-/// the old default: a configuration that still has it would otherwise load and ignore it.
+/// The shard count is fixed. Both loaders refuse the key that set the count, also with the
+/// value 1024. Without the refusal, a configuration that has the key loads and ignores it.
 #[test]
 fn advanced_shard_manager_number_of_shards_is_rejected_by_both_loaders() {
     let key = "advanced.shard_manager.number_of_shards";
