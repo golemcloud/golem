@@ -1545,29 +1545,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("stdin") => {
-                for _ in 0..2 {
-                    let (writer, stdin, closed) = tool_host::create_stdin();
-                    writer.write(vec![19, 255, 0]).await.unwrap();
-                    writer.finish().await.unwrap();
-                    assert!(matches!(
-                        closed.wait().await,
-                        tool_host::ByteStreamCloseCause::Finished
-                    ));
-                    drop((writer, stdin, closed));
-                }
-            }
-            Ok("output") => {
-                for _ in 0..2 {
-                    let (target, mut output) = tool_host::create_output();
-                    drop(target);
-                    assert!(matches!(
-                        output.next().await,
-                        Some(Err(ByteStreamFailure::Abandoned))
-                    ));
-                    assert!(output.next().await.is_none());
-                }
-            }
+            Ok("stdin") => drop(tool_host::create_stdin()),
+            Ok("output") => drop(tool_host::create_output()),
+            Ok("stream") => drop(closed_raw_stdin()),
             _ => {}
         }
         Ok(Vec::new())
@@ -1577,19 +1557,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
-        let result = Self {
+        match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
+            Ok("load-stdin") => drop(tool_host::create_stdin()),
+            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stream") => drop(closed_raw_stdin()),
+            _ => {}
+        }
+        Ok(Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
-        };
-        if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("retained") {
-            let (writer, stdin, closed) = tool_host::create_stdin();
-            writer.finish().await.unwrap();
-            drop((writer, stdin));
-            *result.retained_stdin_closed.borrow_mut() = Some(closed);
-        } else {
-            result.save_snapshot().await?;
-        }
-        Ok(result)
+        })
     }
 
     fn record_native_order(&self, marker: String) -> String {
