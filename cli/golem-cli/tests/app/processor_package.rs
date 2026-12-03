@@ -22,12 +22,15 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::routing::post;
 use golem_cli::{fs, versions};
+use golem_common::model::oplog::PublicOplogEntry;
 use indoc::formatdoc;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::Notify;
 
 inherit_test_dep!(Tracing);
 
@@ -39,6 +42,8 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug, serde::Deserialize)]
 struct Batch {
     source_worker_id: String,
+    first_entry_index: u64,
+    entry_count: u64,
     invocations: Vec<Invocation>,
 }
 
@@ -51,13 +56,22 @@ struct Invocation {
 struct Callbacks {
     url: String,
     batches: Arc<Mutex<Vec<Batch>>>,
-    _server: tokio::task::JoinHandle<()>,
+    delivered: Arc<Notify>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Callbacks {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 impl Callbacks {
     async fn start() -> Self {
         let batches: Arc<Mutex<Vec<Batch>>> = Arc::default();
         let received = batches.clone();
+        let delivered = Arc::new(Notify::new());
+        let notify = delivered.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = Router::new().route(
@@ -67,6 +81,7 @@ impl Callbacks {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_slice(&body).unwrap());
+                notify.notify_one();
                 "ok"
             }),
         );
@@ -74,32 +89,43 @@ impl Callbacks {
         Self {
             url: format!("http://127.0.0.1:{port}/callback"),
             batches,
-            _server: server,
+            delivered,
+            server,
         }
     }
 
     /// The names of the methods that the processor was told about for one agent, in delivery order.
     fn methods_of(&self, agent_id: &str) -> Vec<String> {
-        self.batches
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|batch| batch.source_worker_id == agent_id)
+        Self::methods(
+            self.batches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|batch| batch.source_worker_id == agent_id),
+        )
+    }
+
+    fn methods<'a>(batches: impl IntoIterator<Item = &'a Batch>) -> Vec<String> {
+        batches
+            .into_iter()
             .flat_map(|batch| &batch.invocations)
             .map(|invocation| invocation.fn_name.replace('_', "-"))
             .collect()
     }
 
     async fn wait_for_method(&self, agent_id: &str, method: &str) {
-        let start = tokio::time::Instant::now();
-        while !self.methods_of(agent_id).iter().any(|m| m == method) {
-            assert!(
-                start.elapsed() < DELIVERY_TIMEOUT,
+        tokio::time::timeout(DELIVERY_TIMEOUT, async {
+            while !self.methods_of(agent_id).iter().any(|m| m == method) {
+                self.delivered.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
                 "{method} of {agent_id} was not delivered: {:?}",
                 self.methods_of(agent_id)
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        });
     }
 }
 
@@ -434,6 +460,135 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
             .success_or_dump()
     );
     callbacks.wait_for_method(&late_id, "increment").await;
+    Ok(())
+}
+
+#[test]
+#[timeout("20 minutes")]
+async fn component_processors_installed_from_a_file_package_deliver_each_invocation()
+-> anyhow::Result<()> {
+    let processor = fixture("oplog_processor_release.wasm");
+    let counters = fixture("it_agent_counters_release.wasm");
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let audit = Callbacks::start().await;
+    let metrics = Callbacks::start().await;
+
+    fs::create_dir_all(ctx.cwd_path_join("publisher"))?;
+    ctx.cd("publisher");
+    std::fs::copy(&processor, ctx.cwd_path_join("processor.wasm"))?;
+    pack_processor(&mut ctx, "1.0.0", "processor.tar").await;
+    ctx.cd("..");
+
+    fs::create_dir_all(ctx.cwd_path_join("installer"))?;
+    ctx.cd("installer");
+    std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            {environment}app: installer
+            components:
+              it:agent-counters:
+                componentWasm: component.wasm
+                plugins:
+                  - installationName: audit
+                    component: {PROCESSOR_COMPONENT}
+                    parameters:
+                      callback-url: {audit_url}
+                  - installationName: metrics
+                    component: {PROCESSOR_COMPONENT}
+                    parameters:
+                      callback-url: {metrics_url}
+        "#, environment = environment(versions::sdk::MANIFEST), audit_url = audit.url, metrics_url = metrics.url},
+    )?;
+    assert!(
+        ctx.cli(["install", "../publisher/processor.tar"])
+            .await
+            .success_or_dump()
+    );
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+
+    let installations = [("audit", &audit), ("metrics", &metrics)];
+    for (key, methods) in [
+        (
+            r#"Counter("component-installations")"#,
+            &["increment", "count"][..],
+        ),
+        (r#"Repository("component-installations")"#, &["list"][..]),
+    ] {
+        let created = json(&ctx, &[cmd::AGENT, cmd::CREATE, key, "--keyed"]).await;
+        let agent_id = created
+            .iter()
+            .find_map(|doc| doc["agentId"].as_str())
+            .expect("agent create reports the agent ID");
+        for &method in methods {
+            assert!(
+                ctx.cli([cmd::AGENT, cmd::INVOKE, key, method])
+                    .await
+                    .success_or_dump()
+            );
+            // Wait for delivery before the next invocation so the calls cannot share a batch.
+            for (_, callbacks) in installations {
+                callbacks.wait_for_method(agent_id, method).await;
+            }
+        }
+
+        // Any checkpoint before a captured batch was committed before the oplog read.
+        let deliveries = installations.map(|(name, callbacks)| {
+            let batches = callbacks.batches.lock().unwrap();
+            let batches = batches
+                .iter()
+                .filter(|batch| batch.source_worker_id == agent_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            (name, callbacks, batches)
+        });
+        let oplog = json(&ctx, &[cmd::AGENT, "oplog", key]).await;
+        let checkpoints = oplog
+            .iter()
+            .filter(|doc| doc["entry"]["type"] == "OplogProcessorCheckpoint")
+            .map(|doc| {
+                let PublicOplogEntry::OplogProcessorCheckpoint(checkpoint) =
+                    serde_json::from_value(doc["entry"].clone()).unwrap()
+                else {
+                    unreachable!("filtered checkpoint entry")
+                };
+                (doc["index"].as_u64().unwrap(), checkpoint)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let targets = deliveries.map(|(name, callbacks, batches)| {
+            let expected = std::iter::once("agent-initialization")
+                .chain(methods.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                Callbacks::methods(&batches),
+                expected,
+                "{name} delivery for {key}"
+            );
+            let mut end = 1;
+            for batch in batches {
+                let start = batch.first_entry_index;
+                // The executor need not forward a range that contains only checkpoints.
+                assert!(
+                    start >= end && checkpoints.range(end..start).count() as u64 == start - end,
+                    "{name} batch for {key} starts at {start}; expected {end} or a checkpoint-only gap"
+                );
+                end = start + batch.entry_count;
+            }
+            let checkpoint = checkpoints
+                .values()
+                .find(|checkpoint| checkpoint.plugin.installation_name == name)
+                .expect("installation checkpoint");
+            assert_eq!(checkpoint.plugin.parameters["callback-url"], callbacks.url);
+            checkpoint.target_agent_id
+        });
+        assert_ne!(
+            targets[0], targets[1],
+            "the named installations must use different processor agents"
+        );
+    }
     Ok(())
 }
 
