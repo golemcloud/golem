@@ -405,7 +405,10 @@ impl EphemeralCounter for EphemeralCounterImpl {
         let start = std::time::Instant::now();
         let client = CounterClient::upsert(gate);
         while client.count().await == 0 {
-            assert!(start.elapsed() < timeout, "not released in {timeout_millis} ms");
+            assert!(
+                start.elapsed() < timeout,
+                "not released in {timeout_millis} ms"
+            );
             let _ = quiet_busy_loop(500);
         }
         self.count += 1;
