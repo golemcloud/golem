@@ -6279,14 +6279,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     assert_eq!(executor.oplog_service_reads(&target.agent_id()), [window]);
 
     let read = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
             &component,
             &agent,
             "read_oplog_batch_size",
             data_value!(target.agent_id(), 1u64),
         )
-        .await?
-        .into_typed::<Result<Option<u64>, String>>()?;
+        .await?;
     assert_eq!(read, Ok(Some(100)));
     assert_eq!(
         executor.oplog_service_reads(&target.agent_id()),
@@ -6296,14 +6295,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     // The oplog starts at index 1, so a read from 0 reads the same window as a read from 1, and
     // the grant check of its batch covers exactly that window.
     let from_zero = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
             &component,
             &agent,
             "read_oplog_batch_size",
             data_value!(target.agent_id(), 0u64),
         )
-        .await?
-        .into_typed::<Result<Option<u64>, String>>()?;
+        .await?;
     assert_eq!(from_zero, Ok(Some(100)));
     assert_eq!(
         executor.oplog_service_reads(&target.agent_id()),
@@ -6315,14 +6313,13 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     let tip = executor.get_oplog_last_index(&target).await?;
     let reads = executor.oplog_service_reads(&target.agent_id()).len();
     let later = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Option<u64>, String>>(
             &component,
             &agent,
             "read_oplog_batch_size",
             data_value!(target.agent_id(), 51u64),
         )
-        .await?
-        .into_typed::<Result<Option<u64>, String>>()?;
+        .await?;
     assert_eq!(
         executor.oplog_service_reads(&target.agent_id())[reads..],
         [(OplogIndex::from_u64(51), tip - 50)]
@@ -6378,9 +6375,8 @@ async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
         .await?;
     wait_for_successful_updates(1).await?;
     let set = executor
-        .invoke_and_await_agent(&updated, &target_agent, "set", data_value!(7u64))
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&updated, &target_agent, "set", data_value!(7u64))
+        .await?;
     assert_eq!(set, 7);
     let without_set = executor
         .update_component(&updated.id, "it_agent_update_v2_release")
@@ -6402,16 +6398,10 @@ async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
     let reader = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission(
-                    "oplog(?env/*/*) @ * : read : *",
-                )?);
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+        .grant(
+            "GolemHostApi",
+            parse_grants(&["oplog(?env/*/*) @ * : read : *"]),
+        )
         .store()
         .await?;
     let reader_agent = agent_key!("GolemHostApi", "later-oplog-batch-reader");
@@ -6426,14 +6416,13 @@ async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
         .start_agent(&reader.id, reader_agent.clone())
         .await?;
     let outputs = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
             &reader,
             &reader_agent,
             "read_oplog_method_outputs",
             data_value!(target.agent_id(), start.as_u64()),
         )
-        .await?
-        .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
+        .await?;
     assert_eq!(outputs, Ok(vec![("set".to_string(), vec![7])]));
 
     let first_pending_update = oplog
@@ -6450,14 +6439,13 @@ async fn a_later_guest_oplog_batch_decodes_with_the_revision_at_its_start(
         )
         .await?;
     let outputs_after_revert = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
             &reader,
             &reader_agent,
             "read_oplog_method_outputs",
             data_value!(target.agent_id(), start.as_u64()),
         )
-        .await?
-        .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
+        .await?;
     assert_eq!(
         outputs_after_revert,
         Ok(vec![("set".to_string(), vec![7])]),
@@ -6567,27 +6555,25 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
     for (name, grants) in [
         (
             "divergence-ungranted",
-            &["start=1:end=100", "start=201:end=300"][..],
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+            ][..],
         ),
         (
             "divergence-granted",
-            &["start=1:end=100", "start=201:end=300", "start=150:end=150"][..],
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+                "oplog(?env/*/*) @ * : read : start=150:end=150",
+            ][..],
         ),
     ] {
         let reader = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .name(name)
             .without_default_host_permissions("GolemHostApi")
-            .try_update_agent_provision_config("GolemHostApi", |config| {
-                for grant in grants {
-                    config.initial_permissions.lower_bound.positive.push(
-                        parse_polymorphic_permission(&format!(
-                            "oplog(?env/*/*) @ * : read : {grant}"
-                        ))?,
-                    );
-                }
-                Ok::<_, golem_common::model::card::CardParseError>(())
-            })?
+            .grant("GolemHostApi", parse_grants(grants))
             .store()
             .await?;
         let reader_agent = agent_key!("GolemHostApi", name);
@@ -6604,27 +6590,25 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let search = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>>(
                 &reader,
                 &reader_agent,
                 "search_oplog_divergence_requests",
                 data_value!(target.agent_id(), "failed-update"),
             )
-            .await?
-            .into_typed::<Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>>()?;
+            .await?;
         let search_read_the_start = executor.oplog_service_reads(&target.agent_id())[reads..]
             .contains(&(divergence_index, 1));
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let batch = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>>(
                 &reader,
                 &reader_agent,
                 "read_oplog_divergence_requests",
                 data_value!(target.agent_id(), 201u64),
             )
-            .await?
-            .into_typed::<Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>>()?;
+            .await?;
         let batch_read_the_start = executor.oplog_service_reads(&target.agent_id())[reads..]
             .contains(&(divergence_index, 1));
         results.push((
@@ -6731,27 +6715,25 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
     for (name, grants) in [
         (
             "owner-ungranted",
-            &["start=1:end=100", "start=201:end=300"][..],
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+            ][..],
         ),
         (
             "owner-granted",
-            &["start=1:end=100", "start=201:end=300", "start=150:end=150"][..],
+            &[
+                "oplog(?env/*/*) @ * : read : start=1:end=100",
+                "oplog(?env/*/*) @ * : read : start=201:end=300",
+                "oplog(?env/*/*) @ * : read : start=150:end=150",
+            ][..],
         ),
     ] {
         let reader = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .name(name)
             .without_default_host_permissions("GolemHostApi")
-            .try_update_agent_provision_config("GolemHostApi", |config| {
-                for grant in grants {
-                    config.initial_permissions.lower_bound.positive.push(
-                        parse_polymorphic_permission(&format!(
-                            "oplog(?env/*/*) @ * : read : {grant}"
-                        ))?,
-                    );
-                }
-                Ok::<_, golem_common::model::card::CardParseError>(())
-            })?
+            .grant("GolemHostApi", parse_grants(grants))
             .store()
             .await?;
         let reader_agent = agent_key!("GolemHostApi", name);
@@ -6768,27 +6750,25 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let search = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<Vec<(u64, Vec<u64>)>>, String>>(
                 &reader,
                 &reader_agent,
                 "search_oplog_attributions",
                 data_value!(target.agent_id(), "owned-entry"),
             )
-            .await?
-            .into_typed::<Result<Option<Vec<(u64, Vec<u64>)>>, String>>()?;
+            .await?;
         let search_read_the_owner =
             executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let batch = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Option<u64>, String>>(
                 &reader,
                 &reader_agent,
                 "read_oplog_batch_size",
                 data_value!(target.agent_id(), 201u64),
             )
-            .await?
-            .into_typed::<Result<Option<u64>, String>>()?;
+            .await?;
         let batch_read_the_owner =
             executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
         results.push((
@@ -6899,9 +6879,8 @@ async fn oplog_reads_decode_the_entries_around_a_revert_with_the_revision_that_t
     };
     let set = async |value: u64| {
         executor
-            .invoke_and_await_agent(&component, &target_agent, "set", data_value!(value))
-            .await?
-            .into_typed::<u64>()
+            .invoke_and_await_typed::<u64>(&component, &target_agent, "set", data_value!(value))
+            .await
     };
 
     let before_first_update = OplogIndex::from_u64(executor.get_oplog_last_index(&target).await?);
@@ -6958,16 +6937,10 @@ async fn oplog_reads_decode_the_entries_around_a_revert_with_the_revision_that_t
     let reader = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .without_default_host_permissions("GolemHostApi")
-        .try_update_agent_provision_config("GolemHostApi", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(parse_polymorphic_permission(
-                    "oplog(?env/*/*) @ * : read : *",
-                )?);
-            Ok::<_, golem_common::model::card::CardParseError>(())
-        })?
+        .grant(
+            "GolemHostApi",
+            parse_grants(&["oplog(?env/*/*) @ * : read : *"]),
+        )
         .store()
         .await?;
     let reader_agent = agent_key!("GolemHostApi", "reverted-oplog-reader");
@@ -6984,14 +6957,13 @@ async fn oplog_reads_decode_the_entries_around_a_revert_with_the_revision_that_t
     let mut guest = Vec::new();
     for from in starts {
         let outputs = executor
-            .invoke_and_await_agent(
+            .invoke_and_await_typed::<Result<Vec<(String, Vec<u64>)>, String>>(
                 &reader,
                 &reader_agent,
                 "read_oplog_method_outputs",
                 data_value!(target.agent_id(), from.as_u64()),
             )
-            .await?
-            .into_typed::<Result<Vec<(String, Vec<u64>)>, String>>()?;
+            .await?;
         guest.push((from, outputs));
     }
 
