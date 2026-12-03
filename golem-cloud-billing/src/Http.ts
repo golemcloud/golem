@@ -59,7 +59,8 @@ export const CHECKOUT_REUSE_MS = 60 * 60 * 1000
 
 /**
  * How long a settlement checkout that Polar reports `succeeded` sends a click to the payment
- * notice while the webhook of its settlement order has not come.
+ * notice while the webhook of its settlement order has not come, so while the app has not handled
+ * it.
  */
 export const SETTLEMENT_CHECKOUT_LOOKBACK_MS = 2 * 24 * 60 * 60 * 1000
 
@@ -144,6 +145,9 @@ export const routes = HttpRouter.use((router) =>
     const home = new URL("/", config.baseUrl).href
     // The query parameter of the page after a settlement: the IDs of the orders that it pays.
     const settlementOrdersParam = "settlement_orders"
+    // The query parameter of the page while an earlier settlement checkout is open whose terms the
+    // account no longer owes: when Polar stops taking its payment, in milliseconds since the epoch.
+    const settlementOpenUntilParam = "settlement_open_until"
 
     // The settlement that the account can pay, from the subscriptions and unpaid orders in the
     // database, never from the request, and the IDs of the unpaid orders.
@@ -262,6 +266,9 @@ export const routes = HttpRouter.use((router) =>
         // only while one of those orders is unpaid. Then it shows the plan and any remaining debt.
         const paidOrderIds = (params.get(settlementOrdersParam) ?? "").split(",").filter((id) => id !== "")
         const settlementPending = debt !== undefined && paidOrderIds.some((id) => debt.unpaidOrderIds.includes(id))
+        const openUntil = Number(params.get(settlementOpenUntilParam) ?? Number.NaN)
+        const settlementOpenUntil =
+          Number.isFinite(openUntil) && openUntil > Date.now() ? new Date(openUntil) : undefined
         const limits: AccountLimits | undefined =
           plan === "paid" || plan === "free" || plan === "default"
             ? yield* registry.getLimits(user.golemToken, user.golemAccountId).pipe(
@@ -289,6 +296,7 @@ export const routes = HttpRouter.use((router) =>
             settlement,
             planAfterSettlement: debt?.planAfterSettlement,
             settlementPending,
+            settlementOpenUntil,
             cliCommand,
             limits,
             monthlyPrices: config.monthlyPrices,
@@ -550,14 +558,26 @@ export const routes = HttpRouter.use((router) =>
               url.searchParams.set(settlementOrdersParam, orderIds.join(","))
               return url.href
             }
-            // A settlement checkout follows the checkout of the paid product: the route records it
-            // under the lock of the account and sends its URL only after the deletion hold of the
-            // checkout is in the registry. The route reads each settlement checkout of the account
-            // whose status can change. While Polar has the payment of one that pays an order that
-            // the account still owes, each click goes to the payment notice. While one is open, each
-            // click goes back to it, also when the account owes more orders now, so that two
-            // checkouts never take a payment for the same order. A failed payment makes the checkout
-            // `open` again.
+            const openUntilUrl = (expiresAt: Date) => {
+              const url = new URL(home)
+              url.searchParams.set(settlementOpenUntilParam, String(expiresAt.getTime()))
+              return url.href
+            }
+            // Polar has no API that closes a checkout, so a settlement checkout takes payments until
+            // Polar expires it. The route keeps at most one settlement checkout of the account that
+            // can take a payment, and records it under the lock of the account. It sends the URL
+            // only after the deletion hold of the checkout is in the registry. At each click, the
+            // route reads each settlement checkout of the account whose status can change:
+            //
+            // - While Polar has the payment of one, and the webhook of its settlement order has not
+            //   come, the click goes to the payment notice.
+            // - While one is open, the click goes back to it when it pays the same orders with the
+            //   same amount and currency as the offer. Otherwise the click goes to a notice until
+            //   Polar expires it, and the route starts no checkout, so that two checkouts never
+            //   take a payment for the same order, and the person never pays a stale amount.
+            // - Otherwise the route creates a settlement checkout of the offer.
+            //
+            // A failed payment makes the checkout `open` again.
             const started = yield* subscriptions.withAccountLock(
               accountId,
               Effect.gen(function* () {
@@ -583,29 +603,36 @@ export const routes = HttpRouter.use((router) =>
                       Effect.map((session) => ({ checkout, session }))
                     )
                 )
-                const paysOwed = (checkout: { readonly orderIds?: ReadonlyArray<string> }) =>
-                  (checkout.orderIds ?? []).some((orderId) => owedIds.includes(orderId))
                 const paid =
-                  known.find((checkout) => checkout.status === "succeeded" && paysOwed(checkout)) ??
-                  read.find(
-                    ({ checkout, session }) =>
-                      (session.status === "confirmed" || session.status === "succeeded") && paysOwed(checkout)
-                  )?.checkout
+                  known.find((checkout) => checkout.status === "succeeded") ??
+                  read.find(({ session }) => session.status === "confirmed" || session.status === "succeeded")?.checkout
                 if (paid !== undefined) {
-                  return { paid: paid.orderIds ?? [], reasons: yield* settlement.reconcile(accountId, now) }
+                  return { paid: paid.orderIds, reasons: yield* settlement.reconcile(accountId, now) }
                 }
                 // `read` keeps the order of `known`, by expiry.
-                const open = read
-                  .filter(
-                    ({ session }) =>
-                      session.status === "open" && session.expiresAt.getTime() > now.getTime() + CHECKOUT_REUSE_MS
+                const open = read.filter(({ session }) => session.status === "open")
+                const same = open.find(
+                  ({ checkout }) =>
+                    checkout.currency === offer.currency &&
+                    checkout.amount === offer.amount &&
+                    checkout.orderIds.length === owedIds.length &&
+                    owedIds.every((orderId) => checkout.orderIds.includes(orderId))
+                )
+                if (same === undefined && open.length > 0) {
+                  const stale = open.at(-1)!
+                  yield* Effect.logWarning("Refused a settlement while an earlier settlement checkout is open").pipe(
+                    Effect.annotateLogs({
+                      golemAccountId: accountId,
+                      checkoutId: stale.checkout.checkoutId,
+                      orderIds: stale.checkout.orderIds.join(","),
+                      offeredOrderIds: owedIds.join(",")
+                    })
                   )
-                  .at(-1)
+                  return { openUntil: stale.session.expiresAt }
+                }
                 let url: string
-                let orderIds: ReadonlyArray<string>
-                if (open !== undefined) {
-                  url = open.session.url
-                  orderIds = open.checkout.orderIds ?? []
+                if (same !== undefined) {
+                  url = same.session.url
                 } else {
                   const session = yield* polar.createSettlementCheckout({
                     productId: config.polar.settlementProductId,
@@ -623,6 +650,8 @@ export const routes = HttpRouter.use((router) =>
                     checkoutId: session.id,
                     accountId,
                     orderIds: owedIds,
+                    currency: offer.currency,
+                    amount: offer.amount,
                     expiresAt: session.expiresAt
                   })
                   yield* Effect.logInfo("Started a settlement of paid overage").pipe(
@@ -635,9 +664,8 @@ export const routes = HttpRouter.use((router) =>
                     })
                   )
                   url = session.url
-                  orderIds = owedIds
                 }
-                return { url, orderIds, reasons: yield* settlement.reconcile(accountId, now) }
+                return { url, orderIds: owedIds, reasons: yield* settlement.reconcile(accountId, now) }
               })
             )
             if (started.refused === true) {
@@ -646,6 +674,9 @@ export const routes = HttpRouter.use((router) =>
             if (started.paid !== undefined) {
               // Polar has the payment of a settlement, also from another tab; the page waits for it.
               return HttpServerResponse.redirect(pendingUrl(started.paid), { status: 303 })
+            }
+            if (started.openUntil !== undefined) {
+              return HttpServerResponse.redirect(openUntilUrl(started.openUntil), { status: 303 })
             }
             const { url, orderIds, reasons } = started
             if (reasons === "deleted" || !reasons.includes("openSettlement")) {

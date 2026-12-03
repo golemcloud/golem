@@ -137,6 +137,19 @@ export interface Checkout {
   readonly expiresAt: Date
 }
 
+/** A settlement checkout of the settlement route, with the terms of its payment. */
+export interface SettlementCheckout extends Checkout {
+  readonly orderIds: ReadonlyArray<string>
+  readonly currency: Currency
+  /** The amount that the checkout charges, in the minor unit of `currency`. */
+  readonly amount: number
+  /**
+   * The webhook of its settlement order came, and the app recorded the settlement of its orders
+   * or refused the payment. Polar takes no payment more for it.
+   */
+  readonly handled: boolean
+}
+
 /** A failed query of the subscription tables. */
 export class SubscriptionsError extends Data.TaggedError("SubscriptionsError")<{
   readonly reason: string
@@ -246,19 +259,22 @@ export interface SubscriptionsShape {
     readonly checkoutId: string
     readonly accountId: string
     readonly orderIds: ReadonlyArray<string>
+    readonly currency: Currency
+    readonly amount: number
     readonly expiresAt: Date
   }) => Effect.Effect<void, SubscriptionsError>
   /**
    * The settlement checkouts of the account that are `open` or `confirmed`, or `succeeded` within
-   * `succeededSince`, by expiry.
+   * `succeededSince` and not handled, by expiry.
    */
   readonly settlementCheckouts: (
     accountId: string,
     succeededSince: Date
-  ) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
+  ) => Effect.Effect<ReadonlyArray<SettlementCheckout>, SubscriptionsError>
   /**
-   * Records that Polar has the payment of the settlement checkouts of the account that pay exactly
-   * `orderIds`: the webhook of their settlement order came.
+   * Records that the webhook of the settlement order of the account that pays exactly `orderIds`
+   * came: Polar has the payment of its settlement checkout, and the app handles it. The checkout is
+   * `succeeded` and handled, also when the app then refuses the payment.
    */
   readonly finishSettlementCheckouts: (
     accountId: string,
@@ -371,9 +387,12 @@ export const tables = `
     checkout_id TEXT PRIMARY KEY,
     account_id UUID NOT NULL,
     order_ids TEXT[] NOT NULL,
+    currency TEXT NOT NULL,
+    amount BIGINT NOT NULL,
     status TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     read_at TIMESTAMPTZ,
+    handled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
   );
   CREATE INDEX IF NOT EXISTS settlement_checkouts_account ON settlement_checkouts (account_id);
@@ -552,6 +571,24 @@ interface CheckoutRow {
 
 const checkoutColumns = "checkout_id, account_id::text AS account_id, status, expires_at, NULL::text[] AS order_ids"
 const settlementCheckoutColumns = "checkout_id, account_id::text AS account_id, status, expires_at, order_ids"
+
+interface SettlementCheckoutRow extends CheckoutRow {
+  readonly order_ids: ReadonlyArray<string>
+  readonly currency: Currency
+  readonly amount: number
+  readonly handled: boolean
+}
+
+const fromSettlementCheckoutRow = (row: SettlementCheckoutRow): SettlementCheckout => ({
+  checkoutId: row.checkout_id,
+  accountId: row.account_id,
+  status: row.status,
+  expiresAt: row.expires_at,
+  orderIds: row.order_ids,
+  currency: row.currency,
+  amount: row.amount,
+  handled: row.handled
+})
 
 const fromCheckoutRow = (row: CheckoutRow): Checkout => ({
   checkoutId: row.checkout_id,
@@ -785,27 +822,31 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
       readonly checkoutId: string
       readonly accountId: string
       readonly orderIds: ReadonlyArray<string>
+      readonly currency: Currency
+      readonly amount: number
       readonly expiresAt: Date
     }) =>
       query(
-        `INSERT INTO settlement_checkouts (checkout_id, account_id, order_ids, status, expires_at)
-         VALUES ($1, $2, $3, 'open', $4)`,
-        [checkout.checkoutId, checkout.accountId, checkout.orderIds, checkout.expiresAt]
+        `INSERT INTO settlement_checkouts (checkout_id, account_id, order_ids, currency, amount, status, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'open', $6)`,
+        [checkout.checkoutId, checkout.accountId, checkout.orderIds, checkout.currency, checkout.amount, checkout.expiresAt]
       ).pipe(Effect.asVoid)
 
     const settlementCheckouts = (accountId: string, succeededSince: Date) =>
-      query<CheckoutRow>(
-        `SELECT ${settlementCheckoutColumns} FROM settlement_checkouts c
+      query<SettlementCheckoutRow>(
+        `SELECT ${settlementCheckoutColumns}, currency, amount::int AS amount, handled_at IS NOT NULL AS handled
+           FROM settlement_checkouts c
           WHERE c.account_id = $1
-            AND (${unfinishedSettlement("c")} OR (c.status = 'succeeded' AND c.created_at >= $2))
+            AND (${unfinishedSettlement("c")}
+                 OR (c.status = 'succeeded' AND c.handled_at IS NULL AND c.created_at >= $2))
           ORDER BY c.expires_at`,
         [accountId, succeededSince]
-      ).pipe(Effect.map((result) => result.rows.map(fromCheckoutRow)))
+      ).pipe(Effect.map((result) => result.rows.map(fromSettlementCheckoutRow)))
 
     const finishSettlementCheckouts = (accountId: string, orderIds: ReadonlyArray<string>) =>
       query(
-        `UPDATE settlement_checkouts SET status = 'succeeded'
-          WHERE account_id = $1 AND ${unfinishedSettlement("settlement_checkouts")}
+        `UPDATE settlement_checkouts SET status = 'succeeded', handled_at = clock_timestamp()
+          WHERE account_id = $1 AND handled_at IS NULL AND status IN ('open', 'confirmed', 'succeeded')
             AND order_ids @> $2 AND order_ids <@ $2`,
         [accountId, orderIds]
       ).pipe(Effect.asVoid)

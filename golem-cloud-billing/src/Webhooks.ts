@@ -220,8 +220,9 @@ export const makeHandler = Effect.gen(function* () {
     return subscriptions.withAccountLock(
       accountId,
       Effect.gen(function* () {
-        // Polar has the payment, so the settlement checkout of these orders takes no payment more,
-        // also when the app settles nothing with it below.
+        // Polar has the payment, so the settlement checkout of these orders takes no payment more.
+        // The app handles it here, also when it refuses the payment below, so that the settlement
+        // route no longer waits for this webhook and offers a new checkout of the debt.
         yield* subscriptions.finishSettlementCheckouts(accountId, listed)
         const accountSubscriptions = yield* subscriptions.ofAccount(accountId, config.polar.productId)
         const unpaid = yield* subscriptions.unpaidOrders(accountId, config.polar.productId)
