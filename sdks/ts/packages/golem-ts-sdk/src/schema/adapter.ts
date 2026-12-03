@@ -55,7 +55,12 @@ export function compileSchema(
   schema: unknown,
   options?: { readonly config?: boolean },
 ): SchemaCodec {
-  const codec = compileSchemaWith(schema, new RecursionRegistry(options?.config), options);
+  return finishSchemaCompilation(
+    compileSchemaWith(schema, new RecursionRegistry(options?.config), options),
+  );
+}
+
+function finishSchemaCompilation(codec: SchemaCodec): SchemaCodec {
   const errors = validateSchemaGraph(codec.graph);
   if (errors.length) throw new SchemaCompilationError(errors);
   return freezeSchemaCodec(
@@ -72,15 +77,19 @@ function compileSchemaWith(
   schema: unknown,
   registry: RecursionRegistry,
   options?: { readonly config?: boolean },
+  secretPayload = false,
 ): SchemaCodec {
   const children: SchemaCodec[] = [];
   const recurse = (child: unknown): SchemaCodec => {
-    const codec = compileSchemaWith(child, registry, options);
+    const codec = compileSchemaWith(child, registry, options, secretPayload);
     children.push(codec);
     return codec;
   };
-  const finish = (codec: SchemaCodec): SchemaCodec =>
-    options?.config ? collectConfigDefault(codec, children) : codec;
+  const finish = (codec: SchemaCodec): SchemaCodec => {
+    if (secretPayload && codec.configDefault !== undefined)
+      throw new TypeError('Secret config cannot have a code default');
+    return options?.config ? collectConfigDefault(codec, children) : codec;
+  };
 
   // Markers carry a hidden `WIT_MARKER` brand (a `SchemaCodec`-builder) so users
   // can express WIT kinds Standard Schema can't. Intercept them BEFORE the
@@ -88,7 +97,11 @@ function compileSchemaWith(
   if (isMarkerSchema(schema)) {
     if (options?.config && isSecretMarker(schema)) {
       return withSourceSchema(
-        schema[WIT_MARKER]((inner) => compileSchema(inner)),
+        schema[WIT_MARKER]((inner) =>
+          finishSchemaCompilation(
+            compileSchemaWith(inner, new RecursionRegistry(), undefined, true),
+          ),
+        ),
         schema,
       );
     }

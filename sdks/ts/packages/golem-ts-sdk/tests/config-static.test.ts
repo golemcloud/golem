@@ -480,9 +480,15 @@ describe('static config', () => {
 
   it('preserves ordinary Secret payload wrappers without running defaults or transforms', () => {
     const callback = vi.fn(() => 'fallback');
+    const Node: z.ZodType = z.lazy(() =>
+      z.object({ children: z.array(Node), label: z.string().default(callback) }),
+    );
     for (const payload of [
       z.string().default(callback),
       z.string().transform(callback),
+      z.object({ label: z.string().default(callback), value: z.string().transform(callback) }),
+      Node,
+      s.multimodal([{ name: 'text', schema: z.string().default(callback) }]),
       valibot.fallback(valibot.string(), callback),
       valibot.pipe(valibot.string(), valibot.transform(callback)),
     ]) {
@@ -492,6 +498,35 @@ describe('static config', () => {
       expect(secret.codec.graph).toEqual(compileSchema(payload).graph);
     }
     expect(callback).not.toHaveBeenCalled();
+  });
+
+  it('rejects SDK defaults anywhere inside ordinary Secret payload codecs', () => {
+    const defaulted = s.default(z.string(), 'dev-key');
+    const Node: z.ZodType = z.lazy(() => z.object({ children: z.array(Node), user: defaulted }));
+    for (const payload of [
+      s.multimodal([{ name: 'text', schema: defaulted }]),
+      defaulted,
+      z.object({ user: defaulted }),
+      s.option(defaulted),
+      z.array(defaulted),
+      s.tuple([z.string(), defaulted]),
+      z.map(defaulted, z.string()),
+      z.map(z.string(), defaulted),
+      s.result(defaulted, z.string()),
+      s.result(z.string(), defaulted),
+      s.variant({ empty: undefined, present: defaulted }),
+      s.union([
+        { tag: 'plain', schema: z.string(), discriminator: { tag: 'prefix', val: 'plain:' } },
+        { tag: 'defaulted', schema: defaulted, discriminator: { tag: 'prefix', val: 'key:' } },
+      ]),
+      Node,
+    ]) {
+      const ordinary = compileSchema(payload).graph;
+      expect(() => compileConfig({ token: s.secret(payload) })).toThrow(
+        'Secret config cannot have a code default',
+      );
+      expect(compileSchema(payload).graph).toEqual(ordinary);
+    }
   });
 
   it('projects root and nested examples at the exported config boundary without native execution', () => {
@@ -1383,6 +1418,44 @@ describe('static config', () => {
     expect(() =>
       compileConfig({ value: s.default(record, [['valid', { count: 2, label: 'ready' }]]) }),
     ).not.toThrow();
+  });
+
+  it('preserves recursive definitions through collapsed Zod option wrappers', () => {
+    const Node: z.ZodType = z.object({ child: z.lazy(() => Node) }).optional();
+    for (const schema of [Node.optional(), Node.nullable().optional()]) {
+      const [declaration] = compileConfig({ value: schema });
+      expect(declaration.graph.root.body.tag).toBe('option');
+      const value = { child: { child: undefined } };
+      expect(declaration.codec.fromValue(declaration.codec.toValue(value))).toEqual(value);
+      expect(declaration.codec.fromValue(declaration.codec.toValue(undefined))).toBeUndefined();
+    }
+  });
+
+  it('retains checks on every collapsed Zod option wrapper', () => {
+    const refined = z
+      .string()
+      .nullable()
+      .refine((value) => value === null || value.length > 3);
+    for (const schema of [refined.optional(), refined.optional().nullable().optional()]) {
+      expect(() => compileConfig({ value: s.default(schema, 'x') })).toThrow(
+        /Invalid static config default/,
+      );
+      const [declaration] = compileConfig({ value: s.default(schema, 'ready') });
+      expect(declaration.graph.root.body.tag).toBe('option');
+      expect(declaration.graph).toEqual(compileSchema(schema).graph);
+      expect(declaration.codec.fromValue(declaration.defaultValue!)).toBe('ready');
+      expect(() => compileConfig({ value: s.default(schema, null) })).not.toThrow();
+    }
+  });
+
+  it('rejects transformations on every collapsed Zod option wrapper without running them', () => {
+    const callback = vi.fn((value: string | null) => value?.trim() ?? null);
+    const transformed = z.string().nullable().overwrite(callback);
+    for (const schema of [transformed.optional(), transformed.optional().nullable().optional()]) {
+      expect(() => compileConfig({ value: schema })).toThrow(/transformations|overwrites/);
+      expect(() => compileSchema(schema)).not.toThrow();
+    }
+    expect(callback).not.toHaveBeenCalled();
   });
 
   it('retains checks and rejects opaque defaults on collapsed Valibot option wrappers', () => {

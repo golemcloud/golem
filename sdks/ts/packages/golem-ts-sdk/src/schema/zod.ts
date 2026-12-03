@@ -232,6 +232,18 @@ function validateConfigContainer(schema: any, value: unknown): void {
   }
 }
 
+function rejectConfigTransformations(schema: any): void {
+  const def = schema._zod?.def ?? schema._def;
+  for (const check of def.checks ?? []) {
+    if (
+      check._zod?.def.check === 'overwrite' ||
+      ['trim', 'toLowerCase', 'toUpperCase'].includes(check.kind)
+    ) {
+      throw new TypeError('Static config cannot use Zod transformations or overwrites');
+    }
+  }
+}
+
 const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
   const validateContainer = context?.config
     ? (value: unknown) => validateConfigContainer(schema, value)
@@ -271,17 +283,7 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     );
   }
 
-  if (context?.config) {
-    const def = (schema as any)._zod?.def ?? (schema as any)._def;
-    for (const check of def.checks ?? []) {
-      if (
-        check._zod?.def.check === 'overwrite' ||
-        ['trim', 'toLowerCase', 'toUpperCase'].includes(check.kind)
-      ) {
-        throw new TypeError('Static config cannot use Zod transformations or overwrites');
-      }
-    }
-  }
+  if (context?.config) rejectConfigTransformations(schema);
 
   if (kind === 'lazy') {
     // `z.lazy(() => S)` defers to its (stable) inner schema. Recursion is handled
@@ -295,9 +297,14 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     let mode = kind as 'optional' | 'nullable' | 'nullish';
     let valueSchema = inner;
     let nested = normalize(valueSchema);
+    const wrappers = context?.config ? [{ schema, kind }] : [];
     // Zod represents nullish values with adjacent optional/nullable wrappers,
     // not distinct nested option states.
     while (OPTIONAL.has(nested.kind)) {
+      if (context?.config) {
+        rejectConfigTransformations(valueSchema);
+        wrappers.push({ schema: valueSchema, kind: nested.kind });
+      }
       if (nested.kind !== kind) mode = 'nullish';
       valueSchema = nested.inner;
       nested = normalize(valueSchema);
@@ -310,7 +317,17 @@ const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
       ((value === null || value === undefined) && innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
-      validateConfigContainer: validateContainer,
+      validateConfigContainer: context?.config
+        ? (value) => {
+            let last = 0;
+            while (
+              last + 1 < wrappers.length &&
+              value !== (wrappers[last].kind === 'nullable' ? null : undefined)
+            )
+              last++;
+            for (; last >= 0; last--) validateConfigContainer(wrappers[last].schema, value);
+          }
+        : undefined,
       optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
