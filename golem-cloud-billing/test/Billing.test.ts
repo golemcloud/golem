@@ -2211,6 +2211,30 @@ describe("Polar billing", () => {
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(2)
     })
 
+    it("keeps a click on the payment notice when the webhook of a settlement order fails before it records the settlement", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
+      const schema = config.db.schema
+      await pool.query(`REVOKE INSERT ON "${schema}".overage_settlements FROM "${registry.roles.web}"`)
+      let failed: Response
+      try {
+        failed = await deliver("order.paid", settlementOrder(accountId))
+      } finally {
+        await pool.query(`GRANT INSERT ON "${schema}".overage_settlements TO "${registry.roles.web}"`)
+      }
+      expect(failed.status).toBe(500)
+
+      const response = await postSettle(jar)
+
+      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_orders=order_1`)
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+      await deliver("order.paid", settlementOrder(accountId))
+      expect(await settledOrders()).toHaveLength(1)
+      expect(upstreams.planOf(accountId).planId).toBe(freePlanId)
+    })
+
     it("shows the page with a settlement_open_until out of the range of a date", async () => {
       const { jar, accountId } = await signedIn()
       await unpaidAfterEnd(accountId)
