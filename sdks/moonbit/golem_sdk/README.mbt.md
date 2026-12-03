@@ -101,7 +101,11 @@ A constructor or method reads who is calling from an `@agents.InvocationContext`
 supplies it; it is not part of the input schema, and callers do not pass it.
 
 ```moonbit nocheck
-pub fn MyAgent::who_am_i(self : Self, ctx : @agents.InvocationContext) -> String {
+///|
+pub fn MyAgent::who_am_i(
+  self : Self,
+  ctx : @agents.InvocationContext,
+) -> String {
   // A signed-in user prints as `user ("<issuer>","<subject>")`, never with its claims.
   ctx.caller().original.to_string()
 }

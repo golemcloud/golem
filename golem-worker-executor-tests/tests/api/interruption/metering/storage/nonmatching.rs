@@ -1,5 +1,4 @@
 use super::*;
-use golem_worker_executor_test_utils::callers;
 use pretty_assertions::assert_eq;
 use test_r::test;
 
@@ -44,56 +43,27 @@ async fn nonmatching_storage(
         available_ephemeral_storage_byte_seconds: u64::MAX,
         available_ephemeral_storage_byte_nanoseconds_remainder: 0,
     };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = ResourceUsageMeteringConfig {
-        compute: false,
-        memory: false,
-        filesystem: true,
-    };
-    let shutdown = CancellationToken::new();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            config.filesystem_storage.mode = filesystem.clone().unwrap();
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Storage)
+        .managed_filesystem()
+        .policy(policy.clone())
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
+    let QuotaHarness {
+        context,
+        registry,
+        limits,
+        executor,
+        ..
+    } = &quota;
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .seed_agent(
+            &component,
             agent_key!("Networking", "nonmatching-storage-seed"),
         )
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while seed.eviction_class().await.is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed permit release")?;
+    wait_evictable(&seed, "seed permit release").await?;
     let durable = mode == AgentMode::Durable;
     let other = if durable {
         AgentMode::Ephemeral
@@ -106,39 +76,14 @@ async fn nonmatching_storage(
         agent_key!("EphemeralNetworking", "nonmatching-storage")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "tcp_collect_p3",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "tcp_collect_p3",
-        ),
-        Some(mode),
-    )
-    .await?;
-    let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
+        .await?;
+    let worker = &target.worker;
+    let owned = &target.owned;
+    let (flushed, mut flushes) = unbounded_channel();
     let usage_source: Arc<dyn ResourceUsageFlusher> = Arc::new(ObservedUsageFlusher {
-        owner: Arc::downgrade(&worker),
+        owner: Arc::downgrade(worker),
         send: flushed,
     });
     worker
@@ -147,42 +92,28 @@ async fn nonmatching_storage(
     let mut capacity_updates = limits
         .subscribe_capacity_updates_for_test(context.account_id)
         .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "tcp_collect_p3",
-                    data_value!(port),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(port))
                 .await
         }
     }));
-    let (mut socket, _) =
-        tokio::time::timeout(Duration::from_secs(30), listener.accept()).await??;
-    let chunk = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            executor.commit_oplog(&id).await?;
-            let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            if let Some(entry) = entries.iter().find(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name == "sockets::types::tcp-socket::receive-chunk")
-            }) {
-                return Ok::<_, anyhow::Error>(entry.oplog_index);
-            }
-            tokio::task::yield_now().await;
-        }
+    let (mut socket, _) = within(SETTLE_TIMEOUT, "the TCP connection", listener.accept()).await??;
+    let chunk = spin_until(GATE_TIMEOUT, "open receive chunk", move || async move {
+        let entries = executor.committed_oplog(owned).await?;
+        Ok(match entries.starts_of(CHUNK_FUNCTION).first() {
+            Some(entry) => Ok(entry.oplog_index),
+            None => Err("no receive chunk yet".to_string()),
+        })
     })
-    .await
-    .context("open receive chunk")??;
+    .await?;
     let initial_revision = registry.current_limits().monthly_policy_revision;
     let initial_period = policy.period;
     let mut next_flush = async |revision| {
@@ -193,44 +124,41 @@ async fn nonmatching_storage(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(35), next_flush(initial_revision))
-        .await
-        .context("initial usage flush")??;
-    let oplog = worker.all().oplog_service();
-    let read_stored = async || {
-        let last = oplog.get_last_index(&owned, mode, None).await?;
-        oplog
-            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None)
-            .await
-    };
-    let prefix = read_stored().await?;
-    let prefix_last = *prefix
-        .last_key_value()
-        .context("committed invocation prefix is empty")?
-        .0;
+    within(
+        STORAGE_FLUSH_TIMEOUT,
+        "initial usage flush",
+        next_flush(initial_revision),
+    )
+    .await??;
+    let prefix = target.stored_oplog().await?;
+    ensure!(!prefix.is_empty(), "committed invocation prefix is empty");
     let mut raw = worker.raw_interrupt_for_test();
     let account = limits.initialize_account(context.account_id).await?;
     assert!(!account.monthly_capacity_is_exhausted_for_test(mode));
     assert!(!account.monthly_capacity_is_exhausted_for_test(other));
 
-    allocate_storage(&owned).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
+    allocate_storage(owned).await?;
+    spin_until(
+        GATE_TIMEOUT,
+        "positive managed XFS storage usage",
+        move || async move {
             limits.run_batch_for_test().await;
-            if registry.applied_updates().iter().any(|update| {
-                if durable {
-                    update.durable_storage_byte_seconds_delta > 0
+            Ok(
+                if registry.applied_updates().iter().any(|update| {
+                    if durable {
+                        update.durable_storage_byte_seconds_delta > 0
+                    } else {
+                        update.ephemeral_storage_byte_seconds_delta > 0
+                    }
+                }) {
+                    Ok(())
                 } else {
-                    update.ephemeral_storage_byte_seconds_delta > 0
-                }
-            }) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("positive managed XFS storage usage")?;
+                    Err("no positive storage usage yet".to_string())
+                },
+            )
+        },
+    )
+    .await?;
     let capacity_version = *capacity_updates.borrow_and_update();
     let mut opposite_exhausted = policy;
     if durable {
@@ -241,10 +169,13 @@ async fn nonmatching_storage(
     registry.set_policy(opposite_exhausted);
     let revision = registry.current_limits().monthly_policy_revision;
     assert!(revision > initial_revision);
-    let refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-    tokio::time::timeout(Duration::from_secs(10), capacity_updates.changed())
-        .await
-        .context("opposite storage policy was not applied")??;
+    let refresh = applied_refresh(limits, registry, context.account_id).await?;
+    within(
+        GATE_TIMEOUT,
+        "opposite storage policy was not applied",
+        capacity_updates.changed(),
+    )
+    .await??;
     assert_eq!(
         *capacity_updates.borrow_and_update(),
         capacity_version.wrapping_add(1)
@@ -283,7 +214,12 @@ async fn nonmatching_storage(
         );
     }
     // A dependency flush observes the applied policy; it does not identify a monitor tick.
-    tokio::time::timeout(Duration::from_secs(35), next_flush(revision)).await??;
+    within(
+        STORAGE_FLUSH_TIMEOUT,
+        "the usage flush at the applied policy",
+        next_flush(revision),
+    )
+    .await??;
     assert!(!capacity_updates.has_changed()?);
     drop(capacity_updates);
     assert!(account.monthly_capacity_is_exhausted_for_test(other));
@@ -294,55 +230,49 @@ async fn nonmatching_storage(
     ));
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), socket.read(&mut byte))
+        tokio::time::timeout(QUIET_WINDOW, socket.read(&mut byte))
             .await
             .is_err(),
         "opposite storage exhaustion must not close the silent socket"
     );
     assert!(!invocation.is_finished());
-    executor.commit_oplog(&id).await?;
-    let pending = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+    let pending = executor.committed_oplog(owned).await?;
     assert_eq!(
         count_agent_invocation_pair_since(&pending, OplogIndex::INITIAL),
         (2, 1)
     );
-    assert!(pending.iter().all(
-        |entry| !matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == chunk)
-    ));
-    assert!(pending.iter().all(|entry| !matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == chunk)));
+    assert_eq!(pending.call(chunk).terminal_count(), 0);
 
-    executor.interrupt(&owned).await?;
+    executor.interrupt(owned).await?;
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??,
+        within(GATE_TIMEOUT, "the user interrupt signal", raw.recv()).await??,
         InterruptKind::Interrupt(_)
     ));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), socket.read(&mut byte)).await??,
+        within(GATE_TIMEOUT, "the socket close", socket.read(&mut byte)).await??,
         0
     );
-    let error = tokio::time::timeout(Duration::from_secs(10), invocation)
+    let error = within(GATE_TIMEOUT, "the interrupted invocation", invocation)
         .await??
         .expect_err("ordinary user interruption must terminate the pending invocation");
     assert!(!error.to_string().contains("monthly"));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while worker.is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    target
+        .wait_unloaded("the interrupted worker unload")
+        .await?;
     worker.join_accepted_stops_for_test().await?;
     worker.retained_cleanup_for_test().await?;
-    tokio::time::timeout(Duration::from_secs(10), refresh).await??;
-    let stopped_raw = read_stored().await?;
-    assert_eq!(
-        stopped_raw.range(..=prefix_last).collect::<Vec<_>>(),
-        prefix.iter().collect::<Vec<_>>()
-    );
+    within(GATE_TIMEOUT, "the policy refresh", refresh).await??;
+    let stopped_raw = target.stored_oplog().await?;
+    ensure_stored_prefix(
+        &stopped_raw,
+        &prefix,
+        "the interruption must keep the committed invocation prefix",
+    )?;
     assert!(
         !stopped_raw
             .values()
             .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
-    shutdown.cancel();
+    quota.shutdown();
     Ok(())
 }

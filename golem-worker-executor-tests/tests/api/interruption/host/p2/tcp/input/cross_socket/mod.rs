@@ -1,7 +1,7 @@
 mod completion;
 
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
 use test_r::test;
 
 macro_rules! cross_case {
@@ -65,30 +65,57 @@ mod storage {
 
 const METHOD: &str = "tcp_cross_socket_blocking_splice_p2";
 
-async fn peers(
-    source: &tokio::net::TcpListener,
-    destination: &tokio::net::TcpListener,
-) -> anyhow::Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
-    let (input, _) = tokio::time::timeout(Duration::from_secs(10), source.accept()).await??;
-    let (output, _) = tokio::time::timeout(Duration::from_secs(10), destination.accept()).await??;
-    Ok((input, output))
+/// The source A and the destination B of one cross-socket splice.
+struct SplicePeers {
+    input: TcpStream,
+    output: TcpStream,
 }
 
-async fn echo(
-    input: &mut tokio::net::TcpStream,
-    output: &mut tokio::net::TcpStream,
+async fn peers(source: &TcpListener, destination: &TcpListener) -> anyhow::Result<SplicePeers> {
+    let (input, _) = within(GATE_TIMEOUT, "source connection", source.accept()).await??;
+    let (output, _) =
+        within(GATE_TIMEOUT, "destination connection", destination.accept()).await??;
+    Ok(SplicePeers { input, output })
+}
+
+impl SplicePeers {
+    /// A sends one byte, B receives it, and both connections close.
+    async fn echo(&mut self) -> anyhow::Result<()> {
+        self.input.write_all(b"x").await?;
+        let mut byte = [0];
+        within(
+            GATE_TIMEOUT,
+            "the byte at B",
+            self.output.read_exact(&mut byte),
+        )
+        .await??;
+        ensure!(byte == *b"x", "source A's byte must reach destination B");
+        ensure!(
+            within(GATE_TIMEOUT, "A closure", self.input.read(&mut byte)).await?? == 0,
+            "A must not receive B's output"
+        );
+        ensure!(
+            within(GATE_TIMEOUT, "B closure", self.output.read(&mut byte)).await?? == 0,
+            "B must close after completion"
+        );
+        Ok(())
+    }
+}
+
+/// Fails when either listener accepts a connection within `QUIET_WINDOW`.
+async fn ensure_no_connection(
+    source: &TcpListener,
+    destination: &TcpListener,
 ) -> anyhow::Result<()> {
-    input.write_all(b"x").await?;
-    let mut byte = [0];
-    tokio::time::timeout(Duration::from_secs(10), output.read_exact(&mut byte)).await??;
-    ensure!(byte == *b"x", "source A's byte must reach destination B");
     ensure!(
-        tokio::time::timeout(Duration::from_secs(10), input.read(&mut byte)).await?? == 0,
-        "A must not receive B's output"
+        tokio::time::timeout(QUIET_WINDOW, source.accept())
+            .await
+            .is_err()
     );
     ensure!(
-        tokio::time::timeout(Duration::from_secs(10), output.read(&mut byte)).await?? == 0,
-        "B must close after completion"
+        tokio::time::timeout(QUIET_WINDOW, destination.accept())
+            .await
+            .is_err()
     );
     Ok(())
 }
@@ -100,58 +127,24 @@ async fn cross_socket_pending(
     resource: Resource,
     mode: AgentMode,
 ) -> anyhow::Result<()> {
-    let policy = resource.policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = resource.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
+    let quota = QuotaSetup::managed(resource)
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
+        .await?;
+    let QuotaHarness {
+        context,
+        registry,
+        limits,
+        executor,
+        policy,
+        ..
+    } = &quota;
     let mut refresh = None;
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .seed_agent(&component, agent_key!("Networking", "p2-cross-splice-seed"))
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("Networking", "p2-cross-splice-seed"),
-        )
-        .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed permit release")?;
+    stop_when_idle(&seed, "seed permit release").await?;
     if resource == Resource::Compute {
         limits.run_batch_for_test().await;
     }
@@ -159,7 +152,7 @@ async fn cross_socket_pending(
         // Separate the seed's sub-unit remainder from the target's policy revision.
         limits.run_batch_for_test().await;
         registry.set_policy(policy.clone());
-        start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
+        start_refresh(limits, registry, context.account_id, &mut refresh).await?;
         join_request(&mut refresh, "policy refresh").await?;
         limits.run_batch_for_test().await;
     }
@@ -171,31 +164,13 @@ async fn cross_socket_pending(
         agent_key!("EphemeralNetworking", "p2-cross-socket-splice")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        METHOD,
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(&executor, component.id, &name, durable, &key, METHOD),
-        Some(mode),
-    )
-    .await?;
-    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
+        .await?;
+    let owned = &target.owned;
+    let worker = &target.worker;
+    let source = TcpListener::bind("127.0.0.1:0").await?;
+    let destination = TcpListener::bind("127.0.0.1:0").await?;
     let source_port = source.local_addr()?.port();
     let destination_port = destination.local_addr()?.port();
     ensure!(source_port != destination_port);
@@ -217,32 +192,34 @@ async fn cross_socket_pending(
         }
     })));
     let result = async {
-        let (mut input, mut output) = peers(&source, &destination).await?;
+        let SplicePeers {
+            mut input,
+            mut output,
+        } = peers(&source, &destination).await?;
         let mut byte = [0];
         ensure!(
-            tokio::time::timeout(Duration::from_millis(25), output.read(&mut byte))
+            tokio::time::timeout(SILENT_PEER_WINDOW, output.read(&mut byte))
                 .await
                 .is_err(),
             "destination must not receive data before A supplies input"
         );
-        let (entries, starts) = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let invocation_ref = &invocation;
+        let (entries, starts) =
+            spin_until(GATE_TIMEOUT, "the pending read of A", move || async move {
+                let entries = executor.committed_oplog(owned).await?;
                 if let Ok(starts) = cross_setup(&entries, 2)
                     && starts_of(&entries, INPUT).len() == 1
                 {
-                    break Ok::<_, anyhow::Error>((entries, starts));
+                    return Ok(Ok((entries, starts)));
                 }
-                ensure!(!request_is_finished(&invocation));
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+                ensure!(!request_is_finished(invocation_ref));
+                Ok(Err(format!("{} entries", entries.len())))
+            })
+            .await?;
         ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
         let input_start = starts_of(&entries, INPUT)[0];
         ensure!(
-            terminal_count(&entries, input_start) == 0,
+            entries.call(input_start).terminal_count() == 0,
             "the read of A is pending"
         );
         let initial = worker
@@ -260,8 +237,7 @@ async fn cross_socket_pending(
             ensure!(account.monthly_capacity_is_exhausted_for_test(mode));
         }
         if resource == Resource::Storage {
-            allocate_storage_with_billing_refresh(&owned, &limits, &registry, &policy, durable)
-                .await?;
+            allocate_storage_with_billing_refresh(owned, limits, registry, policy, durable).await?;
         }
         let mut exhausted = policy.clone();
         match resource {
@@ -271,8 +247,8 @@ async fn cross_socket_pending(
             Resource::Storage => exhausted.available_ephemeral_storage_byte_seconds = 0,
         }
         registry.set_policy(exhausted);
-        start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
-        let signal = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
+        start_refresh(limits, registry, context.account_id, &mut refresh).await?;
+        let signal = within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??;
         ensure!(matches!(signal, InterruptKind::Suspend(_)));
         ensure!(
             worker.selected_owner_failure_for_test().await
@@ -287,7 +263,7 @@ async fn cross_socket_pending(
             ensure!(!account.monthly_capacity_is_exhausted_for_test(other));
         }
         // Both TCP connections must close while A has still sent nothing.
-        let closed = tokio::time::timeout(Duration::from_secs(10), input.read(&mut byte)).await;
+        let closed = tokio::time::timeout(GATE_TIMEOUT, input.read(&mut byte)).await;
         ensure!(
             closed.is_ok(),
             "A still open: loaded={}, finished={}",
@@ -295,69 +271,34 @@ async fn cross_socket_pending(
             request_is_finished(&invocation)
         );
         ensure!(closed.unwrap()? == 0);
-        ensure!(tokio::time::timeout(Duration::from_secs(10), output.read(&mut byte)).await?? == 0);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("physical window closure")?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
+        ensure!(within(GATE_TIMEOUT, "B closure", output.read(&mut byte)).await?? == 0);
+        target.wait_unloaded("physical window closure").await?;
+        target.settle_stops().await?;
         if refresh.is_some() {
             join_request(&mut refresh, "stop refresh").await?;
         }
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(cross_setup(&stopped, 2)? == starts);
         ensure!(
-            terminal_count(&stopped, input_start) == 0,
+            stopped.call(input_start).terminal_count() == 0,
             "interruption cannot invent an input terminal"
         );
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        let errors: Vec<_> = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Error { error, .. } => Some(error),
-                _ => None,
-            })
-            .collect();
-        let suspends = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-            .count();
+        let history = target.raw_history().await?;
+        let errors = history.errors();
+        let suspends = history.suspends();
         if durable {
             ensure!(errors.is_empty() && suspends == 1 && !request_is_finished(&invocation));
             ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
         } else {
             ensure!(suspends == 0);
-            match resource {
-                Resource::Compute => ensure!(matches!(
-                    errors.as_slice(),
-                    [AgentError::EphemeralFuelExhausted(_)]
-                )),
-                _ => ensure!(
-                    matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)]
-                    if reason.reason == resource.reason(false))
-                ),
-            }
+            ensure_ephemeral_stop_error(resource, &errors)?;
             ensure!(
                 join_request(&mut invocation, "invocation result")
                     .await?
                     .is_err()
             );
         }
-        flush_stopped_usage(&limits, &registry, resource).await?;
+        flush_stopped_usage(limits, registry, resource).await?;
         let updates = registry.applied_updates();
         check_accounting(
             &updates[baseline_updates..],
@@ -369,42 +310,31 @@ async fn cross_socket_pending(
         let settled_count = updates.len();
         limits.run_batch_for_test().await;
         if resource == Resource::Storage {
-            assert_storage_deleted(&owned)?;
+            assert_storage_deleted(owned)?;
         }
-        for update in &registry.applied_updates()[settled_count..] {
-            ensure!(
-                update.fuel_delta == 0
-                    && update.memory_gb_seconds_delta == 0
-                    && update.memory_byte_nanoseconds_remainder == 0
-                    && update.durable_storage_byte_seconds_delta == 0
-                    && update.durable_storage_byte_nanoseconds_remainder == 0
-                    && update.ephemeral_storage_byte_seconds_delta == 0
-                    && update.ephemeral_storage_byte_nanoseconds_remainder == 0,
-                "closed window accrued: {update:?}"
-            );
-        }
+        ensure_closed_window_stops_accruing(&registry.applied_updates()[settled_count..])?;
         if durable {
-            let mut grant = policy;
+            let mut grant = policy.clone();
             if resource == Resource::Storage {
                 grant.available_durable_storage_byte_seconds = u64::MAX;
             }
             registry.set_policy(grant);
-            start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
+            start_refresh(limits, registry, context.account_id, &mut refresh).await?;
             join_request(&mut refresh, "policy refresh").await?;
-            executor.resume(&owned, false).await?;
+            executor.resume(owned, false).await?;
             // The pending read fails with the lost connection, and the fixture reconnects both.
-            let (mut input, mut output) = peers(&source, &destination).await?;
-            echo(&mut input, &mut output).await?;
+            let mut reconnected = peers(&source, &destination).await?;
+            reconnected.echo().await?;
             ensure!(
                 join_request(&mut invocation, "invocation result")
                     .await??
                     .into_typed::<Result<(u32, u64), String>>()?
                     == Ok((1, 1))
             );
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
             ensure!(cross_setup(&recovered, 4)?[..2] == starts[..]);
             ensure!(
-                terminal_count(&recovered, input_start) == 1
+                recovered.call(input_start).terminal_count() == 1
                     && ends_with_connection_loss(&recovered, input_start),
                 "the pending read completes with the lost connection"
             );
@@ -423,16 +353,7 @@ async fn cross_socket_pending(
                     .into_typed::<Result<(u32, u64), String>>()?
                     == Ok((1, 1))
             );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), source.accept())
-                    .await
-                    .is_err()
-            );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), destination.accept())
-                    .await
-                    .is_err()
-            );
+            ensure_no_connection(&source, &destination).await?;
             let fresh_key = IdempotencyKey::fresh();
             let fresh = executor.invoke_and_await_agent_with_key(
                 &component,
@@ -441,37 +362,24 @@ async fn cross_socket_pending(
                 METHOD,
                 data_value!(source_port, destination_port),
             );
-            let fresh_peers = async {
-                let (mut input, mut output) = peers(&source, &destination).await?;
-                echo(&mut input, &mut output).await?;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (fresh, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let fresh_peers = async { peers(&source, &destination).await?.echo().await };
+            let (fresh, ()) = within(GATE_TIMEOUT, "fresh invocation", async {
                 tokio::try_join!(fresh, fresh_peers)
             })
             .await??;
             ensure!(fresh.into_typed::<Result<(u32, u64), String>>()? == Ok((0, 1)));
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), source.accept())
-                    .await
-                    .is_err()
-            );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), destination.accept())
-                    .await
-                    .is_err()
-            );
-            let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure_no_connection(&source, &destination).await?;
+            let history = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
             ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (3, 3));
             ensure!(cross_setup(&history, 6)?.len() == 6);
             assert_settled_history(&history)?;
         } else {
-            let mut grant = policy;
+            let mut grant = policy.clone();
             if resource == Resource::Storage {
                 grant.available_ephemeral_storage_byte_seconds = u64::MAX;
             }
             registry.set_policy(grant);
-            start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
+            start_refresh(limits, registry, context.account_id, &mut refresh).await?;
             join_request(&mut refresh, "policy refresh").await?;
             ensure!(
                 executor
@@ -485,16 +393,7 @@ async fn cross_socket_pending(
                     .await
                     .is_err()
             );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), source.accept())
-                    .await
-                    .is_err()
-            );
-            ensure!(
-                tokio::time::timeout(Duration::from_millis(100), destination.accept())
-                    .await
-                    .is_err()
-            );
+            ensure_no_connection(&source, &destination).await?;
             let probe_name = agent_key!("EphemeralNetworking", "p2-cross-socket-splice-probe");
             let probe_key = IdempotencyKey::fresh();
             let probe = executor.invoke_and_await_agent_with_key(
@@ -504,11 +403,8 @@ async fn cross_socket_pending(
                 METHOD,
                 data_value!(source_port, destination_port),
             );
-            let probe_peers = async {
-                let (mut input, mut output) = peers(&source, &destination).await?;
-                echo(&mut input, &mut output).await
-            };
-            let (probe, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let probe_peers = async { peers(&source, &destination).await?.echo().await };
+            let (probe, ()) = within(GATE_TIMEOUT, "fresh ephemeral probe", async {
                 tokio::try_join!(probe, probe_peers)
             })
             .await??;
@@ -521,9 +417,9 @@ async fn cross_socket_pending(
     drop(destination);
     finish_input_test(
         result,
-        &executor,
-        &id,
-        &worker,
+        executor,
+        &target.id,
+        worker,
         &mut invocation,
         &mut refresh,
     )
@@ -544,12 +440,20 @@ fn cross_setup(
         "expected {expected} completed connect polls, got {polls:?}"
     );
     for entry in entries {
-        ensure!(!matches!(entry.entry, PublicOplogEntry::Cancelled(_)));
         if let PublicOplogEntry::Start(start) = &entry.entry {
             ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-            let terminals = terminal_count(entries, entry.oplog_index);
-            ensure!(terminals == 1 || (start.function_name == INPUT && terminals == 0));
         }
     }
+    OplogRules::of(entries)
+        .calls(Calls::matching("non-input Start", |_, start| {
+            start.function_name != INPUT
+        }))
+        .each_has(Terminals::exactly(1))
+        .calls(Calls::named(INPUT))
+        .each_has(Terminals::at_most(1))
+        .count("Cancelled", Count::exactly(0), |entry| {
+            matches!(entry, PublicOplogEntry::Cancelled(_))
+        })
+        .ensure()?;
     Ok(polls)
 }

@@ -401,7 +401,10 @@ pub fn decode_run_error_payload_for_tests(
   payload : @types.TypedSchemaValue,
 ) -> RunError raise {
   let payload = @model_host.typed_schema_value_from_wit(payload)
-  match RunError::from_error_payload_value("broken", payload) {
+  let decoded : Result[RunError, String] = @tool.ToolErrorSchema::from_error_payload_value(
+    "broken", payload,
+  )
+  match decoded {
     Ok(error) => error
     Err(message) => raise Failure::Failure(message)
   }

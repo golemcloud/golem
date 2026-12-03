@@ -3,14 +3,16 @@ use golem_worker_executor_test_utils::callers;
 
 mod initialization {
     use super::*;
-    use anyhow::Context as _;
     use golem_common::model::InterruptKind;
-    use golem_common::model::agent::AgentMode;
+    use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
     use golem_common::model::oplog::{AgentError, OplogEntry, OplogErrorKind};
-    use golem_worker_executor::services::{HasOplog, UsesAllDeps};
+    use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
+    use golem_test_framework::oplog::{Count, OplogRules, OplogView};
+    use golem_worker_executor::services::UsesAllDeps;
     use golem_worker_executor::worker::Worker;
     use pretty_assertions::assert_eq;
     use test_r::test;
+    use tokio::sync::broadcast::error::TryRecvError;
 
     macro_rules! preparation_test {
         ($name:ident, $durable:expr) => {
@@ -42,17 +44,7 @@ mod initialization {
         agent_counters: &PrecompiledComponent,
         durable: bool,
     ) -> anyhow::Result<()> {
-        let policy = MonthlyResourcePolicy {
-            period: AccountUsagePeriod::current(),
-            mode: MonthlyUsageMode::HardLimit,
-            available_fuel: u64::MAX,
-            available_memory_gb_seconds: u64::MAX,
-            available_memory_byte_nanoseconds_remainder: 0,
-            available_durable_storage_byte_seconds: u64::MAX,
-            available_durable_storage_byte_nanoseconds_remainder: 0,
-            available_ephemeral_storage_byte_seconds: u64::MAX,
-            available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-        };
+        let policy = available_quota_policy();
         let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
         let shutdown = CancellationToken::new();
         let metering = ResourceUsageMeteringConfig {
@@ -62,7 +54,7 @@ mod initialization {
         };
         let limits = ResourceLimitsGrpc::new(
             registry.clone(),
-            Duration::from_secs(3600),
+            UNBOUNDED_BATCH_INTERVAL,
             Duration::ZERO,
             metering,
             shutdown.clone(),
@@ -83,18 +75,21 @@ mod initialization {
             .start_agent(&component.id, agent_key!("Counter", "preparation-seed"))
             .await?;
         let seed = executor
-            .production_active_agent(&seed_id.clone())
+            .production_active_agent(&seed_id)
             .await
             .unwrap()
             .primary();
         wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while seed.eviction_class().await.is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("seed idle")?;
+        {
+            let seed = &seed;
+            spin_until(GATE_TIMEOUT, "seed idle", move || async move {
+                Ok(match seed.eviction_class().await {
+                    Some(_) => Ok(()),
+                    None => Err("no eviction class".to_string()),
+                })
+            })
+            .await?;
+        }
         let name = if durable {
             agent_key!("Counter", "monthly-preparation")
         } else {
@@ -119,7 +114,7 @@ mod initialization {
             None,
             &InvocationContextStack::fresh(),
             callers::anonymous(),
-            golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+            InvocationFreshnessDisposition::MayExist,
             invocation_create_intent(&executor, component.id, &name, durable, &key, "increment"),
             Some(if durable {
                 AgentMode::Durable
@@ -132,16 +127,10 @@ mod initialization {
             .owner_execution()
             .test_gate_next_monotonic_clock_start();
         Worker::start_if_needed(worker.clone()).await?;
-        tokio::time::timeout(Duration::from_secs(10), initializer.entered())
-            .await
-            .context("core initializer gate")?;
+        within(GATE_TIMEOUT, "core initializer gate", initializer.entered()).await?;
         let before = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        assert!(before.iter().any(|e| matches!(&e.entry, PublicOplogEntry::Start(start) if start.function_name == "monotonic_clock::now")));
-        assert!(
-            !before
-                .iter()
-                .any(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        );
+        assert!(!before.starts_of("monotonic_clock::now").is_empty());
+        assert!(before.invocation_starts().is_empty());
         let mut raw = worker.raw_interrupt_for_test();
         let helper = worker.await_interrupt_for_test();
         let mut exhausted = policy.clone();
@@ -154,43 +143,27 @@ mod initialization {
         let quota_stop = worker.await_interrupt_for_test().await;
         assert!(matches!(quota_stop, InterruptKind::Suspend(_)));
         let mut receipt = published_interrupt_receipt(worker.as_ref()).await?;
-        assert!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), raw.recv())
-                .await
-                .context("preparation raw interrupt")??,
+            within(GATE_TIMEOUT, "preparation raw interrupt", raw.recv()).await??,
             quota_stop
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), helper).await?,
+            within(GATE_TIMEOUT, "preparation helper interrupt", helper).await?,
             quota_stop
         );
         initializer.release();
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            GATE_TIMEOUT,
+            "preparation stop joins",
             worker.join_accepted_stops_for_test(),
         )
-        .await
-        .context("preparation stop joins")??;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("preparation physical unload")?;
+        .await??;
+        wait_unloaded(&worker, "preparation physical unload").await?;
         worker.retained_cleanup_for_test().await?;
         refresh.await?;
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
+        let history = raw_history(&worker).await?;
+        let entries = &history.entries;
         let errors: Vec<_> = entries
             .values()
             .filter_map(|e| match e {
@@ -198,10 +171,7 @@ mod initialization {
                 _ => None,
             })
             .collect();
-        let suspends = entries
-            .values()
-            .filter(|e| matches!(e, OplogEntry::Suspend { .. }))
-            .count();
+        let suspends = history.suspends();
         let received = receipt.try_recv();
         assert_eq!(
             received,
@@ -210,8 +180,7 @@ mod initialization {
         );
         assert!(matches!(
             receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty
-                | tokio::sync::broadcast::error::TryRecvError::Closed)
+            Err(TryRecvError::Empty | TryRecvError::Closed)
         ));
         assert!(
             !entries.values().any(|e| matches!(
@@ -238,20 +207,10 @@ mod initialization {
                 1
             );
             let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            assert_eq!(
-                recovered
-                    .iter()
-                    .filter(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-                    .count(),
-                2
-            );
-            assert_eq!(
-                recovered
-                    .iter()
-                    .filter(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-                    .count(),
-                2
-            );
+            OplogRules::of(&recovered)
+                .invocation_starts(Count::exactly(2))
+                .finished(Count::exactly(2))
+                .check();
         } else {
             assert!(
                 matches!(
@@ -273,9 +232,11 @@ mod initialization {
 mod loaded_compute_admission {
     use super::*;
     use anyhow::Context as _;
-    use golem_worker_executor::services::HasOplog;
+    use golem_common::model::oplog::OplogEntry;
+    use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
     use pretty_assertions::assert_eq;
     use test_r::test;
+    use tokio_util::task::AbortOnDropHandle;
 
     #[test]
     #[timeout("60s")]
@@ -285,17 +246,7 @@ mod loaded_compute_admission {
         #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
         _tracing: &Tracing,
     ) -> anyhow::Result<()> {
-        let policy = MonthlyResourcePolicy {
-            period: AccountUsagePeriod::current(),
-            mode: MonthlyUsageMode::HardLimit,
-            available_fuel: u64::MAX,
-            available_memory_gb_seconds: u64::MAX,
-            available_memory_byte_nanoseconds_remainder: 0,
-            available_durable_storage_byte_seconds: u64::MAX,
-            available_durable_storage_byte_nanoseconds_remainder: 0,
-            available_ephemeral_storage_byte_seconds: u64::MAX,
-            available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-        };
+        let policy = available_quota_policy();
         let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
         let shutdown = CancellationToken::new();
         let metering = ResourceUsageMeteringConfig {
@@ -305,7 +256,7 @@ mod loaded_compute_admission {
         };
         let limits = ResourceLimitsGrpc::new(
             registry.clone(),
-            Duration::from_secs(3600),
+            UNBOUNDED_BATCH_INTERVAL,
             Duration::ZERO,
             metering,
             shutdown.clone(),
@@ -324,23 +275,22 @@ mod loaded_compute_admission {
             .await?;
         let name = agent_key!("Counter", "loaded-compute-admission");
         let id = executor.start_agent(&component.id, name.clone()).await?;
-        let owned = id.clone();
-        let active = executor.production_active_agent(&owned).await.unwrap();
+        let active = executor.production_active_agent(&id).await.unwrap();
         let worker = active.primary();
         wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL)
             .await
             .context("constructor Finished must commit before installing the setup append gate")?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            GATE_TIMEOUT,
+            "constructor did not finish before the setup invocation",
             worker.await_ready_to_process_commands(),
         )
-        .await
-        .context("constructor did not finish before the setup invocation")??;
+        .await??;
         let setup_key = IdempotencyKey::fresh();
         let mut finished = executor
             .gate_next_invocation_finished_append(&id.agent_id)
             .await;
-        let setup = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let setup = AbortOnDropHandle::new(tokio::spawn({
             let executor = executor.clone();
             let component = component.clone();
             let name = name.clone();
@@ -356,10 +306,15 @@ mod loaded_compute_admission {
                     .await
             }
         }));
-        tokio::time::timeout(Duration::from_secs(10), finished.entered()).await?;
+        within(
+            GATE_TIMEOUT,
+            "the setup invocation's Finished append",
+            finished.entered(),
+        )
+        .await?;
         assert!(matches!(
             finished.entry(),
-            golem_common::model::oplog::OplogEntry::AgentInvocationFinished {
+            OplogEntry::AgentInvocationFinished {
                 method_name: Some(method),
                 ..
             } if method == "increment"
@@ -372,13 +327,16 @@ mod loaded_compute_admission {
         assert!(futures::poll!(&mut second_ready).is_pending());
         drop(finished);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), setup)
-                .await
-                .context("setup result did not settle after its Finished append was released")???
-                .into_typed::<u32>()?,
+            within(
+                GATE_TIMEOUT,
+                "setup result did not settle after its Finished append was released",
+                setup
+            )
+            .await???
+            .into_typed::<u32>()?,
             1
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within(GATE_TIMEOUT, "both stale ready wakes", async {
             first_ready.await?;
             second_ready.await
         })
@@ -386,18 +344,27 @@ mod loaded_compute_admission {
         let entry = limits.initialize_account(context.account_id).await?;
         // The awaited physical update follows both wake notifications on the same
         // command queue. Its reply proves they were handled, not merely enqueued.
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            GATE_TIMEOUT,
+            "the physical filesystem limit update",
             entry.apply_agent_filesystem_limit(u64::MAX),
         )
         .await?
         .map_err(|(owner, error)| anyhow::anyhow!("filesystem update for {owner}: {error}"))?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.eviction_class().await.is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        {
+            let worker = &worker;
+            spin_until(
+                GATE_TIMEOUT,
+                "the worker's eviction class",
+                move || async move {
+                    Ok(match worker.eviction_class().await {
+                        Some(_) => Ok(()),
+                        None => Err("no eviction class".to_string()),
+                    })
+                },
+            )
+            .await?;
+        }
         assert!(
             worker
                 .get_last_known_status()
@@ -410,7 +377,12 @@ mod loaded_compute_admission {
         let mut exhausted = policy.clone();
         exhausted.available_fuel = 0;
         registry.set_policy(exhausted.clone());
-        tokio::time::timeout(Duration::from_secs(10), limits.run_batch_for_test()).await?;
+        within(
+            GATE_TIMEOUT,
+            "the exhausted policy batch",
+            limits.run_batch_for_test(),
+        )
+        .await?;
         assert!(worker.is_loaded().await);
         assert_eq!(worker.selected_owner_failure_for_test().await, None);
         let key = IdempotencyKey::fresh();
@@ -422,26 +394,18 @@ mod loaded_compute_admission {
             .invoke_agent_with_key(&component, &name, &key, "increment", data_value!())
             .await?;
         executor
-            .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(10))
+            .wait_for_status(&id, AgentStatus::Suspended, GATE_TIMEOUT)
             .await?;
         worker.join_accepted_stops_for_test().await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("compute admission must physically stop without entering the queued invocation")?;
+        wait_unloaded(
+            &worker,
+            "compute admission must physically stop without entering the queued invocation",
+        )
+        .await?;
         worker.retained_cleanup_for_test().await?;
         let stopped_prefix = executor.stored_oplog(&id.agent_id).await;
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        use golem_common::model::oplog::OplogEntry;
+        let history = raw_history(&worker).await?;
+        let entries = &history.entries;
         let final_suspends: Vec<_> = entries
             .iter()
             .filter_map(|(index, entry)| match entry {
@@ -449,31 +413,22 @@ mod loaded_compute_admission {
                 _ => None,
             })
             .collect();
-        assert_eq!(entries.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 0);
+        assert_eq!(stored_key_starts(entries, &stored_key).len(), 0);
         assert!(!entries.values().any(|entry| matches!(
             entry,
             OplogEntry::Interrupted { .. } | OplogEntry::Error { .. }
         )));
         assert_eq!(
-            entries
-                .values()
-                .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-                .count(),
+            history.suspends(),
             1,
             "one admission Suspend must remain authoritative: {final_suspends:?}"
         );
         assert_eq!(
-            entries
-                .values()
-                .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-                .count(),
+            history.count(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. })),
             2
         );
         assert_eq!(
-            entries
-                .values()
-                .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
-                .count(),
+            history.count(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. })),
             2
         );
         registry.set_policy(policy);
@@ -486,14 +441,8 @@ mod loaded_compute_admission {
             worker.get_initial_worker_metadata().fingerprint,
             fingerprint
         );
-        let recovered = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        assert_eq!(recovered.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+        let recovered = raw_history(&worker).await?;
+        assert_eq!(stored_key_starts(&recovered.entries, &stored_key).len(), 1);
         let recovered_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(recovered_raw.len() >= stopped_prefix.len());
         assert_eq!(

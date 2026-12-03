@@ -17,11 +17,17 @@ use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    CreateWorkerRequest, create_worker_response,
+};
+use golem_common::model::account::AccountId;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{assert_pending, spin_until, within};
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::{HasActiveAgents, HasOplog};
 use golem_worker_executor::worker::EvictionClass;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit_and_overrides,
@@ -265,13 +271,12 @@ async fn lifecycle_interrupt_is_handled_after_permit_before_reconstruction_finis
             golem_common::model::Timestamp::now_utc(),
         ))
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while old.primary().is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("suspended worker did not unload"))?;
+    spin_until(
+        Duration::from_secs(10),
+        "the suspended worker to unload",
+        || async { Ok(loaded_state(old.primary().is_loaded().await)) },
+    )
+    .await?;
 
     gate.arm();
     let invocation = tokio::spawn({
@@ -363,23 +368,22 @@ async fn ordinary_interrupt_completes_only_after_owner_retirement(
         });
         // A pending client can still be queued. The owner fence proves this request arrived
         // while the old execution is held, before success can make the agent idle.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while old.entity_metadata().accepting_entities {
+        spin_until(
+            Duration::from_secs(10),
+            "the interrupt request to fence the old owner",
+            || async {
+                if !old.entity_metadata().accepting_entities {
+                    return Ok(Ok(()));
+                }
                 assert!(
                     !interrupt.is_finished(),
                     "interrupt completed before fencing the old owner"
                 );
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("interrupt request did not fence the old owner"))?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut interrupt)
-                .await
-                .is_err(),
-            "interrupt completed while old execution was still held"
-        );
+                Ok(Err("the old owner still accepts entities".to_string()))
+            },
+        )
+        .await?;
+        assert_pending(&mut interrupt, "interrupt while the old execution is held").await;
         invocation_gate.release();
         interrupt.await??;
 
@@ -455,13 +459,12 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
         let agent_id = agent_id.clone();
         async move { executor.delete_worker(&agent_id).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while old.primary().is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("deletion did not start stopping the worker");
+    spin_until(
+        Duration::from_secs(10),
+        "the deletion to start stopping the worker",
+        || async { Ok(loaded_state(old.primary().is_loaded().await)) },
+    )
+    .await?;
     assert!(executor.worker_is_cached(&owned).await);
     assert!(executor.get_worker_metadata(&agent_id).await.is_ok());
     assert!(!deletion.is_finished());
@@ -482,13 +485,18 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     assert!(deletion.await.unwrap_err().is_cancelled());
     gate.release();
     let _ = invocation.await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("abandoned deletion did not finish");
+    spin_until(
+        Duration::from_secs(10),
+        "the abandoned deletion to finish",
+        || async {
+            Ok(if executor.worker_is_cached(&owned).await {
+                Err("the worker is still cached".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
@@ -620,11 +628,11 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
         };
         tokio::pin!(retirement);
         if let Some((gate, invocation)) = blocked_completion {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), retirement.as_mut())
-                    .await
-                    .is_err()
-            );
+            assert_pending(
+                &mut retirement.as_mut(),
+                "shard retirement while a completion is blocked",
+            )
+            .await;
             assert!(executor.worker_is_cached(&owned_agent_id).await);
             gate.release();
             retirement.as_mut().await?;
@@ -746,14 +754,21 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
     Ok(())
 }
 
+fn loaded_state(loaded: bool) -> Result<(), String> {
+    if loaded {
+        Err("the worker is still loaded".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 async fn wait_until(message: &str, mut condition: impl AsyncFnMut() -> bool) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(Duration::from_secs(10), message, async {
         while !condition().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for {message}"))
 }
 
 /// `ShardId::from_agent_id` divides by the shard count, so a push carrying zero would abort this
@@ -1160,10 +1175,6 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1194,9 +1205,12 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
         };
         async move { client.prepare_worker(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered())
-        .await
-        .map_err(|_| anyhow::anyhow!("creation never reached the initialization enqueue"))?;
+    within(
+        Duration::from_secs(20),
+        "creation to reach the initialization enqueue",
+        gate.entered(),
+    )
+    .await?;
 
     let mut client = executor.client.clone();
     let revoked = client
@@ -1214,7 +1228,7 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     ));
 
     drop(gate);
-    let created = tokio::time::timeout(Duration::from_secs(20), creation).await??;
+    let created = within(Duration::from_secs(20), "the creation", creation).await??;
     assert!(
         matches!(
             created?.into_inner().result,
@@ -1244,12 +1258,6 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_common::model::account::AccountId;
-    use golem_worker_executor_test_utils::callers;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -1288,9 +1296,12 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
         };
         async move { client.prepare_worker(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered())
-        .await
-        .map_err(|_| anyhow::anyhow!("creation never reached the initialization enqueue"))?;
+    within(
+        Duration::from_secs(20),
+        "creation to reach the initialization enqueue",
+        gate.entered(),
+    )
+    .await?;
 
     let mut client = executor.client.clone();
     let revoked = client
@@ -1307,7 +1318,7 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
         Some(revoke_shards_response::Result::Success(_))
     ));
     drop(gate);
-    let created = tokio::time::timeout(Duration::from_secs(20), creation).await??;
+    let created = within(Duration::from_secs(20), "the creation", creation).await??;
     assert!(matches!(
         created?.into_inner().result,
         Some(create_worker_response::Result::Success(_))

@@ -12,19 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::TestContext;
+use super::context::{TestContext, echoed_config};
 use crate::Tracing;
-use anyhow::anyhow;
-use assert2::let_assert;
-use golem_client::api::AgentError;
-use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::agent_key;
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::api::error_code;
 use golem_common::model::component::AgentTypeProvisionConfigUpdate;
-use golem_common::schema::SchemaValue;
-use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
-use pretty_assertions::assert_matches;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -60,29 +58,14 @@ async fn agent_with_only_component_agent_config(
         .with_agent_config(
             "LocalConfigAgent",
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["bar"], json!("bar")),
+                config_entry(&["nested", "a"], json!(true)),
+                config_entry(&["nested", "b"], json!([1, 2])),
+                config_entry(
+                    &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                    json!(3),
+                ),
             ],
         )
         .store()
@@ -91,20 +74,7 @@ async fn agent_with_only_component_agent_config(
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -146,47 +116,19 @@ async fn agent_with_only_worker_agent_config(
         agent_id.clone(),
         HashMap::new(),
         vec![
-            AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(1).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["bar".to_string()],
-                value: json!("bar").into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "a".to_string()],
-                value: json!(true).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "b".to_string()],
-                value: json!([1, 2]).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec![
-                    ctx.case_config_path_segment("aliased-nested"),
-                    "c".to_string(),
-                ],
-                value: json!(3).into(),
-            },
+            config_entry(&["foo"], json!(1)),
+            config_entry(&["bar"], json!("bar")),
+            config_entry(&["nested", "a"], json!(true)),
+            config_entry(&["nested", "b"], json!([1, 2])),
+            config_entry(
+                &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                json!(3),
+            ),
         ],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -222,14 +164,8 @@ async fn agent_with_mixed_agent_config(
         .with_agent_config(
             "LocalConfigAgent",
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["bar"], json!("bar")),
             ],
         )
         .store()
@@ -241,43 +177,18 @@ async fn agent_with_mixed_agent_config(
         agent_id.clone(),
         HashMap::new(),
         vec![
-            AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(2).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "a".to_string()],
-                value: json!(true).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "b".to_string()],
-                value: json!([1, 2]).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec![
-                    ctx.case_config_path_segment("aliased-nested"),
-                    "c".to_string(),
-                ],
-                value: json!(3).into(),
-            },
+            config_entry(&["foo"], json!(2)),
+            config_entry(&["nested", "a"], json!(true)),
+            config_entry(&["nested", "b"], json!([1, 2])),
+            config_entry(
+                &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                json!(3),
+            ),
         ],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -313,14 +224,8 @@ async fn agent_with_mixed_agent_config_update(
         .with_agent_config(
             "LocalConfigAgent",
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["bar"], json!("bar")),
             ],
         )
         .store()
@@ -334,25 +239,13 @@ async fn agent_with_mixed_agent_config_update(
             agent_id.clone(),
             HashMap::new(),
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(2).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
+                config_entry(&["foo"], json!(2)),
+                config_entry(&["nested", "a"], json!(true)),
+                config_entry(&["nested", "b"], json!([1, 2])),
+                config_entry(
+                    &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                    json!(3),
+                ),
             ],
         )
         .await?;
@@ -363,17 +256,11 @@ async fn agent_with_mixed_agent_config_update(
             component.revision,
             None,
             Some(BTreeMap::from([(
-                golem_common::model::agent::AgentTypeName("LocalConfigAgent".to_string()),
+                AgentTypeName("LocalConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        AgentConfigEntryDto {
-                            path: vec!["foo".to_string()],
-                            value: json!(3).into(),
-                        },
-                        AgentConfigEntryDto {
-                            path: vec!["bar".to_string()],
-                            value: json!("baz").into(),
-                        },
+                        config_entry(&["foo"], json!(3)),
+                        config_entry(&["bar"], json!("baz")),
                     ]),
                     ..Default::default()
                 },
@@ -385,20 +272,7 @@ async fn agent_with_mixed_agent_config_update(
     user.auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,
@@ -442,33 +316,18 @@ async fn missing_agent_config_key(
             agent_id.clone(),
             HashMap::new(),
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
+                config_entry(&["bar"], json!("bar")),
+                config_entry(&["nested", "a"], json!(true)),
+                config_entry(&["nested", "b"], json!([1, 2])),
+                config_entry(
+                    &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                    json!(3),
+                ),
             ],
         )
         .await?;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(AgentError::Error400(_)))
-    );
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }
@@ -497,37 +356,19 @@ async fn mistyped_agent_config_key(
             agent_id.clone(),
             HashMap::new(),
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!("foo").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["bar".to_string()],
-                    value: json!("bar").into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "b".to_string()],
-                    value: json!([1, 2]).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec![
-                        ctx.case_config_path_segment("aliased-nested"),
-                        "c".to_string(),
-                    ],
-                    value: json!(3).into(),
-                },
+                config_entry(&["foo"], json!("foo")),
+                config_entry(&["bar"], json!("bar")),
+                config_entry(&["nested", "a"], json!(true)),
+                config_entry(&["nested", "b"], json!([1, 2])),
+                config_entry(
+                    &[&ctx.case_config_path_segment("aliased-nested"), "c"],
+                    json!(3),
+                ),
             ],
         )
         .await?;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(AgentError::Error400(_)))
-    );
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }
@@ -554,40 +395,15 @@ async fn optional_agent_config_does_not_need_to_be_provided(
         agent_id.clone(),
         HashMap::new(),
         vec![
-            AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(1).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["bar".to_string()],
-                value: json!("bar").into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "a".to_string()],
-                value: json!(true).into(),
-            },
-            AgentConfigEntryDto {
-                path: vec!["nested".to_string(), "b".to_string()],
-                value: json!([1, 2]).into(),
-            },
+            config_entry(&["foo"], json!(1)),
+            config_entry(&["bar"], json!("bar")),
+            config_entry(&["nested", "a"], json!(true)),
+            config_entry(&["nested", "b"], json!([1, 2])),
         ],
     )
     .await?;
 
-    let response = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            ctx.agent_method_name(),
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    let_assert!(SchemaValue::String(agent_config) = response);
-
-    let parsed_agent_config: serde_json::Value = serde_json::from_str(&agent_config)?;
+    let parsed_agent_config = echoed_config(&user, &component, &agent_id, ctx).await?;
 
     assert_eq!(
         parsed_agent_config,

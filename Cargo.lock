@@ -4409,6 +4409,7 @@ dependencies = [
  "walkdir",
  "wasm-rquickjs",
  "wasmtime",
+ "wasmtime-wasi",
 ]
 
 [[package]]
@@ -4901,6 +4902,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
+ "tokio-util",
  "tonic",
  "tracing",
  "tracing-core",
@@ -5044,6 +5046,7 @@ dependencies = [
  "applying",
  "async-lock",
  "async-trait",
+ "axum",
  "blake3",
  "bytes",
  "desert_rust",
@@ -6189,6 +6192,7 @@ dependencies = [
  "golem-schema",
  "golem-service-base",
  "golem-shard-manager",
+ "golem-size-analysis",
  "golem-test-framework",
  "golem-worker-executor",
  "h2",

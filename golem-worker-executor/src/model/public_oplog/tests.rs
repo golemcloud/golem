@@ -1448,8 +1448,9 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         )),
         SchemaValue::Secret(SecretValuePayload {
             secret_id,
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(vec!["database".to_string(), "password".to_string()]),
-            version: 7,
             resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
             category: Some("api-key".to_string()),
         }),
@@ -1549,17 +1550,20 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
 
     let reveal_secret_id = Uuid::from_u128(2);
     let reveal_request = HostRequestSecretReveal {
-        secret_id: reveal_secret_id,
+        identity: golem_common::base_model::oplog::secret::SecretStandInIdentity {
+            environment_id: owned_agent_id.environment_id,
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            secret_id: reveal_secret_id,
+        },
         expected_type: SchemaGraph::anonymous(SchemaType::string()),
     };
     let reveal_response = HostResponseSecretRevealed {
         secret_id: reveal_secret_id,
-        pinned_revision: 9,
         resolved_at: SerializableDateTime {
             seconds: 1_700_000_002,
             nanoseconds: 0,
         },
-        result: Ok(()),
+        result: Ok(golem_common::model::agent_secret::AgentSecretRevision::INITIAL),
         audit: SecretRevealAudit {
             calling_agent: AgentId::from_parts(7, 4),
             config_key: Some(vec!["database".to_string(), "password".to_string()]),
@@ -2688,6 +2692,98 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
                 public_entry.try_into().unwrap();
         }
     }
+}
+
+#[test]
+async fn secret_disguise_public_result_redacts_the_stand_in() {
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use golem_common::model::oplog::payload::HostResponseSecretDisguised;
+    use golem_common::model::oplog::payload::types::PublicSecretDisguised;
+    use golem_common::schema::FromSchema;
+    use golem_common::schema::schema_value::SecretOwner;
+
+    let stand_in = format!("golem_secret_{}", "0123456789abcdef".repeat(4));
+    let mapping = SecretStandInMapping {
+        holder_environment_id: Uuid::from_u128(17).into(),
+        holder: AgentId::from_parts(3, 7),
+        identity: SecretStandInIdentity {
+            environment_id: Uuid::from_u128(19).into(),
+            owner: SecretOwner::Environment,
+            secret_id: Uuid::from_u128(23),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: stand_in.clone(),
+    };
+    let response = HostResponseSecretDisguised {
+        result: Ok((&mapping).into()),
+    };
+    let public = PublicOplogEntry::End(EndParams {
+        timestamp: Timestamp::now_utc(),
+        start_index: OplogIndex::from_u64(3),
+        response: Some(host_response_to_public_value(response.into()).unwrap()),
+        forced_commit: false,
+        span_finished: None,
+        span_attributes: None,
+    });
+    let json = serde_json::to_string(&public).unwrap();
+    assert!(!json.contains(&stand_in));
+    assert!(json.contains("‹secret service.token›"));
+    assert!(public.matches(&Query::parse("service").unwrap()));
+    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    let PublicOplogEntry::End(end) = public else {
+        unreachable!()
+    };
+    let projected = PublicSecretDisguised::from_value(end.response.unwrap().value()).unwrap();
+    assert_eq!(projected.result.unwrap(), "‹secret service.token›");
+
+    let raw = OplogEntry::SecretStandInCreated {
+        timestamp: Timestamp::now_utc().rounded(),
+        mapping: Box::new(mapping),
+    };
+    let encoded = golem_common::serialization::serialize(&raw).unwrap();
+    assert_eq!(
+        golem_common::serialization::decode::<OplogEntry>(&encoded).unwrap(),
+        raw
+    );
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        raw.clone().try_into().unwrap();
+    assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+    let wit: crate::preview2::golem_api_1_x::oplog::OplogEntry = raw.clone().try_into().unwrap();
+    assert_eq!(
+        golem_common::model::oplog::OplogEnrichmentEntry::try_from(wit).unwrap(),
+        raw.clone().into()
+    );
+    let (oplog_service, owned_agent_id, _oplog) = open_test_oplog("secret-stand-in").await;
+    let public = PublicOplogEntry::from_oplog_entry(
+        OplogIndex::INITIAL,
+        raw,
+        oplog_service,
+        Arc::new(PanicComponentService),
+        &owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        None,
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_string(&public).unwrap();
+    assert!(!json.contains(&stand_in));
+    assert!(json.contains("‹secret service.token›"));
+    assert!(public.matches(&Query::parse("service").unwrap()));
+    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+        public.clone().try_into().unwrap();
+    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+    let wit: crate::preview2::golem_api_1_x::oplog::PublicOplogEntry = public.try_into().unwrap();
+    let crate::preview2::golem_api_1_x::oplog::PublicOplogEntry::SecretStandInCreated(hint) = wit
+    else {
+        panic!("expected secret stand-in hint");
+    };
+    assert_eq!(hint.secret, "‹secret service.token›");
 }
 
 async fn open_test_oplog(

@@ -8060,23 +8060,12 @@ paths:
         - `id` is the identifier of the token itself
         - `accountId` is the account's identifier, can be used on the account API
         - `secret` is the secret key to be sent in the Authorization header as a bearer token for all the other endpoints
-      parameters:
-      - name: provider
-        schema:
-          $ref: '#/components/schemas/OAuth2Provider'
-        in: query
-        description: Currently only `github` is supported.
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/OAuth2Login'
         required: true
-        deprecated: false
-        explode: true
-      - name: access-token
-        schema:
-          type: string
-        in: query
-        description: OAuth2 access token
-        required: true
-        deprecated: false
-        explode: true
       responses:
         '200':
           description: ''
@@ -20111,6 +20100,22 @@ components:
         unit:
           type: string
           nullable: true
+    OAuth2Login:
+      type: object
+      title: OAuth2Login
+      description: Signs in with an access token that the OAuth2 provider issued to the user.
+      required:
+      - provider
+      - accessToken
+      properties:
+        provider:
+          description: Currently only `github` is supported.
+          allOf:
+          - $ref: '#/components/schemas/OAuth2Provider'
+          - description: Currently only `github` is supported.
+        accessToken:
+          type: string
+          description: The access token that the provider issued to the user.
     OAuth2Provider:
       type: string
       enum:
@@ -23152,6 +23157,44 @@ components:
               title: Canonical representation of an agent secret path (segments are each camelCase)
               items:
                 type: string
+    SecretOwner:
+      type: object
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - environment
+      - type: object
+        required:
+        - kind
+        - agentId
+        - fingerprint
+        properties:
+          kind:
+            type: string
+            enum:
+            - agent
+          agentId:
+            type: string
+            format: uuid
+          fingerprint:
+            type: string
+            format: uuid
+      - type: object
+        required:
+        - kind
+        - toolName
+        properties:
+          kind:
+            type: string
+            enum:
+            - tool
+          toolName:
+            type: string
     SecretSpec:
       type: object
       properties:
@@ -23164,20 +23207,22 @@ components:
       type: object
       required:
       - secretId
-      - version
+      - environmentId
+      - owner
       - resolvedAt
       properties:
         secretId:
           type: string
           format: uuid
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        owner:
+          $ref: '#/components/schemas/SecretOwner'
         configKey:
           type: array
           items:
             type: string
           nullable: true
-        version:
-          type: integer
-          format: uint64
         resolvedAt:
           type: string
           format: date-time

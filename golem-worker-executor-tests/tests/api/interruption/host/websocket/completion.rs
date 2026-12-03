@@ -1,5 +1,5 @@
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use golem_worker_executor::worker::{CreateIntent, NewOwner};
 use test_r::test;
 
 #[test]
@@ -10,75 +10,46 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let policy = Resource::Memory.policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = Resource::Memory.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.resource_usage_metering = metering;
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-            config.max_websocket_connections = 1;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::managed(Resource::Memory)
+        .configure(|config| config.max_websocket_connections = 1)
+        .start(deps, last_unique_id)
         .await?;
+    let component = quota.store(host_api_tests).await?;
     let name = agent_key!("WebsocketTest", "monthly-ws-handshake-completion");
     let key = IdempotencyKey::fresh();
     let id = crate::agent::keyed_agent_id(component.environment_id, &name).agent_id;
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let seed_id = executor
-        .start_agent(
-            &component.id,
+    let owned = OwnedAgentId::new(quota.context.default_environment_id, &id);
+    let seed = quota
+        .seed_agent(
+            &component,
             agent_key!("WebsocketTest", "monthly-ws-handshake-control-seed"),
         )
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .context("seed worker missing")?
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        golem_worker_executor::worker::CreateIntent::Create {
-            owner: golem_worker_executor::worker::NewOwner::keyed(component.id, name.clone()),
-            idempotency_key: None,
-            exclusive: false,
-        },
-        Some(AgentMode::Durable),
-    )
-    .await?;
+    let target = quota
+        .suspended_target_with(
+            &seed,
+            owned,
+            AgentMode::Durable,
+            CreateIntent::Create {
+                owner: NewOwner::keyed(component.id, name.clone()),
+                idempotency_key: None,
+                exclusive: false,
+            },
+        )
+        .await?;
+    let executor = &quota.executor;
+    let worker = &target.worker;
+    let owned = &target.owned;
     let pool = worker.websocket_connection_pool();
-    let free = tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await??;
+    let free = within(
+        POOL_TIMEOUT,
+        "WebSocket pool initially free",
+        pool.acquire(),
+    )
+    .await??;
     drop(free);
     let mut peer = Peer::start_with_held_handshake(true).await?;
-    let stored_key = executor
-        .external_invocation_key(&id, &key, "connect_and_receive_first")
-        .await?;
+    let stored_key = executor.external_invocation_key(&id, &key, METHOD).await?;
     let mut invocation = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -87,13 +58,7 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
         let url = peer.url.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    "connect_and_receive_first",
-                    data_value!(url),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(url))
                 .await
         }
     });
@@ -101,8 +66,7 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
     let result = async {
         let held = peer.held().await?;
         ensure!(held.number == 1);
-        executor.commit_oplog(&id).await?;
-        let open = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let open = executor.committed_oplog(owned).await?;
         let connect = pool::connect_start(&open, 0, 0)?;
         ensure!(worker.is_loaded().await);
         peer.assert_effects(1, 0, 0)?;
@@ -115,33 +79,33 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
             .send
             .send("completed".to_string())
             .map_err(|_| anyhow::anyhow!("frame gate closed"))?;
-        let completed = tokio::time::timeout(Duration::from_secs(15), &mut invocation).await?;
+        let completed = within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "completed WebSocket invocation",
+            &mut invocation,
+        )
+        .await?;
         invocation_joined = true;
         let completed = completed??;
         ensure!(completed.into_typed::<String>()? == "completed");
-        let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let history = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(pool::connect_start(&history, 1, 1)? == connect);
         assert_invocation(&history, &stored_key, 1)?;
         assert_settled_history(&history)?;
         peer.assert_effects(1, 1, 1)?;
-        let mut exhausted = policy;
-        exhausted.available_memory_gb_seconds = 0;
-        registry.set_policy(exhausted);
-        applied_refresh(&limits, &registry, context.account_id)
-            .await?
-            .await?;
+        quota.exhaust().await?.await?;
         let cached = executor
             .invoke_and_await_agent_with_key(
                 &component,
                 &name,
                 &key,
-                "connect_and_receive_first",
+                METHOD,
                 data_value!(peer.url.clone()),
             )
             .await?;
         ensure!(cached.into_typed::<String>()? == "completed");
         peer.assert_effects(1, 1, 1)?;
-        let after = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let after = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         assert_invocation(&after, &stored_key, 1)?;
         ensure!(pool::connect_start(&after, 1, 1)? == connect);
         Ok::<_, anyhow::Error>(())
@@ -150,60 +114,42 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
     let mut cleanup_errors = Vec::new();
     if !invocation_joined {
         if !invocation.is_finished() {
-            match tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await {
+            match tokio::time::timeout(GATE_TIMEOUT, executor.interrupt(owned)).await {
                 Ok(Ok(())) => {}
                 other => cleanup_errors.push(format!("interrupt: {other:?}")),
             }
         }
-        match tokio::time::timeout(Duration::from_secs(10), &mut invocation).await {
+        match tokio::time::timeout(GATE_TIMEOUT, &mut invocation).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => cleanup_errors.push(format!("invocation join: {error:#}")),
             Err(error) => {
                 cleanup_errors.push(format!("invocation join: {error:#}"));
                 invocation.abort();
-                match tokio::time::timeout(Duration::from_secs(10), &mut invocation).await {
+                match tokio::time::timeout(GATE_TIMEOUT, &mut invocation).await {
                     Ok(Err(error)) if error.is_cancelled() => {}
                     other => cleanup_errors.push(format!("aborted invocation join: {other:?}")),
                 }
             }
         }
     }
-    let idle = match tokio::time::timeout(Duration::from_secs(10), worker.stop_if_idle()).await {
-        Ok(idle) => idle,
-        Err(error) => {
-            cleanup_errors.push(format!("idle retirement: {error:#}"));
-            false
-        }
-    };
-    if !idle && worker.is_loaded().await {
-        match tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await {
-            Ok(Ok(())) => {}
-            other => cleanup_errors.push(format!("retire: {other:?}")),
-        }
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(10),
-        worker.join_accepted_stops_for_test(),
+    retire(
+        executor,
+        worker,
+        owned,
+        false,
+        "completion worker",
+        &mut cleanup_errors,
     )
-    .await
-    {
-        Ok(Ok(())) => {}
-        other => cleanup_errors.push(format!("stop join: {other:?}")),
-    }
-    match tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await {
-        Ok(Ok(())) => {}
-        other => cleanup_errors.push(format!("retained cleanup: {other:?}")),
-    }
-    if worker.is_loaded().await {
-        cleanup_errors.push("completion worker still holds a Store".to_string());
-    }
-    match tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await {
+    .await;
+    match tokio::time::timeout(POOL_TIMEOUT, pool.acquire()).await {
         Ok(Ok(permit)) => drop(permit),
         other => cleanup_errors.push(format!("WebSocket pool permit: {other:?}")),
     }
     if let Err(error) = peer.finish().await {
         cleanup_errors.push(format!("peer shutdown: {error:#}"));
     }
+    drop((peer, pool, target, seed));
+    drop(quota);
     if cleanup_errors.is_empty() {
         result
     } else {

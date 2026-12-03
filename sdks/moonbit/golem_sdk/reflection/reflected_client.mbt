@@ -1,34 +1,39 @@
 ///|
 /// A method discovered from the runtime-owned agent schema.
+#derive(Debug, Eq)
 pub struct AgentMethod {
   name : String
   description : String
   prompt_hint : String?
   input : SchemaRef
   output : SchemaRef?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ReflectedConfigDeclaration {
   path : Array[String]
   source : @common.AgentConfigSource
   schema : SchemaRef
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigJsonValue {
   path : Array[String]
   value : Json
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigValue {
   path : Array[String]
   value : @model.SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 /// An agent type discovered from the runtime registry.
+#derive(Debug, Eq)
 pub struct AgentType {
   name : String
   description : String
@@ -38,7 +43,7 @@ pub struct AgentType {
   constructor_input : SchemaRef
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn AgentMethod::name(self : AgentMethod) -> String {

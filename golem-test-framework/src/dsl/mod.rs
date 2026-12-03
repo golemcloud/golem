@@ -13,11 +13,16 @@
 // limitations under the License.
 
 pub mod debug_render;
-pub mod oplog_shape;
+pub mod invocation_error;
+pub mod invocation_session;
+pub mod output_ledger;
+
+pub use output_ledger::OutputLedger;
 
 use self::debug_render::debug_render_oplog_entry;
 use crate::components::redis::Redis;
 use crate::model::IFSEntry;
+use crate::oplog::OplogView;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use async_zip::tokio::write::ZipFileWriter;
@@ -41,23 +46,35 @@ use golem_common::model::card::{
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId,
-    ComponentRevision, PluginInstallation, PluginPriority,
+    ComponentRevision, ComponentUpdate, PluginInstallation, PluginPriority,
 };
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{
+    FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
+};
 
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, RevertWorkerTarget, UpdateRecord,
+    AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, FailedUpdate, RevertWorkerTarget,
+    SuccessfulUpdate, UpdateRecord,
 };
-use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, DeploymentRevision};
+use golem_common::model::deployment::{
+    CurrentDeployment, DeploymentCreation, DeploymentPlan, DeploymentRevision, DeploymentVersion,
+};
+use golem_common::model::diff::{self, Hashable};
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
-use golem_common::model::environment::{Environment, EnvironmentId};
+use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentUpdate};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails;
+use golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantWithDetails;
 use golem_common::model::oplog::PublicOplogEntryWithIndex;
-use golem_common::model::tool::{ToolBindingInput, ToolName};
+use golem_common::model::tool::{RemoteToolDeployment, ToolBindingInput, ToolName};
+use golem_common::model::tool_middleware::{
+    RemoteToolMiddlewareDeployment, ToolMiddlewareInstallation,
+};
 use golem_common::model::{AgentFilter, AgentStatus, IdempotencyKey, OplogIndex, ScanCursor};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,6 +107,193 @@ pub struct PrecompiledComponent {
     pub wasm_name: String,
     /// The WIT package name used as the component name (passed to `.name()`)
     pub package_name: String,
+}
+
+/// The value tree of `value`, for comparing with a decoded `SchemaValue`. It compares the exact
+/// tree, so it accepts nothing that the literal it replaces would reject.
+pub fn schema_value<T: IntoSchema + ?Sized>(value: &T) -> SchemaValue {
+    try_into_typed_schema_value(value)
+        .unwrap_or_else(|error| panic!("the test value has no schema: {error:?}"))
+        .value()
+        .clone()
+}
+
+/// A deployment of the environment that `plan` describes, at the plan's current revision and
+/// with its hash, under `version`. It sets no secret, quota or retry defaults, no tools, no MCP
+/// imports and no tool middlewares. Set those with struct-update syntax:
+/// `DeploymentCreation { publish_tools, ..deployment_from_plan(&plan, "1.0.0") }`.
+pub fn deployment_from_plan(plan: &DeploymentPlan, version: &str) -> DeploymentCreation {
+    DeploymentCreation {
+        current_revision: plan.current_revision,
+        expected_deployment_hash: plan.deployment_hash,
+        version: DeploymentVersion(version.to_string()),
+        agent_secret_defaults: Vec::new(),
+        quota_resource_defaults: Vec::new(),
+        retry_policy_defaults: Vec::new(),
+        publish_tools: Vec::new(),
+        remote_tools: Vec::new(),
+        mcp_imports: Vec::new(),
+        publish_tool_middlewares: Vec::new(),
+        remote_tool_middlewares: Vec::new(),
+        universal_tool_middlewares: Vec::new(),
+        environment_tool_middleware_bindings: Default::default(),
+        agent_tool_middleware_bindings: Default::default(),
+        replace_incompatible_agent_secrets: false,
+    }
+}
+
+/// A deployment of the environment that `plan` describes, built together with its hash input:
+/// each part goes into the request and into the hash input, so the expected hash matches the
+/// request.
+pub struct DeploymentBuilder {
+    creation: DeploymentCreation,
+    hash_input: diff::Deployment,
+}
+
+impl DeploymentBuilder {
+    /// Starts from `deployment_from_plan(plan, version)` and `plan.to_diffable()`.
+    pub fn from_plan(plan: &DeploymentPlan, version: &str) -> Self {
+        Self {
+            creation: deployment_from_plan(plan, version),
+            hash_input: plan.to_diffable(),
+        }
+    }
+
+    /// Publishes the tool: adds it to `publish_tools` and to the hash input's `published_tools`.
+    pub fn publish_tool(mut self, name: &ToolName) -> Self {
+        self.creation.publish_tools.push(name.clone());
+        self.hash_input.published_tools.insert(name.to_string());
+        self
+    }
+
+    /// Deploys the granted release as `request` describes. The hash input comes from the grant's
+    /// release and owner and from the request's provision and agent bindings. Panics when the
+    /// request has an environment binding or component bindings: the builder supports only agent
+    /// bindings.
+    pub fn remote_tool(
+        mut self,
+        grant: &EnvironmentToolGrantWithDetails,
+        request: RemoteToolDeployment,
+    ) -> Self {
+        assert!(
+            request.environment_binding.is_none() && request.component_bindings.is_empty(),
+            "DeploymentBuilder::remote_tool supports only agent bindings"
+        );
+        let hash_input = diff::RemoteToolDeployment {
+            release_id: grant.release.id,
+            version: grant.release.version.clone(),
+            source_digest: grant.release.source_digest,
+            owner_account_id: grant.release_owner.id,
+            owner_account_email: grant.release_owner.email.clone(),
+            metadata_version: grant.release.metadata_version.clone(),
+            metadata_digest: grant.release.metadata_digest,
+            provision: (&request.provision).into(),
+            component_bindings: BTreeMap::new(),
+            bindings: request
+                .agent_bindings
+                .iter()
+                .filter_map(|(agent, binding)| {
+                    diff::effective_tool_binding(None, Some(binding))
+                        .map(|(effective, _)| (agent.clone(), effective))
+                })
+                .collect(),
+            environment_middleware_binding: None,
+            component_middleware_bindings: BTreeMap::new(),
+            agent_middleware_bindings: request
+                .agent_bindings
+                .iter()
+                .map(|(agent, binding)| {
+                    (
+                        agent.clone(),
+                        diff::ToolMiddlewareBindingInput::from(binding),
+                    )
+                })
+                .collect(),
+        };
+        self.hash_input
+            .remote_tools
+            .insert(request.name.to_string(), hash_input.into());
+        self.creation.remote_tools.push(request);
+        self
+    }
+
+    /// The hash of the remote tool `name` in the hash input: the hash that the deployment
+    /// summary reports for the remote tool of that name.
+    pub fn remote_tool_hash(&self, name: &ToolName) -> anyhow::Result<diff::Hash> {
+        Ok(self
+            .hash_input
+            .remote_tools
+            .get(name.as_str())
+            .with_context(|| format!("the deployment has no remote tool {name}"))?
+            .hash()?)
+    }
+
+    /// Deploys the granted middleware release.
+    pub fn remote_middleware(
+        mut self,
+        grant: &EnvironmentToolMiddlewareGrantWithDetails,
+        request: RemoteToolMiddlewareDeployment,
+    ) -> Self {
+        self.hash_input.remote_tool_middleware_deployments.insert(
+            request.name.to_string(),
+            diff::RemoteToolMiddlewareDeployment::from_metadata(
+                &grant.release,
+                grant.release_owner.id,
+                grant.release_owner.email.clone(),
+                request.provision.clone(),
+            )
+            .into(),
+        );
+        self.creation.remote_tool_middlewares.push(request);
+        self
+    }
+
+    /// Installs the middleware for every tool.
+    pub fn universal_middleware(mut self, installation: ToolMiddlewareInstallation) -> Self {
+        self.creation.universal_tool_middlewares.push(installation);
+        self
+    }
+
+    /// The request, with `expected_deployment_hash` set to the hash of the hash input. The hash
+    /// input's universal middlewares become exactly the request's. Remote tools and remote
+    /// middlewares are inserted over the plan's entries of the same name.
+    pub fn build(mut self) -> anyhow::Result<DeploymentCreation> {
+        self.hash_input.universal_tool_middlewares =
+            self.creation.universal_tool_middlewares.clone();
+        self.creation.expected_deployment_hash = self.hash_input.hash()?;
+        Ok(self.creation)
+    }
+}
+
+/// A component update at `current_revision` that changes nothing; a base for struct-update
+/// syntax.
+pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate {
+    ComponentUpdate {
+        current_revision,
+        package_metadata: None,
+        config_schema: None,
+        component_provision_config: None,
+        agent_types: None,
+        agent_type_provision_config_updates: None,
+        tools: None,
+        tool_deployment_config_updates: None,
+        tool_middlewares: None,
+        tool_middleware_provision_config_updates: None,
+        allow_incompatible_config: false,
+    }
+}
+
+/// An update of `environment` at its current revision that changes nothing; a base for
+/// struct-update syntax.
+pub fn environment_update(environment: &Environment) -> EnvironmentUpdate {
+    EnvironmentUpdate {
+        current_revision: environment.revision,
+        name: None,
+        compatibility_check: None,
+        tool_compatibility_mode: None,
+        version_check: None,
+        security_overrides: None,
+    }
 }
 
 /// Default permissions for tests that predate host-call enforcement and exercise host APIs.
@@ -515,6 +719,40 @@ pub trait TestDsl {
         .await
     }
 
+    /// Invokes an agent method, waits for its result and decodes the returned value into `T`
+    /// with [`AgentResult::into_typed`].
+    async fn invoke_and_await_typed<T: FromSchema + Send>(
+        &self,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        method_name: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.invoke_and_await_agent(component, agent_id, method_name, params)
+            .await?
+            .into_typed()
+    }
+
+    /// As [`TestDsl::invoke_and_await_typed`], with the idempotency key of the invocation.
+    async fn invoke_and_await_typed_with_key<T: FromSchema + Send>(
+        &self,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        idempotency_key: &IdempotencyKey,
+        method_name: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.invoke_and_await_agent_with_key(
+            component,
+            agent_id,
+            idempotency_key,
+            method_name,
+            params,
+        )
+        .await?
+        .into_typed()
+    }
+
     /// Invokes an agent as the given caller, as the read-only cache tests do: two callers
     /// never share a cached result.
     async fn invoke_and_await_agent_as_caller(
@@ -643,6 +881,18 @@ pub trait TestDsl {
             fingerprint: self.get_worker_metadata(agent_id).await?.fingerprint,
             oplog_idx,
         })
+    }
+
+    /// Completes, with no data, the promise that the agent's current incarnation created at
+    /// `oplog_idx`: the promise of [`TestDsl::promise_id`], in the agent's environment.
+    async fn complete_promise_at(
+        &self,
+        agent_id: &OwnedAgentId,
+        oplog_idx: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let promise_id = self.promise_id(agent_id, oplog_idx).await?;
+        self.complete_promise(&agent_id.environment_id, &promise_id, Vec::new())
+            .await
     }
 
     async fn make_worker_log_event_stream(
@@ -836,6 +1086,38 @@ pub trait TestDsl {
         precise: bool,
     ) -> anyhow::Result<(Option<ScanCursor>, Vec<AgentMetadataDto>)>;
 
+    /// Lists the agents of `agent_type` that match `filter`, following the cursors from
+    /// `ScanCursor::default()` until the listing ends, and returns every page in order.
+    async fn agent_metadata_pages(
+        &self,
+        environment_id: &EnvironmentId,
+        agent_type: &AgentTypeName,
+        filter: Option<AgentFilter>,
+        count: u64,
+        precise: bool,
+    ) -> anyhow::Result<Vec<Vec<AgentMetadataDto>>> {
+        let mut pages = Vec::new();
+        let mut cursor = ScanCursor::default();
+        loop {
+            let (next_cursor, page) = self
+                .get_workers_metadata(
+                    environment_id,
+                    agent_type,
+                    filter.clone(),
+                    cursor,
+                    count,
+                    precise,
+                )
+                .await?;
+            pages.push(page);
+            match next_cursor {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        Ok(pages)
+    }
+
     async fn wait_for_status(
         &self,
         agent_id: &OwnedAgentId,
@@ -873,6 +1155,68 @@ pub trait TestDsl {
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
+    }
+
+    /// Reads the agent's metadata until `predicate` holds, and returns that metadata. Fails after
+    /// `timeout` with `what` and the last metadata read.
+    async fn wait_for_metadata(
+        &self,
+        agent_id: &OwnedAgentId,
+        timeout: Duration,
+        what: impl Display + Send + Sync,
+        predicate: impl for<'m> Fn(&'m AgentMetadataDto) -> bool + Send + Sync,
+    ) -> anyhow::Result<AgentMetadataDto> {
+        within(timeout, what, async {
+            loop {
+                let metadata = self.get_worker_metadata(agent_id).await?;
+                if predicate(&metadata) {
+                    return Ok(metadata);
+                }
+                tokio::time::sleep(METADATA_POLL_INTERVAL).await;
+            }
+        })
+        .await?
+    }
+
+    /// Reads the agent's public oplog until `predicate` holds, and returns that oplog. Fails
+    /// after `timeout` with `what` and the last oplog read.
+    async fn wait_for_oplog(
+        &self,
+        agent_id: &OwnedAgentId,
+        timeout: Duration,
+        what: impl Display + Send + Sync,
+        predicate: impl for<'o> Fn(&'o [PublicOplogEntryWithIndex]) -> bool + Send + Sync,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let oplog = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            if predicate(&oplog) {
+                return Ok(oplog);
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {what}; the oplog: {}",
+                oplog.describe()
+            );
+            tokio::time::sleep(OPLOG_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Reads the agent's metadata until its update counts equal `expected`, and returns that
+    /// metadata.
+    async fn wait_for_update_counts(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected: UpdateCounts,
+        timeout: Duration,
+    ) -> anyhow::Result<AgentMetadataDto> {
+        self.wait_for_metadata(
+            agent_id,
+            timeout,
+            format!("{agent_id} to have the update counts {expected:?}"),
+            |metadata| UpdateCounts::of(metadata) == expected,
+        )
+        .await
     }
 
     #[tracing::instrument(level = "info", skip(self, timeout), fields(%agent_id))]
@@ -1182,6 +1526,21 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         self
     }
 
+    /// Adds permission patterns to the lower bound of the agent type's initial card.
+    pub fn grant(
+        self,
+        agent_type: &str,
+        patterns: impl IntoIterator<Item = PolymorphicPermissionPattern>,
+    ) -> Self {
+        self.update_agent_provision_config(agent_type, |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(patterns);
+        })
+    }
+
     pub fn try_update_agent_provision_config<E>(
         mut self,
         agent_type: &str,
@@ -1225,20 +1584,54 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     }
 }
 
-pub fn update_counts(metadata: &AgentMetadataDto) -> (usize, usize, usize) {
-    let mut pending_updates = 0;
-    let mut successful_updates = 0;
-    let mut failed_updates = 0;
+/// The numbers of pending, successful and failed update records in an agent's metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateCounts {
+    pub pending: usize,
+    pub successful: usize,
+    pub failed: usize,
+}
 
-    for update in &metadata.updates {
-        match update {
-            UpdateRecord::PendingUpdate(_) => pending_updates += 1,
-            UpdateRecord::SuccessfulUpdate(_) => successful_updates += 1,
-            UpdateRecord::FailedUpdate(_) => failed_updates += 1,
+impl UpdateCounts {
+    pub const fn new(pending: usize, successful: usize, failed: usize) -> Self {
+        Self {
+            pending,
+            successful,
+            failed,
         }
     }
 
-    (pending_updates, successful_updates, failed_updates)
+    pub fn of(metadata: &AgentMetadataDto) -> Self {
+        let mut counts = Self::new(0, 0, 0);
+        for update in &metadata.updates {
+            match update {
+                UpdateRecord::PendingUpdate(_) => counts.pending += 1,
+                UpdateRecord::SuccessfulUpdate(_) => counts.successful += 1,
+                UpdateRecord::FailedUpdate(_) => counts.failed += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// The successful update records of the agent's metadata, in order.
+pub fn successful_updates(
+    metadata: &AgentMetadataDto,
+) -> impl DoubleEndedIterator<Item = &SuccessfulUpdate> {
+    metadata.updates.iter().filter_map(|update| match update {
+        UpdateRecord::SuccessfulUpdate(update) => Some(update),
+        _ => None,
+    })
+}
+
+/// The failed update records of the agent's metadata, in order.
+pub fn failed_updates(
+    metadata: &AgentMetadataDto,
+) -> impl DoubleEndedIterator<Item = &FailedUpdate> {
+    metadata.updates.iter().filter_map(|update| match update {
+        UpdateRecord::FailedUpdate(update) => Some(update),
+        _ => None,
+    })
 }
 
 pub fn stdout_events(events: impl Iterator<Item = LogEvent>) -> Vec<String> {
@@ -1250,6 +1643,116 @@ pub fn stdout_events(events: impl Iterator<Item = LogEvent>) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// How long a test waits for a gate or signal it armed itself; such a wait ends almost at once.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often [`TestDsl::wait_for_metadata`] reads the metadata again.
+const METADATA_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How often [`TestDsl::wait_for_oplog`] reads the oplog again.
+const OPLOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long a test waits for one executor call, a status change or a gate entry that the
+/// executor reaches on its own.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a test waits for an agent or oplog state that needs a reconstruction or a full
+/// invocation to reach.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Awaits `future` for at most `timeout`. On a timeout the error names `what` the test waited
+/// for, as in `timed out after 10s waiting for the receive End gate`.
+pub async fn within<F: Future>(
+    timeout: Duration,
+    what: impl Display,
+    future: F,
+) -> anyhow::Result<F::Output> {
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| anyhow!("timed out after {timeout:?} waiting for {what}"))
+}
+
+/// Runs `check` every `interval` until it returns `Ok(Ok(value))`, and returns that value. `check`
+/// returns `Ok(Err(state))` while the condition does not hold, with a description of what is still
+/// missing. An `Err` from `check` fails at once. After `timeout`, fails with
+/// "timed out after {timeout:?} waiting for {what}; last: {state}".
+pub async fn poll_until<T, F, Fut>(
+    timeout: Duration,
+    interval: Duration,
+    what: impl Display,
+    mut check: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<Result<T, String>>>,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        match check().await? {
+            Ok(value) => return Ok(value),
+            Err(state) => {
+                if start.elapsed() > timeout {
+                    return Err(anyhow!(
+                        "timed out after {timeout:?} waiting for {what}; last: {state}"
+                    ));
+                }
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Runs `check` repeatedly, with [`tokio::task::yield_now`] between checks, until it returns
+/// `Ok(Ok(value))`, and returns that value. The contract of `check` and the timeout error are
+/// those of [`poll_until`]. It yields instead of sleeping because it watches transient states,
+/// such as an owner replay that is settling, which a sleep between checks could miss.
+pub async fn spin_until<T, F, Fut>(
+    timeout: Duration,
+    what: impl Display,
+    mut check: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<Result<T, String>>>,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        match check().await? {
+            Ok(value) => return Ok(value),
+            Err(state) => {
+                if start.elapsed() > timeout {
+                    return Err(anyhow!(
+                        "timed out after {timeout:?} waiting for {what}; last: {state}"
+                    ));
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// How long [`assert_pending`] watches a future. A pending future proves only "not yet", so
+/// the window is short.
+pub const PENDING_WINDOW: Duration = Duration::from_millis(100);
+
+/// Asserts that `future` does not finish within [`PENDING_WINDOW`]. Panics with `what` when it
+/// does. The future stays usable afterwards.
+pub async fn assert_pending<F: Future + Unpin>(future: &mut F, what: impl Display) {
+    assert_pending_for(future, PENDING_WINDOW, what).await;
+}
+
+/// As [`assert_pending`], over `window`.
+pub async fn assert_pending_for<F: Future + Unpin>(
+    future: &mut F,
+    window: Duration,
+    what: impl Display,
+) {
+    assert!(
+        tokio::time::timeout(window, future).await.is_err(),
+        "{what}: finished within {window:?}"
+    );
 }
 
 pub fn stdout_event_matching(event: &LogEvent, s: &str) -> bool {
@@ -1571,16 +2074,35 @@ pub async fn build_ifs_archive(
 #[async_trait]
 pub trait WorkerLogEventStream: 'static + Send {
     async fn message(&mut self) -> anyhow::Result<Option<LogEvent>>;
+
+    /// Reads events until one is the stdout line `line`, as [`stdout_event_matching`] decides,
+    /// for at most `timeout`. The events before it are consumed. Fails when the stream ends
+    /// first or the timeout elapses.
+    async fn wait_for_stdout(&mut self, line: &str, timeout: Duration) -> anyhow::Result<()> {
+        within(timeout, format!("the stdout line {line:?}"), async {
+            while let Some(event) = self.message().await? {
+                if stdout_event_matching(&event, line) {
+                    return Ok(());
+                }
+            }
+            Err(anyhow!(
+                "the output stream ended before the stdout line {line:?}"
+            ))
+        })
+        .await?
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use test_r::test;
 
-    use super::default_test_agent_initial_permissions;
+    use super::{default_test_agent_initial_permissions, poll_until, schema_value};
     use golem_common::model::card::PolymorphicPermissionPattern;
     use golem_common::model::card::recipient::RecipientPattern;
     use golem_common::model::component::AgentTypeInitialPermissions;
+    use golem_common::schema::SchemaValue;
+    use std::time::Duration;
 
     fn is_card_grant(grant: &PolymorphicPermissionPattern) -> bool {
         matches!(grant, PolymorphicPermissionPattern::Card(_))
@@ -1612,5 +2134,71 @@ mod tests {
                 "missing default grant {grant:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_value_is_the_value_tree() {
+        assert_eq!(
+            schema_value(&vec![1u32, 2]),
+            SchemaValue::List {
+                elements: vec![SchemaValue::U32(1), SchemaValue::U32(2)]
+            }
+        );
+    }
+
+    #[test]
+    async fn poll_until_returns_the_value_of_the_first_ready_check() {
+        let mut calls = 0;
+        let value = poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(1),
+            "the third call",
+            || {
+                calls += 1;
+                let calls = calls;
+                async move {
+                    if calls == 3 {
+                        Ok(Ok(calls))
+                    } else {
+                        Ok(Err(format!("call {calls}")))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(value, 3);
+        assert_eq!(calls, 3, "no check runs after the ready one");
+    }
+
+    #[test]
+    async fn poll_until_names_what_and_the_last_state_on_timeout() {
+        let mut calls = 0;
+        let error =
+            poll_until(
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                "a condition that never holds",
+                || {
+                    calls += 1;
+                    let calls = calls;
+                    async move {
+                        Ok::<Result<(), String>, _>(Err(format!("still waiting at call {calls}")))
+                    }
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("waiting for a condition that never holds"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("last: still waiting at call {calls}")),
+            "{error}"
+        );
     }
 }

@@ -2732,6 +2732,9 @@ pub mod invocation {
         Get {
             #[command(flatten)]
             selector: InvocationSelector,
+            /// Show verified caller claims; requires oplog read permission for the request entry
+            #[arg(long)]
+            show_claims: bool,
         },
         /// List the invocations of an agent, newest change first
         #[command(after_help = crate::command_examples::INVOCATION_LIST)]
@@ -3672,6 +3675,21 @@ mod test {
         ] {
             assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
         }
+    }
+
+    #[test]
+    fn invocation_get_accepts_claims_but_not_obfuscation() {
+        let args = [
+            "golem",
+            "invocation",
+            "get",
+            "report.00000000-0000-0000-0000-000000000001",
+            "--show-claims",
+        ];
+        assert!(GolemCliCommand::try_parse_from(args).is_ok());
+        let error =
+            GolemCliCommand::try_parse_from(args.into_iter().chain(["--obfuscate"])).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

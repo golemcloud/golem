@@ -91,6 +91,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         source_card_transfers: SourceCardTransferIndex::default(),
         entity_replay_progress: EntityReplayProgress::default(),
         resolved_names: Default::default(),
+        secret_stand_ins: status.secret_stand_ins.clone(),
         durable_stream_sessions: status.durable_stream_sessions.clone(),
         pending_durable_stream_cancellations: status.pending_durable_stream_cancellations.clone(),
         has_durable_stream_history: status.has_durable_stream_history,

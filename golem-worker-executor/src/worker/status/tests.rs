@@ -89,6 +89,56 @@ fn test_invocation_wallet_pin() -> golem_common::model::card::InvocationWalletPi
 }
 
 #[test]
+async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    let mapping = SecretStandInMapping {
+        holder_environment_id: EnvironmentId(Uuid::from_u128(53)),
+        holder: AgentId::from_parts(7, 19),
+        identity: SecretStandInIdentity {
+            environment_id: EnvironmentId(Uuid::from_u128(59)),
+            owner: golem_common::schema::schema_value::SecretOwner::Environment,
+            secret_id: Uuid::from_u128(61),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: format!("golem_secret_{}", "a3".repeat(32)),
+    };
+    let cached = AgentStatusRecord {
+        secret_stand_ins: vec![mapping.clone()],
+        ..Default::default()
+    };
+    let restored: AgentStatusRecord = golem_common::serialization::decode(
+        &golem_common::serialization::serialize(&cached).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored.secret_stand_ins, vec![mapping.clone()]);
+    let mut replacement = mapping.clone();
+    replacement.stand_in = format!("golem_secret_{}", "b4".repeat(32));
+    for revert in [false, true] {
+        let retained = mapping.clone();
+        let fixture = TestCase::builder(0).snapshot().add(
+            OplogEntry::secret_stand_in_created(Box::new(mapping.clone())),
+            move |mut status| {
+                status.secret_stand_ins.push(retained);
+                status
+            },
+        );
+        let fixture = if revert {
+            let replacement = replacement.clone();
+            fixture.revert(OplogIndex::from_u64(2)).add(
+                OplogEntry::secret_stand_in_created(Box::new(replacement.clone())),
+                move |mut status| {
+                    status.secret_stand_ins.push(replacement);
+                    status
+                },
+            )
+        } else {
+            fixture
+        };
+        run_test_case(fixture.build()).await;
+    }
+}
+
+#[test]
 async fn invalid_initial_pending_bounds_do_not_read_the_referent() {
     let test_case = TestCase::builder(0).build();
     let key = InvocationId(Uuid::new_v4());
@@ -6296,6 +6346,7 @@ impl TestCaseBuilder {
             status.last_automatic_snapshot = old_status.last_automatic_snapshot;
             status.previous_usable_automatic_snapshot =
                 old_status.previous_usable_automatic_snapshot;
+            status.secret_stand_ins = old_status.secret_stand_ins;
 
             status
         })

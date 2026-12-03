@@ -1922,11 +1922,30 @@ async fn unreadable_status_cache_is_refolded_and_replaced() {
 
 #[test]
 async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+
+    let mapping = SecretStandInMapping {
+        holder_environment_id: EnvironmentId::new(),
+        holder: AgentId::from_parts(7, 2),
+        identity: SecretStandInIdentity {
+            environment_id: EnvironmentId::new(),
+            owner: golem_common::schema::schema_value::SecretOwner::Environment,
+            secret_id: Uuid::new_v4(),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: format!("golem_secret_{}", "a3".repeat(32)),
+    };
+    let mut suffix = mapping.clone();
+    suffix.identity.secret_id = Uuid::new_v4();
+    suffix.stand_in = format!("golem_secret_{}", "b4".repeat(32));
     let storage = Arc::new(InMemoryKeyValueStorage::new());
     let service = DefaultWorkerService::new(
         storage.clone(),
         Arc::new(ShardServiceDefault::new()),
-        Arc::new(IndexTestOplogService::new(BTreeMap::new())),
+        Arc::new(IndexTestOplogService::new(BTreeMap::from([(
+            OplogIndex::from_u64(11),
+            OplogEntry::secret_stand_in_created(Box::new(suffix.clone())),
+        )]))),
         Arc::new(IndexTestComponentService),
         Arc::new(GolemConfig::default()),
     );
@@ -1936,6 +1955,7 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
     let status = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(10),
+        secret_stand_ins: vec![mapping.clone()],
         skipped_regions: DeletedRegions::from_regions([OplogRegion {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(5),
@@ -1966,13 +1986,22 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
         .await
         .unwrap();
 
-    assert_eq!(
-        service
-            .read_split_status(&owned_agent_id, namespace)
-            .await
-            .unwrap(),
-        Some(status)
-    );
+    let restored = service
+        .read_split_status(&owned_agent_id, namespace)
+        .await
+        .unwrap();
+    assert_eq!(restored, Some(status));
+    let reconstructed = crate::worker::status::try_fold_status_from(
+        &service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        restored.unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reconstructed.oplog_idx, OplogIndex::from_u64(11));
+    assert_eq!(reconstructed.secret_stand_ins, vec![mapping, suffix]);
 }
 
 #[test]

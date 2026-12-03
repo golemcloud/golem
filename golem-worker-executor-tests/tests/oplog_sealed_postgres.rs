@@ -13,36 +13,54 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::oplog_blob_archive::ReadCounting;
+use crate::oplog_blob_archive::ReadCounter;
 use anyhow::Context;
 use golem_api_grpc::proto::golem::worker::{
-    AgentInvocationMode, InvocationFreshnessDisposition, InvocationStart, invocation_session_result,
+    AgentInvocationMode, InvocationFreshnessDisposition, invocation_session_result,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetAgentMetadataRequest, get_agent_metadata_response,
 };
 use golem_common::base_model::worker_filter::{AgentFilter, FilterComparator};
 use golem_common::config::DbPostgresConfig;
 use golem_common::model::agent::{AgentMetadataDto, AgentMode, AgentTypeName, InvocationOperation};
-use golem_common::model::oplog::OplogIndex;
+use golem_common::model::component::ComponentRevision;
+use golem_common::model::oplog::{LogLevel, OplogEntry, OplogIndex};
 use golem_common::model::{
-    AgentFingerprint, AgentStatus, IdempotencyKey, InvocationRequestKey, OwnedAgentId, PromiseId,
-    ScanCursor, ScheduledAction, ShardLeaseClock, ShardLeaseRevision,
+    AgentFingerprint, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId, ScanCursor,
+    ScheduledAction, ShardId, ShardLeaseClock, ShardLeaseRevision,
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::metrics::storage::LOGICAL_OPERATIONS_TOTAL;
 use golem_service_base::storage::blob::{
-    BlobStorage, BlobStorageBackend, BlobStorageLabelledApi, BlobStorageNamespace,
-    agent_path_segment,
+    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace, agent_path_segment,
 };
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, poll_until, within};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::{
     IndexedStorageConfig, IndexedStoragePostgresConfig, KeyValueStorageConfig,
-    KeyValueStoragePostgresConfig, SchedulerStorageConfig, SchedulerStoragePostgresConfig,
+    KeyValueStoragePostgresConfig, OplogSealMode, SchedulerStorageConfig,
+    SchedulerStoragePostgresConfig,
 };
+use golem_worker_executor::services::oplog::OplogOpenPurpose;
+use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::shard::ShardService;
+use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
+use golem_worker_executor::services::{HasOplog, HasOplogService, HasWorkerService, UsesAllDeps};
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
+};
+use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, callers, scheduler_sqlite_storage_config,
-    sqlite_storage_config, start_with_overrides,
+    DecoratedBlobStorage, ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error,
+    callers, scheduler_sqlite_storage_config, sqlite_storage_config, start_with_overrides,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -72,6 +90,19 @@ const TABLES: [&str; 6] = [
     "keyvalue.sorted_set_storage",
     "scheduler.scheduled_actions",
 ];
+
+const COUNTS_TIMEOUT: Duration = Duration::from_secs(10);
+const GATE_TIMEOUT: Duration = Duration::from_secs(20);
+const ACQUISITION_TIMEOUT: Duration = Duration::from_secs(30);
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SEAL_TIMEOUT: Duration = Duration::from_secs(90);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const COUNTS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const COLLECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ACQUISITION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const COUNTERS_UNCHANGED_WINDOW: Duration = Duration::from_millis(250);
+const ISOLATION_WINDOW: Duration = Duration::from_millis(300);
+const POPULATION_IDLE_WINDOW: Duration = Duration::from_secs(5);
 
 struct ArchiveStores {
     _lease_renewal: tokio_util::task::AbortOnDropHandle<()>,
@@ -212,32 +243,38 @@ impl ArchiveStores {
     }
 
     async fn wait_counts(&self, expected: [i64; 6]) -> anyhow::Result<[i64; 6]> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            self.renew()?;
-            let counts = self.counts().await?;
-            if counts == expected {
-                return Ok(counts);
-            }
-            if Instant::now() >= deadline {
-                let keys: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT namespace, key FROM keyvalue.kv_storage ORDER BY namespace, key",
-                )
-                .fetch_all(&self.pool)
-                .await?;
-                println!("Population timeout KV keys: {keys:?}");
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected {expected:?}, got {counts:?} for {TABLES:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = poll_until(
+            COUNTS_TIMEOUT,
+            COUNTS_POLL_INTERVAL,
+            format!("row counts {expected:?} for {TABLES:?}"),
+            || async {
+                self.renew()?;
+                let counts = self.counts().await?;
+                Ok(if counts == expected {
+                    Ok(counts)
+                } else {
+                    Err(format!("row counts are {counts:?}"))
+                })
+            },
+        )
+        .await;
+        if result.is_err() {
+            let keys: Vec<(String, String)> = sqlx::query_as(
+                "SELECT namespace, key FROM keyvalue.kv_storage ORDER BY namespace, key",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            println!("Population timeout KV keys: {keys:?}");
         }
+        result
     }
 
     async fn sealed(&self, id: &OwnedAgentId, mode: AgentMode) -> anyhow::Result<usize> {
-        tokio::time::timeout(Duration::from_secs(90), async {
-            loop {
+        poll_until(
+            SEAL_TIMEOUT,
+            POLL_INTERVAL,
+            format!("the {mode:?} seal and removal of indexed rows for {id:?}"),
+            || async {
                 self.renew()?;
                 let entries = self
                     .blobs
@@ -278,12 +315,14 @@ impl ArchiveStores {
                             &Path::new("chunks").join(agent_path_segment(&id.agent_id)),
                         )
                         .await?;
-                    return anyhow::Ok(chunks.len());
+                    return Ok(Ok(chunks.len()));
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await?
+                Ok(Err(format!(
+                    "indexed rows={rows}, seal entries={entries:?}"
+                )))
+            },
+        )
+        .await
     }
 
     async fn collected(
@@ -291,8 +330,11 @@ impl ArchiveStores {
         agents: &[(OwnedAgentId, AgentMode)],
         fingerprint: Option<AgentFingerprint>,
     ) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
+        poll_until(
+            LIFECYCLE_TIMEOUT,
+            COLLECTION_POLL_INTERVAL,
+            format!("collection of seals for {agents:?}, fingerprint={fingerprint:?}"),
+            || async {
                 self.renew()?;
                 let mut keys = 0;
                 for (id, mode) in agents {
@@ -323,13 +365,14 @@ impl ArchiveStores {
                         })
                         .count();
                 }
-                if keys == 0 {
-                    return anyhow::Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await?
+                Ok(if keys == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("{keys} seal keys remain"))
+                })
+            },
+        )
+        .await
     }
 }
 
@@ -380,10 +423,6 @@ async fn metadata_endpoint(
     id: &OwnedAgentId,
     include_retained_start: bool,
 ) -> anyhow::Result<(AgentMetadataDto, Option<u64>)> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetAgentMetadataRequest, get_agent_metadata_response,
-    };
-
     let response = executor
         .client
         .clone()
@@ -415,10 +454,10 @@ async fn indexed_statement_calls(observer: &PgPool, database: &str) -> anyhow::R
     .await?)
 }
 
-async fn acquisition_calls<B: BlobStorageBackend>(
+async fn acquisition_calls(
     observer: &PgPool,
     database: &str,
-    blobs: &ReadCounting<B>,
+    blobs: &ReadCounter,
 ) -> anyhow::Result<[i64; 4]> {
     let [reads, writes, seal_lists] = blobs.calls();
     Ok([
@@ -433,49 +472,57 @@ async fn await_budget_invocation_settlement(
     executor: &TestWorkerExecutor,
     owned: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        ACQUISITION_TIMEOUT,
+        ACQUISITION_POLL_INTERVAL,
+        "the measured invocation's FIFO status fold",
+        || async {
             let Some(worker) = executor.active_agents().try_get(owned).await else {
-                return;
+                return Ok(Ok(()));
             };
             // This FIFO actor read follows the completion fold without querying indexed storage.
             let metadata = worker.get_latest_worker_metadata().await;
-            if matches!(
-                metadata.last_known_status.status,
-                AgentStatus::Idle | AgentStatus::Exited
-            ) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+            Ok(
+                if matches!(
+                    metadata.last_known_status.status,
+                    AgentStatus::Idle | AgentStatus::Exited
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!("status is {:?}", metadata.last_known_status.status))
+                },
+            )
+        },
+    )
     .await
-    .context("waiting for the measured invocation's status fold")
 }
 
 /// Include asynchronous completion work in the measured operation, rather than sampling just
 /// the RPC response. No metadata or oplog polling may add work to the indexed database here.
-async fn settled_acquisition_calls<B: BlobStorageBackend>(
+async fn settled_acquisition_calls(
     observer: &PgPool,
     database: &str,
-    blobs: &ReadCounting<B>,
+    blobs: &ReadCounter,
 ) -> anyhow::Result<[i64; 4]> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut last = acquisition_calls(observer, database, blobs).await?;
-        let mut unchanged_since = Instant::now();
-        loop {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let next = acquisition_calls(observer, database, blobs).await?;
-            if next != last {
-                last = next;
-                unchanged_since = Instant::now();
-            } else if unchanged_since.elapsed() >= Duration::from_millis(250) {
-                return anyhow::Ok(next);
+    within(
+        COUNTS_TIMEOUT,
+        "indexed and blob counters unchanged for 250ms",
+        async {
+            let mut last = acquisition_calls(observer, database, blobs).await?;
+            let mut unchanged_since = Instant::now();
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                let next = acquisition_calls(observer, database, blobs).await?;
+                if next != last {
+                    last = next;
+                    unchanged_since = Instant::now();
+                } else if unchanged_since.elapsed() >= COUNTERS_UNCHANGED_WINDOW {
+                    return anyhow::Ok(next);
+                }
             }
-        }
-    })
-    .await
-    .context("waiting for indexed and blob completion work to settle")?
+        },
+    )
+    .await?
 }
 
 #[test]
@@ -486,9 +533,6 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
     #[tagged_as("agent_counters")] counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor::services::{HasOplog, UsesAllDeps};
-    use golem_worker_executor::worker::Worker;
-
     let postgres = DockerPostgresRdb::new(&uuid::Uuid::new_v4().to_string(), true).await;
     let connection = postgres.public_connection_string();
     let url = url::Url::parse(&connection)?;
@@ -535,7 +579,11 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
             "all-statement accounting must include BEGIN and COMMIT"
         );
         drop(calibration);
-        let blobs = Arc::new(ReadCounting::new(s3.s3_storage().await));
+        let blobs = Arc::new(ReadCounter::default());
+        let blob_storage = Arc::new(DecoratedBlobStorage::new(
+            blobs.clone(),
+            Arc::new(s3.s3_storage().await),
+        ));
         let kv = sqlite_storage_config(deps, &context);
         let scheduler = scheduler_sqlite_storage_config(deps, &context);
         let executor = start_with_overrides(
@@ -558,9 +606,9 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
                     config.oplog.indexed_storage_layers = 2;
                     config.oplog.blob_storage_layers = 1;
                     config.oplog.seal.mode = if seals_enabled {
-                        golem_worker_executor::services::golem_config::OplogSealMode::On
+                        OplogSealMode::On
                     } else {
-                        golem_worker_executor::services::golem_config::OplogSealMode::Off
+                        OplogSealMode::Off
                     };
                     config.oplog.entry_count_limit = 1_000_000;
                     config.oplog.archive_interval = Duration::from_secs(3600);
@@ -570,8 +618,8 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
                     config.suspend.wait_suspend_grace = Duration::from_secs(600);
                 })),
                 wrap_blob_storage: Some(Arc::new({
-                    let blobs = blobs.clone();
-                    move |_| blobs.clone()
+                    let blob_storage = blob_storage.clone();
+                    move |_| blob_storage.clone()
                 })),
                 ..Default::default()
             },
@@ -603,7 +651,7 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
         let all = seed.all().clone();
         drop(seed);
         let before = settled_acquisition_calls(&observer, &database, blobs.as_ref()).await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(ISOLATION_WINDOW).await;
         assert_eq!(
             acquisition_calls(&observer, &database, blobs.as_ref()).await?,
             before,
@@ -618,36 +666,22 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
             &invocation,
             "increment",
         );
-        let (invocation_target, constructor) = crate::agent::invocation_target(
-            &executor,
-            &component,
-            &ephemeral_key,
-            &invocation,
-            "increment",
-        )?;
-        let (_, input) = data_value!().into_parts();
         // TestDsl's convenience invocation always sends MayExist. Use its public session path
         // for KnownFresh, with the same target and request-key construction as the DSL.
         let fresh_result = executor
-            .invoke_agent_session(InvocationStart {
-                target: Some(invocation_target),
-                constructor,
-                component_id: Some(component.id.into()),
-                method_name: Some("increment".to_string()),
-                input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-                idempotency_key: Some(invocation.clone().into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                caller: Some(callers::account(executor.auth_ctx().account_id()).into()),
-                environment_id: Some(component.environment_id.into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                mode: AgentInvocationMode::Await as i32,
-                freshness_disposition: InvocationFreshnessDisposition::KnownFresh as i32,
-                request_key: Some(
-                    InvocationRequestKey::external(executor.idempotency_scope(), Some(&invocation))
-                        .into(),
-                ),
-                ..Default::default()
-            })
+            .invoke_agent_session(
+                executor
+                    .invocation(&component, "increment")
+                    .on_key(&ephemeral_key)
+                    .with_component_id()
+                    .idempotency_key(&invocation)
+                    .with_request_key()
+                    .caller(callers::account(executor.auth_ctx().account_id()))
+                    .mode(AgentInvocationMode::Await)
+                    .freshness(InvocationFreshnessDisposition::KnownFresh)
+                    .input(data_value!())?
+                    .build()?,
+            )
             .await?;
         let Some(invocation_session_result::Result::MethodResult(value)) = fresh_result.result
         else {
@@ -698,14 +732,25 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
             may_exist[i] = std::array::from_fn(|i| after[i] - before[i]);
         }
 
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while executor.worker_is_loaded(&ephemeral).await {
-                executor.stop_worker_if_idle(&ephemeral).await?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            executor.retire_unloaded_worker(&ephemeral).await?;
-            anyhow::Ok(())
-        })
+        poll_until(
+            ACQUISITION_TIMEOUT,
+            ACQUISITION_POLL_INTERVAL,
+            "the measured ephemeral agent to unload",
+            || async {
+                if executor.worker_is_loaded(&ephemeral).await {
+                    executor.stop_worker_if_idle(&ephemeral).await?;
+                    Ok(Err("the ephemeral agent is still loaded".into()))
+                } else {
+                    Ok(Ok(()))
+                }
+            },
+        )
+        .await?;
+        within(
+            ACQUISITION_TIMEOUT,
+            "retirement of the measured ephemeral agent",
+            executor.retire_unloaded_worker(&ephemeral),
+        )
         .await??;
         assert!(!executor.worker_is_cached(&ephemeral).await);
         let present: bool = sqlx::query_scalar(
@@ -738,14 +783,25 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
         let after = settled_acquisition_calls(&observer, &database, blobs.as_ref()).await?;
         let loaded = std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]);
 
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while executor.worker_is_loaded(&owned).await {
-                executor.stop_worker_if_idle(&owned).await?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            executor.retire_unloaded_worker(&owned).await?;
-            anyhow::Ok(())
-        })
+        poll_until(
+            ACQUISITION_TIMEOUT,
+            ACQUISITION_POLL_INTERVAL,
+            "the measured durable agent to unload",
+            || async {
+                if executor.worker_is_loaded(&owned).await {
+                    executor.stop_worker_if_idle(&owned).await?;
+                    Ok(Err("the durable agent is still loaded".into()))
+                } else {
+                    Ok(Ok(()))
+                }
+            },
+        )
+        .await?;
+        within(
+            ACQUISITION_TIMEOUT,
+            "retirement of the measured durable agent",
+            executor.retire_unloaded_worker(&owned),
+        )
         .await??;
         assert!(!executor.worker_is_cached(&owned).await);
         let before = settled_acquisition_calls(&observer, &database, blobs.as_ref()).await?;
@@ -863,13 +919,13 @@ async fn sealed_postgres_lifecycle_survives_restart(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let stores = ArchiveStores::new(false).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, stores.overrides.clone()).await?;
-    stores.renew()?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host)
-        .store()
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, host, stores.overrides.clone())
         .await?;
+    stores.renew()?;
     let key = agent_key!("GolemHostApi", "sealed-postgres");
     let id = executor.start_agent(&component.id, key.clone()).await?;
     let value = executor
@@ -889,8 +945,11 @@ async fn sealed_postgres_lifecycle_survives_restart(
             params.clone(),
         )
         .await?;
-    let timer = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    let timer = poll_until(
+        ACQUISITION_TIMEOUT,
+        POLL_INTERVAL,
+        "the real timer's CompletePromise action",
+        || async {
             let actions: Vec<Vec<u8>> =
                 sqlx::query_scalar("SELECT action FROM scheduler.scheduled_actions")
                     .fetch_all(&stores.pool)
@@ -902,14 +961,13 @@ async fn sealed_postgres_lifecycle_survives_restart(
                     && promise_id.agent_id == id.agent_id
                     && promise_id != external
                 {
-                    return anyhow::Ok(promise_id);
+                    return Ok(Ok(promise_id));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("waiting for the real timer's CompletePromise action")??;
+            Ok(Err("no matching timer action".into()))
+        },
+    )
+    .await?;
     let namespace = format!("promises:{}:{}", id.storage_key(), timer.fingerprint);
     let pending_timer: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM keyvalue.kv_storage WHERE namespace = $1 AND key = $2)",
@@ -922,8 +980,11 @@ async fn sealed_postgres_lifecycle_survives_restart(
         pending_timer,
         "the real timer must persist its pending promise"
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        ACQUISITION_TIMEOUT,
+        POLL_INTERVAL,
+        "the timer promise's completed KV row",
+        || async {
             let completed: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM keyvalue.kv_storage WHERE namespace = $1 AND key = $2)",
             )
@@ -931,27 +992,35 @@ async fn sealed_postgres_lifecycle_survives_restart(
             .bind(format!("{}:completed", timer.storage_key(id.environment_id)))
             .fetch_one(&stores.pool)
             .await?;
-            if completed {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("waiting for the timer promise's completed KV row")??;
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
+            Ok(if completed {
+                Ok(())
+            } else {
+                Err("the timer promise has not completed".into())
+            })
+        },
+    )
+    .await?;
+    poll_until(
+        LIFECYCLE_TIMEOUT,
+        POLL_INTERVAL,
+        "external-promise suspension after the large history",
+        || async {
             let metadata = executor.get_worker_metadata(&id).await?;
-            if metadata.status == AgentStatus::Suspended
-                && metadata.last_oplog_index.as_u64() > 8192
-            {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("waiting for external-promise suspension after the large history")??;
+            Ok(
+                if metadata.status == AgentStatus::Suspended
+                    && metadata.last_oplog_index.as_u64() > 8192
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "status={:?}, tip={}",
+                        metadata.status, metadata.last_oplog_index
+                    ))
+                },
+            )
+        },
+    )
+    .await?;
     let chunks = stores.sealed(&id, AgentMode::Durable).await?;
     assert!(chunks > 1, "large history must exercise multiple chunks");
     stores.wait_counts([0, 0, 1, 0, 0, 0]).await?;
@@ -979,10 +1048,7 @@ async fn sealed_postgres_lifecycle_survives_restart(
         list_agents(&executor, &id, "GolemHostApi", AgentMode::Durable).await?,
         vec![metadata.clone()]
     );
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-
-    let executor = start_with_overrides(deps, &context, stores.overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     stores.renew()?;
     assert_eq!(
         list_agents(&executor, &id, "GolemHostApi", AgentMode::Durable).await?,
@@ -1015,8 +1081,9 @@ async fn sealed_postgres_lifecycle_survives_restart(
         .unwrap();
     assert_eq!(Vec::<u8>::from_value(&result).unwrap(), vec![42, 7]);
     executor
-        .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(60))
+        .wait_for_status(&id, AgentStatus::Idle, LIFECYCLE_TIMEOUT)
         .await?;
+    OplogShape::of(&executor.get_oplog(&id, OplogIndex::INITIAL).await?).assert_settled();
     executor.delete_worker(&id).await?;
     let replacement = executor.start_agent(&component.id, key.clone()).await?;
     assert_eq!(replacement, id);
@@ -1081,6 +1148,7 @@ async fn sealed_postgres_lifecycle_survives_restart(
     stores.sealed(&ephemeral, AgentMode::Ephemeral).await?;
     let ephemeral_history = executor.get_oplog(&ephemeral, OplogIndex::INITIAL).await?;
     assert!(!ephemeral_history.is_empty());
+    OplogShape::of(&ephemeral_history).assert_settled();
     let ephemeral_metadata = executor.get_worker_metadata(&ephemeral).await?;
     assert_eq!(
         list_agents(
@@ -1093,9 +1161,7 @@ async fn sealed_postgres_lifecycle_survives_restart(
         vec![ephemeral_metadata.clone()]
     );
     stores.wait_counts([0; 6]).await?;
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, stores.overrides.clone()).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     stores.renew()?;
     assert_eq!(
         executor.get_oplog(&ephemeral, OplogIndex::INITIAL).await?,
@@ -1133,21 +1199,7 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
     #[tagged_as("host_api_tests")] host: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::ShardId;
-    use golem_common::model::component::ComponentRevision;
-    use golem_common::model::oplog::{LogLevel, OplogEntry};
-    use golem_worker_executor::services::oplog::OplogOpenPurpose;
-    use golem_worker_executor::services::oplog::retention::OplogRetention;
-    use golem_worker_executor::services::{HasOplogService, HasWorkerService};
-    use golem_worker_executor::storage::keyvalue::fault_injecting::{
-        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-    };
-    use golem_worker_executor::storage::keyvalue::{
-        KeyValueStorage, KeyValueStorageError, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
-    };
-
     let stores = ArchiveStores::new(true).await?;
-    let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
     let storage: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> =
         Arc::new(Mutex::new(None));
@@ -1166,12 +1218,12 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
             Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
         }
     }));
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, host, overrides.clone()).await?;
     stores.renew()?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host)
-        .store()
-        .await?;
     let key = agent_key!("GolemHostApi", "sealed-retained-metadata");
     let id = executor.start_agent(&component.id, key.clone()).await?;
     let gate = faults.gate_next(
@@ -1188,7 +1240,12 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered()).await?;
+    within(
+        GATE_TIMEOUT,
+        "the promise creation failure gate",
+        gate.entered(),
+    )
+    .await?;
     let log = |message: &str| {
         OplogEntry::log(
             None,
@@ -1246,12 +1303,21 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
         .last_known_status;
     assert!(status_before_failure.oplog_idx >= retained_start);
     gate.release();
-    let failure = invocation
-        .await?
-        .expect_err("the injected promise failure must reach the caller");
-    assert!(format!("{failure:#}").contains("retained metadata promise failure"));
+    let failure = within(
+        GATE_TIMEOUT,
+        "the injected promise failure to reach its caller",
+        invocation,
+    )
+    .await??
+    .expect_err("the injected promise failure must reach the caller");
+    assert_worker_error!(
+        failure,
+        WorkerExecutorError::InvocationFailed { error, .. }
+            if error.message().contains("retained metadata promise failure"),
+        "the injected promise failure must fail its invocation"
+    );
     executor
-        .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+        .wait_for_status(&id, AgentStatus::Failed, ACQUISITION_TIMEOUT)
         .await?;
     stores.sealed(&id, AgentMode::Durable).await?;
     stores.wait_counts([0; 6]).await?;
@@ -1368,12 +1434,7 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
     worker_service
         .remove_cached_status(&id, record.metadata.fingerprint)
         .await?;
-    golem_worker_executor::services::stream_session_index::StreamSessionIndexService::clear_stored(
-        kv.as_ref(),
-        &id,
-        record.metadata.fingerprint,
-    )
-    .await?;
+    StreamSessionIndexService::clear_stored(kv.as_ref(), &id, record.metadata.fingerprint).await?;
     assert!(seal.release(&pending).await?);
     let released_counts = stores.counts().await?;
     assert_eq!(&released_counts[..5], &[0; 5]);
@@ -1442,9 +1503,12 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
                 let id = id.clone();
                 async move { metadata_endpoint(&executor, &id, include_retained_start).await }
             });
-            tokio::time::timeout(Duration::from_secs(20), first_read.entered())
-                .await
-                .context("waiting for the metadata request's dependent retention read")?;
+            within(
+                GATE_TIMEOUT,
+                format!("the metadata request's dependent retention read for {scenario}"),
+                first_read.entered(),
+            )
+            .await?;
             assert_eq!(
                 faults.calls("read_cached_status"),
                 cached_reads + 1,
@@ -1455,9 +1519,12 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
                 // tail. Arm its successor before releasing this gate, so there is no race.
                 let tail_read = faults.gate_next_pass("read_retention");
                 first_read.release();
-                tokio::time::timeout(Duration::from_secs(20), tail_read.entered())
-                    .await
-                    .context("waiting for last-error retention after the optional lookup")?;
+                within(
+                    GATE_TIMEOUT,
+                    format!("last-error retention after the optional lookup for {scenario}"),
+                    tail_read.entered(),
+                )
+                .await?;
                 Some(tail_read)
             } else {
                 None
@@ -1474,7 +1541,7 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
                 .remove_cached_status(&id, resealed.metadata.fingerprint)
                 .await
                 .with_context(|| format!("remove cached status for {scenario}"))?;
-            golem_worker_executor::services::stream_session_index::StreamSessionIndexService::clear_stored(
+            StreamSessionIndexService::clear_stored(
                 kv.as_ref(),
                 &id,
                 resealed.metadata.fingerprint,
@@ -1496,11 +1563,14 @@ async fn sealed_postgres_metadata_obeys_retention_through_restart_and_reseal(
                 "release must finish before the dependent read resumes"
             );
             tail_read.as_ref().unwrap_or(&first_read).release();
-            let (metadata, start) = tokio::time::timeout(Duration::from_secs(20), request)
-                .await
-                .with_context(|| format!("wait for metadata retry for {scenario}"))?
-                .with_context(|| format!("join metadata request for {scenario}"))?
-                .with_context(|| format!("read metadata after release for {scenario}"))?;
+            let (metadata, start) = within(
+                GATE_TIMEOUT,
+                format!("the metadata retry after release for {scenario}"),
+                request,
+            )
+            .await?
+            .with_context(|| format!("join metadata request for {scenario}"))?
+            .with_context(|| format!("read metadata after release for {scenario}"))?;
             assert_eq!(
                 start,
                 include_retained_start.then_some(retained_start.as_u64())
@@ -1531,13 +1601,13 @@ async fn sealed_postgres_population_has_constant_rows(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let stores = ArchiveStores::new(true).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, stores.overrides.clone()).await?;
-    stores.renew()?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host)
-        .store()
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, host, stores.overrides.clone())
         .await?;
+    stores.renew()?;
     let counter_component = executor
         .component_dep(&context.default_environment_id, counters)
         .store()
@@ -1550,60 +1620,68 @@ async fn sealed_postgres_population_has_constant_rows(
             .invoke_agent(&component, &key, "sleep_for", data_value!(600.0f64))
             .await?;
         executor
-            .wait_for_status(&id, AgentStatus::Running, Duration::from_secs(10))
+            .wait_for_status(&id, AgentStatus::Running, COUNTS_TIMEOUT)
             .await?;
         active.push(id);
     }
     // Running timers need no durable wake until suspension; wait for constructor archive acks.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        ACQUISITION_TIMEOUT,
+        COUNTS_POLL_INTERVAL,
+        "constructor ArchiveOplog actions to be acknowledged",
+        || async {
             stores.renew()?;
             let actions: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM scheduler.scheduled_actions")
                     .fetch_one(&stores.pool)
                     .await?;
-            if actions == 0 {
-                break anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .context("waiting for constructor ArchiveOplog actions to be acknowledged")??;
+            Ok(if actions == 0 {
+                Ok(())
+            } else {
+                Err(format!("{actions} scheduler actions remain"))
+            })
+        },
+    )
+    .await?;
     // The active controls' constructor results are indexed asynchronously.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within(ACQUISITION_TIMEOUT, "the active constructors' result indexes", async {
         for id in &active {
             let worker = executor.active_agents().try_get(id).await.unwrap();
-            loop {
-                let metadata = worker.get_latest_worker_metadata().await;
-                if let Some((key, _)) = metadata
-                    .last_known_status
-                    .invocation_results
-                    .iter()
-                    .find(|(_, result)| result.operation == Some(InvocationOperation::Constructor))
-                {
-                    let namespace = format!(
-                        "agent-invocation-result-index:{}:{}",
-                        id.storage_key(), metadata.fingerprint
-                    );
-                    let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM keyvalue.kv_storage WHERE namespace = $1 AND key = $2)",
-                    )
-                    .bind(namespace)
-                    .bind(format!("ir:{key}"))
-                    .fetch_one(&stores.pool)
-                    .await?;
-                    if exists {
-                        break;
+            poll_until(
+                ACQUISITION_TIMEOUT,
+                COUNTS_POLL_INTERVAL,
+                format!("the constructor result index for {id:?}"),
+                || async {
+                    let metadata = worker.get_latest_worker_metadata().await;
+                    if let Some((key, _)) = metadata
+                        .last_known_status
+                        .invocation_results
+                        .iter()
+                        .find(|(_, result)| result.operation == Some(InvocationOperation::Constructor))
+                    {
+                        let namespace = format!(
+                            "agent-invocation-result-index:{}:{}",
+                            id.storage_key(), metadata.fingerprint
+                        );
+                        let exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM keyvalue.kv_storage WHERE namespace = $1 AND key = $2)",
+                        )
+                        .bind(namespace)
+                        .bind(format!("ir:{key}"))
+                        .fetch_one(&stores.pool)
+                        .await?;
+                        if exists {
+                            return Ok(Ok(()));
+                        }
                     }
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                    Ok(Err("the constructor's result is not indexed".into()))
+                },
+            )
+            .await?;
         }
         anyhow::Ok(())
     })
-    .await
-    .context("waiting for the active constructors' result indexes")??;
+    .await??;
     let baseline = stores.counts().await?;
     println!(
         "sealed_population=0 tables={TABLES:?} rows={baseline:?} sealed_pending_obligations=0"
@@ -1623,7 +1701,6 @@ async fn sealed_postgres_population_has_constant_rows(
     ];
     let mut ephemeral_seal_operations = [0u64; 9];
     let seal_operations = || {
-        use golem_service_base::metrics::storage::LOGICAL_OPERATIONS_TOTAL;
         std::array::from_fn::<_, 9, _>(|index| {
             if index == 0 {
                 LOGICAL_OPERATIONS_TOTAL
@@ -1728,7 +1805,7 @@ async fn sealed_postgres_population_has_constant_rows(
         "population must vary archive chunk counts: {chunk_counts:?}"
     );
     let idle_before = seal_operations();
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(POPULATION_IDLE_WINDOW).await;
     let idle_after = seal_operations();
     println!(
         "sealed_population_idle_ms=5000 operations=[put, {LIST_CALLERS:?}] deltas={:?}",

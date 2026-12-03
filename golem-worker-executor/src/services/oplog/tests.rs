@@ -11331,7 +11331,9 @@ async fn archive_open_service(storage: Arc<ReadCountingIndexedStorage>) -> Multi
 }
 
 #[test]
-async fn public_oplog_pages_keep_a_gap_and_an_unavailable_archive_unknown(_tracing: &Tracing) {
+async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_errors(
+    _tracing: &Tracing,
+) {
     use crate::model::public_oplog::{PublicOplogPageLimits, get_public_oplog_page};
     use crate::services::oplog::retention::OplogRetention;
     use crate::services::oplog::retention::test_oplog::RetainedOplog;
@@ -11380,7 +11382,7 @@ async fn public_oplog_pages_keep_a_gap_and_an_unavailable_archive_unknown(_traci
         let error = read(service).await.err().unwrap();
         let decoded = WorkerExecutorError::try_from(WorkerExecutionError::from(error)).unwrap();
         assert!(
-            matches!(decoded, WorkerExecutorError::Unknown { details } if details.contains(detail))
+            matches!(decoded, WorkerExecutorError::Runtime { details } if details.contains(detail))
         );
     }
 

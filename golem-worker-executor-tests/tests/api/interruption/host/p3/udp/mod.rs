@@ -4,17 +4,29 @@ use super::*;
 use anyhow::{Context as _, ensure};
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::oplog::public_oplog_entry::StartParams;
 use golem_common::model::oplog::{
-    AgentError, OplogEntry, PublicAgentInvocation, PublicDurableFunctionType,
-    PublicOplogEntryWithIndex,
+    OplogEntry, PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
-use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
-use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
-use golem_worker_executor::worker::Worker;
-use golem_worker_executor_test_utils::callers;
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, spin_until, within};
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, MonthlyCapacity};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use test_r::test;
+use tokio::net::UdpSocket;
+use tokio::sync::broadcast;
 
-use crate::api::interruption::support::{FUEL_BUDGET, Resource, check_accounting};
+use crate::api::interruption::support::{
+    ACCRUAL_SETTLE, QuotaHarness, QuotaSetup, QuotaTarget, Resource, STORAGE_MONITOR_TIMEOUT,
+    UsageFlushes, check_accounting, ensure_closed_window_stops_accruing,
+    ensure_ephemeral_stop_error, ensure_stored_prefix, settle_stops, stop_when_idle, wait_unloaded,
+};
+
+const METHOD: &str = "udp_receive_wait_p3";
+const RECEIVE: &str = "sockets::types::udp-socket::receive";
+/// How often the recovery sender repeats its datagram until the retained invocation returns.
+const RESEND_INTERVAL: Duration = Duration::from_millis(20);
 
 macro_rules! pending_case {
     ($name:ident, Storage, $mode:ident) => {
@@ -71,10 +83,14 @@ mod storage {
     );
 }
 
-async fn ready_address(peer: &tokio::net::UdpSocket) -> anyhow::Result<std::net::SocketAddr> {
+async fn ready_address(peer: &UdpSocket) -> anyhow::Result<SocketAddr> {
     let mut bytes = [0; 32];
-    let (count, source) =
-        tokio::time::timeout(Duration::from_secs(10), peer.recv_from(&mut bytes)).await??;
+    let (count, source) = within(
+        GATE_TIMEOUT,
+        "readiness datagram",
+        peer.recv_from(&mut bytes),
+    )
+    .await??;
     ensure!(&bytes[..count] == b"ready");
     Ok(source)
 }
@@ -83,50 +99,16 @@ async fn admitted_receive(
     executor: &TestWorkerExecutor,
     id: &AgentId,
 ) -> anyhow::Result<OplogIndex> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            executor.commit_oplog(id).await?;
-            let entries = executor
-                .get_oplog(
-                    &OwnedAgentId::new(executor.context.default_environment_id, id),
-                    OplogIndex::INITIAL,
-                )
-                .await?;
-            if let Ok(start) = receive_start(&entries, 0) {
-                return Ok::<_, anyhow::Error>(start);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    let owned = &OwnedAgentId::new(executor.context.default_environment_id, id);
+    spin_until(
+        GATE_TIMEOUT,
+        "committed UDP receive Start",
+        move || async move {
+            let entries = executor.committed_oplog(owned).await?;
+            Ok(receive_start(&entries, 0).map_err(|error| error.to_string()))
+        },
+    )
     .await
-    .context("committed UDP receive Start")?
-}
-
-const RECEIVE: &str = "sockets::types::udp-socket::receive";
-
-fn assert_invocation(
-    entries: &[PublicOplogEntryWithIndex],
-    key: &golem_common::model::InvocationId,
-    finished: usize,
-) -> anyhow::Result<()> {
-    let mut current = false;
-    let mut started = 0;
-    let mut terminals = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                started += usize::from(current);
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => terminals += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        started == 1 && terminals == finished,
-        "invocation {key}: {started} Started/{terminals} Finished"
-    );
-    Ok(())
 }
 
 fn receive_start(
@@ -134,46 +116,88 @@ fn receive_start(
     terminals: usize,
 ) -> anyhow::Result<OplogIndex> {
     let starts: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == RECEIVE => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(RECEIVE)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect();
     ensure!(starts.len() == 1, "one receive Start: {entries:#?}");
+    let receive = starts[0];
     for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(start) => {
-                ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
-                if entry.oplog_index == starts[0] {
-                    ensure!(matches!(
-                        start.durable_function_type,
-                        PublicDurableFunctionType::ReadRemote(_)
-                    ));
-                    ensure!(start.request.is_some());
-                }
-                ensure!(
-                    terminal_count(entries, entry.oplog_index)
-                        == if entry.oplog_index == starts[0] {
-                            terminals
-                        } else {
-                            1
-                        }
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Revert(_) => {
-                anyhow::bail!("no invented terminal or revert: {entry:?}")
-            }
-            _ => {}
+        if let PublicOplogEntry::Start(start) = &entry.entry {
+            ensure!(start.parent_start_index.is_none() && start.observational_owner.is_none());
         }
     }
-    let delivered = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == starts[0])).count();
+    for start in starts_at(entries, receive) {
+        ensure!(matches!(
+            start.durable_function_type,
+            PublicDurableFunctionType::ReadRemote(_)
+        ));
+        ensure!(start.request.is_some());
+    }
+    OplogRules::of(entries)
+        .calls(Calls::matching("the receive Start", move |entry, _| {
+            entry.oplog_index == receive
+        }))
+        .each_has(Terminals::exactly(terminals))
+        .calls(Calls::all().except(receive))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Revert",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Revert(_)
+                )
+            },
+        )
+        .ensure()?;
+    let delivered = entries.call(receive).deliveries.len();
     ensure!(delivered == terminals, "receive delivery: {entries:#?}");
-    Ok(starts[0])
+    Ok(receive)
+}
+
+fn starts_at(
+    entries: &[PublicOplogEntryWithIndex],
+    index: OplogIndex,
+) -> impl Iterator<Item = &StartParams> {
+    entries
+        .iter()
+        .filter(move |entry| entry.oplog_index == index)
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) => Some(start),
+            _ => None,
+        })
+}
+
+/// A P3 UDP receive that is open, with no response datagram, while a monthly quota stop
+/// arrives.
+struct PendingReceive {
+    quota: QuotaHarness,
+    component: ComponentDto,
+    name: ParsedAgentKey,
+    key: IdempotencyKey,
+    stored_key: InvocationId,
+    target: QuotaTarget,
+    flushes: UsageFlushes,
+    peer: UdpSocket,
+    address: SocketAddr,
+    port: u16,
+    ready_port: u16,
+    invocation: JoinHandle<anyhow::Result<AgentResult>>,
+    /// The native receive address that the failure cleanup releases with a datagram.
+    failure_address: Option<SocketAddr>,
+}
+
+/// The state when the receive Start is committed and the peer has sent no response datagram.
+struct OpenReceive {
+    start: OplogIndex,
+    initial: MonthlyCapacity,
+    prefix: BTreeMap<OplogIndex, OplogEntry>,
+    raw: broadcast::Receiver<InterruptKind>,
+    account: Arc<AtomicResourceEntry>,
 }
 
 async fn pending_receive(
@@ -186,60 +210,15 @@ async fn pending_receive(
     let mut policy = resource.policy();
     policy.available_durable_storage_byte_seconds = 1;
     policy.available_ephemeral_storage_byte_seconds = 1;
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = resource.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::managed(resource)
+        .policy(policy)
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("Networking", "p3-udp-receive-seed"),
-        )
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .idle_seed(&component, agent_key!("Networking", "p3-udp-receive-seed"))
         .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("seed idle teardown")?;
-    // Refund the seed Store before the target borrows the full account budget.
-    if resource == Resource::Compute {
-        limits.run_batch_for_test().await;
-    }
     let durable = mode == AgentMode::Durable;
     let name = if durable {
         agent_key!("Networking", "monthly-p3-udp-receive")
@@ -247,75 +226,22 @@ async fn pending_receive(
         agent_key!("EphemeralNetworking", "monthly-p3-udp-receive")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        "udp_receive_wait_p3",
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            "udp_receive_wait_p3",
-        ),
-        Some(mode),
-    )
-    .await?;
-    let stored_key = executor
-        .external_invocation_key(&id, &key, "udp_receive_wait_p3")
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, METHOD)
         .await?;
-    let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();
-    let _usage_source = (resource != Resource::Memory).then(|| {
-        let source: Arc<dyn ResourceUsageFlusher> = Arc::new(ObservedUsageFlusher {
-            owner: Arc::downgrade(&worker),
-            send: flushed,
-        });
-        worker
-            .owner_runtime_resources()
-            .register_resource_usage_flusher(Arc::downgrade(&source));
-        source
-    });
-    let mut capacity_updates = if resource != Resource::Memory {
-        let mut updates = limits
-            .subscribe_capacity_updates_for_test(context.account_id)
-            .await?;
-        updates.borrow_and_update();
-        Some(updates)
-    } else {
-        None
-    };
-    let oplog = worker.all().oplog_service();
-    let read_stored = async || {
-        let last = oplog.get_last_index(&owned, mode, None).await?;
-        oplog
-            .read_exact(&owned, mode, OplogIndex::INITIAL, last.as_u64(), None)
-            .await
-    };
-    let reservation = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let stored_key = quota
+        .executor
+        .external_invocation_key(&target.id, &key, METHOD)
+        .await?;
+    let flushes = quota.observe_usage(&target).await?;
+    let reservation = UdpSocket::bind("127.0.0.1:0").await?;
     let address = reservation.local_addr()?;
     let port = address.port();
     drop(reservation);
-    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
     let ready_port = peer.local_addr()?.port();
-    let mut failure_address = None;
-    let mut invocation = tokio::spawn({
-        let executor = executor.clone();
+    let invocation = tokio::spawn({
+        let executor = quota.executor.clone();
         let component = component.clone();
         let name = name.clone();
         let key = key.clone();
@@ -325,45 +251,136 @@ async fn pending_receive(
                     &component,
                     &name,
                     &key,
-                    "udp_receive_wait_p3",
+                    METHOD,
                     data_value!(port, ready_port),
                 )
                 .await
         }
     });
-    let result = async {
-        ensure!(ready_address(&peer).await? == address);
-        failure_address = Some(address);
-        admitted_receive(&executor, &id).await?;
-        executor.commit_oplog(&id).await?;
-        let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let receive_start = receive_start(&entries, 0)?;
-        assert_invocation(&entries, &stored_key, 0)?;
-        ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
-        let initial = worker.owner_runtime_resources().with_monthly_capacity(mode, |capacity| capacity);
-        let mut next_flush = async || {
-            loop {
-                let revision = flushes.recv().await.context("owner usage flusher closed")?;
-                if revision == initial.policy_revision {
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        };
-        if resource != Resource::Memory {
-            tokio::time::timeout(Duration::from_secs(10), next_flush())
-                .await.context("initial owner usage flush")??;
+    let mut scenario = PendingReceive {
+        quota,
+        component,
+        name,
+        key,
+        stored_key,
+        target,
+        flushes,
+        peer,
+        address,
+        port,
+        ready_port,
+        invocation,
+        failure_address: None,
+    };
+
+    let result = scenario.run().await;
+    let PendingReceive {
+        quota,
+        target,
+        flushes,
+        peer,
+        failure_address,
+        mut invocation,
+        ..
+    } = scenario;
+    // Release a stuck native receive only after recording failure, never on the passing stop path.
+    if result.is_err() {
+        if let Some(address) = failure_address
+            && let Ok(sender) = UdpSocket::bind("127.0.0.1:0").await
+        {
+            let _ = sender.send_to(b"failure-cleanup", address).await;
         }
-        let prefix = read_stored().await?;
-        let prefix_last = *prefix.last_key_value().context("committed UDP invocation prefix is empty")?.0;
-        let mut raw = worker.raw_interrupt_for_test();
-        let account = limits.initialize_account(context.account_id).await?;
+        target.abandon(&quota.executor, &mut invocation).await;
+    }
+    drop((peer, flushes, target, seed));
+    drop(quota);
+    result
+}
+
+impl PendingReceive {
+    async fn run(&mut self) -> anyhow::Result<()> {
+        let open = self.reach_open_receive().await?;
+        let start = open.start;
+        let initial = open.initial;
+        let stopped_raw = self.stop_on_quota(open).await?;
+        self.check_settled_accounting(start, initial).await?;
+
+        if self.target.durable() {
+            let recovered_raw = self.recover(start, &stopped_raw).await?;
+            self.replay_completed_history(start, &recovered_raw).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs the guest until its UDP receive Start is committed, with no datagram from the peer.
+    async fn reach_open_receive(&mut self) -> anyhow::Result<OpenReceive> {
+        ensure!(ready_address(&self.peer).await? == self.address);
+        self.failure_address = Some(self.address);
+        let executor = &self.quota.executor;
+        admitted_receive(executor, &self.target.id).await?;
+        let entries = executor.committed_oplog(&self.target.owned).await?;
+        let start = receive_start(&entries, 0)?;
+        assert_invocation(&entries, &self.stored_key, 0)?;
+        ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
+        let mode = self.target.mode;
+        let initial = self
+            .target
+            .worker
+            .owner_runtime_resources()
+            .with_monthly_capacity(mode, |capacity| capacity);
+        if self.quota.resource != Resource::Memory {
+            within(
+                GATE_TIMEOUT,
+                "initial owner usage flush",
+                self.flushes.next(initial.policy_revision),
+            )
+            .await??;
+        }
+        let prefix = self.target.stored_oplog().await?;
+        ensure!(
+            !prefix.is_empty(),
+            "committed UDP invocation prefix is empty"
+        );
+        let raw = self.target.worker.raw_interrupt_for_test();
+        let account = self
+            .quota
+            .limits
+            .initialize_account(self.quota.context.account_id)
+            .await?;
         ensure!(initial.exhaustion.is_none(), "{initial:?}");
-        ensure!(worker.is_loaded().await);
-        ensure!(!invocation.is_finished());
+        ensure!(self.target.worker.is_loaded().await);
+        ensure!(!self.invocation.is_finished());
         info!(
-            ?resource, ?mode, %key, ?id, %receive_start, ?initial,
+            resource = ?self.quota.resource, ?mode, key = %self.key, id = ?self.target.id,
+            receive_start = %start, ?initial,
             "UDP receive Start committed; peer has sent no response datagram"
         );
+        Ok(OpenReceive {
+            start,
+            initial,
+            prefix,
+            raw,
+            account,
+        })
+    }
+
+    /// Exhausts the quota and checks that the stop retired the open receive: the worker
+    /// unloads, the native port is free again, and the stopped oplog keeps the prefix with the
+    /// receive Start open. Returns the stored oplog after the stop.
+    async fn stop_on_quota(
+        &mut self,
+        open: OpenReceive,
+    ) -> anyhow::Result<BTreeMap<OplogIndex, OplogEntry>> {
+        let OpenReceive {
+            start,
+            initial,
+            prefix,
+            mut raw,
+            account,
+        } = open;
+        let resource = self.quota.resource;
+        let mode = self.target.mode;
+        let durable = self.target.durable();
 
         if resource == Resource::Compute {
             ensure!(initial.fuel_generation.is_some());
@@ -372,39 +389,37 @@ async fn pending_receive(
                 account.monthly_capacity_is_exhausted_for_test(mode),
                 "Store must prepay the remaining fuel"
             );
-            next_flush().await?;
-            tokio::time::timeout(Duration::from_secs(10), next_flush())
-                .await.context("next owner usage flush")??;
-            ensure!(!capacity_updates.as_ref().unwrap().has_changed()?);
-            drop(capacity_updates.take());
-            ensure!(!invocation.is_finished());
+            self.flushes.next(initial.policy_revision).await?;
+            within(
+                GATE_TIMEOUT,
+                "next owner usage flush",
+                self.flushes.next(initial.policy_revision),
+            )
+            .await??;
+            self.flushes.expect_no_capacity_update()?;
+            ensure!(!self.invocation.is_finished());
         }
         let refresh = if resource == Resource::Storage {
-            allocate_storage(&owned).await?;
+            allocate_storage(&self.target.owned).await?;
             // A usage flush does not prove the storage meter has run. The stop below
             // must allow its ordinary 30-second cadence on the original revision.
-            next_flush().await?;
-            ensure!(!capacity_updates.as_ref().unwrap().has_changed()?);
-            drop(capacity_updates.take());
+            self.flushes.next(initial.policy_revision).await?;
+            self.flushes.expect_no_capacity_update()?;
             None
         } else {
-            let mut exhausted = policy.clone();
-            if resource == Resource::Memory {
-                exhausted.available_memory_gb_seconds = 0;
-            } else {
-                exhausted.available_fuel = 0;
-            }
-            registry.set_policy(exhausted);
-            Some(applied_refresh(&limits, &registry, context.account_id).await?)
+            Some(self.quota.exhaust().await?)
         };
         let stop_timeout = if resource == Resource::Storage {
-            Duration::from_secs(40)
+            STORAGE_MONITOR_TIMEOUT
         } else {
-            Duration::from_secs(10)
+            GATE_TIMEOUT
         };
-        let signal = tokio::time::timeout(stop_timeout, raw.recv())
-            .await
-            .context("monthly capacity stop while UDP receive is pending")??;
+        let signal = within(
+            stop_timeout,
+            "monthly capacity stop while UDP receive is pending",
+            raw.recv(),
+        )
+        .await??;
         ensure!(matches!(signal, InterruptKind::Suspend(_)));
         if resource == Resource::Storage {
             let other = if durable {
@@ -415,253 +430,232 @@ async fn pending_receive(
             ensure!(!account.monthly_capacity_is_exhausted_for_test(other));
         }
         // No datagram is sent until stop-driven physical unload has finished.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
+        let worker = &self.target.worker;
+        let invocation = &self.invocation;
+        spin_until(GATE_TIMEOUT, "physical worker unload", move || async move {
+            Ok(if worker.is_loaded().await {
+                Err(format!("invocation_finished={}", invocation.is_finished()))
+            } else {
+                Ok(())
+            })
         })
-        .await
-        .with_context(|| format!("physical worker unload: invocation_finished={}", invocation.is_finished()))?;
+        .await?;
         // UDP has no EOF. Rebinding the exact native address proves socket retirement.
-        drop(tokio::net::UdpSocket::bind(address).await.context("retired UDP port must be reusable")?);
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
+        drop(
+            UdpSocket::bind(self.address)
+                .await
+                .context("retired UDP port must be reusable")?,
+        );
+        self.target.settle_stops().await?;
         if let Some(refresh) = refresh {
             refresh.await?;
         }
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let stopped_raw = read_stored().await?;
-        ensure!(stopped_raw.range(..=prefix_last).eq(prefix.iter()), "the full committed UDP prefix must survive stop");
-        ensure!(stopped_raw.values().all(|entry| !matches!(entry, OplogEntry::Revert { .. })));
-        assert_invocation(&stopped, &stored_key, 0)?;
+
+        let stopped = self
+            .quota
+            .executor
+            .get_oplog(&self.target.owned, OplogIndex::INITIAL)
+            .await?;
+        let stopped_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &stopped_raw,
+            &prefix,
+            "the full committed UDP prefix must survive stop",
+        )?;
         ensure!(
-            self::receive_start(&stopped, 0)? == receive_start,
+            stopped_raw
+                .values()
+                .all(|entry| !matches!(entry, OplogEntry::Revert { .. }))
+        );
+        assert_invocation(&stopped, &self.stored_key, 0)?;
+        ensure!(
+            receive_start(&stopped, 0)? == start,
             "interruption must leave the original receive Start open"
         );
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        let errors: Vec<_> = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Error { error, .. } => Some(error),
-                _ => None,
-            })
-            .collect();
-        let suspends = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-            .count();
+        let history = self.target.raw_history().await?;
+        let errors = history.errors();
         if durable {
             ensure!(errors.is_empty(), "{errors:?}");
-            ensure!(suspends == 1);
+            ensure!(history.suspends() == 1);
             ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
-            ensure!(!invocation.is_finished());
+            ensure!(!self.invocation.is_finished());
         } else {
-            ensure!(suspends == 0);
-            match resource {
-                Resource::Compute => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralFuelExhausted(_)]),
-                        "{errors:?}"
-                    );
-                }
-                _ => {
-                    ensure!(
-                        matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)]
-                            if reason.reason == resource.reason(false)),
-                        "{errors:?}"
-                    );
-                }
-            }
+            ensure!(history.suspends() == 0);
+            ensure_ephemeral_stop_error(resource, &errors)?;
             ensure!(
-                tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-                    .await??
-                    .is_err()
+                within(
+                    GATE_TIMEOUT,
+                    "ephemeral invocation failure",
+                    &mut self.invocation
+                )
+                .await??
+                .is_err()
             );
         }
-        limits.run_batch_for_test().await;
-        let settled = registry.applied_updates();
+        Ok(stopped_raw)
+    }
+
+    /// The closed window is charged at its revision and stops accruing.
+    async fn check_settled_accounting(
+        &self,
+        start: OplogIndex,
+        initial: MonthlyCapacity,
+    ) -> anyhow::Result<()> {
+        let quota = &self.quota;
+        quota.limits.run_batch_for_test().await;
+        let settled = quota.registry.applied_updates();
         check_accounting(
             &settled,
-            resource,
-            durable,
+            quota.resource,
+            self.target.durable(),
             initial.policy_revision,
             initial.period,
         )?;
         let settled_count = settled.len();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        limits.run_batch_for_test().await;
-        if resource == Resource::Storage { assert_storage_deleted(&owned)?; }
-        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
-        for update in &registry.applied_updates()[settled_count..] {
-            ensure!(
-                update.fuel_delta == 0
-                    && update.memory_gb_seconds_delta == 0
-                    && update.memory_byte_nanoseconds_remainder == 0
-                    && update.durable_storage_byte_seconds_delta == 0
-                    && update.durable_storage_byte_nanoseconds_remainder == 0
-                    && update.ephemeral_storage_byte_seconds_delta == 0
-                    && update.ephemeral_storage_byte_nanoseconds_remainder == 0,
-                "closed window must stop accruing: {update:?}"
-            );
+        tokio::time::sleep(ACCRUAL_SETTLE).await;
+        quota.limits.run_batch_for_test().await;
+        if quota.resource == Resource::Storage {
+            assert_storage_deleted(&self.target.owned)?;
         }
+        // Idle policy refreshes may still emit updates, but cannot charge a closed window.
+        ensure_closed_window_stops_accruing(&quota.registry.applied_updates()[settled_count..])?;
         info!(
-            ?resource, ?mode, %receive_start,
+            resource = ?quota.resource, mode = ?self.target.mode, receive_start = %start,
             "Monthly stop released UDP port without a response datagram or receive terminal"
         );
-
-        if durable {
-            let mut grant = policy;
-            if resource == Resource::Storage {
-                grant.available_durable_storage_byte_seconds = u64::MAX;
-            }
-            registry.set_policy(grant.clone());
-            applied_refresh(&limits, &registry, context.account_id)
-                .await?
-                .await?;
-            executor.resume(&owned, false).await?;
-            executor.commit_oplog(&id).await?;
-            ensure!(self::receive_start(&executor.get_oplog(&owned, OplogIndex::INITIAL).await?, 0)? == receive_start);
-            let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            // Bind executes again on replay; the recorded readiness send does not.
-            let resumed = tokio::time::timeout(Duration::from_secs(10), async {
-                let mut interval = tokio::time::interval(Duration::from_millis(20));
-                loop {
-                    tokio::select! {
-                        result = &mut invocation => break Ok::<_, anyhow::Error>(result??),
-                        _ = interval.tick() => { sender.send_to(b"recovered", address).await?; }
-                    }
-                }
-            }).await.context("retained invocation continuation")??;
-            ensure!(resumed.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"recovered".to_vec()));
-            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            let recovered_raw = read_stored().await?;
-            let stopped_last = *stopped_raw.last_key_value().unwrap().0;
-            ensure!(recovered_raw.range(..=stopped_last).eq(stopped_raw.iter()), "the full stopped prefix must survive UDP reconstruction");
-            ensure!(self::receive_start(&recovered, 1)? == receive_start);
-            assert_settled_history(&recovered)?;
-            assert_invocation(&recovered, &stored_key, 1)?;
-            ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
-            let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, "udp_receive_wait_p3", data_value!(port, ready_port)).await?;
-            ensure!(cached.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"recovered".to_vec()));
-            ensure!(matches!(peer.try_recv_from(&mut [0; 32]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock), "cached lookup must not send readiness");
-            drop(sender);
-            failure_address = None;
-            // Force real reconstruction of completed history with the sender gone.
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !worker.stop_if_idle().await {
-                    tokio::task::yield_now().await;
-                }
-            }).await.context("idle eviction before completed-history replay")?;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while worker.is_loaded().await {
-                    tokio::task::yield_now().await;
-                }
-            }).await?;
-            tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-            tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-            drop(tokio::net::UdpSocket::bind(address).await?);
-            let fresh_key = IdempotencyKey::fresh();
-            let stored_fresh_key = executor.external_invocation_key(&id, &fresh_key, "udp_receive_wait_p3").await?;
-            let fresh = executor.invoke_and_await_agent_with_key(&component, &name, &fresh_key, "udp_receive_wait_p3", data_value!(port, ready_port));
-            let release_fresh = async {
-                // Only fresh work sends readiness; completed history needs no response.
-                ensure!(ready_address(&peer).await? == address);
-                let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-                ensure!(sender.send_to(b"fresh", address).await? == 5);
-                Ok::<_, anyhow::Error>(())
-            };
-            let (fresh, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::try_join!(fresh, release_fresh)
-            }).await.context("completed-history replay and fresh receive")??;
-            ensure!(fresh.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"fresh".to_vec()));
-            let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            let history_raw = read_stored().await?;
-            let recovered_last = *recovered_raw.last_key_value().unwrap().0;
-            ensure!(history_raw.range(..=recovered_last).eq(recovered_raw.iter()), "completed-history reconstruction must preserve the full recovered prefix");
-            ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (3, 3));
-            let starts: Vec<_> = history.iter().filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start) if start.function_name == RECEIVE => Some(entry.oplog_index),
-                _ => None,
-            }).collect();
-            ensure!(starts.len() == 2 && starts[0] == receive_start);
-            for start in starts {
-                ensure!(terminal_count(&history, start) == 1);
-                ensure!(history.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == start)).count() == 1);
-            }
-            assert_settled_history(&history)?;
-            assert_invocation(&history, &stored_key, 1)?;
-            assert_invocation(&history, &stored_fresh_key, 1)?;
-            info!(?resource, %key, %receive_start,
-                "Original receive Start repaired once; completed history needed no datagram; fresh receive consumed its own datagram");
-        }
-        Ok::<_, anyhow::Error>(())
+        Ok(())
     }
-    .await;
-    // Release a stuck native receive only after recording failure, never on the passing stop path.
-    if result.is_err() {
-        if let Some(address) = failure_address
-            && let Ok(sender) = tokio::net::UdpSocket::bind("127.0.0.1:0").await
-        {
-            let _ = sender.send_to(b"failure-cleanup", address).await;
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await;
-        let _ =
-            tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await;
-        if !invocation.is_finished() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
-        }
-    }
-    result
-}
 
-fn terminal_count(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    entries
-        .iter()
-        .filter(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-            _ => false,
+    /// Grants the quota and resumes the durable worker; the original receive Start finishes
+    /// with the recovery datagram and a cached lookup sends no readiness. Returns the stored
+    /// oplog after the recovery.
+    async fn recover(
+        &mut self,
+        start: OplogIndex,
+        stopped_raw: &BTreeMap<OplogIndex, OplogEntry>,
+    ) -> anyhow::Result<BTreeMap<OplogIndex, OplogEntry>> {
+        let mut grant = self.quota.policy.clone();
+        if self.quota.resource == Resource::Storage {
+            grant.available_durable_storage_byte_seconds = u64::MAX;
+        }
+        self.quota
+            .grant_and_resume(grant, &self.target.owned)
+            .await?;
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        ensure!(receive_start(&executor.committed_oplog(owned).await?, 0)? == start);
+        let sender = UdpSocket::bind("127.0.0.1:0").await?;
+        // Bind executes again on replay; the recorded readiness send does not.
+        let address = self.address;
+        let invocation = &mut self.invocation;
+        let resumed = within(GATE_TIMEOUT, "retained invocation continuation", async {
+            let mut interval = tokio::time::interval(RESEND_INTERVAL);
+            loop {
+                tokio::select! {
+                    result = &mut *invocation => break Ok::<_, anyhow::Error>(result??),
+                    _ = interval.tick() => { sender.send_to(b"recovered", address).await?; }
+                }
+            }
         })
-        .count()
-}
-
-fn assert_settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<()> {
-    let last_finished = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("missing invocation terminal")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => {
-                ensure!(
-                    terminal_count(entries, entry.oplog_index) == 1,
-                    "unsettled/duplicate Start: {entry:?}"
-                );
-                ensure!(entry.oplog_index < last_finished);
-            }
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last_finished),
-            PublicOplogEntry::Cancelled(_) | PublicOplogEntry::Error(_) => {
-                anyhow::bail!("unexpected terminal: {entry:?}")
-            }
-            _ => {}
-        }
+        .await??;
+        ensure!(resumed.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"recovered".to_vec()));
+        let recovered = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        let recovered_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &recovered_raw,
+            stopped_raw,
+            "the full stopped prefix must survive UDP reconstruction",
+        )?;
+        ensure!(receive_start(&recovered, 1)? == start);
+        assert_settled_history(&recovered)?;
+        assert_invocation(&recovered, &self.stored_key, 1)?;
+        ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
+        let (port, ready_port) = (self.port, self.ready_port);
+        let cached = executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                &self.key,
+                METHOD,
+                data_value!(port, ready_port),
+            )
+            .await?;
+        ensure!(cached.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"recovered".to_vec()));
+        ensure!(
+            matches!(self.peer.try_recv_from(&mut [0; 32]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "cached lookup must not send readiness"
+        );
+        drop(sender);
+        self.failure_address = None;
+        Ok(recovered_raw)
     }
-    Ok(())
+
+    /// Evicts the idle worker, so a fresh invocation reconstructs the completed history with
+    /// the sender gone; only the fresh receive needs a datagram.
+    async fn replay_completed_history(
+        &self,
+        start: OplogIndex,
+        recovered_raw: &BTreeMap<OplogIndex, OplogEntry>,
+    ) -> anyhow::Result<()> {
+        let worker = &self.target.worker;
+        // Force real reconstruction of completed history with the sender gone.
+        stop_when_idle(worker, "idle eviction before completed-history replay").await?;
+        wait_unloaded(worker, "unload before completed-history replay").await?;
+        settle_stops(worker).await?;
+        drop(UdpSocket::bind(self.address).await?);
+        let executor = &self.quota.executor;
+        let fresh_key = IdempotencyKey::fresh();
+        let stored_fresh_key = executor
+            .external_invocation_key(&self.target.id, &fresh_key, METHOD)
+            .await?;
+        let (port, ready_port) = (self.port, self.ready_port);
+        let fresh = executor.invoke_and_await_agent_with_key(
+            &self.component,
+            &self.name,
+            &fresh_key,
+            METHOD,
+            data_value!(port, ready_port),
+        );
+        let address = self.address;
+        let release_fresh = async {
+            // Only fresh work sends readiness; completed history needs no response.
+            ensure!(ready_address(&self.peer).await? == address);
+            let sender = UdpSocket::bind("127.0.0.1:0").await?;
+            ensure!(sender.send_to(b"fresh", address).await? == 5);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (fresh, ()) = within(
+            GATE_TIMEOUT,
+            "completed-history replay and fresh receive",
+            async { tokio::try_join!(fresh, release_fresh) },
+        )
+        .await??;
+        ensure!(fresh.into_typed::<Result<Vec<u8>, String>>()? == Ok(b"fresh".to_vec()));
+        let history = executor
+            .get_oplog(&self.target.owned, OplogIndex::INITIAL)
+            .await?;
+        let history_raw = self.target.stored_oplog().await?;
+        ensure_stored_prefix(
+            &history_raw,
+            recovered_raw,
+            "completed-history reconstruction must preserve the full recovered prefix",
+        )?;
+        ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (3, 3));
+        let starts: Vec<_> = history
+            .starts_of(RECEIVE)
+            .into_iter()
+            .map(|entry| entry.oplog_index)
+            .collect();
+        ensure!(starts.len() == 2 && starts[0] == start);
+        for receive in starts {
+            ensure!(history.call(receive).terminal_count() == 1);
+            ensure!(history.call(receive).deliveries.len() == 1);
+        }
+        assert_settled_history(&history)?;
+        assert_invocation(&history, &self.stored_key, 1)?;
+        assert_invocation(&history, &stored_fresh_key, 1)?;
+        info!(resource = ?self.quota.resource, key = %self.key, receive_start = %start,
+            "Original receive Start repaired once; completed history needed no datagram; fresh receive consumed its own datagram");
+        Ok(())
+    }
 }

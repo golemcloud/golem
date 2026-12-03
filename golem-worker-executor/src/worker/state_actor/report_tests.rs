@@ -617,9 +617,10 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     config.set_golem_issuer(TEST_ISSUER.parse().unwrap());
     let shutdown = crate::services::shutdown::Shutdown::new();
     let mut tasks = tokio::task::JoinSet::new();
+    let bootstrap = ReportBootstrap(service.clone(), Default::default());
     let (deps, _epoch, _) = crate::create_worker_executor_impl::<Context, _>(
         config,
-        &ReportBootstrap(service.clone(), Default::default()),
+        &bootstrap,
         tokio::runtime::Handle::current(),
         &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
         shutdown.clone(),
@@ -837,6 +838,17 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         )
         .await;
     initialized.unwrap();
+    // Construction publishes the derived index; discard it to exercise cache-loss recovery.
+    let index_namespace = KeyValueStorageNamespace::AgentInvocationResultIndex {
+        owned_agent_id: id.clone(),
+        fingerprint,
+    };
+    let storage = bootstrap.1.get().unwrap().with("test", "lose_result_index");
+    let fields = storage.keys(index_namespace.clone()).await.unwrap();
+    storage
+        .del_many(index_namespace, fields.into())
+        .await
+        .unwrap();
     assert!(matches!(
         deps.worker_service()
             .lookup_invocation_result_index(&id, fingerprint, &status, &old_key)

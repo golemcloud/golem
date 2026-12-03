@@ -25,8 +25,8 @@ use super::{
     ToolInvokeResponse, ToolOutputEntry, ToolOutputWriterEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamItem, ToolStdinStreamPumpTask,
     UnderlyingToolStdinStreamConsumer, WorkerCtx, WorkerExecutorError, attachment_pair,
-    authorize_live_permissions_at_serialized_access, discard_producer, durability, input, mpsc,
-    oneshot, secret_hold_targets_for_value,
+    authorize_live_permissions_at_serialized_access_with, discard_producer, durability, input,
+    mpsc, oneshot, secret_hold_targets_for_value,
 };
 
 impl<Ctx: WorkerCtx> ToolStdinStreamPumpTask<Ctx> {
@@ -358,31 +358,23 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    let (value, targets) = accessor.with(|mut access| {
-        let ctx = access.get();
-        let value = match &response {
-            Ok(result) => result.result.as_deref(),
-            Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
-                SerializableToolError::CustomError(value) => Some(&value.payload),
-                _ => None,
-            },
+    let value = match &response {
+        Ok(result) => result.result.as_deref(),
+        Err(SerializableToolRpcError::RemoteToolError(error)) => match error.as_ref() {
+            SerializableToolError::CustomError(value) => Some(&value.payload),
             _ => None,
-        };
-        match value {
-            Some(value) => Ok::<_, WorkerExecutorError>((
-                Some(value.clone()),
-                secret_hold_targets_for_value(ctx, value.value())?,
-            )),
-            None => Ok((None, Vec::new())),
-        }
-    })?;
-    if targets.is_empty() {
+        },
+        _ => None,
+    };
+    let Some(value) = value else {
+        return Ok(response);
+    };
+    if crate::durable_host::secrets::secret_entries_for_value(value.value())?.is_empty() {
         return Ok(response);
     }
 
     let request = HostRequestGolemToolResponseSecretHoldAdmission {
-        value: value.expect("secret hold targets require a response value"),
-        targets: targets.clone(),
+        value: value.clone(),
     };
     let admission =
         DurableCallSession::<GolemToolResponseSecretHoldAdmission, Cancellable>::invoke_access_with_options(
@@ -397,11 +389,21 @@ where
                 ..Default::default()
             },
             async || {
+                let (environments, environment_id) = accessor.with(|mut access| {
+                    let ctx = access.get();
+                    (ctx.state.environment_state_service.clone(), ctx.owner_component_metadata().environment_id)
+                });
+                let (targets, bypass) = match secret_hold_targets_for_value(environments.as_ref(), environment_id, value.value()).await {
+                    Ok(targets) => targets,
+                    Err(WorkerExecutorError::PermissionDenied { .. }) => return Ok(HostResponseGolemToolResponseSecretHoldAdmission { admitted: false }),
+                    Err(error) => return Err(error.into()),
+                };
                 Ok::<_, anyhow::Error>(HostResponseGolemToolResponseSecretHoldAdmission {
-                    admitted: authorize_live_permissions_at_serialized_access(
+                    admitted: authorize_live_permissions_at_serialized_access_with(
                         accessor,
                         accessor.getter(),
                         &targets,
+                        bypass,
                     )
                     .await?
                     .is_ok(),

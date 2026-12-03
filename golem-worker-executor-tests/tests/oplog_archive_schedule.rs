@@ -17,14 +17,18 @@
 //! registers one.
 
 use crate::Tracing;
-
+use crate::persistent_storage::sqlite_scalar;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::stream::BoxStream;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
-    InvocationRequest, InvocationStart, invocation_request, invocation_response,
+    AgentInvocationMode, InvocationFreshnessDisposition, InvocationRejected,
+    InvocationRejectionReason, InvocationRequest, invocation_request, invocation_response,
     invocation_session_completion, stream_terminal,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    DeleteWorkerRequest, ResumeWorkerRequest, delete_worker_response, resume_worker_response,
 };
 use golem_common::config::DbPostgresConfig;
 use golem_common::model::agent::{AgentMode, ScheduledAction};
@@ -37,7 +41,7 @@ use golem_common::model::durable_stream::{
 };
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{
-    LogLevel, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    AgentError, LogLevel, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
     PublicOplogEntryWithIndex,
 };
 use golem_common::model::{
@@ -49,12 +53,12 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::replayable_stream::ErasedReplayableStream;
 use golem_service_base::storage::blob::{
-    BlobMetadata, BlobPageEntry, BlobRangeStream, BlobStorage, BlobStorageBackend,
-    BlobStorageLabelledApi, BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath,
-    PutIfAbsent, agent_path_segment,
+    BlobPageEntry, BlobRangeStream, BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace,
+    ListedBlob, NormalizedBlobPath, PutIfAbsent, agent_path_segment,
 };
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::derive_disjoint_sqlite_config;
 use golem_worker_executor::services::active_agents::existing::{
     ExistingWorkerCheck, ExistingWorkerReadiness, ExistingWorkerRetries, OplogOpenPurpose,
@@ -63,6 +67,7 @@ use golem_worker_executor::services::golem_config::{
     IndexedStorageConfig, IndexedStoragePostgresConfig,
 };
 use golem_worker_executor::services::oplog::{ArchiveWait, CommitLevel, DurableStreamOplogRecord};
+use golem_worker_executor::services::rpc::DurableStreamRemoteError;
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor::services::{
     HasOplog, HasOplogService, HasWorkerActivator, HasWorkerService,
@@ -78,10 +83,12 @@ use golem_worker_executor::storage::keyvalue::{
 };
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, callers, scheduler_sqlite_storage_config,
+    BlobStorageDecorator, BlobStorageInner, LastUniqueId, PrecompiledComponent, Teardown,
+    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    WrappedBlobStorage, assert_worker_error, callers, scheduler_sqlite_storage_config,
     sqlite_storage_config, start, start_with_overrides,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -111,21 +118,46 @@ inherit_test_dep!(Tracing);
 /// Large enough that "one row per invocation" cannot be mistaken for incidental scheduler traffic.
 const INVOCATIONS: usize = 30;
 
+/// Settling time before a count, so a registration that merely arrived late still fails the
+/// assertion.
+const REGISTRATION_SETTLE: Duration = Duration::from_secs(3);
+const COLLECTION_TIMEOUT: Duration = Duration::from_secs(90);
+const COLLECTION_RESIDUE_TIMEOUT: Duration = Duration::from_secs(85);
+const START_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
+const RUNNING_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(5);
+const NO_RESCHEDULE_WINDOW: Duration = Duration::from_millis(350);
+
 /// Reads scheduler storage directly. This workload schedules nothing but `ArchiveOplog`.
 async fn scheduled_action_count(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
 ) -> anyhow::Result<i64> {
     let config = scheduler_sqlite_storage_config(deps, context);
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&config.database)
-        .create_if_missing(false);
-    let pool = sqlx::SqlitePool::connect_with(options).await?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_actions")
-        .fetch_one(&pool)
-        .await?;
-    pool.close().await;
-    Ok(count)
+    sqlite_scalar(
+        &config.database,
+        "SELECT COUNT(*) FROM scheduled_actions",
+        None,
+    )
+    .await
+}
+
+async fn unload_idle_worker(
+    executor: &TestWorkerExecutor,
+    owned: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        format!("{owned} to unload after becoming idle"),
+        || async {
+            if !executor.worker_is_loaded(owned).await {
+                return Ok(Ok(()));
+            }
+            executor.stop_worker_if_idle(owned).await?;
+            Ok(Err("Store remains loaded".to_string()))
+        },
+    )
+    .await
 }
 
 #[test]
@@ -146,12 +178,7 @@ async fn ephemeral_invocations_schedule_no_oplog_archive(
         .await?;
     let agent_id = agent_key!("EphemeralCounter", "archive-schedule");
     executor
-        .create_unkeyed_agent(
-            &component.id,
-            None,
-            agent_id.clone(),
-            std::collections::HashMap::new(),
-        )
+        .create_unkeyed_agent(&component.id, None, agent_id.clone(), HashMap::new())
         .await?;
 
     for _ in 0..INVOCATIONS {
@@ -160,8 +187,7 @@ async fn ephemeral_invocations_schedule_no_oplog_archive(
             .await?;
     }
 
-    // Settling time, so a registration that merely arrived late still fails the assertion.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(REGISTRATION_SETTLE).await;
 
     let count = scheduled_action_count(deps, &context).await?;
     assert_eq!(
@@ -177,7 +203,7 @@ async fn ephemeral_invocations_schedule_no_oplog_archive(
     executor
         .invoke_and_await_agent(&component, &durable_agent_id, "increment", data_value!())
         .await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(REGISTRATION_SETTLE).await;
 
     let with_durable = scheduled_action_count(deps, &context).await?;
     assert!(
@@ -553,8 +579,11 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
+        poll_until(
+            SETTLE_TIMEOUT,
+            Duration::from_millis(10),
+            "the consumer item and both suspended Stores",
+            || async {
                 let history = executor.get_oplog(&consumer, OplogIndex::INITIAL).await?;
                 let consumed = history.iter().any(|entry| match &entry.entry {
                     PublicOplogEntry::StreamSession(params) => matches!(
@@ -572,16 +601,18 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
                     && !executor.worker_is_loaded(&producer).await
                     && !executor.worker_is_loaded(&consumer).await
                 {
-                    return anyhow::Ok(());
+                    return Ok(Ok(()));
                 }
                 assert!(
                     !invocation.is_finished(),
                     "the open stream must wait for its producer promise"
                 );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
+                Ok(Err(
+                    "waiting for the consumed item and suspended producer/consumer".to_string(),
+                ))
+            },
+        )
+        .await?;
         let history = executor.get_oplog(&producer, OplogIndex::INITIAL).await?;
         let attachments: Vec<_> = history
             .iter()
@@ -618,21 +649,26 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
         if seal_producer {
             let worker = executor.active_agents().try_get(&producer).await.unwrap();
             let last = history.last().unwrap().oplog_index;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while indexed
-                    .observe_agent("test", "seal_open_producer", &producer)
-                    .await?
-                    .has_data
-                {
-                    worker
-                        .worker_activator()
-                        .archive_oplog(&producer, last, ArchiveWait::Finished)
-                        .await?;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                anyhow::Ok(())
-            })
-            .await??;
+            poll_until(
+                SETTLE_TIMEOUT,
+                Duration::from_millis(10),
+                "the open producer to seal",
+                || async {
+                    if indexed
+                        .observe_agent("test", "seal_open_producer", &producer)
+                        .await?
+                        .has_data
+                    {
+                        worker
+                            .worker_activator()
+                            .archive_oplog(&producer, last, ArchiveWait::Finished)
+                            .await?;
+                        return Ok(Err("producer still has indexed authority".to_string()));
+                    }
+                    Ok(Ok(()))
+                },
+            )
+            .await?;
             assert!(!executor.worker_is_cached(&producer).await);
             assert_eq!(
                 executor.get_oplog(&producer, OplogIndex::INITIAL).await?,
@@ -656,9 +692,13 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
             let producer = producer.clone();
             async move { executor.delete_worker(&producer).await }
         });
-        tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-            .await??
-            .forget();
+        within(
+            SETTLE_TIMEOUT,
+            "producer deletion before removal",
+            gate.entered.acquire(),
+        )
+        .await??
+        .forget();
         let cascading = executor.get_oplog(&producer, OplogIndex::INITIAL).await?;
         assert_eq!(&cascading[..history.len()], history);
         let records: Vec<_> = cascading[history.len()..]
@@ -732,23 +772,24 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
             }), "cascade outbox must follow the independent consumer's committed source-unavailable journal");
         }
         gate.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(30), deletion).await???;
+        within(SETTLE_TIMEOUT, "producer deletion", deletion).await???;
         assert!(executor.get_worker_metadata_opt(&producer).await?.is_none());
         // The consumer's durable recheck is deliberately far in the future. Resume it explicitly
         // so both the resident control and sealed producer exercise the same missing-source read.
         if executor.get_worker_metadata(&consumer).await?.status == AgentStatus::Suspended {
             executor.resume(&consumer, false).await?;
         }
-        let failure = tokio::time::timeout(Duration::from_secs(30), invocation)
+        let failure = within(SETTLE_TIMEOUT, "the failed attached consumer", invocation)
             .await??
             .unwrap_err();
-        let failure = failure.to_string();
         // This fixture surfaces the missing-source failure as a guest trap.
         // The committed terminal and consumer journal above identify the missing source.
-        assert!(
-            failure.contains("DeterministicTrap") && failure.contains("StreamingRpcCallerImpl"),
-            "{failure}"
+        assert_worker_error!(
+            failure,
+            WorkerExecutorError::InvocationFailed { error: AgentError::DeterministicTrap(details), .. }
+                if details.contains("StreamingRpcCallerImpl")
         );
+        let failure = failure.to_string();
         if seal_producer {
             assert_eq!(
                 Some(&failure),
@@ -773,13 +814,13 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
             )
             .await
             .unwrap_err();
-        let duplicate = duplicate.to_string();
-        assert!(
-            duplicate.contains("PreviousInvocationFailed")
-                && duplicate.contains("DeterministicTrap")
-                && duplicate.contains("StreamingRpcCallerImpl"),
-            "an exact retry must observe the failed consumer's health: {duplicate}"
+        assert_worker_error!(
+            duplicate,
+            WorkerExecutorError::PreviousInvocationFailed { error: AgentError::DeterministicTrap(details), .. }
+                if details.contains("StreamingRpcCallerImpl"),
+            "an exact retry must observe the failed consumer's health"
         );
+        let duplicate = duplicate.to_string();
         if seal_producer {
             assert_eq!(
                 Some(&duplicate),
@@ -886,15 +927,7 @@ async fn sealed_duplicate(
                 inner
             }
         })),
-        wrap_blob_storage: Some(Arc::new({
-            let fault = deletion_lists.clone();
-            move |inner| {
-                Arc::new(FailingSealStorage {
-                    inner,
-                    fault: fault.clone(),
-                })
-            }
-        })),
+        wrap_blob_storage: Some(deletion_lists.clone().wrap_blob_storage()),
         ..Default::default()
     };
     let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
@@ -965,7 +998,11 @@ async fn sealed_duplicate(
         },
         assignment.executor_count,
     )?;
-    let (original, prepared_attachment, fingerprint) = if leave_prepared_attachment {
+    let SealedDuplicateResponse {
+        response: original,
+        prepared_attachment,
+        fingerprint,
+    } = if leave_prepared_attachment {
         let mut success = executor.gate_next_agent_function_success(&owned.agent_id, actual_method);
         let original = tokio::spawn({
             let executor = executor.clone();
@@ -983,7 +1020,12 @@ async fn sealed_duplicate(
                 .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(30), success.entered()).await?;
+        within(
+            SETTLE_TIMEOUT,
+            "the output's successful open",
+            success.entered(),
+        )
+        .await?;
         let worker = executor.active_agents().try_get(&owned).await.unwrap();
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
         let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
@@ -1067,7 +1109,16 @@ async fn sealed_duplicate(
             install_sealable_lease(shard.as_ref())?;
         }
         success.release();
-        (original.await??, Some(prepared), fingerprint)
+        SealedDuplicateResponse {
+            response: within(
+                SETTLE_TIMEOUT,
+                "the original prepared-attachment response",
+                original,
+            )
+            .await???,
+            prepared_attachment: Some(prepared),
+            fingerprint,
+        }
     } else {
         let result = ephemeral_duplicate_result(
             &executor,
@@ -1089,7 +1140,11 @@ async fn sealed_duplicate(
             }
         };
         let fingerprint = executor.get_worker_metadata(&owned).await?.fingerprint;
-        (original, None, fingerprint)
+        SealedDuplicateResponse {
+            response: original,
+            prepared_attachment: None,
+            fingerprint,
+        }
     };
     let mut expected = Vec::new();
     if durable && method == "identity" {
@@ -1104,11 +1159,8 @@ async fn sealed_duplicate(
 
     if durable {
         let worker = executor.active_agents().try_get(&owned).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while executor.worker_is_loaded(&owned).await {
-                executor.stop_worker_if_idle(&owned).await?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        within(SETTLE_TIMEOUT, "durable unload and sealing", async {
+            unload_idle_worker(&executor, &owned).await?;
             worker.wait_for_unload_cleanup().await?;
             if collect_stream_deletion {
                 install_sealable_lease(shard.as_ref())?;
@@ -1117,17 +1169,23 @@ async fn sealed_duplicate(
                 .oplog_service()
                 .get_last_index(&owned, mode, None)
                 .await?;
-            loop {
-                match worker
-                    .worker_activator()
-                    .archive_oplog(&owned, last, ArchiveWait::Finished)
-                    .await?
-                {
-                    Some(true) => tokio::time::sleep(Duration::from_millis(10)).await,
-                    Some(false) => break,
-                    None => anyhow::bail!("durable fixture disappeared before sealing"),
-                }
-            }
+            poll_until(
+                SETTLE_TIMEOUT,
+                Duration::from_millis(10),
+                "the durable fixture to seal",
+                || async {
+                    match worker
+                        .worker_activator()
+                        .archive_oplog(&owned, last, ArchiveWait::Finished)
+                        .await?
+                    {
+                        Some(true) => Ok(Err("archival has another layer".to_string())),
+                        Some(false) => Ok(Ok(())),
+                        None => anyhow::bail!("durable fixture disappeared before sealing"),
+                    }
+                },
+            )
+            .await?;
             anyhow::Ok(())
         })
         .await??;
@@ -1143,21 +1201,27 @@ async fn sealed_duplicate(
     } else {
         Arc::new(SqliteIndexedStorage::configured(&indexed_config, 2, 1).await?)
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the sealed owner to leave cache and indexed storage",
+        || async {
             let observation = indexed
                 .observe_agent("test", "ephemeral_sealed", &owned)
                 .await?;
-            if !executor.worker_is_cached(&owned).await && !observation.has_data {
+            let cached = executor.worker_is_cached(&owned).await;
+            if !cached && !observation.has_data {
                 assert_eq!(observation.durable_marker, None);
                 assert_eq!(observation.ephemeral_marker, None);
-                break;
+                return Ok(Ok(()));
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+            Ok(Err(format!(
+                "cached={cached}, indexed={}",
+                observation.has_data
+            )))
+        },
+    )
+    .await?;
     assert!(!executor.worker_is_loaded(&owned).await);
     assert_sealed_derived_kv_absent(kv.get().unwrap().as_ref(), &owned, fingerprint)
         .await
@@ -1742,8 +1806,6 @@ async fn collect_deleted_stream_storage(
         "the restored history's archive action must also be drained: {pending:?}"
     );
 
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
     let configure = overrides.configure.take().unwrap();
     overrides.configure = Some(Arc::new(move |config| {
         configure(config);
@@ -1757,7 +1819,7 @@ async fn collect_deleted_stream_storage(
             inner
         }
     }));
-    let executor = start_with_overrides(deps, context, overrides).await?;
+    let executor = executor.restart_with(Teardown::Shutdown, overrides).await?;
     let blobs = blobs.get().unwrap();
     let seals = std::path::Path::new("seals").join(agent_path_segment(&owned.agent_id));
     let chunks = std::path::Path::new("chunks").join(agent_path_segment(&owned.agent_id));
@@ -1825,8 +1887,11 @@ async fn collect_deleted_stream_storage(
     // Do not delete test data or acknowledge actions here: the production scheduler must
     // collect the tombstone and drain its own durable work after eligibility.
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
+    poll_until(
+        COLLECTION_TIMEOUT,
+        Duration::from_millis(100),
+        "post-T_gc target collection",
+        || async {
             let mut remaining_indexed = Vec::new();
             for table in ["index_storage", "indexed_key_epoch"] {
                 let count: i64 = if let Some(pg) = &pg {
@@ -1878,16 +1943,18 @@ async fn collect_deleted_stream_storage(
                     Timestamp::now_utc().to_millis() >= gc_deadline_millis,
                     "the target must not be collected before its tombstones become eligible"
                 );
-                break;
+                return Ok(Ok(()));
             }
             anyhow::ensure!(
-                started.elapsed() < Duration::from_secs(85),
+                started.elapsed() < COLLECTION_RESIDUE_TIMEOUT,
                 "post-T_gc target residue: indexed={remaining_indexed:?}, blobs={remaining_blobs:?}, actions={remaining_actions:?}"
             );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        anyhow::Ok(())
-    }).await??;
+            Ok(Err(format!(
+                "indexed={remaining_indexed:?}, blobs={remaining_blobs:?}, actions={remaining_actions:?}"
+            )))
+        },
+    )
+    .await?;
     assert!(executor.get_worker_metadata_opt(owned).await?.is_none());
     assert!(
         executor
@@ -1920,6 +1987,35 @@ struct SealedDeletionGate {
     release: tokio::sync::Semaphore,
 }
 
+/// Uses the same metadata lookup and delete request as the DSL, but retains the worker error.
+async fn delete_worker_typed(
+    executor: &TestWorkerExecutor,
+    owned: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let fingerprint = executor.get_worker_metadata(owned).await?.fingerprint;
+    let response = executor
+        .client
+        .clone()
+        .delete_worker(DeleteWorkerRequest {
+            agent_id: Some(owned.agent_id.into()),
+            environment_id: Some(owned.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: Some(fingerprint.0.into()),
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(delete_worker_response::Result::Success(_)) => Ok(()),
+        Some(delete_worker_response::Result::Failure(error)) => {
+            Err(WorkerExecutorError::try_from(error)
+                .map_err(anyhow::Error::msg)?
+                .into())
+        }
+        None => anyhow::bail!("deletion returned no result"),
+    }
+}
+
 #[async_trait::async_trait]
 impl WorkerDeletionHook for SealedDeletionGate {
     fn claimed(&self, target: &OwnedAgentId, started: bool) {
@@ -1945,7 +2041,15 @@ impl WorkerDeletionHook for SealedDeletionGate {
             && self.removal_calls.fetch_add(1, Ordering::SeqCst) == 0;
         if preparation || inspect_cascade {
             self.entered.add_permits(1);
-            self.release.acquire().await.unwrap().forget();
+            within(
+                SETTLE_TIMEOUT,
+                "release of the sealed deletion stage",
+                self.release.acquire(),
+            )
+            .await
+            .expect("sealed deletion stage must be released")
+            .unwrap()
+            .forget();
         }
         if preparation && self.fail_preparation {
             return Err(WorkerExecutorError::runtime(
@@ -1984,24 +2088,36 @@ async fn delete_sealed_no_history_with_overlap(
     let first = tokio::spawn({
         let executor = executor.clone();
         let owned = owned.clone();
-        async move { executor.delete_worker(&owned).await }
+        async move { delete_worker_typed(&executor, &owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
-    tokio::time::timeout(Duration::from_secs(10), gate.claims.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the first deletion preparation",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
+    within(
+        GATE_TIMEOUT,
+        "the first deletion claim",
+        gate.claims.acquire(),
+    )
+    .await??
+    .forget();
     let deleting = executor.active_agents().try_get(owned).await.unwrap();
     let overlapping = tokio::spawn({
         let executor = executor.clone();
         let owned = owned.clone();
-        async move { executor.delete_worker(&owned).await }
+        async move { delete_worker_typed(&executor, &owned).await }
     });
     // Wait for the second caller to join the retained handle, not merely to start its RPC.
-    tokio::time::timeout(Duration::from_secs(10), gate.claims.acquire())
-        .await??
-        .forget();
+    within(
+        GATE_TIMEOUT,
+        "the overlapping deletion claim",
+        gate.claims.acquire(),
+    )
+    .await??
+    .forget();
     assert_eq!(gate.started_claims.load(Ordering::SeqCst), 1);
     assert_eq!(gate.preparation_calls.load(Ordering::SeqCst), 1);
     assert!(Arc::ptr_eq(
@@ -2009,21 +2125,24 @@ async fn delete_sealed_no_history_with_overlap(
         &executor.active_agents().try_get(owned).await.unwrap()
     ));
     gate.release.add_permits(1);
-    let first = tokio::time::timeout(Duration::from_secs(30), first)
+    let first = within(SETTLE_TIMEOUT, "the first deletion failure", first)
         .await??
         .unwrap_err();
-    let overlapping = tokio::time::timeout(Duration::from_secs(30), overlapping)
-        .await??
-        .unwrap_err();
+    let overlapping = within(
+        SETTLE_TIMEOUT,
+        "the overlapping deletion failure",
+        overlapping,
+    )
+    .await??
+    .unwrap_err();
     assert!(
-        first
-            .to_string()
-            .contains("injected failure after sealed deletion preparation"),
+        matches!(first.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::Runtime { details }) if details == "injected failure after sealed deletion preparation"),
         "{first}"
     );
     assert_eq!(
-        overlapping.to_string(),
-        first.to_string(),
+        overlapping.downcast_ref::<WorkerExecutorError>(),
+        first.downcast_ref::<WorkerExecutorError>(),
         "overlapping callers must share the first attempt's failure"
     );
     assert_eq!(gate.started_claims.load(Ordering::SeqCst), 1);
@@ -2036,11 +2155,15 @@ async fn delete_sealed_no_history_with_overlap(
     let retry = tokio::spawn({
         let executor = executor.clone();
         let owned = owned.clone();
-        async move { executor.delete_worker(&owned).await }
+        async move { delete_worker_typed(&executor, &owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the explicit deletion retry preparation",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     assert_eq!(
         gate.started_claims.load(Ordering::SeqCst),
         2,
@@ -2060,7 +2183,7 @@ async fn delete_sealed_no_history_with_overlap(
     );
     assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
     gate.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(30), retry).await???;
+    within(SETTLE_TIMEOUT, "the explicit deletion retry", retry).await???;
     Ok(())
 }
 
@@ -2086,24 +2209,27 @@ async fn delete_sealed_no_history_after_tombstone(
     let first = tokio::spawn({
         let executor = executor.clone();
         let owned = owned.clone();
-        async move { executor.delete_worker(&owned).await }
+        async move { delete_worker_typed(&executor, &owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "deletion before tombstone publication",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     let deleting = executor.active_agents().try_get(owned).await.unwrap();
     assert_eq!(
         executor.get_oplog(owned, OplogIndex::INITIAL).await?,
         history
     );
     gate.release.add_permits(1);
-    let failure = tokio::time::timeout(Duration::from_secs(30), first)
+    let failure = within(SETTLE_TIMEOUT, "the tombstone cleanup failure", first)
         .await??
         .unwrap_err();
     assert!(
-        failure
-            .to_string()
-            .contains("injected failure after sealed deletion tombstone publication"),
+        matches!(failure.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::Runtime { details }) if details == "injected failure after sealed deletion tombstone publication"),
         "{failure}"
     );
     assert_eq!(gate.started_claims.load(Ordering::SeqCst), 1);
@@ -2124,8 +2250,9 @@ async fn delete_sealed_no_history_after_tombstone(
         &executor.active_agents().try_get(owned).await.unwrap()
     ));
     let preparations = gate.preparation_calls.load(Ordering::SeqCst);
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    within(
+        SETTLE_TIMEOUT,
+        "the tombstone cleanup retry",
         executor.delete_worker_with_fingerprint(owned, fingerprint),
     )
     .await??;
@@ -2175,8 +2302,9 @@ async fn delete_with_unresolved_admission(
         .worker_service()
         .lock_deletion_preparation(&owned.agent_id)
         .await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    within(
+        SETTLE_TIMEOUT,
+        "the unresolved admission to join deletion",
         selected.join_for_deletion(fingerprint, lifecycle, gate),
     )
     .await??;
@@ -2207,9 +2335,13 @@ async fn delete_with_unresolved_admission(
         let owned = owned.clone();
         async move { executor.delete_worker(&owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "deletion to reserve its replacement",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     let reserved = executor.active_agents().try_get(owned).await.unwrap();
     assert_eq!(
         executor.get_oplog(owned, OplogIndex::INITIAL).await?,
@@ -2231,12 +2363,29 @@ async fn delete_with_unresolved_admission(
             .await?,
         ExistingWorkerCheck::Ready
     );
-    let refusal = tokio::time::timeout(Duration::from_secs(30), executor.resume(owned, false))
-        .await?
-        .unwrap_err();
-    let message = refusal.to_string().to_lowercase();
+    // Keep the RPC's typed refusal; the resume DSL formats worker errors as strings.
+    let response = within(
+        SETTLE_TIMEOUT,
+        "resume to refuse a deleting replacement",
+        executor.client.clone().resume_worker(ResumeWorkerRequest {
+            agent_id: Some(owned.agent_id.into()),
+            environment_id: Some(owned.environment_id.into()),
+            force: Some(false),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        }),
+    )
+    .await??
+    .into_inner();
+    let Some(resume_worker_response::Result::Failure(refusal)) = response.result else {
+        anyhow::bail!("resume must refuse a deleting replacement");
+    };
+    let refusal = WorkerExecutorError::try_from(refusal).map_err(anyhow::Error::msg)?;
     assert!(
-        message.contains("being deleted") || message.contains("not found"),
+        matches!(&refusal, WorkerExecutorError::InvalidRequest { details }
+            if details == "Worker is being deleted")
+            || matches!(&refusal, WorkerExecutorError::AgentNotFound { .. }),
         "{refusal}"
     );
     assert!(Arc::ptr_eq(
@@ -2254,9 +2403,13 @@ async fn delete_with_unresolved_admission(
         history
     );
     gate.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the deletion cascade",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     let cascading = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
     assert_eq!(&cascading[..history.len()], history);
     assert!(
@@ -2266,7 +2419,12 @@ async fn delete_with_unresolved_admission(
     );
     assert_eq!(executor.instance_load_count(&owned.agent_id), loads);
     gate.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(30), deletion).await???;
+    within(
+        SETTLE_TIMEOUT,
+        "deletion of the reserved replacement",
+        deletion,
+    )
+    .await???;
     Ok(())
 }
 
@@ -2336,11 +2494,15 @@ async fn delete_sealed_stream_after_duplicate(
     let deleting = tokio::spawn({
         let executor = executor.clone();
         let owned = owned.clone();
-        async move { executor.delete_worker(&owned).await }
+        async move { delete_worker_typed(&executor, &owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "sealed stream deletion preparation",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     let writable = executor.active_agents().try_get(owned).await.unwrap();
     assert_eq!(writable.agent_mode(), mode);
     let fingerprint = writable.get_initial_worker_metadata().fingerprint;
@@ -2367,20 +2529,23 @@ async fn delete_sealed_stream_after_duplicate(
     );
 
     // These operations run after preparation returned its lifecycle and gate locks.
-    let activation = tokio::time::timeout(
-        Duration::from_secs(10),
+    let activation = within(
+        GATE_TIMEOUT,
+        "activation to refuse the deleting worker",
         golem_worker_executor::worker::Worker::start_if_needed(writable.clone()),
     )
     .await?
     .unwrap_err();
     assert!(
-        activation.to_string().contains("being deleted"),
+        matches!(&activation, WorkerExecutorError::InvalidRequest { details }
+        if details == "Worker is being deleted"),
         "{activation}"
     );
     let last = history.last().unwrap().oplog_index;
     assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        within(
+            GATE_TIMEOUT,
+            "archival to refuse the deleting worker",
             writable
                 .worker_activator()
                 .archive_oplog(owned, last, ArchiveWait::Finished),
@@ -2400,13 +2565,16 @@ async fn delete_sealed_stream_after_duplicate(
     ));
 
     gate.release.add_permits(1);
-    let failure = tokio::time::timeout(Duration::from_secs(30), deleting)
-        .await??
-        .unwrap_err();
+    let failure = within(
+        SETTLE_TIMEOUT,
+        "the sealed deletion preparation failure",
+        deleting,
+    )
+    .await??
+    .unwrap_err();
     assert!(
-        failure
-            .to_string()
-            .contains("injected failure after sealed deletion preparation"),
+        matches!(failure.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::Runtime { details }) if details == "injected failure after sealed deletion preparation"),
         "{failure}"
     );
     assert_eq!(
@@ -2433,8 +2601,6 @@ async fn delete_sealed_stream_after_duplicate(
     drop(frozen);
     drop(writable);
     drop(gate);
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
     let shard = Arc::new(OnceLock::<Arc<dyn ShardService>>::new());
     restart_overrides.wrap_shard_service = Some(Arc::new({
         let shard = shard.clone();
@@ -2443,7 +2609,9 @@ async fn delete_sealed_stream_after_duplicate(
             inner
         }
     }));
-    let executor = start_with_overrides(deps, context, restart_overrides).await?;
+    let executor = executor
+        .restart_with(Teardown::Shutdown, restart_overrides)
+        .await?;
     install_sealable_lease(shard.get().unwrap().as_ref())?;
     assert!(!executor.worker_is_cached(owned).await);
     assert!(!executor.worker_is_loaded(owned).await);
@@ -2498,9 +2666,13 @@ async fn delete_sealed_stream_after_duplicate(
         let owned = owned.clone();
         async move { executor.delete_worker(&owned).await }
     });
-    tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-        .await??
-        .forget();
+    within(
+        SETTLE_TIMEOUT,
+        "the reconstructed deletion cascade",
+        gate.entered.acquire(),
+    )
+    .await??
+    .forget();
     let cascading = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
     assert_eq!(&cascading[..history.len()], history);
     let records: Vec<_> = cascading[history.len()..]
@@ -2531,7 +2703,7 @@ async fn delete_sealed_stream_after_duplicate(
         "deletion maintenance must not execute the guest"
     );
     gate.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(30), retry).await???;
+    within(SETTLE_TIMEOUT, "the reconstructed deletion retry", retry).await???;
     Ok(executor)
 }
 
@@ -2539,6 +2711,12 @@ async fn delete_sealed_stream_after_duplicate(
 enum EphemeralResponse {
     Items(Vec<String>),
     AttachmentRevoked,
+}
+
+struct SealedDuplicateResponse {
+    response: EphemeralResponse,
+    prepared_attachment: Option<StreamAttachmentPreparedRecord>,
+    fingerprint: AgentFingerprint,
 }
 
 async fn ephemeral_duplicate_result(
@@ -2582,7 +2760,13 @@ async fn ephemeral_duplicate_result(
     let mut items = Vec::new();
     let mut ends = 0;
     let mut finished = false;
-    while let Some(response) = responses.message().await? {
+    while let Some(response) = within(
+        SETTLE_TIMEOUT,
+        "the next ephemeral stream response",
+        responses.message(),
+    )
+    .await??
+    {
         state
             .validate_response(&response)
             .map_err(anyhow::Error::msg)?;
@@ -2642,40 +2826,26 @@ fn ephemeral_duplicate_stream_request(
         agent_key!("EphemeralStreamAgent")
     };
     let method = if durable { "json" } else { "identity" };
-    let (target, constructor) =
-        crate::agent::invocation_target(executor, component, &constructor, key, method)?;
-    let (_, input) = if durable {
-        data_value!(1u32, 0u64).into_parts()
+    let input = if durable {
+        data_value!(1u32, 0u64)
     } else {
-        data_value!("sealed-stream-label".to_string()).into_parts()
+        data_value!("sealed-stream-label".to_string())
     };
+    let mut start = executor
+        .invocation(component, method)
+        .on_key(&constructor)
+        .with_component_id()
+        .idempotency_key(key)
+        .with_request_key()
+        .caller(callers::account(executor.auth_ctx().account_id()))
+        .mode(AgentInvocationMode::Await)
+        .freshness(InvocationFreshnessDisposition::MayExist)
+        .allow_streams()
+        .input(input)?
+        .build()?;
+    start.attempt_id = Some(attempt_id.into());
     Ok(InvocationRequest {
-        request: Some(invocation_request::Request::Start(InvocationStart {
-            allow_streams: true,
-            target: Some(target),
-            constructor,
-            component_id: Some(component.id.into()),
-            method_name: Some(method.to_string()),
-            input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-            idempotency_key: Some(key.clone().into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::account(executor.auth_ctx().account_id()).into()),
-            environment_id: Some(component.environment_id.into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
-            attempt_id: Some(attempt_id.into()),
-            request_key: Some(
-                golem_common::model::InvocationRequestKey::external(
-                    executor.idempotency_scope(),
-                    Some(key),
-                )
-                .into(),
-            ),
-            ..Default::default()
-        })),
+        request: Some(invocation_request::Request::Start(start)),
     })
 }
 
@@ -2700,15 +2870,7 @@ async fn new_ephemeral_may_exist_session_lists_seal_once_per_mode(
                 config.oplog.blob_storage_layers = 1;
                 config.oplog.entry_count_limit = 1_000_000;
             })),
-            wrap_blob_storage: Some(Arc::new({
-                let fault = fault.clone();
-                move |inner| {
-                    Arc::new(FailingSealStorage {
-                        inner,
-                        fault: fault.clone(),
-                    })
-                }
-            })),
+            wrap_blob_storage: Some(fault.clone().wrap_blob_storage()),
             ..Default::default()
         },
     )
@@ -2743,13 +2905,13 @@ async fn new_ephemeral_may_exist_session_lists_seal_once_per_mode(
             ephemeral_duplicate_result(&executor, &component, &key, Some(&request), false).await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), prepared).await??;
+    within(SETTLE_TIMEOUT, "the ephemeral prepared instance", prepared).await??;
     // Snapshot before guest execution and retirement. The default unexpiring shard grant also
     // prevents a later retirement seal from contributing a different kind of LIST.
     let lists = fault.lists.lock().unwrap().clone();
     release.send(()).unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), invocation).await???,
+        within(SETTLE_TIMEOUT, "the ephemeral stream response", invocation).await???,
         EphemeralResponse::Items(vec![
             "sealed-stream-label".to_string(),
             owned.agent_id.as_uuid().to_string(),
@@ -2823,15 +2985,7 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
                 let faults = kv_faults.clone();
                 move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
             })),
-            wrap_blob_storage: Some(Arc::new({
-                let fault = fault.clone();
-                move |inner| {
-                    Arc::new(FailingSealStorage {
-                        inner,
-                        fault: fault.clone(),
-                    })
-                }
-            })),
+            wrap_blob_storage: Some(fault.clone().wrap_blob_storage()),
             ..Default::default()
         },
     )
@@ -2853,8 +3007,14 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
     );
     fault.fail_lists.store(true, Ordering::Release);
     // A healthy-shard control reaches failing seal storage before later KV reads.
-    let error = rejected_session(&executor, request.clone()).await?;
-    assert!(error.contains("OplogUnavailable"), "{error}");
+    let rejected = rejected_session(&executor, request.clone()).await?;
+    let error =
+        WorkerExecutorError::try_from(rejected.worker_error.expect("typed cold-storage refusal"))
+            .map_err(anyhow::Error::msg)?;
+    assert!(
+        matches!(error, WorkerExecutorError::OplogUnavailable { .. }),
+        "{error}"
+    );
     assert!(
         fault
             .lists
@@ -2892,8 +3052,9 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
     let Some(create_worker_response::Result::Failure(failure)) = response.result else {
         anyhow::bail!("no-key creation without a caller must fail: {response:?}");
     };
+    let failure = WorkerExecutorError::try_from(failure).map_err(anyhow::Error::msg)?;
     assert!(
-        format!("{failure:?}").contains("caller is missing"),
+        matches!(&failure, WorkerExecutorError::InvalidRequest { details } if details == "caller is missing"),
         "unexpected no-key create failure: {failure:?}"
     );
 
@@ -2907,15 +3068,18 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
     let Some(create_worker_response::Result::Failure(failure)) = response.result else {
         anyhow::bail!("no-key creation with malformed local config must fail: {response:?}");
     };
+    let failure = WorkerExecutorError::try_from(failure).map_err(anyhow::Error::msg)?;
     assert!(
-        format!("{failure:?}").contains("Failed parsing local agent config"),
+        matches!(&failure, WorkerExecutorError::InvalidRequest { details } if details.starts_with("Failed parsing local agent config:")),
         "unexpected no-key create failure: {failure:?}"
     );
 
     shard.get().unwrap().clear_assignment();
     fault.lists.lock().unwrap().clear();
-    let error = rejected_session(&executor, request.clone()).await?;
-    assert!(error.contains("ShardingNotReady"), "{error}");
+    let rejected = rejected_session(&executor, request.clone()).await?;
+    let error = WorkerExecutorError::try_from(rejected.worker_error.expect("typed shard refusal"))
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(error, WorkerExecutorError::ShardingNotReady);
     assert!(
         fault.lists.lock().unwrap().is_empty(),
         "a lost shard must not LIST storage"
@@ -2927,7 +3091,8 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
     };
     start.component_owner_account_id = None;
     let error = rejected_session(&executor, invalid).await?;
-    assert!(error.contains("account_id not found"), "{error}");
+    assert_eq!(error.reason, InvocationRejectionReason::Validation as i32);
+    assert!(error.error.contains("account_id not found"), "{error:?}");
 
     let mut known_fresh = request.clone();
     let Some(invocation_request::Request::Start(start)) = known_fresh.request.as_mut() else {
@@ -2937,9 +3102,10 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
         golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32;
     start.constructor = None;
     let error = rejected_session(&executor, known_fresh).await?;
+    assert_eq!(error.reason, InvocationRejectionReason::Validation as i32);
     assert!(
-        error.contains("KnownFresh requires the constructor"),
-        "{error}"
+        error.error.contains("KnownFresh requires the constructor"),
+        "{error:?}"
     );
     let mut known_fresh = request;
     let Some(invocation_request::Request::Start(start)) = known_fresh.request.as_mut() else {
@@ -2949,14 +3115,15 @@ async fn may_exist_session_refuses_lost_shard_before_failing_cold_storage(
         golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32;
     start.caller = None;
     let error = rejected_session(&executor, known_fresh).await?;
-    assert!(error.contains("caller is missing"), "{error}");
+    assert_eq!(error.reason, InvocationRejectionReason::Validation as i32);
+    assert!(error.error.contains("caller is missing"), "{error:?}");
     Ok(())
 }
 
 async fn rejected_session(
     executor: &TestWorkerExecutor,
     request: InvocationRequest,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<InvocationRejected> {
     let (frames, receiver) = tokio::sync::mpsc::channel(1);
     frames.send(request).await?;
     let mut responses = executor
@@ -2965,9 +3132,15 @@ async fn rejected_session(
         .invoke_agent_session(tokio_stream::wrappers::ReceiverStream::new(receiver))
         .await?
         .into_inner();
-    if let Some(response) = responses.message().await? {
+    if let Some(response) = within(
+        GATE_TIMEOUT,
+        "the invocation rejection before acceptance",
+        responses.message(),
+    )
+    .await??
+    {
         if let Some(invocation_response::Response::Rejected(rejected)) = &response.response {
-            return Ok(format!("{} {:?}", rejected.error, rejected.worker_error));
+            return Ok(rejected.clone());
         }
         anyhow::bail!("request must be rejected before acceptance: {response:?}");
     }
@@ -3047,7 +3220,12 @@ async fn interrupted_ephemeral_retirement_evicts_without_sealing_under_a_valid_l
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), prepared).await??;
+    within(
+        SETTLE_TIMEOUT,
+        "the interruptible ephemeral prepared instance",
+        prepared,
+    )
+    .await??;
     let worker = executor.active_agents().try_get(&owned).await.unwrap();
     assert!(
         worker
@@ -3069,18 +3247,34 @@ async fn interrupted_ephemeral_retirement_evicts_without_sealing_under_a_valid_l
     let mut acknowledged = worker.set_interrupting(InterruptKind::Restart).await?;
     release.send(()).unwrap();
     if let Some(acknowledged) = acknowledged.as_mut() {
-        tokio::time::timeout(Duration::from_secs(30), acknowledged.recv()).await??;
+        within(
+            SETTLE_TIMEOUT,
+            "ephemeral restart acknowledgement",
+            acknowledged.recv(),
+        )
+        .await??;
     }
     assert!(
-        tokio::time::timeout(Duration::from_secs(30), invocation)
-            .await??
-            .is_err()
+        within(
+            SETTLE_TIMEOUT,
+            "the interrupted ephemeral invocation",
+            invocation
+        )
+        .await??
+        .is_err()
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the interrupted ephemeral worker to leave cache",
+        || async {
+            Ok(if executor.worker_is_cached(&owned).await {
+                Err("worker remains cached".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     assert!(!executor.worker_is_loaded(&owned).await);
     assert_eq!(
@@ -3166,13 +3360,10 @@ async fn ephemeral_retirement_evicts_when_seal_storage_fails(
             })),
             wrap_blob_storage: Some(Arc::new({
                 let blobs = blobs.clone();
-                let fault = fault.clone();
+                let wrap = fault.clone().wrap_blob_storage();
                 move |inner| {
                     assert!(blobs.set(inner.clone()).is_ok());
-                    Arc::new(FailingSealStorage {
-                        inner,
-                        fault: fault.clone(),
-                    })
+                    wrap(inner)
                 }
             })),
             ..Default::default()
@@ -3208,7 +3399,12 @@ async fn ephemeral_retirement_evicts_when_seal_storage_fails(
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), prepared).await??;
+    within(
+        SETTLE_TIMEOUT,
+        "the ephemeral instance before arming seal failure",
+        prepared,
+    )
+    .await??;
     let worker = executor.active_agents().try_get(&owned).await.unwrap();
     let epoch = worker
         .oplog()
@@ -3227,16 +3423,29 @@ async fn ephemeral_retirement_evicts_when_seal_storage_fails(
     let blobs = blobs.get().unwrap();
     release.send(()).unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), invocation)
-            .await???
-            .into_typed::<String>()?,
+        within(
+            SETTLE_TIMEOUT,
+            "the ephemeral invocation before failed sealing",
+            invocation
+        )
+        .await???
+        .into_typed::<String>()?,
         owned.agent_id.as_uuid().to_string()
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while fault.hits.load(Ordering::Acquire) == 0 || executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the failed seal PUT and worker eviction",
+        || async {
+            let hits = fault.hits.load(Ordering::Acquire);
+            let cached = executor.worker_is_cached(&owned).await;
+            Ok(if hits == 0 || cached {
+                Err(format!("seal PUT hits={hits}, cached={cached}"))
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     assert!(!executor.worker_is_loaded(&owned).await);
     assert!(
@@ -3342,7 +3551,12 @@ async fn fenced_cold_ephemeral_archive_does_not_publish_a_seal_record(
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(30), prepared).await??;
+    within(
+        SETTLE_TIMEOUT,
+        "the ephemeral instance before fenced archival",
+        prepared,
+    )
+    .await??;
     let worker = executor.active_agents().try_get(&owned).await.unwrap();
     let activator = worker.worker_activator();
     let oplog_service = worker.oplog_service();
@@ -3352,16 +3566,27 @@ async fn fenced_cold_ephemeral_archive_does_not_publish_a_seal_record(
         .expect("ephemeral owner records its epoch");
     release.send(()).unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), invocation)
-            .await???
-            .into_typed::<String>()?,
+        within(
+            SETTLE_TIMEOUT,
+            "the ephemeral invocation before fenced archival",
+            invocation
+        )
+        .await???
+        .into_typed::<String>()?,
         owned.agent_id.as_uuid().to_string()
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the ephemeral worker to leave cache before fenced archival",
+        || async {
+            Ok(if executor.worker_is_cached(&owned).await {
+                Err("worker remains cached".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
     executor.retire_unloaded_worker(&owned).await?;
     assert_no_seal_records(blobs.get().unwrap().as_ref(), &owned).await?;
@@ -3499,16 +3724,11 @@ struct SealWriteFault {
     fail_lists: AtomicBool,
 }
 
-#[derive(Debug)]
-struct FailingSealStorage {
-    inner: Arc<dyn BlobStorage>,
-    fault: Arc<SealWriteFault>,
-}
-
 #[async_trait::async_trait]
-impl BlobStorageBackend for FailingSealStorage {
+impl BlobStorageDecorator for SealWriteFault {
     async fn list_page_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
@@ -3516,30 +3736,24 @@ impl BlobStorageBackend for FailingSealStorage {
         after: Option<&NormalizedBlobPath<'_>>,
         max_keys: u32,
     ) -> anyhow::Result<Vec<BlobPageEntry>> {
-        self.fault.lists.lock().unwrap().push((
+        self.lists.lock().unwrap().push((
             "list_page",
             svc,
             api,
             namespace.clone(),
             prefix.to_path_buf(),
         ));
-        if self.fault.fail_lists.load(Ordering::Acquire) {
+        if self.fail_lists.load(Ordering::Acquire) {
             anyhow::bail!("injected cold storage lookup failure");
         }
-        self.inner
-            .list_page(
-                svc,
-                api,
-                namespace,
-                prefix,
-                after.map(|path| path.as_ref()),
-                max_keys,
-            )
+        inner
+            .list_page_at(svc, api, namespace, prefix, after, max_keys)
             .await
     }
 
     async fn put_raw_if_absent_once_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
@@ -3547,43 +3761,35 @@ impl BlobStorageBackend for FailingSealStorage {
         data: &[u8],
         timeout: Duration,
     ) -> anyhow::Result<PutIfAbsent> {
-        if let Some(target) = self.fault.target.get()
+        if let Some(target) = self.target.get()
             && matches!(&namespace, BlobStorageNamespace::SealRecords { environment_id, type_tag, .. }
                 if *environment_id == target.environment_id() && *type_tag == target.agent_id.type_tag())
             && path.as_ref().starts_with(
                 std::path::Path::new("seals").join(agent_path_segment(&target.agent_id)),
             )
         {
-            self.fault.hits.fetch_add(1, Ordering::AcqRel);
+            self.hits.fetch_add(1, Ordering::AcqRel);
             anyhow::bail!("injected seal-record PUT failure");
         }
-        self.inner
-            .put_raw_if_absent_once(svc, api, namespace, path, data, timeout)
+        inner
+            .put_raw_if_absent_once_at(svc, api, namespace, path, data, timeout)
             .await
-    }
-
-    async fn get_raw_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.inner.get_raw(svc, api, namespace, path).await
     }
 
     async fn get_stream_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<BoxStream<'static, anyhow::Result<Bytes>>>> {
-        self.inner.get_stream(svc, api, namespace, path).await
+        inner.get_stream_at(svc, api, namespace, path).await
     }
 
     async fn get_range_stream_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
@@ -3591,13 +3797,14 @@ impl BlobStorageBackend for FailingSealStorage {
         offset: u64,
         length: u64,
     ) -> anyhow::Result<Option<BlobRangeStream>> {
-        self.inner
-            .get_range_stream(svc, api, namespace, path, offset, length)
+        inner
+            .get_range_stream_at(svc, api, namespace, path, offset, length)
             .await
     }
 
     async fn get_raw_slice_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
@@ -3605,154 +3812,79 @@ impl BlobStorageBackend for FailingSealStorage {
         start: u64,
         end: u64,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.inner
-            .get_raw_slice(svc, api, namespace, path, start, end)
-            .await
-    }
-
-    async fn get_metadata_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<BlobMetadata>> {
-        self.inner.get_metadata(svc, api, namespace, path).await
-    }
-
-    async fn put_raw_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-        data: &[u8],
-    ) -> anyhow::Result<()> {
-        self.inner.put_raw(svc, api, namespace, path, data).await
-    }
-
-    async fn put_raw_if_absent_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-        data: &[u8],
-    ) -> anyhow::Result<PutIfAbsent> {
-        self.inner
-            .put_raw_if_absent(svc, api, namespace, path, data)
+        inner
+            .get_raw_slice_at(svc, api, namespace, path, start, end)
             .await
     }
 
     async fn put_stream_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
         stream: &dyn ErasedReplayableStream<Item = anyhow::Result<Vec<u8>>, Error = anyhow::Error>,
     ) -> anyhow::Result<()> {
-        self.inner
-            .put_stream(svc, api, namespace, path, stream)
-            .await
-    }
-
-    async fn delete_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<()> {
-        self.inner.delete(svc, api, namespace, path).await
+        inner.put_stream_at(svc, api, namespace, path, stream).await
     }
 
     async fn delete_many_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
         paths: &[NormalizedBlobPath<'_>],
     ) -> anyhow::Result<()> {
-        let paths = paths
-            .iter()
-            .map(|path| path.to_path_buf())
-            .collect::<Vec<_>>();
-        self.inner.delete_many(svc, api, namespace, &paths).await
-    }
-
-    async fn create_dir_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<()> {
-        self.inner.create_dir(svc, api, namespace, path).await
+        inner.delete_many_at(svc, api, namespace, paths).await
     }
 
     async fn list_dir_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        self.fault.lists.lock().unwrap().push((
+        self.lists.lock().unwrap().push((
             "list_dir",
             svc,
             api,
             namespace.clone(),
             path.to_path_buf(),
         ));
-        if self.fault.fail_lists.load(Ordering::Acquire) {
+        if self.fail_lists.load(Ordering::Acquire) {
             anyhow::bail!("injected cold storage lookup failure");
         }
-        self.inner.list_dir(svc, api, namespace, path).await
+        inner.list_dir_at(svc, api, namespace, path).await
     }
 
     async fn list_blobs_below_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Box<[ListedBlob]>> {
-        self.fault.lists.lock().unwrap().push((
+        self.lists.lock().unwrap().push((
             "list_blobs_below",
             svc,
             api,
             namespace.clone(),
             path.to_path_buf(),
         ));
-        if self.fault.fail_lists.load(Ordering::Acquire) {
+        if self.fail_lists.load(Ordering::Acquire) {
             anyhow::bail!("injected cold storage lookup failure");
         }
-        self.inner.list_blobs_below(svc, api, namespace, path).await
-    }
-
-    async fn delete_dir_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<u64>> {
-        self.inner.delete_dir(svc, api, namespace, path).await
-    }
-
-    async fn exists_at(
-        &self,
-        svc: &'static str,
-        api: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<ExistsResult> {
-        self.inner.exists(svc, api, namespace, path).await
+        inner.list_blobs_below_at(svc, api, namespace, path).await
     }
 
     async fn copy_between_at(
         &self,
+        inner: &WrappedBlobStorage,
         svc: &'static str,
         api: &'static str,
         from_namespace: BlobStorageNamespace,
@@ -3760,17 +3892,9 @@ impl BlobStorageBackend for FailingSealStorage {
         to_namespace: BlobStorageNamespace,
         to: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<bool> {
-        match self
-            .inner
-            .copy_between(svc, api, from_namespace, from, to_namespace, to)
+        inner
+            .copy_between_at(svc, api, from_namespace, from, to_namespace, to)
             .await
-        {
-            Ok(()) => Ok(true),
-            Err(error) if error.is::<golem_service_base::storage::blob::BlobMissingError>() => {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
     }
 }
 
@@ -3841,19 +3965,13 @@ async fn disabling_the_sweep_restores_the_ephemeral_archive_registration(
         .await?;
     let agent_id = agent_key!("EphemeralCounter", "archive-schedule-sweep-off");
     executor
-        .create_unkeyed_agent(
-            &component.id,
-            None,
-            agent_id.clone(),
-            std::collections::HashMap::new(),
-        )
+        .create_unkeyed_agent(&component.id, None, agent_id.clone(), HashMap::new())
         .await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
 
-    // Settling time, as in the positive case.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(REGISTRATION_SETTLE).await;
 
     let count = scheduled_action_count(deps, &context).await?;
     assert!(
@@ -3930,8 +4048,11 @@ async fn fully_archived_running_agent_stops_scheduling_and_seals_when_idle(
     let worker = executor.active_agents().try_get(&id).await.unwrap();
     let service = worker.oplog_service();
     let activator = worker.worker_activator();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
+    poll_until(
+        RUNNING_ARCHIVE_TIMEOUT,
+        Duration::from_millis(20),
+        "running archival to drain its schedule",
+        || async {
             let last = service
                 .get_last_index(&id, AgentMode::Durable, None)
                 .await?;
@@ -3941,18 +4062,20 @@ async fn fully_archived_running_agent_stops_scheduling_and_seals_when_idle(
                 == Some(false)
                 && scheduled_action_count(deps, &context).await? == 0
             {
-                break anyhow::Ok(());
+                return Ok(Ok(()));
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+            Ok(Err(
+                "archival or its scheduler action is still pending".to_string()
+            ))
+        },
+    )
+    .await?;
     assert_eq!(
         executor.get_worker_metadata(&id).await?.status,
         AgentStatus::Running
     );
     // More than one archive interval must pass without an eligibility polling row.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(NO_RESCHEDULE_WINDOW).await;
     assert_eq!(scheduled_action_count(deps, &context).await?, 0);
     let indexed_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
@@ -3963,17 +4086,25 @@ async fn fully_archived_running_agent_stops_scheduling_and_seals_when_idle(
             .await?
             .has_data
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while indexed
-            .observe_agent("test", "after_idle", &id)
-            .await?
-            .has_data
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(20),
+        "the idle agent to seal",
+        || async {
+            Ok(
+                if indexed
+                    .observe_agent("test", "after_idle", &id)
+                    .await?
+                    .has_data
+                {
+                    Err("idle agent still has indexed authority".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
     assert_eq!(
         executor.get_worker_metadata(&id).await?.status,
         AgentStatus::Idle
@@ -4091,13 +4222,20 @@ async fn seal_declines_starting_generation(
     worker.await_ready_to_process_commands().await?;
     assert!(!worker.is_loaded().await);
     // The harness grant has no expiry, so maintenance can fully archive without sealing.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while scheduled_action_count(deps, &context).await? != 0 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(25),
+        "unexpiring-grant archival to drain",
+        || async {
+            let count = scheduled_action_count(deps, &context).await?;
+            Ok(if count == 0 {
+                Ok(())
+            } else {
+                Err(format!("{count} scheduled actions"))
+            })
+        },
+    )
+    .await?;
     let shard = shard.get().unwrap();
     let assignment = shard.current_assignment()?;
     shard.update_lease(
@@ -4135,9 +4273,19 @@ async fn seal_declines_starting_generation(
     });
     Worker::start_if_needed(worker.clone()).await?;
     if let Some(gate) = replay_gate.as_mut() {
-        tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+        within(
+            START_ADMISSION_TIMEOUT,
+            "the replay admission gate",
+            gate.entered(),
+        )
+        .await?;
     } else {
-        tokio::time::timeout(Duration::from_secs(15), queued.entered()).await??;
+        within(
+            START_ADMISSION_TIMEOUT,
+            "the queued account permit",
+            queued.entered(),
+        )
+        .await??;
     }
     assert_eq!(
         worker.get_last_known_status().await.status,
@@ -4169,21 +4317,34 @@ async fn seal_declines_starting_generation(
     if let Some(gate) = replay_gate {
         gate.release();
     }
-    tokio::time::timeout(Duration::from_secs(30), readiness).await???;
+    within(
+        SETTLE_TIMEOUT,
+        "worker readiness after admission release",
+        readiness,
+    )
+    .await???;
     let indexed_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
     let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 1).await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while indexed
-            .observe_agent("test", "idle_retrigger", &id)
-            .await?
-            .has_data
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(25),
+        "sealing after idle retrigger",
+        || async {
+            Ok(
+                if indexed
+                    .observe_agent("test", "idle_retrigger", &id)
+                    .await?
+                    .has_data
+                {
+                    Err("agent still has indexed authority".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
     assert!(!executor.worker_is_cached(&id).await);
     assert_eq!(
         executor.get_worker_metadata(&id).await?.status,
@@ -4329,7 +4490,15 @@ impl WorkerDeletionHook for DeletionClaimPause {
         if target == &self.target && self.enabled.load(Ordering::SeqCst) {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.entered.add_permits(1);
-            self.release.acquire().await.unwrap().forget();
+            within(
+                SETTLE_TIMEOUT,
+                "release of the deletion claim",
+                self.release.acquire(),
+            )
+            .await
+            .expect("deletion claim must be released")
+            .unwrap()
+            .forget();
         }
     }
 
@@ -4357,21 +4526,23 @@ async fn seal_deletion_race_generation(
     let old = executor.active_agents().try_get(owned).await.unwrap();
     let oplog = old.oplog();
     let last = oplog.current_oplog_index().await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::ZERO,
+        "the deletion-race generation to archive",
+        || async {
             match old
                 .worker_activator()
                 .archive_oplog(owned, last, ArchiveWait::Finished)
                 .await?
             {
-                Some(true) => {}
-                Some(false) => break,
+                Some(true) => Ok(Err("archival has another layer".to_string())),
+                Some(false) => Ok(Ok(())),
                 None => anyhow::bail!("the current generation refused archival"),
             }
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+        },
+    )
+    .await?;
     let sealed = indexed
         .observe_agent("test", "seal_claim_race", owned)
         .await?;
@@ -4422,15 +4593,7 @@ async fn deletion_race(
                     inner
                 }
             })),
-            wrap_blob_storage: Some(Arc::new({
-                let lists = lists.clone();
-                move |inner| {
-                    Arc::new(FailingSealStorage {
-                        inner,
-                        fault: lists.clone(),
-                    })
-                }
-            })),
+            wrap_blob_storage: Some(lists.clone().wrap_blob_storage()),
             ..Default::default()
         },
     )
@@ -4461,14 +4624,7 @@ async fn deletion_race(
     executor
         .invoke_and_await_agent_with_key(&component, &constructor, &key, "instance", data_value!())
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_idle_worker(&executor, &owned).await?;
     // An ephemeral retirement may have evicted its shell without sealing under the unexpiring grant.
     executor.attached_agent_status(&owned.agent_id).await?;
     let old = executor.active_agents().try_get(&owned).await.unwrap();
@@ -4554,7 +4710,7 @@ async fn deletion_race(
     });
     let mut activated = None;
     if let Some((entered, release)) = preparation {
-        tokio::time::timeout(Duration::from_secs(30), entered).await??;
+        within(SETTLE_TIMEOUT, "deletion's frozen lifecycle open", entered).await??;
         assert!(
             !indexed
                 .observe_agent("test", "frozen_delete_open", &owned)
@@ -4570,7 +4726,8 @@ async fn deletion_race(
         if race == DeletionRace::StorageFailureDuringPreparation {
             lists.fail_lists.store(true, Ordering::SeqCst);
             release.send(()).unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(30), deleting).await???;
+            let result =
+                within(SETTLE_TIMEOUT, "the failed deletion preparation", deleting).await???;
             assert!(matches!(
                 result,
                 Err(WorkerExecutorError::OplogUnavailable { .. })
@@ -4628,9 +4785,13 @@ async fn deletion_race(
             1
         };
         for round in 1..=rounds {
-            tokio::time::timeout(Duration::from_secs(30), claim.entered.acquire())
-                .await??
-                .forget();
+            within(
+                SETTLE_TIMEOUT,
+                format!("deletion claim round {round}"),
+                claim.entered.acquire(),
+            )
+            .await??
+            .forget();
             let acquired = executor.active_agents().try_get(&owned).await.unwrap();
             seal_deletion_race_generation(&executor, &indexed, &owned, &history).await?;
             if race == DeletionRace::ExhaustAcquisitions {
@@ -4656,9 +4817,13 @@ async fn deletion_race(
             claim.release.add_permits(1);
         }
     } else {
-        tokio::time::timeout(Duration::from_secs(30), stages.entered.acquire())
-            .await??
-            .forget();
+        within(
+            SETTLE_TIMEOUT,
+            "the claimed deletion preparation",
+            stages.entered.acquire(),
+        )
+        .await??
+        .forget();
         let owner = executor.active_agents().try_get(&owned).await.unwrap();
         if let Some(activated) = activated {
             assert!(Arc::ptr_eq(&owner, &activated));
@@ -4685,9 +4850,13 @@ async fn deletion_race(
             ));
         }
         stages.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(30), stages.entered.acquire())
-            .await??
-            .forget();
+        within(
+            SETTLE_TIMEOUT,
+            "durable deletion before cache removal",
+            stages.entered.acquire(),
+        )
+        .await??
+        .forget();
         if race == DeletionRace::Resident {
             let calls = lists.lists.lock().unwrap();
             assert!(
@@ -4703,7 +4872,7 @@ async fn deletion_race(
         }
         stages.release.add_permits(1);
     }
-    let result = tokio::time::timeout(Duration::from_secs(30), deleting).await???;
+    let result = within(SETTLE_TIMEOUT, "the deletion race result", deleting).await???;
     if race == DeletionRace::ExhaustAcquisitions {
         assert!(
             matches!(result, Err(WorkerExecutorError::OplogUnavailable { .. })),
@@ -4902,14 +5071,7 @@ async fn sealed_cached_worker(
     let old = executor.active_agents().try_get(&owned).await.unwrap();
     let old_oplog = old.oplog();
     let fingerprint = old.get_initial_worker_metadata().fingerprint;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_idle_worker(&executor, &owned).await?;
     assert!(executor.worker_is_cached(&owned).await);
     assert!(Arc::ptr_eq(
         &old,
@@ -4951,6 +5113,7 @@ async fn sealed_cached_worker(
     let resident = indexed.observe_agent("test", "before_seal", &owned).await?;
     assert!(resident.has_data);
     let history = executor.stored_oplog(&owned.agent_id).await;
+    OplogShape::of(&executor.get_oplog(&owned, OplogIndex::INITIAL).await?).assert_settled();
     let oplog_service = old.oplog_service();
     let last = oplog_service
         .get_last_index(&owned, AgentMode::Durable, None)
@@ -4968,20 +5131,22 @@ async fn sealed_cached_worker(
         &old,
         &executor.active_agents().try_get(&owned).await.unwrap()
     ));
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(10),
+        "the cached generation to archive",
+        || async {
             match activator
                 .archive_oplog(&owned, last, ArchiveWait::Finished)
                 .await?
             {
-                Some(true) => tokio::time::sleep(Duration::from_millis(10)).await,
-                Some(false) => break,
+                Some(true) => Ok(Err("archival has another layer".to_string())),
+                Some(false) => Ok(Ok(())),
                 None => anyhow::bail!("the current cached generation was not archived"),
             }
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+        },
+    )
+    .await?;
 
     let sealed = indexed.observe_agent("test", "after_seal", &owned).await?;
     assert!(!sealed.has_data, "seal must remove all indexed authority");
@@ -5074,20 +5239,22 @@ async fn sealed_cached_worker(
                 selected.worker(),
                 &executor.active_agents().try_get(&owned).await.unwrap()
             ));
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
+            poll_until(
+                SETTLE_TIMEOUT,
+                Duration::from_millis(10),
+                "the replacement generation to archive",
+                || async {
                     match activator
                         .archive_oplog(&owned, last, ArchiveWait::Finished)
                         .await?
                     {
-                        Some(true) => tokio::time::sleep(Duration::from_millis(10)).await,
-                        Some(false) => break,
+                        Some(true) => Ok(Err("archival has another layer".to_string())),
+                        Some(false) => Ok(Ok(())),
                         None => anyhow::bail!("the replacement generation was not archived"),
                     }
-                }
-                anyhow::Ok(())
-            })
-            .await??;
+                },
+            )
+            .await?;
             assert_eq!(
                 selected.readiness(),
                 ExistingWorkerReadiness::RetiredForSeal
@@ -5129,13 +5296,20 @@ async fn sealed_cached_worker(
             matches!(checked, Err(WorkerExecutorError::ShardingNotReady)),
             "the genuine shard refusal must propagate without reacquisition"
         );
-        let refusal = executor
-            .attached_agent_status(&owned.agent_id)
-            .await
-            .unwrap_err();
+        let refusal = match golem_worker_executor::worker::Worker::<
+            golem_worker_executor_test_utils::TestWorkerCtx,
+        >::find_durable_stream_worker(executor.services(), &owned)
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("ordinary acquisition must refuse the lost shard"),
+        };
         assert!(
-            refusal.to_string().contains("ShardingNotReady"),
-            "ordinary acquisition must also propagate the shard refusal: {refusal}"
+            matches!(
+                refusal,
+                DurableStreamRemoteError::Other(WorkerExecutorError::ShardingNotReady)
+            ),
+            "ordinary acquisition must also propagate the shard refusal: {refusal:?}"
         );
         assert!(
             !indexed
@@ -5192,15 +5366,9 @@ async fn sealed_cached_worker(
     assert!(restored.durable_marker.is_some());
     assert_ne!(restored.durable_marker, resident.durable_marker);
     // Await settlement before comparing history around refused stale-generation operations.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while executor.worker_is_loaded(&owned).await {
-            executor.stop_worker_if_idle(&owned).await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    unload_idle_worker(&executor, &owned).await?;
     let continued = executor.stored_oplog(&owned.agent_id).await;
+    OplogShape::of(&executor.get_oplog(&owned, OplogIndex::INITIAL).await?).assert_settled();
     assert!(continued.len() > history.len());
     assert_eq!(&continued[..history.len()], history.as_slice());
 
