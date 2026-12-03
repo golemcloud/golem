@@ -568,6 +568,7 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
                 start: OplogIndex::from_u64(2),
                 end: OplogIndex::from_u64(3),
             },
+            restored_revision: ComponentRevision::new(4).unwrap(),
             requester: requester.clone(),
         },
         OplogEntry::ActivatePlugin {

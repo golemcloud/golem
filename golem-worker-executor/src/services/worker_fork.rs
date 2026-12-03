@@ -1693,6 +1693,7 @@ mod tests {
                     start: OplogIndex::from_u64(3),
                     end: OplogIndex::from_u64(5),
                 },
+                revision(2),
                 Box::new(requester.clone()),
             ),
             OplogEntry::control(

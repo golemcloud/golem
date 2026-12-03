@@ -4858,6 +4858,7 @@ fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(9),
             },
+            restored_revision: ComponentRevision::new(4).unwrap(),
             requester: requester.clone(),
         },
         OplogEntry::ActivatePlugin {
@@ -4894,6 +4895,7 @@ fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(9),
             },
+            restored_revision: ComponentRevision::new(4).unwrap(),
             requester: requester.clone(),
         }),
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {

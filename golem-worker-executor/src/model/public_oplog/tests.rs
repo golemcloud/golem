@@ -5095,6 +5095,7 @@ async fn control_and_revert_public_forms_show_the_requester() {
         .add(OplogEntry::Revert {
             timestamp: Timestamp::from(1_000),
             dropped_region: dropped_region.clone(),
+            restored_revision: ComponentRevision::INITIAL,
             requester: Box::new(requester.clone()),
         })
         .await
@@ -7185,6 +7186,7 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();
@@ -7373,6 +7375,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
                 end: inside,
             },
             initial,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await
         .unwrap();

@@ -13053,7 +13053,11 @@ fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regi
         (5, OplogEntry::grow_memory(8)),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(3..=5), revision(1)),
+            OplogEntry::revert(
+                OplogRegion::from_range(3..=5),
+                revision(1),
+                Box::new(Caller::anonymous()),
+            ),
         ),
         (7, OplogEntry::grow_memory(8)),
         (8, update(3)),
@@ -13061,7 +13065,11 @@ fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regi
         (10, OplogEntry::grow_memory(8)),
         (
             11,
-            OplogEntry::revert(OplogRegion::from_range(2..=10), revision(1)),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=10),
+                revision(1),
+                Box::new(Caller::anonymous()),
+            ),
         ),
         (12, OplogEntry::grow_memory(8)),
     ]

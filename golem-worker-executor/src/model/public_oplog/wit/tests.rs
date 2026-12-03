@@ -1496,6 +1496,7 @@ fn wit_control_records_keep_their_requester() {
         OplogEntry::Revert {
             timestamp,
             dropped_region: region.clone(),
+            restored_revision: ComponentRevision::new(4).unwrap(),
             requester: boxed(),
         },
         OplogEntry::ActivatePlugin {
@@ -1569,6 +1570,7 @@ fn wit_control_records_keep_their_requester() {
     let revert = PublicOplogEntry::Revert(RevertParams {
         timestamp,
         dropped_region: region,
+        restored_revision: ComponentRevision::new(4).unwrap(),
         requester: public,
     });
     let oplog::PublicOplogEntry::Revert(params) =
@@ -1576,5 +1578,6 @@ fn wit_control_records_keep_their_requester() {
     else {
         panic!("expected a public WIT revert");
     };
+    assert_eq!(params.restored_revision, 4);
     assert_eq!(format!("{:?}", params.requester), expected);
 }
