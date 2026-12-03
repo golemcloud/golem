@@ -1284,26 +1284,63 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
     earlier_recipient.except[0]
         .agent_fingerprints
         .insert(w.agents[0].id, AgentFingerprint(Uuid::from_u128(999)));
-    let child = earlier_recipient
-        .narrow_for(&holder, CardId::Stored(Uuid::from_u128(17)), at(NOW), &w)
-        .unwrap();
-    for card in [&earlier_recipient, &child] {
-        assert!(allows(
-            &w,
-            Some(&holder),
-            &[wallet(card)],
-            &[],
-            &own_private
-        ));
-    }
+    assert!(allows(
+        &w,
+        Some(&holder),
+        &[wallet(&earlier_recipient)],
+        &[],
+        &own_private
+    ));
+    assert_eq!(
+        earlier_recipient
+            .narrow_for(&holder, CardId::Stored(Uuid::from_u128(17)), at(NOW), &w)
+            .unwrap_err(),
+        ContainmentError::AgentLifetimeConflict
+    );
     let git = w.tool_pair(SHOP_PROD, "git");
-    let child = workers_only
-        .narrow_for(&git, CardId::Stored(Uuid::from_u128(18)), at(NOW), &w)
-        .unwrap();
-    assert_eq!(child.except, workers_only.except);
-    for card in [&workers_only, &child] {
-        assert!(allows(&w, Some(&git), &[wallet(card)], &[], &own_private));
+    assert!(allows(
+        &w,
+        Some(&git),
+        &[wallet(&workers_only)],
+        &[],
+        &own_private
+    ));
+    assert_eq!(
+        workers_only
+            .narrow_for(&git, CardId::Stored(Uuid::from_u128(18)), at(NOW), &w)
+            .unwrap_err(),
+        ContainmentError::PlaceholderHasNoValue
+    );
+    let shop = "agent(/acme/customer-1/-/shop/prod)";
+    let env_workers = w.card(
+        7,
+        &[&format!("{shop} @ * : invoke : *")],
+        &[&format!("{shop} @ ?env/Worker(*) : invoke : *")],
+    );
+    for (n, allowed) in [(0, true), (1, false)] {
+        let holder = w.agent_pair(n);
+        let child = env_workers
+            .narrow_for(&holder, CardId::Stored(Uuid::from_u128(20)), at(NOW), &w)
+            .unwrap();
+        assert_eq!(
+            child.except[0].to_string(),
+            format!("{shop} @ /acme/customer-1/-/shop/prod/Worker(*) : invoke : *"),
+            "agent {n}"
+        );
+        for card in [&env_workers, &child] {
+            assert_eq!(
+                allows(&w, Some(&holder), &[wallet(card)], &[], &[w.invoke(0)]),
+                allowed,
+                "agent {n}"
+            );
+        }
     }
+    assert_eq!(
+        env_workers
+            .narrow_for(&person, CardId::Stored(Uuid::from_u128(21)), at(NOW), &w)
+            .unwrap_err(),
+        ContainmentError::PlaceholderHasNoValue
+    );
     let tool_self = w.card(
         6,
         &["filesystem(/acme/**) @ * : read : /data/**"],

@@ -184,11 +184,10 @@ impl Card {
     /// The child that installing this card gives the principal with `pair`: each grant whose
     /// recipient admits the principal, with each owner placeholder replaced by the principal's
     /// value and the principal's exact form as recipient. Every exception is kept with each
-    /// owner placeholder replaced the same way and its recipient unchanged, so the child answers
-    /// the principal as this card does. An exception whose owner cannot be resolved for the
-    /// principal is kept as written when its recipient cannot admit the principal, as it removes
-    /// nothing for it; otherwise it refuses the child. This card does not change. A revoked
-    /// card, or one whose time bound has ended, gives no child.
+    /// placeholder of its owner and its recipient replaced the same way, so the child answers
+    /// the principal as this card does and holds no placeholder. A placeholder with no value for
+    /// the principal refuses the child, also in an exception that removes nothing for it. This
+    /// card does not change. A revoked card, or one whose time bound has ended, gives no child.
     pub fn narrow_for(
         &self,
         pair: &Pair,
@@ -211,15 +210,14 @@ impl Card {
             .except
             .iter()
             .map(|except| {
-                if resolve_owner(except.owner(), &holder).as_ref() == Some(except.owner()) {
+                let recipient = resolve_recipient(except.recipient(), &holder)
+                    .ok_or(ContainmentError::PlaceholderHasNoValue)?;
+                if &recipient == except.recipient()
+                    && resolve_owner(except.owner(), &holder).as_ref() == Some(except.owner())
+                {
                     return Ok(except.clone());
                 }
-                match resolve_for_holder(except, &holder, except.recipient().clone()) {
-                    Err(_) if !recipient_may_admit(except, Some(&holder), directory) => {
-                        Ok(except.clone())
-                    }
-                    resolved => resolved,
-                }
+                resolve_for_holder(except, &holder, recipient)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut ancestors = self.ancestors.clone();
