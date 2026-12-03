@@ -26,6 +26,27 @@ fn paused_runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
+fn a_deleted_environment_retirement_is_tried_again_only_while_a_retry_can_succeed() {
+    // (the try failed, the shard is lost, the generation is cached, its cleanup failed)
+    let cases = [
+        ((true, false, true, false), true),
+        ((false, false, true, false), false),
+        ((true, true, true, false), false),
+        ((true, false, false, false), false),
+        ((true, false, true, true), false),
+        ((false, false, true, true), false),
+    ];
+
+    for ((failed, lost, cached, cleanup_failed), expected) in cases {
+        assert_eq!(
+            must_retry(failed, lost, cached, cleanup_failed),
+            expected,
+            "failed {failed}, lost {lost}, cached {cached}, cleanup failed {cleanup_failed}"
+        );
+    }
+}
+
+#[test]
 fn the_retry_loop_runs_until_an_attempt_needs_no_retry() {
     paused_runtime().block_on(async {
         let attempts = Arc::new(AtomicUsize::new(0));

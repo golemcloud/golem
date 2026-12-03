@@ -279,7 +279,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             drop(next);
             // A retirement whose stop failed keeps its generation cached. Only a retirement for
-            // a deleted environment tries the stop again.
+            // a deleted environment tries the stop again, and not after a failed cleanup.
             if let WorkerInstance::CleanupFailed(error) = self.instance.lock().await.state() {
                 return Err(error.clone());
             }

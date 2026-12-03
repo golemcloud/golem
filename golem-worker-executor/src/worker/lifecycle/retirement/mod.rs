@@ -213,7 +213,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Retires this worker because its environment is deleted. When the retirement fails, a task
     /// of its own tries it again. The delay between two tries doubles, up to 30 seconds. The tries
     /// end when one succeeds, when this generation is no longer cached, when its shard moves to
-    /// another executor, or when the executor stops.
+    /// another executor, or when the executor stops. A stop that ended in a failed cleanup
+    /// (`WorkerInstance::CleanupFailed`) is not tried again, because a retry cannot change that
+    /// state. One warning is logged. The retirement stays recorded, so no start of the generation
+    /// runs, but this function does not remove the generation from the cache.
     pub(crate) async fn retire_for_deleted_environment(self: &Arc<Self>) {
         let (interrupt, reason) = deleted_environment_retirement();
         let first = self.interrupt_and_retire(interrupt, reason).await;
@@ -260,22 +263,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance);
         self.retire_for_deleted_environment().await;
     }
-    /// Reads the state that [`must_retry`] decides on, and logs a retry.
+    /// Reads the state that [`must_retry`] decides on, and logs the decision after a failed try.
     async fn must_retry_deleted_environment_retirement(
         &self,
         result: Result<(), WorkerExecutorError>,
     ) -> bool {
-        let retry = must_retry(
-            result.is_err(),
-            self.retired_for_lost_shard(),
-            self.is_current_cached_owner().await,
+        let lost = self.retired_for_lost_shard();
+        let cached = self.is_current_cached_owner().await;
+        let cleanup_failed = matches!(
+            self.instance.lock().await.state(),
+            WorkerInstance::CleanupFailed(_)
         );
-        if retry && let Err(error) = result {
-            warn!(
-                agent_id = %self.owned_agent_id,
-                error = %error,
-                "Failed to retire an agent of a deleted environment; retrying"
-            );
+        let retry = must_retry(result.is_err(), lost, cached, cleanup_failed);
+        if let Err(error) = result {
+            if retry {
+                warn!(
+                    agent_id = %self.owned_agent_id,
+                    error = %error,
+                    "Failed to retire an agent of a deleted environment; retrying"
+                );
+            } else if cleanup_failed && cached && !lost {
+                warn!(
+                    agent_id = %self.owned_agent_id,
+                    error = %error,
+                    "Failed to retire an agent of a deleted environment; its cleanup failed, so a retry cannot succeed"
+                );
+            }
         }
         retry
     }
@@ -585,9 +598,10 @@ fn deleted_environment_retirement() -> (InterruptKind, RetirementReason) {
 }
 
 /// Whether a retirement for a deleted environment is tried again: the try `failed`, the shard of
-/// the generation is not `lost`, and the generation is still `cached`.
-fn must_retry(failed: bool, lost: bool, cached: bool) -> bool {
-    failed && !lost && cached
+/// the generation is not `lost`, the generation is still `cached`, and its cleanup did not fail.
+/// A retry cannot change a stop that ended in a failed cleanup.
+fn must_retry(failed: bool, lost: bool, cached: bool, cleanup_failed: bool) -> bool {
+    failed && !lost && cached && !cleanup_failed
 }
 
 /// Runs `attempt` after each delay of [`deleted_environment_retry_delays`] while `attempt` returns
