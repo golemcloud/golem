@@ -759,49 +759,56 @@ function getDefinition(): AgentType {
 const BINARY_SNAPSHOT_VERSION = 3;
 
 async function save(): Promise<{ payload: Uint8Array; mimeType: string }> {
-  if (!initializedAgent) {
-    throw new Error('Failed to save agent snapshot: agent is not initialized');
-  }
+  try {
+    if (!initializedAgent) {
+      throw new Error('Failed to save agent snapshot: agent is not initialized');
+    }
 
-  const transport = await initializedAgent.agent.saveSnapshot();
+    const transport = await initializedAgent.agent.saveSnapshot();
 
-  if (transport.kind === 'multipart') {
-    const envelope = {
-      version: 2,
-      state: transport.state,
-      ...(transport.fileDatabases === undefined ? {} : { fileDatabases: transport.fileDatabases }),
-    };
-    const { data, boundary } = encodeMultipart([
-      {
-        name: 'state',
-        contentType: 'application/json',
-        body: new TextEncoder().encode(JSON.stringify(envelope)),
-      },
-      ...transport.parts,
-    ]);
-    return {
-      payload: data,
-      mimeType: `multipart/mixed; boundary=${boundary}`,
-    };
-  } else if (transport.kind === 'json') {
-    // JSON snapshot: wrap typed state and database metadata in its envelope.
-    const state = JSON.parse(new TextDecoder().decode(transport.data));
-    const envelope = {
-      version: 2,
-      state,
-      fileDatabases: transport.fileDatabases,
-    };
-    return {
-      payload: new TextEncoder().encode(JSON.stringify(envelope)),
-      mimeType: 'application/json',
-    };
-  } else {
-    // Binary snapshot: a version tag, then the agent's own state.
-    const fullSnapshot = new Uint8Array(1 + transport.data.length);
-    fullSnapshot[0] = BINARY_SNAPSHOT_VERSION;
-    fullSnapshot.set(transport.data, 1);
+    if (transport.kind === 'multipart') {
+      const envelope = {
+        version: 2,
+        state: transport.state,
+        ...(transport.fileDatabases === undefined
+          ? {}
+          : { fileDatabases: transport.fileDatabases }),
+      };
+      const { data, boundary } = encodeMultipart([
+        {
+          name: 'state',
+          contentType: 'application/json',
+          body: new TextEncoder().encode(JSON.stringify(envelope)),
+        },
+        ...transport.parts,
+      ]);
+      return {
+        payload: data,
+        mimeType: `multipart/mixed; boundary=${boundary}`,
+      };
+    } else if (transport.kind === 'json') {
+      // JSON snapshot: wrap typed state and database metadata in its envelope.
+      const state = JSON.parse(new TextDecoder().decode(transport.data));
+      const envelope = {
+        version: 2,
+        state,
+        fileDatabases: transport.fileDatabases,
+      };
+      return {
+        payload: new TextEncoder().encode(JSON.stringify(envelope)),
+        mimeType: 'application/json',
+      };
+    } else {
+      // Binary snapshot: a version tag, then the agent's own state.
+      const fullSnapshot = new Uint8Array(1 + transport.data.length);
+      fullSnapshot[0] = BINARY_SNAPSHOT_VERSION;
+      fullSnapshot.set(transport.data, 1);
 
-    return { payload: fullSnapshot, mimeType: 'application/octet-stream' };
+      return { payload: fullSnapshot, mimeType: 'application/octet-stream' };
+    }
+  } catch (error) {
+    // The WIT result's string error arm represents a declined save, not a trap.
+    throw errorMessage(error);
   }
 }
 

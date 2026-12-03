@@ -1044,7 +1044,9 @@ pub(super) fn public_agent_invocation_result_to_raw(
                     }
                 }
             };
-            Ok(AgentInvocationResult::SaveSnapshot { snapshot })
+            Ok(AgentInvocationResult::SaveSnapshot {
+                snapshot: Ok(snapshot),
+            })
         }
         PublicAgentInvocationResult::ProcessOplogEntries(params) => {
             Ok(AgentInvocationResult::ProcessOplogEntries {

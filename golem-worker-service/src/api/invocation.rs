@@ -17,7 +17,9 @@ use crate::api::common::ApiEndpointError;
 use crate::service::auth::AuthService;
 use crate::service::worker::{InvocationListQuery, WorkerService};
 use golem_common::base_model::api;
+use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::OplogInclude;
 use golem_common::model::poem::datetime::OpenApiTimestamp;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
@@ -176,6 +178,8 @@ impl InvocationApi {
         &self,
         environment_id: Path<EnvironmentId>,
         invocation_id: Path<String>,
+        /// Include verified claims after authorization to read the invocation's request entry.
+        include: Query<Option<OplogInclude>>,
         token: GolemSecurityScheme,
     ) -> Result<Json<Invocation>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
@@ -187,7 +191,13 @@ impl InvocationApi {
         );
         let response = self
             .worker_service
-            .get_invocation(environment_id.0, &invocation_id, auth, Surface::Rest)
+            .get_invocation(
+                environment_id.0,
+                &invocation_id,
+                ClaimVisibility::from_include(include.0),
+                auth,
+                Surface::Rest,
+            )
             .instrument(record.span.clone())
             .await
             .map(Json)
@@ -302,12 +312,17 @@ pub struct InvocationSummary {
 
 /// An invocation with its result. `result` is present once the invocation is `completed`,
 /// `background-failed` or `failed`; a completed constructor run has no result.
+/// `caller` is absent when the accepted request is unknown. Claims stay hidden unless requested
+/// by a reader with oplog read permission for that request entry.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct Invocation {
     pub summary: InvocationSummary,
     pub result: Option<InvocationOutcome>,
+    #[oai(skip_serializing_if_is_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<PublicCaller>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Union)]

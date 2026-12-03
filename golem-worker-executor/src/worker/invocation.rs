@@ -3613,7 +3613,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 Ok(Ok(snapshot)) => Ok(InvokeResult::Succeeded {
                     consumed_fuel,
                     result: Box::new(AgentInvocationResult::SaveSnapshot {
-                        snapshot: snapshot.into(),
+                        snapshot: snapshot.map(Into::into),
                     }),
                 }),
                 Ok(Err(err))

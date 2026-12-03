@@ -354,6 +354,9 @@ test("real shell cold/warm/check cycles cover every language, benchmarks and fai
     [...m[1]!.matchAll(/"([^"]+)"/g)].map((v) => v[1]!)
   )
   for (const app of declarations.flat()) await write(`test-components/${app}/golem.yaml`, `app: ${app}`)
+  for (const sdk of ["scala", "moonbit", "go"]) {
+    await write(`test-components/benchmarks/benchmark-agent-${sdk}/golem.yaml`, `app: benchmark-agent-${sdk}`)
+  }
   for (
     const directory of [
       "tool-streaming/rust-provider",
@@ -380,6 +383,9 @@ if [[ "$*" == *"--skip-check"* ]]; then
 fi
 if [[ "$*" == *"exec copy"* ]]; then
  printf 'compiled:%s' "\${PWD##*/}" > "../\${PWD##*/}.wasm"
+ if [[ "$*" =~ benchmark-agent-(scala|moonbit|go) ]]; then
+  printf 'compiled:%s' "\${BASH_REMATCH[1]}" > "../benchmark_agent_\${BASH_REMATCH[1]}.wasm"
+ fi
  case "\${PWD##*/}" in *scala*|*moonbit*)
   name="golem_it_\${PWD##*/}"
   if [[ "\${PWD##*/}" == agent-sdk-moonbit && "$*" == *"--preset release-gc"* ]]; then
@@ -399,6 +405,7 @@ fi
       "bin/cargo",
       `#!/bin/bash
 set -eu
+if [[ "$*" == *generate-sdk-go-bindings* ]]; then printf 'generate\n' >> "$EVENTS.bindings"; fi
 if [ "$1" = metadata ]; then printf '{"target_directory":"%s"}' "$CARGO_MAKE_CRATE_TARGET_DIRECTORY"; fi
 if [ "$1" = build ]; then
  mkdir -p "$CARGO_MAKE_CRATE_TARGET_DIRECTORY/wasm32-wasip2/release"
@@ -432,6 +439,7 @@ fi
   await execute(run(root, cache, "begin"))
   await shell("rebuild")
   await shell("benchmarks", "rebuild")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\n")
   const cold = await exports()
   expect(Object.keys(cold).length).toBeGreaterThan(30)
   expect(cold["golem_it_agent_sdk_moonbit.wasm"]).toBe("compiled")
@@ -451,8 +459,9 @@ fi
   expect(await exports()).toEqual(cold)
   await shell("check")
   await shell("benchmarks", "check")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\ngenerate\ngenerate\n")
   const lines = (await fs.readFile(events, "utf8")).trim().split("\n")
-  expect(lines.length).toBe(declarations.flat().length + 3)
+  expect(lines.length).toBe(declarations.flat().length + 9)
   expect(lines.every((line) => line.includes("--step check"))).toBe(true)
   await write("test-components/agent-sdk-go/golem.yaml", "changed")
   env.FAIL_APP = "agent-sdk-go"
