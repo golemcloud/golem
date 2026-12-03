@@ -116,13 +116,11 @@ impl DependencyFixPlan {
     }
 }
 
-pub async fn check_build_tool_requirements<'a>(
+pub fn check_build_tool_requirements<'a>(
     ctx: &BuildContext<'_>,
     components: impl Iterator<Item = &'a golem_common::model::component::ComponentName>,
 ) -> anyhow::Result<()> {
-    let selected_languages = components
-        .filter_map(|name| ctx.application().component(name).guest_language())
-        .collect::<BTreeSet<_>>();
+    let selected_languages = component_languages(ctx, components);
 
     if selected_languages.is_empty() {
         return Ok(());
@@ -165,7 +163,10 @@ pub(crate) fn plan_dependency_fixes(
     plan.steps
         .extend(plan_manifest_schema_reference_fix_steps(ctx)?);
 
-    let selected_languages = selected_component_languages(ctx);
+    let selected_languages = component_languages(
+        ctx,
+        ctx.application_context().selected_component_names().iter(),
+    );
     if selected_languages.is_empty() {
         return Ok(plan);
     }
@@ -256,10 +257,11 @@ fn plan_manifest_schema_reference_fix_steps(
         .collect()
 }
 
-fn selected_component_languages(ctx: &BuildContext<'_>) -> BTreeSet<GuestLanguage> {
-    ctx.application_context()
-        .selected_component_names()
-        .iter()
+fn component_languages<'a>(
+    ctx: &BuildContext<'_>,
+    components: impl Iterator<Item = &'a golem_common::model::component::ComponentName>,
+) -> BTreeSet<GuestLanguage> {
+    components
         .filter_map(|component_name| ctx.application().component(component_name).guest_language())
         .collect()
 }
@@ -312,7 +314,8 @@ fn check_go_toolchain_version(
                 })?;
             String::from_utf8_lossy(&output.stdout).to_string()
         }
-        // Inspection validated that the pinned archive can be installed at execution.
+        // A missing toolchain is checked against the pinned release version.
+        // Platform and download configuration checks do not prove installation will succeed.
         None => crate::versions::go_toolchain::TAG.to_string(),
     };
 

@@ -25,11 +25,22 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum BuildRequirement {
-    HostProgram { program: String, directory: PathBuf },
-    Native { backend: NativeBuildBackend },
+    HostProgram {
+        program: String,
+        directory: PathBuf,
+    },
+    Native {
+        backend: NativeBuildBackend,
+    },
     ManagedGoToolchain,
-    ExistingFile { path: PathBuf },
-    Preparation { preparation: CommonDependencies },
+    ExistingFile {
+        path: PathBuf,
+        component: ComponentName,
+        build_excluded: bool,
+    },
+    Preparation {
+        preparation: CommonDependencies,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

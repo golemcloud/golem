@@ -337,22 +337,6 @@ pub struct ApplicationPreloadResult {
     pub loaded_with_warnings: bool,
     pub application_preload: Option<ApplicationPreload>,
     pub resolved_local_server: Option<ResolvedLocalServer>,
-    pub load_plan: ApplicationLoadPlan,
-}
-
-#[derive(Default)]
-pub struct ApplicationLoadPlan {
-    upgrades: Vec<ManifestUpgradeStep>,
-}
-
-impl ApplicationLoadPlan {
-    pub fn is_empty(&self) -> bool {
-        self.upgrades.is_empty()
-    }
-
-    pub fn apply(&self, yes: bool) -> anyhow::Result<()> {
-        ApplicationContext::apply_manifest_upgrades(&self.upgrades, yes)
-    }
 }
 
 pub struct ApplicationContext {
@@ -421,21 +405,18 @@ impl ApplicationContext {
         }
     }
 
+    pub(crate) async fn start_application_operation(
+        app_root: &Path,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<std::fs::File> {
+        fs::lock_file(&Application::operation_lock_path(app_root), cancellation).await
+    }
+
     pub fn plan_and_apply_manifest_upgrades_before_load(
         source_mode: ApplicationSourceMode,
         yes: bool,
-    ) -> anyhow::Result<()> {
-        Self::plan_and_apply_manifest_upgrades_before_load_from(
-            source_mode,
-            yes,
-            &fs::current_dir_lexical()?,
-        )
-    }
-
-    fn plan_and_apply_manifest_upgrades_before_load_from(
-        source_mode: ApplicationSourceMode,
-        yes: bool,
         calling_working_dir: &Path,
+        expected_root: Option<&Path>,
     ) -> anyhow::Result<()> {
         let collected_sources = {
             let _output = LogOutput::new(Output::None);
@@ -456,6 +437,7 @@ impl ApplicationContext {
             collected_sources,
             None,
         )?;
+        validate_application_root(&collected_sources.app_root_dir, expected_root)?;
         let steps = plan_manifest_upgrade_steps(&collected_sources.sources)?;
         if steps.is_empty() {
             return Ok(());
@@ -463,14 +445,6 @@ impl ApplicationContext {
         Self::confirm_manifest_upgrades(&steps, yes)?;
         Self::apply_confirmed_manifest_upgrades(&steps)?;
         Ok(())
-    }
-
-    fn apply_manifest_upgrades(steps: &[ManifestUpgradeStep], yes: bool) -> anyhow::Result<()> {
-        if steps.is_empty() {
-            return Ok(());
-        }
-        Self::confirm_manifest_upgrades(steps, yes)?;
-        Self::apply_confirmed_manifest_upgrades(steps)
     }
 
     fn confirm_manifest_upgrades(steps: &[ManifestUpgradeStep], yes: bool) -> anyhow::Result<()> {
@@ -526,24 +500,17 @@ impl ApplicationContext {
         source_mode: ApplicationSourceMode,
         calling_working_dir: &Path,
         dev_mode: bool,
-        defer_writes: bool,
+        help_mode: bool,
         expected_root: Option<&Path>,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
-        let mut load_plan = ApplicationLoadPlan::default();
-        let source_mode = if defer_writes {
-            prospective_application_source(source_mode, calling_working_dir, &mut load_plan)?
+        let source_mode = if help_mode {
+            application_source_for_help(source_mode, calling_working_dir)?
         } else {
             source_mode
         };
-        match preload_app(
-            source_mode,
-            calling_working_dir,
-            dev_mode,
-            load_plan,
-            expected_root,
-        ) {
+        match preload_app(source_mode, calling_working_dir, dev_mode, expected_root) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
                 environments,
@@ -557,7 +524,6 @@ impl ApplicationContext {
                 loaded_with_warnings: false,
                 application_preload: None,
                 resolved_local_server: None,
-                load_plan: ApplicationLoadPlan::default(),
             }),
         }
     }
@@ -707,23 +673,11 @@ impl ApplicationContext {
         self.prepared_packages.as_deref()
     }
 
-    pub(crate) async fn prepare_packages(
+    pub(crate) fn set_prepared_packages(
         &mut self,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<()> {
-        let Some(preparation) = &self.package_preparation else {
-            return Ok(());
-        };
-        if let Some(prepared) = &self.prepared_packages {
-            return prepared.validate(preparation);
-        }
-        let (prepared, reused) = preparation.execute(cancellation).await?;
-        log_action(
-            if reused { "Up-to-date" } else { "Prepared" },
-            "local file packages",
-        );
+        prepared: std::sync::Arc<crate::package::PreparedPackages>,
+    ) {
         self.prepared_packages = Some(prepared);
-        Ok(())
     }
 
     pub fn component_metadata(&self) -> &crate::app::component_metadata::ComponentMetadataRegistry {
@@ -935,10 +889,12 @@ impl ApplicationContext {
         &self,
         build_config: &BuildConfig,
         command_name: &str,
+        cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<(), CustomCommandError> {
         execute_custom_command(
             &BuildContext::new(self, build_config, &BuildExecution::default()),
             command_name,
+            cancellation,
         )
         .await
     }
@@ -1175,24 +1131,28 @@ fn load_app(
     })
 }
 
+fn validate_application_root(root: &Path, expected_root: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(expected_root) = expected_root {
+        ensure!(
+            fs::path_eq_normalized(root, expected_root),
+            "Application root changed during project preparation: expected {}, found {}",
+            expected_root.display(),
+            root.display(),
+        );
+    }
+    Ok(())
+}
+
 fn preload_app(
     source_mode: ApplicationSourceMode,
     calling_working_dir: &Path,
     dev_mode: bool,
-    load_plan: ApplicationLoadPlan,
     expected_root: Option<&Path>,
 ) -> Option<ValidatedResult<ApplicationPreloadResult>> {
     load_raw_apps(source_mode, calling_working_dir).map(|loaded_raw_apps| {
         loaded_raw_apps.and_then(|mut loaded_raw_apps| {
             ValidatedResult::from_result((|| -> anyhow::Result<()> {
-                if let Some(expected_root) = expected_root {
-                    anyhow::ensure!(
-                        fs::path_eq_normalized(&loaded_raw_apps.app_root_dir, expected_root),
-                        "Application root changed during project preparation: expected {}, found {}",
-                        expected_root.display(),
-                        loaded_raw_apps.app_root_dir.display(),
-                    );
-                }
+                validate_application_root(&loaded_raw_apps.app_root_dir, expected_root)?;
                 package_pins(&loaded_raw_apps)?;
                 let development = development_manifests(&loaded_raw_apps)?;
                 loaded_raw_apps.raw_apps.extend(development);
@@ -1240,7 +1200,6 @@ fn preload_app(
                             loaded_with_warnings: false,
                             application_preload: Some(application_preload),
                             resolved_local_server,
-                            load_plan,
                         }
                     })
             })
@@ -1558,10 +1517,9 @@ fn ensure_on_demand_commons(
     Ok(on_demand_raw_apps)
 }
 
-fn prospective_application_source(
+fn application_source_for_help(
     source_mode: ApplicationSourceMode,
     calling_working_dir: &Path,
-    load_plan: &mut ApplicationLoadPlan,
 ) -> anyhow::Result<ApplicationSourceMode> {
     let root = match &source_mode {
         ApplicationSourceMode::Automatic => None,
@@ -1575,8 +1533,8 @@ fn prospective_application_source(
     };
     let collected =
         validated_to_anyhow("Failed to collect application manifests", collected, None)?;
-    load_plan.upgrades = plan_manifest_upgrade_steps(&collected.sources)?;
-    if load_plan.upgrades.is_empty() {
+    let upgrades = plan_manifest_upgrade_steps(&collected.sources)?;
+    if upgrades.is_empty() {
         validated_to_anyhow(
             "Invalid manifest versions",
             validate_manifest_versions(&collected.sources),
@@ -1587,7 +1545,7 @@ fn prospective_application_source(
         .sources
         .iter()
         .map(
-            |source| match load_plan.upgrades.iter().find(|step| &step.path == source) {
+            |source| match upgrades.iter().find(|step| &step.path == source) {
                 Some(step) => {
                     app_raw::ApplicationWithSource::from_yaml_string(source.clone(), &step.new)
                 }
@@ -2160,10 +2118,11 @@ app: demo
         let nested_dir = app_dir.join("src");
         std::fs::create_dir(&nested_dir).unwrap();
 
-        let result = ApplicationContext::plan_and_apply_manifest_upgrades_before_load_from(
+        let result = ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
             ApplicationSourceMode::Automatic,
             true,
             &nested_dir,
+            Some(&app_dir),
         );
 
         let current_dir = std::env::current_dir().unwrap();

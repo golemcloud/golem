@@ -1,7 +1,7 @@
 // Copyright 2024-2026 Golem Cloud
 // SPDX-License-Identifier: LicenseRef-Golem-Source-License-1.1
 
-use crate::app::context::find_main_source_from;
+use crate::app::context::{ApplicationContext, find_main_source_from};
 use crate::app::edit::golem_yaml::set_package_pin;
 use crate::command::GolemCliGlobalFlags;
 use crate::model::app_raw;
@@ -187,11 +187,7 @@ pub(crate) async fn install(
     let root = manifest_path
         .parent()
         .context("Manifest has no parent directory")?;
-    let _operation = crate::fs::lock_file(
-        &crate::model::app::Application::operation_lock_path(root),
-        cancellation,
-    )
-    .await?;
+    let _operation = ApplicationContext::start_application_operation(root, cancellation).await?;
     let source = match PackageSource::parse(source) {
         PackageSource::File(file) => {
             let path = crate::fs::absolute_lexical_path_from_base_dir(Path::new(file), &cwd);

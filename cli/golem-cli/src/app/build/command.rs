@@ -22,7 +22,7 @@ use crate::app::build::task_result_marker::{
     TaskResultMarker,
 };
 use crate::app::build::up_to_date_check::new_task_up_to_date_check;
-use crate::app::context::BuildContext;
+use crate::app::context::{ApplicationContext, BuildContext};
 use crate::app::error::CustomCommandError;
 use crate::fs;
 use crate::log::{LogColorize, LogIndent, log_action, log_skipping_up_to_date, log_warn_action};
@@ -57,6 +57,7 @@ pub async fn execute_build_command(
                 go_component,
                 Some(preparations),
                 ctx.application().component_build_root(component_name),
+                None,
             )
             .await
         }
@@ -85,7 +86,8 @@ fn execute_inject_to_prebuilt_quick_js(
     let js_module = base_build_dir.join(&command.module);
     let target = base_build_dir.join(&command.into);
 
-    new_task_up_to_date_check(ctx)
+    new_task_up_to_date_check(ctx.application_context())
+        .with_skip_check(ctx.skip_up_to_date_checks())
         .with_task_result_marker(InjectToPrebuiltQuickJsCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -133,7 +135,8 @@ async fn execute_preinitialize_js(
     let js_module = base_build_dir.join(&command.module);
     let output = base_build_dir.join(&command.into);
 
-    new_task_up_to_date_check(ctx)
+    new_task_up_to_date_check(ctx.application_context())
+        .with_skip_check(ctx.skip_up_to_date_checks())
         .with_task_result_marker(PreinitializeJsCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -185,6 +188,7 @@ async fn execute_preinitialize_js(
 pub async fn execute_custom_command(
     ctx: &BuildContext<'_>,
     command_name: &str,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<(), CustomCommandError> {
     let all_custom_commands = ctx.application().all_custom_commands();
     if !all_custom_commands.contains(command_name) {
@@ -209,13 +213,13 @@ pub async fn execute_custom_command(
         let _indent = LogIndent::new();
 
         for step in &command.value {
-            if let Err(error) = execute_external_command(
+            if let Err(error) = execute_custom_command_step(
                 ctx,
                 &command.source,
                 step,
                 false,
-                None,
                 ctx.application().app_root_dir(),
+                cancellation,
             )
             .await
             {
@@ -239,13 +243,13 @@ pub async fn execute_custom_command(
 
             for step in custom_command {
                 let go_component = component.guest_language() == Some(GuestLanguage::Go);
-                if let Err(error) = execute_external_command(
+                if let Err(error) = execute_custom_command_step(
                     ctx,
                     component.component_dir(),
                     step,
                     go_component,
-                    None,
                     ctx.application().component_build_root(component_name),
+                    cancellation,
                 )
                 .await
                 {
@@ -256,6 +260,31 @@ pub async fn execute_custom_command(
     }
 
     Ok(())
+}
+
+async fn execute_custom_command_step(
+    ctx: &BuildContext<'_>,
+    base_command_dir: &Path,
+    command: &app_raw::ExternalCommand,
+    go_component: bool,
+    build_root: &Path,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let operation = ApplicationContext::start_application_operation(
+        ctx.application().app_root_dir(),
+        cancellation,
+    )
+    .await?;
+    execute_external_command(
+        ctx,
+        base_command_dir,
+        command,
+        go_component,
+        None,
+        build_root,
+        Some(operation),
+    )
+    .await
 }
 
 fn execute_quickjs_create(
@@ -285,7 +314,8 @@ fn execute_quickjs_create(
         });
     }
 
-    new_task_up_to_date_check(ctx)
+    new_task_up_to_date_check(ctx.application_context())
+        .with_skip_check(ctx.skip_up_to_date_checks())
         .with_task_result_marker(GenerateQuickJSCrateCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -329,7 +359,8 @@ fn execute_quickjs_d_ts(
     let wit = &base_build_dir.join(&command.wit);
     let generate_quickjs_dts = &base_build_dir.join(&command.generate_quickjs_dts);
 
-    new_task_up_to_date_check(ctx)
+    new_task_up_to_date_check(ctx.application_context())
+        .with_skip_check(ctx.skip_up_to_date_checks())
         .with_task_result_marker(GenerateQuickJSDTSCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -369,19 +400,9 @@ async fn execute_external_command(
     go_component: bool,
     preparations: Option<&[CommonDependencies]>,
     build_root: &Path,
+    mut custom_operation: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
     let app_root_dir = ctx.application().app_root_dir();
-    let mut custom_operation = if preparations.is_none() {
-        Some(
-            fs::lock_file(
-                &crate::model::app::Application::operation_lock_path(app_root_dir),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
 
     let build_dir = command
         .dir
@@ -435,7 +456,8 @@ async fn execute_external_command(
     };
     let prepared_npm_inputs = std::sync::OnceLock::new();
 
-    new_task_up_to_date_check(ctx)
+    new_task_up_to_date_check(ctx.application_context())
+        .with_skip_check(ctx.skip_up_to_date_checks())
         .with_task_result_marker(marker_source()?)?
         .with_sources(|| sources)
         .with_targets(|| targets)

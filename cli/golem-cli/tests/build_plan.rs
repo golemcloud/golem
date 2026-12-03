@@ -684,7 +684,7 @@ fn bridge_only_build_without_requests_ignores_unused_programs_and_artifacts() {
 fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
     let project = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "manifestVersion": "2.0.0", "app": "middleware-admission",
         "componentTemplates": {"local-rust": {"guestLanguage": "rust"}},
         "environments": {"local": {"server": "local", "tools": {
@@ -703,11 +703,6 @@ fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
             "middleware": {"layer-x": {"component": "app:middleware"}}
         }
     });
-    std::fs::write(
-        project.path().join("golem.yaml"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
     let seed = wat::parse_str(include_str!(
         "../../../test-components/size-analysis/retention.wat"
     ))
@@ -715,23 +710,43 @@ fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
     for name in ["consumer", "provider"] {
         std::fs::write(project.path().join(format!("{name}.wasm")), &seed).unwrap();
     }
-    let before = snapshot(project.path());
-    let output = cli_command()
-        .current_dir(project.path())
-        .arg("--config-dir")
-        .arg(config.path())
-        .args(["--yes", "build", "--step", "gen-bridge"])
-        .output()
+    for has_recipe in [false, true] {
+        if has_recipe {
+            manifest["components"]["app:middleware"]["build"] =
+                serde_json::json!([{ "command": "node build.cjs" }]);
+        }
+        std::fs::write(
+            project.path().join("golem.yaml"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
         .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.status.success(), "{text}");
-    assert!(text.contains("Build requires existing file"), "{text}");
-    assert!(text.contains("missing-middleware.wasm"), "{text}");
-    assert_eq!(snapshot(project.path()), before, "{text}");
+        let before = snapshot(project.path());
+        let output = cli_command()
+            .current_dir(project.path())
+            .arg("--config-dir")
+            .arg(config.path())
+            .args(["--yes", "build", "--step", "gen-bridge"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{text}");
+        assert!(text.contains("Build requires existing file"), "{text}");
+        assert!(text.contains("missing-middleware.wasm"), "{text}");
+        assert!(text.contains("component 'app:middleware'"), "{text}");
+        assert!(
+            text.contains(if has_recipe {
+                "selected steps exclude building it"
+            } else {
+                "component has no build commands"
+            }),
+            "{text}"
+        );
+        assert_eq!(snapshot(project.path()), before, "{text}");
+    }
 }
 
 #[test]
@@ -770,7 +785,7 @@ async fn application_sections_release_after_migration_build_failure_and_success(
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
+    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
     let lock_path = root.join("golem-temp/operation.lock");
     let assert_released = || {
         let file = std::fs::OpenOptions::new()
@@ -809,7 +824,8 @@ async fn application_sections_release_after_migration_build_failure_and_success(
         &manifest,
         std::fs::read_to_string(&manifest)
             .unwrap()
-            .replace("build.cjs", "repaired.cjs"),
+            .replace("build.cjs", "repaired.cjs")
+            .replace("manifestVersion: 2.0.0", "manifestVersion: 1.5.0"),
     )
     .unwrap();
     for _ in 0..2 {
@@ -818,6 +834,11 @@ async fn application_sections_release_after_migration_build_failure_and_success(
             .await
             .unwrap();
         assert_eq!(std::fs::read(root.join("component.wasm")).unwrap(), seed);
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .unwrap()
+                .contains("manifestVersion: 2.0.0")
+        );
         assert_released();
     }
     handler
@@ -864,7 +885,7 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
+    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
     assert!(ctx.app_context_lock().await.opt().is_err());
     std::fs::create_dir_all(root.join("golem-temp")).unwrap();
     let lock_path = root.join("golem-temp/operation.lock");
@@ -1130,7 +1151,7 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
         "manifestVersion: 2.0.0\napp: child\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    templates: rust\n"
     ).unwrap();
 
-    for defer_writes in [false, true] {
+    for version in ["2.0.0", "1.5.0"] {
         std::fs::write(
             &manifest,
             "manifestVersion: 2.0.0\napp: parent\nenvironments:\n  local: {server: local}\n",
@@ -1147,7 +1168,7 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
         ])
         .unwrap()
         .global_flags;
-        let ctx = Context::new(flags, None, true, true).await.unwrap();
+        let ctx = Context::new(flags, None).await.unwrap();
         let held = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1155,8 +1176,12 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
             .unwrap();
         held.try_lock().unwrap();
         std::fs::remove_file(&manifest).unwrap();
+        std::fs::write(
+            child.join("golem.yaml"),
+            format!("manifestVersion: {version}\napp: child\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:main:\n    templates: rust\n"),
+        ).unwrap();
         let before = snapshot(project.path());
-        let result = ctx.reload_application(defer_writes).await;
+        let result = ctx.reload_application().await;
         assert_eq!(snapshot(project.path()), before);
         let error = result.expect_err("Reload must reject a different application root");
         assert!(
@@ -1196,7 +1221,7 @@ async fn adding_templates_rejects_a_new_enclosing_application_after_waiting() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
+    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
     std::fs::create_dir_all(nested.join("golem-temp")).unwrap();
     let lock_path = nested.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
@@ -1316,42 +1341,6 @@ fn component_directory_clean_preserves_siblings_and_common_outputs() {
 }
 
 #[test]
-async fn loading_without_upgrade_authority_rejects_old_manifests_even_with_yes() {
-    use clap::Parser;
-    use golem_cli::command::GolemCliCommand;
-    use golem_cli::context::Context;
-
-    let project = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
-    let _working_directory = WorkingDirectoryGuard::acquire().await;
-    let manifest = project.path().join("golem.yaml");
-    std::fs::write(&manifest,
-        "manifestVersion: 1.5.0\napp: no-upgrade-authority\nenvironments:\n  local: {server: local, cli: {autoConfirm: true}}\n"
-    ).unwrap();
-    let before = snapshot(project.path());
-    let flags = GolemCliCommand::try_parse_from([
-        "golem-cli",
-        "--config-dir",
-        config.path().to_str().unwrap(),
-        "--app-manifest-path",
-        manifest.to_str().unwrap(),
-        "--yes",
-        "build",
-    ])
-    .unwrap()
-    .global_flags;
-    let error = Context::new(flags, None, false, false)
-        .await
-        .err()
-        .expect("Loading must not authorize migration");
-    assert!(
-        format!("{error:#}").contains("Unknown application manifest version: 1.5.0"),
-        "{error:#}"
-    );
-    assert_eq!(snapshot(project.path()), before);
-}
-
-#[test]
 #[test_r::timeout("10s")]
 async fn deploy_waits_for_local_ownership_before_contacting_the_server() {
     use clap::Parser;
@@ -1386,7 +1375,7 @@ async fn deploy_waits_for_local_ownership_before_contacting_the_server() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None, true, true).await.unwrap());
+    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
     std::fs::create_dir_all(project.path().join("golem-temp")).unwrap();
     let held = std::fs::File::create(project.path().join("golem-temp/operation.lock")).unwrap();
     held.try_lock().unwrap();
@@ -1651,12 +1640,21 @@ fn lock_addition_and_removal_invalidate_all_selected_node_commands_without_check
 }
 
 #[test]
-fn custom_orchestration_releases_its_section_but_declared_writes_keep_it() {
-    for declared_writes in [false, true] {
+#[test_r::timeout("60s")]
+async fn custom_orchestration_releases_its_section_but_declared_writes_keep_it() {
+    use clap::Parser;
+    use golem_cli::command::GolemCliCommand;
+    use golem_cli::command_handler::Handlers;
+    use golem_cli::context::Context;
+    use std::sync::Arc;
+
+    for (declared_writes, component_command) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let project = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let root = project.path();
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "manifestVersion": "2.0.0", "app": "custom-sections",
             "environments": {"local": {"server": "local"}},
             "components": {"app:main": {"componentWasm": "component.wasm",
@@ -1664,6 +1662,13 @@ fn custom_orchestration_releases_its_section_but_declared_writes_keep_it() {
             "customCommands": {"orchestrate": [{"command": "node orchestrate.cjs",
                 "targets": if declared_writes {vec!["trace"]} else {vec![]}}]}
         });
+        if component_command {
+            manifest["components"]["app:main"]["customCommands"] = manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("customCommands")
+                .unwrap();
+        }
         std::fs::write(
             root.join("golem.yaml"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -1713,6 +1718,38 @@ for (let i = 0; i < 2; i++) {{
                 std::fs::read(root.join("seed.wasm")).unwrap()
             );
         }
+
+        let flags = GolemCliCommand::try_parse_from([
+            "golem-cli",
+            "--config-dir",
+            config.path().to_str().unwrap(),
+            "--app-manifest-path",
+            root.join("golem.yaml").to_str().unwrap(),
+            "--yes",
+            "exec",
+            "orchestrate",
+        ])
+        .unwrap()
+        .global_flags;
+        let _working_directory = WorkingDirectoryGuard::acquire().await;
+        let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("golem-temp/operation.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        let before = snapshot(root);
+        ctx.cancellation().token().cancel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ctx.app_handler()
+                .cmd_custom_command(vec!["orchestrate".to_string()]),
+        )
+        .await
+        .expect("Custom command lock acquisition must use the command's cancellation");
+        assert!(format!("{:#}", result.unwrap_err()).contains("Operation cancelled"));
+        assert_eq!(snapshot(root), before);
     }
 }
 

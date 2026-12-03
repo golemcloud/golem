@@ -24,7 +24,11 @@ pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> any
         .iter()
         .filter_map(|action| match &action.operation {
             BuildOperation::Command(command) => Some(command),
-            _ => None,
+            BuildOperation::Prebuilt
+            | BuildOperation::Dependencies(_)
+            | BuildOperation::Metadata
+            | BuildOperation::Bridge
+            | BuildOperation::InstalledMetadata { .. } => None,
         })
         .collect::<Vec<_>>();
 
@@ -59,7 +63,10 @@ pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> any
                     command_index += 1;
                     preparations.clear();
                 }
-                _ => {}
+                BuildOperation::Prebuilt
+                | BuildOperation::Metadata
+                | BuildOperation::Bridge
+                | BuildOperation::InstalledMetadata { .. } => {}
             }
         }
     }

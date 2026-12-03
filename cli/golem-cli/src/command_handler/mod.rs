@@ -131,34 +131,17 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
     async fn new_context(
         global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
-        allow_manifest_upgrades: bool,
-        defer_application_writes: bool,
     ) -> anyhow::Result<Arc<Context>> {
         Ok(Arc::new(
-            Context::new(
-                global_flags,
-                log_output_for_help,
-                allow_manifest_upgrades,
-                defer_application_writes,
-            )
-            .await?,
+            Context::new(global_flags, log_output_for_help).await?,
         ))
     }
 
     async fn new_context_with_init_hint_error_handler(
         global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
-        allow_manifest_upgrades: bool,
-        defer_application_writes: bool,
     ) -> anyhow::Result<Arc<Context>> {
-        match Self::new_context(
-            global_flags.clone(),
-            log_output_for_help,
-            allow_manifest_upgrades,
-            defer_application_writes,
-        )
-        .await
-        {
+        match Self::new_context(global_flags.clone(), log_output_for_help).await {
             Ok(ok) => Ok(ok),
             Err(error) => {
                 set_log_output(Output::Stderr);
@@ -286,8 +269,6 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let ctx = Self::new_context_with_init_hint_error_handler(
                     fallback_command.global_flags.clone(),
                     Some(Output::Stderr),
-                    false,
-                    false,
                 )
                 .await;
 
@@ -340,7 +321,6 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     component_name,
                     template,
                 } => {
-                    ctx.defer_application_writes = true;
                     ctx.get_or_init()
                         .await?
                         .app_handler()
@@ -354,7 +334,6 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     component_name,
                     build: build_args,
                 } => {
-                    ctx.defer_application_writes = true;
                     ctx.get_or_init()
                         .await?
                         .app_handler()
@@ -718,8 +697,6 @@ struct LazyContext<Hooks: CommandHandlerHooks> {
     #[allow(unused)]
     hooks: Arc<Hooks>,
     ctx: Option<Arc<Context>>,
-    allow_manifest_upgrades: bool,
-    defer_application_writes: bool,
 }
 
 impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
@@ -728,8 +705,6 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
             global_flags,
             hooks,
             ctx: None,
-            allow_manifest_upgrades: true,
-            defer_application_writes: false,
         }
     }
 
@@ -742,8 +717,6 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
             global_flags,
             hooks,
             ctx: Some(ctx),
-            allow_manifest_upgrades: true,
-            defer_application_writes: false,
         }
     }
 
@@ -755,8 +728,6 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
                 CommandHandler::<Hooks>::new_context_with_init_hint_error_handler(
                     self.global_flags.clone(),
                     None,
-                    self.allow_manifest_upgrades,
-                    self.defer_application_writes,
                 )
                 .await?,
             );

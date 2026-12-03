@@ -28,8 +28,8 @@ remain, check reports that it did not construct an executable plan. Otherwise it
 describes the same immutable inventory that execution consumes. Check does not
 run recipes or extract future component metadata.
 
-A build checks its known requirements before it applies the remaining load
-plan or enters grant preparation. This inspection follows any confirmed startup
+A build checks its known requirements before it applies dependency repairs
+or enters grant preparation. This inspection follows any confirmed startup
 migration; a failed requirement does not roll back that migration. This is not a
 transaction and it does not roll back later build failures.
 
@@ -134,8 +134,12 @@ manifests. Declining migration writes nothing. REPL preparation and reload hold
 local sections, not a session-long lock. Each operation owns a local guard; Context
 does not retain one. Reload inside an owned operation uses that operation's guard;
 it does not acquire a nested lock.
-It does not authorize manifest migration; MCP calls reject a newly outdated manifest.
+Reload uses the same confirmed migration-before-load flow and validates the
+locked application root before migration or common-file writes.
 Reload preserves the original invocation directory and component selection.
+MCP reload uses the server's startup confirmation for manifest migration, as it
+does for other manifest questions. A call's command confirmation does not
+authorize a manifest migration.
 Deploy takes ownership and refreshes requirements before planning or applying grants.
 It holds that section through build or package preparation and staging's final
 local artifact reads, then releases it before activation and post-deploy actions.

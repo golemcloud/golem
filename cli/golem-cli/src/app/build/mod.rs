@@ -206,6 +206,12 @@ fn check_required_middleware_artifacts(
             inspect::check_requirement(
                 &plan::BuildRequirement::ExistingFile {
                     path: ctx.application().component(&name).wasm(),
+                    build_excluded: !ctx
+                        .application()
+                        .component(&name)
+                        .build_commands()
+                        .is_empty(),
+                    component: name,
                 },
                 ctx.application_config(),
             )?;
@@ -279,8 +285,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
                         .any(|action| matches!(action.operation, plan::BuildOperation::Command(_)))
                 })
                 .map(|stage| &stage.component),
-        )
-        .await?;
+        )?;
     }
     Ok(())
 }
@@ -306,8 +311,7 @@ pub async fn preflight_build(ctx: &BuildContext<'_>) -> anyhow::Result<plan::Bui
                         .any(|action| matches!(action.operation, plan::BuildOperation::Command(_)))
                 })
                 .map(|stage| &stage.component),
-        )
-        .await?;
+        )?;
     }
     inspect::log_build_plan(&plan);
     Ok(plan)

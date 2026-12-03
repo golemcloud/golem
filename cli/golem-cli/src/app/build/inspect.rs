@@ -306,7 +306,11 @@ fn inspect_stage(
         actions.push(BuildAction {
             inputs: vec![wasm.clone()],
             outputs: Vec::new(),
-            requirements: BTreeSet::from([BuildRequirement::ExistingFile { path: wasm }]),
+            requirements: BTreeSet::from([BuildRequirement::ExistingFile {
+                path: wasm,
+                component: component_name.clone(),
+                build_excluded: !component.build_commands().is_empty(),
+            }]),
             effects: BTreeSet::from([BuildEffect::ReadFiles]),
             operation: BuildOperation::Prebuilt,
         });
@@ -395,11 +399,22 @@ pub(super) fn check_requirement(
     requirement: &BuildRequirement,
     config: &ApplicationConfig,
 ) -> anyhow::Result<()> {
-    if let BuildRequirement::ExistingFile { path } = requirement {
+    if let BuildRequirement::ExistingFile {
+        path,
+        component,
+        build_excluded,
+    } = requirement
+    {
         ensure!(
             path.is_file(),
-            "Build requires existing file {}; supply the artifact or declare its build commands",
-            path.display()
+            "Build requires existing file {} for component '{}'; {}",
+            path.display(),
+            component,
+            if *build_excluded {
+                "the selected steps exclude building it; run the build step first"
+            } else {
+                "the component has no build commands; supply the artifact or declare and run its build commands"
+            },
         );
     }
     if matches!(requirement, BuildRequirement::ManagedGoToolchain) {

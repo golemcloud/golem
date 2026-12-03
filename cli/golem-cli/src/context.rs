@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::app::context::{ApplicationContext, ApplicationLoadPlan, ApplicationPreloadResult};
+use crate::app::context::{ApplicationContext, ApplicationPreloadResult};
 use crate::app::template::AppTemplateRepo;
 use crate::client::{GolemClients, new_raw_reqwest_client, wait_for_server_startup};
 use crate::command::GolemCliGlobalFlags;
@@ -109,7 +109,6 @@ pub struct Context {
     // Lazy initialized
     golem_clients: tokio::sync::OnceCell<GolemClients>,
     selected_context_logging: std::sync::OnceLock<()>,
-    application_load_plan: tokio::sync::Mutex<Option<ApplicationLoadPlan>>,
     application_root_manifest: Option<PathBuf>,
 
     // Directly mutable
@@ -162,8 +161,6 @@ impl Context {
     pub async fn new(
         mut global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
-        allow_manifest_upgrades: bool,
-        defer_application_writes: bool,
     ) -> anyhow::Result<Self> {
         if let Some(path) = &mut global_flags.app_manifest_path {
             *path = crate::fs::absolute_lexical_path(path)?;
@@ -217,25 +214,24 @@ impl Context {
         let preloaded_app = {
             let _operation = match application_root_manifest.as_deref().and_then(Path::parent) {
                 Some(root) => Some(
-                    crate::fs::lock_file(
-                        &crate::model::app::Application::operation_lock_path(root),
-                        cancellation.token(),
-                    )
-                    .await?,
+                    ApplicationContext::start_application_operation(root, cancellation.token())
+                        .await?,
                 ),
                 None => None,
             };
-            if allow_manifest_upgrades && log_output_for_help.is_none() {
+            if log_output_for_help.is_none() {
                 ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
                     app_source_mode.clone(),
                     global_flags.yes,
+                    &crate::fs::current_dir_lexical()?,
+                    application_root_manifest.as_deref().and_then(Path::parent),
                 )?;
             }
             ApplicationContext::preload_application(
                 app_source_mode,
                 &crate::fs::current_dir_lexical()?,
                 global_flags.dev_mode,
-                defer_application_writes || log_output_for_help.is_some(),
+                log_output_for_help.is_some(),
                 application_root_manifest.as_deref().and_then(Path::parent),
             )?
         };
@@ -460,7 +456,6 @@ impl Context {
             golem_clients: tokio::sync::OnceCell::new(),
             file_download_client,
             selected_context_logging: std::sync::OnceLock::new(),
-            application_load_plan: tokio::sync::Mutex::new(Some(preloaded_app.load_plan)),
             application_root_manifest,
             app_context_state: tokio::sync::RwLock::new(ApplicationContextState::new(
                 yes,
@@ -544,7 +539,6 @@ impl Context {
             file_download_client: self.file_download_client.clone(),
             golem_clients: tokio::sync::OnceCell::new(),
             selected_context_logging: std::sync::OnceLock::new(),
-            application_load_plan: tokio::sync::Mutex::new(None),
             application_root_manifest: self.application_root_manifest.clone(),
             app_context_state: tokio::sync::RwLock::new(ApplicationContextState::new(
                 self.yes,
@@ -574,9 +568,9 @@ impl Context {
         let Some(root) = self.application_root_manifest().and_then(Path::parent) else {
             return Ok(None);
         };
-        let path = crate::model::app::Application::operation_lock_path(root);
         Ok(Some(
-            crate::fs::lock_file(&path, self.cancellation.token()).await?,
+            ApplicationContext::start_application_operation(root, self.cancellation.token())
+                .await?,
         ))
     }
 
@@ -588,13 +582,9 @@ impl Context {
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let manifest = application_root_manifest(&source_mode, search_dir);
         let _operation = match manifest.as_deref().and_then(Path::parent) {
-            Some(root) => Some(
-                crate::fs::lock_file(
-                    &crate::model::app::Application::operation_lock_path(root),
-                    cancellation,
-                )
-                .await?,
-            ),
+            Some(root) => {
+                Some(ApplicationContext::start_application_operation(root, cancellation).await?)
+            }
             None => None,
         };
         ApplicationContext::preload_application(
@@ -606,24 +596,7 @@ impl Context {
         )
     }
 
-    pub async fn has_pending_application_changes(&self) -> bool {
-        self.application_load_plan
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|plan| !plan.is_empty())
-    }
-
-    pub async fn apply_application_load_plan(&self) -> anyhow::Result<()> {
-        let mut pending = self.application_load_plan.lock().await;
-        if let Some(plan) = pending.as_ref() {
-            plan.apply(self.yes)?;
-            *pending = None;
-        }
-        Ok(())
-    }
-
-    pub async fn reload_application(&self, defer_writes: bool) -> anyhow::Result<()> {
+    pub async fn reload_application(&self) -> anyhow::Result<()> {
         let Some(config) = &self.app_context_config else {
             return Ok(());
         };
@@ -632,20 +605,27 @@ impl Context {
             Some(Ok(Some(app_ctx))) => app_ctx.selected_component_names().clone(),
             _ => Default::default(),
         };
+        let search_dir = self
+            .manifest_search_dir
+            .as_deref()
+            .expect("Missing manifest search directory");
+        let expected_root = self
+            .application_root_manifest
+            .as_deref()
+            .and_then(Path::parent);
+        ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
+            self.manifest_discovery.clone(),
+            state.yes,
+            search_dir,
+            expected_root,
+        )?;
         let preloaded = ApplicationContext::preload_application(
             self.manifest_discovery.clone(),
-            self.manifest_search_dir
-                .as_deref()
-                .expect("Missing manifest search directory"),
+            search_dir,
             config.dev_mode,
-            defer_writes,
-            self.application_root_manifest
-                .as_deref()
-                .and_then(Path::parent),
+            false,
+            expected_root,
         )?;
-        if defer_writes {
-            *self.application_load_plan.lock().await = Some(preloaded.load_plan);
-        }
         let preload = preloaded.application_preload.ok_or_else(|| {
             anyhow!("Application manifest disappeared during project preparation")
         })?;
@@ -1407,6 +1387,94 @@ mod test {
     fn test_context_is_send_sync() {
         let _ = CheckSend::<Context>(PhantomData);
         let _ = CheckSync::<Context>(PhantomData);
+    }
+
+    #[test]
+    #[test_r::always_capture]
+    #[test_r::timeout("15s")]
+    async fn reload_keeps_manifest_confirmation_separate_from_tool_confirmation() {
+        use crate::command::GolemCliCommand;
+        use crate::command_handler::interactive::refuse_prompts;
+        use crate::context::Cancellation;
+        use crate::error::InputRequired;
+        use crate::model::environment::{
+            ResolvedEnvironmentIdentity, ResolvedEnvironmentIdentitySource,
+        };
+        use clap::Parser;
+        use golem_common::model::account::{AccountEmail, AccountId};
+        use golem_common::model::application::ApplicationId;
+        use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentRevision};
+        use std::path::PathBuf;
+
+        struct RestoreDirectory(PathBuf);
+
+        impl Drop for RestoreDirectory {
+            fn drop(&mut self) {
+                std::env::set_current_dir(&self.0).unwrap();
+            }
+        }
+
+        refuse_prompts();
+        for manifest_confirmed in [true, false] {
+            let project = tempfile::tempdir().unwrap();
+            let config = tempfile::tempdir().unwrap();
+            let _working_directory = RestoreDirectory(std::env::current_dir().unwrap());
+            let manifest = project.path().join("golem.yaml");
+            let source = "manifestVersion: 2.0.0\napp: reload-confirmation\nenvironments:\n  local: {server: local}\n";
+            std::fs::write(&manifest, source).unwrap();
+            let mut flags = GolemCliCommand::try_parse_from([
+                "golem-cli",
+                "--config-dir",
+                config.path().to_str().unwrap(),
+                "--app-manifest-path",
+                manifest.to_str().unwrap(),
+                "build",
+            ])
+            .unwrap()
+            .global_flags;
+            flags.yes = manifest_confirmed;
+            let ctx = Context::new(flags, None).await.unwrap();
+            let server_environment = Environment {
+                id: EnvironmentId::new(),
+                revision: EnvironmentRevision::INITIAL,
+                application_id: ApplicationId::new(),
+                application_name: ApplicationName("reload-confirmation".to_string()),
+                name: EnvironmentName("local".to_string()),
+                diff_model_version: golem_common::base_model::diff::DIFF_MODEL_VERSION,
+                compatibility_check: true,
+                tool_compatibility_mode: Default::default(),
+                version_check: true,
+                security_overrides: false,
+                owner_account_id: AccountId::new(),
+                owner_account_email: AccountEmail::new("test@example.com"),
+                current_deployment: None,
+            };
+            let environment = ResolvedEnvironmentIdentity {
+                source: ResolvedEnvironmentIdentitySource::DefaultFromManifest,
+                account_id: server_environment.owner_account_id,
+                application_id: server_environment.application_id,
+                application_name: server_environment.application_name.clone(),
+                environment_id: server_environment.id,
+                environment_name: server_environment.name.clone(),
+                server_environment,
+            };
+            let call = ctx
+                .for_tool_call(!manifest_confirmed, environment, Cancellation::default())
+                .await
+                .unwrap();
+            let outdated = source.replace("2.0.0", "1.5.0");
+            std::fs::write(&manifest, &outdated).unwrap();
+            let _operation = call.start_application_operation().await.unwrap();
+            let result = call.reload_application().await;
+            assert_eq!(result.is_ok(), manifest_confirmed, "{result:?}");
+            let current = std::fs::read_to_string(&manifest).unwrap();
+            if manifest_confirmed {
+                assert!(current.contains("manifestVersion: 2.0.0"));
+            } else {
+                assert!(result.unwrap_err().is::<InputRequired>());
+                assert_eq!(current, outdated);
+            }
+        }
     }
 
     fn local_url() -> Url {

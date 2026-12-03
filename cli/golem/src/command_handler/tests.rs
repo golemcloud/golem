@@ -69,7 +69,7 @@ fn server_run_routes_cli_port_warnings_without_a_subscriber() {
                         flags.disable_app_manifest_discovery = true;
                         flags.server_no_limit_change = true;
                         flags.format = Some(format);
-                        let ctx = Arc::new(Context::new(flags, None, true, false).await.unwrap());
+                        let ctx = Arc::new(Context::new(flags, None).await.unwrap());
                         discard_held_log();
                         let _ = capture.take();
                         let _pre_handler_output = LogOutput::new(CliOutput::TracingDebug);
@@ -233,7 +233,7 @@ fn server_tracing_receives_loaded_settings_after_confirmed_cleanup() {
                     flags.disable_app_manifest_discovery = true;
                     flags.server_no_limit_change = true;
                     flags.yes = true;
-                    let ctx = Arc::new(Context::new(flags, None, true, false).await.unwrap());
+                    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
                     ServerCommandHandler
                         .handle_with_tracing(
                             ctx,
@@ -412,7 +412,7 @@ fn server_tracing_preserves_target_filters_and_mcp_suppression() {
                         flags.local = true;
                         flags.disable_app_manifest_discovery = true;
                         flags.server_no_limit_change = true;
-                        let ctx = Arc::new(Context::new(flags, None, true, false).await.unwrap());
+                        let ctx = Arc::new(Context::new(flags, None).await.unwrap());
                         ServerCommandHandler
                             .handle_with_tracing(
                                 ctx,
@@ -575,7 +575,7 @@ fn server_tracing_preserves_logs_when_configuration_refuses_startup() {
                 flags.disable_app_manifest_discovery = true;
                 flags.server_no_limit_change = true;
                 flags.yes = true;
-                let ctx = Arc::new(Context::new(flags, None, true, false).await.unwrap());
+                let ctx = Arc::new(Context::new(flags, None).await.unwrap());
                 ServerCommandHandler
                     .handle_with_tracing(
                         ctx,

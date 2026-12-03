@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::app::build::task_result_marker::{TaskResultMarker, TaskResultMarkerHashSource};
-use crate::app::context::BuildContext;
+use crate::app::context::ApplicationContext;
 use crate::fs;
 use jiff::Timestamp;
 use std::cmp::Ordering;
@@ -305,10 +305,10 @@ type EmptyTaskUpToDateCheck =
     TaskUpToDateCheck<EmptyIter, EmptyIter, PathBuf, PathBuf, EmptyFn, EmptyFn>;
 
 impl EmptyTaskUpToDateCheck {
-    pub fn empty(ctx: &BuildContext<'_>) -> Self {
+    pub fn empty(ctx: &ApplicationContext) -> Self {
         Self {
             marker_dir: ctx.application().task_result_marker_dir(),
-            skip_check: ctx.skip_up_to_date_checks(),
+            skip_check: false,
             task_result_marker: None,
             sources: std::iter::empty::<PathBuf>,
             targets: std::iter::empty::<PathBuf>,
@@ -316,7 +316,7 @@ impl EmptyTaskUpToDateCheck {
     }
 }
 
-pub fn new_task_up_to_date_check(ctx: &BuildContext<'_>) -> EmptyTaskUpToDateCheck {
+pub fn new_task_up_to_date_check(ctx: &ApplicationContext) -> EmptyTaskUpToDateCheck {
     EmptyTaskUpToDateCheck::empty(ctx)
 }
 

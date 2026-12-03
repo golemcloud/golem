@@ -477,7 +477,7 @@ impl AppCommandHandler {
     pub async fn cmd_pack(&self, output: PathBuf) -> anyhow::Result<()> {
         let report = {
             let _operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application(false).await?;
+            self.ctx.reload_application().await?;
             self.prepare_packages().await?;
             let (report, bytes) = self.ctx.component_handler().pack_application().await?;
             crate::package::write_package(&output, &bytes)?;
@@ -489,7 +489,7 @@ impl AppCommandHandler {
     pub async fn cmd_publish(&self) -> anyhow::Result<()> {
         let (report, _) = {
             let _operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application(false).await?;
+            self.ctx.reload_application().await?;
             self.prepare_packages().await?;
             self.ctx.component_handler().pack_application().await?
         };
@@ -775,7 +775,14 @@ impl AppCommandHandler {
 
         let app_ctx = self.ctx.app_context_lock().await;
         let app_ctx = app_ctx.some_or_err()?;
-        if let Err(error) = app_ctx.custom_command(&BuildConfig::new(), command).await {
+        if let Err(error) = app_ctx
+            .custom_command(
+                &BuildConfig::new(),
+                command,
+                self.ctx.cancellation().token(),
+            )
+            .await
+        {
             match error {
                 CustomCommandError::CommandNotFound => {
                     logln("");
@@ -1161,7 +1168,7 @@ impl AppCommandHandler {
             .await
             .map_err(DeployError::BuildError)?;
         self.ctx
-            .reload_application(!config.skip_build)
+            .reload_application()
             .await
             .map_err(DeployError::BuildError)?;
         if !config.skip_build {
@@ -3865,10 +3872,20 @@ impl AppCommandHandler {
 
     pub(crate) async fn prepare_packages(&self) -> anyhow::Result<()> {
         let mut app_ctx = self.ctx.app_context_lock_mut().await?;
-        app_ctx
-            .some_or_err_mut()?
-            .prepare_packages(self.ctx.cancellation().token())
-            .await
+        let app_ctx = app_ctx.some_or_err_mut()?;
+        let Some(preparation) = app_ctx.package_preparation() else {
+            return Ok(());
+        };
+        if let Some(prepared) = app_ctx.prepared_packages() {
+            return prepared.validate(preparation);
+        }
+        let (prepared, reused) = preparation.execute(self.ctx.cancellation().token()).await?;
+        log_action(
+            if reused { "Up-to-date" } else { "Prepared" },
+            "local file packages",
+        );
+        app_ctx.set_prepared_packages(prepared);
+        Ok(())
     }
 
     pub async fn build(
@@ -3884,7 +3901,7 @@ impl AppCommandHandler {
         let _operation = if execute {
             self.inspect_build_requirements(build_config).await?;
             let operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application(true).await?;
+            self.ctx.reload_application().await?;
             operation
         } else {
             None
@@ -3965,10 +3982,7 @@ impl AppCommandHandler {
                     false
                 }
             };
-            if pending_dependency_changes
-                || pending_packages
-                || self.ctx.has_pending_application_changes().await
-            {
+            if pending_dependency_changes || pending_packages {
                 logln(
                     "Project preparation is required and was not applied by check; no executable build plan was constructed. Run build and confirm the project changes before planning execution.",
                 );
@@ -3984,8 +3998,6 @@ impl AppCommandHandler {
             .map(Some);
         }
 
-        self.ctx.apply_application_load_plan().await?;
-        self.ctx.reload_application(false).await?;
         if build_config.should_run_step(AppBuildStep::Check) {
             let app_ctx = self.ctx.app_context_lock().await;
             self.plan_and_apply_dependency_fixes(
@@ -3993,7 +4005,7 @@ impl AppCommandHandler {
                 true,
             )?;
         }
-        self.ctx.reload_application(false).await?;
+        self.ctx.reload_application().await?;
         self.prepare_packages().await?;
         let app_ctx = self.ctx.app_context_lock().await;
         crate::app::build::preflight_build(&BuildContext::new(
@@ -4376,7 +4388,7 @@ impl AppCommandHandler {
         let _operation = self.ctx.start_application_operation().await?;
         self.ctx.initialize_for_clean().await;
         let result = async {
-            self.ctx.reload_application(false).await?;
+            self.ctx.reload_application().await?;
             let any_component_requested = !component_names.is_empty();
 
             self.must_select_components(component_names, default_component_select_mode)
