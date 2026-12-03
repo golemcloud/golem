@@ -1,7 +1,7 @@
 /**
  * @since 1.5.0
  */
-import { Cause, Effect, Exit, Layer, ManagedRuntime, Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Predicate, Schema, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -1495,22 +1495,29 @@ const encodeAutoSnapshot = async (
  * @category runtime hooks
  */
 export const dispatchSaveSnapshot = async (): Promise<ApiHost.Snapshot> => {
-  if (activeAgent === null) {
-    throw new Error("agent is not initialized; cannot save snapshot")
+  try {
+    if (activeAgent === null) {
+      throw new Error("agent is not initialized; cannot save snapshot")
+    }
+    const agent = activeAgent
+    const compiled = registry.get(agent.name)!
+    if (compiled.compiledSnapshot === null || agent.snapshot === null) {
+      throw new Error(
+        `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
+      )
+    }
+    const snap = agent.snapshot
+    if (snap.kind !== "custom") {
+      return await encodeAutoSnapshot(agent, compiled, snap)
+    }
+    const bytes = await saveSnapshotState(agent, compiled)
+    return encodeBinaryEnvelope(bytes as Uint8Array)
+  } catch (error) {
+    // Both failures and defects decline the save through the WIT result's string error arm.
+    throw Predicate.hasProperty(error, "message") && Predicate.isString(error.message)
+      ? error.message
+      : String(error)
   }
-  const agent = activeAgent
-  const compiled = registry.get(agent.name)!
-  if (compiled.compiledSnapshot === null || agent.snapshot === null) {
-    throw new Error(
-      `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
-    )
-  }
-  const snap = agent.snapshot
-  if (snap.kind !== "custom") {
-    return encodeAutoSnapshot(agent, compiled, snap)
-  }
-  const bytes = await saveSnapshotState(agent, compiled)
-  return encodeBinaryEnvelope(bytes as Uint8Array)
 }
 
 /**

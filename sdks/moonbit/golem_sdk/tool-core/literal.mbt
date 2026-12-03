@@ -1,11 +1,12 @@
 ///|
 /// Literals emitted by the tool generator. Scalar tokens are interpreted from
 /// their authored spelling according to the target schema.
+#derive(Eq, Debug)
 pub(all) enum ToolLiteral {
   Scalar(String)
   List(Array[String])
   Map(Array[(String, String)])
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend ToolLiteral with Eq::{equal, not_equal}

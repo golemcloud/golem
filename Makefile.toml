@@ -3197,7 +3197,7 @@ rm -rf build-out
 
 [tasks.build-benchmark-components]
 description = "Rebuilds and verifies the test WASM components required by the CI benchmark suite"
-dependencies = ["wit", "build-sdk-ts", "build-sdk-effect"]
+dependencies = ["wit", "build-sdk-ts", "build-sdk-effect", "build-sdk-scala", "prepare-sdk-moonbit"]
 script_runner = "@duckscript"
 script = '''
 golem_cli = get_env GOLEM_CLI

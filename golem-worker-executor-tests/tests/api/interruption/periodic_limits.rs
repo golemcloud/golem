@@ -1,6 +1,13 @@
 use super::*;
+use golem_common::model::agent::AgentMode;
 use golem_worker_executor::services::resource_limits::AtomicResourceEntry;
 use pretty_assertions::assert_eq;
+
+/// The batch interval of the wrapped service when a test controls the batches: the loop
+/// captures often and then waits for the test's reply.
+const CONTROLLED_BATCH_INTERVAL: Duration = Duration::from_millis(20);
+/// A limit refresh interval longer than any test.
+const UNBOUNDED_LIMIT_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 
 pub(crate) struct BatchControl {
     captured: tokio::sync::watch::Sender<u64>,
@@ -43,13 +50,13 @@ impl PeriodicResourceLimits {
         metering: ResourceUsageMeteringConfig,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
-        let controlled = batch_update_interval >= Duration::from_secs(3600);
+        let controlled = batch_update_interval >= UNBOUNDED_BATCH_INTERVAL;
         let control = controlled.then(|| Arc::new(BatchControl::new(shutdown.clone())));
         *registry.batch_control.lock().unwrap() = control.clone();
         let service = golem_worker_executor::services::resource_limits::ResourceLimitsGrpc::new(
             registry,
             if controlled {
-                Duration::from_millis(20)
+                CONTROLLED_BATCH_INTERVAL
             } else {
                 batch_update_interval
             },
@@ -69,7 +76,7 @@ impl PeriodicResourceLimits {
     }
 
     pub(super) async fn run_batch_for_test(&self) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        within(SETTLE_TIMEOUT, "the periodic Registry batch", async {
             let control = self.control.as_ref().expect("controlled periodic service");
             let _drive = control.drive.lock().await;
             let mut captured = control.captured.subscribe();
@@ -100,7 +107,7 @@ impl PeriodicResourceLimits {
 
     /// Applies one Registry reply without also draining the following usage capture.
     pub(super) async fn release_registry_reply(&self) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        within(SETTLE_TIMEOUT, "the periodic Registry reply", async {
             let control = self.control.as_ref().expect("controlled periodic service");
             let _drive = control.drive.lock().await;
             let mut captured = control.captured.subscribe();
@@ -122,11 +129,9 @@ impl PeriodicResourceLimits {
         account: AccountId,
     ) -> Option<u64> {
         self.accounts.lock().unwrap().get(&account).map(|entry| {
-            entry.with_monthly_capacity(
-                golem_common::model::agent::AgentMode::Durable,
-                None,
-                |capacity| capacity.policy_revision,
-            )
+            entry.with_monthly_capacity(AgentMode::Durable, None, |capacity| {
+                capacity.policy_revision
+            })
         })
     }
 
@@ -156,8 +161,6 @@ impl ResourceLimits for PeriodicResourceLimits {
 #[test_r::test]
 #[test_r::timeout("2m")]
 async fn periodic_registry_choreography_preserves_usage_and_capacity(_tracing: &Tracing) {
-    use golem_common::model::agent::AgentMode;
-
     for enabled in [true, false] {
         let policy = MonthlyResourcePolicy {
             period: AccountUsagePeriod::current(),
@@ -174,8 +177,8 @@ async fn periodic_registry_choreography_preserves_usage_and_capacity(_tracing: &
         let shutdown = CancellationToken::new();
         let limits = PeriodicResourceLimits::new(
             registry.clone(),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
+            UNBOUNDED_BATCH_INTERVAL,
+            UNBOUNDED_LIMIT_REFRESH_INTERVAL,
             ResourceUsageMeteringConfig {
                 compute: enabled,
                 memory: enabled,

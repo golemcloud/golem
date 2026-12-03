@@ -1,0 +1,30 @@
+manifestVersion: 2.0.0
+app: benchmark-agent-scala
+
+componentTemplates:
+  scala-benchmark:
+    guestLanguage: scala
+    presets:
+      release:
+        default: true
+        build:
+        - command: sbt -batch -no-colors -Dsbt.supershell=false "golemBuildComponent benchmark:agent-scala .golem/scala.js"
+          sources: [src, build.sbt, project]
+          targets: [.golem/scala.js]
+        - preinitializeJs: .generated/agent_guest.wasm
+          module: .golem/scala.js
+          into: "{{ golemTempDir }}/agents/benchmark_agent_scala.preinitialized.wasm"
+        componentWasm: "{{ golemTempDir }}/agents/benchmark_agent_scala.preinitialized.wasm"
+        customCommands:
+          copy:
+          - command: cp "{{ golemTempDir }}/agents/benchmark_agent_scala.preinitialized.wasm" "{{ appRootDir }}/../../benchmark_agent_scala.wasm"
+
+components:
+  benchmark:agent-scala:
+    dir: .
+    templates: scala-benchmark
+
+environments:
+  local:
+    server: local
+    componentPresets: release

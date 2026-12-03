@@ -1,0 +1,12 @@
+package golem:secrets@0.1.0;
+
+/// Creates an opaque stand-in without exposing secret material to the guest.
+interface disguise {
+  use types.{secret-error};
+  use golem:core/types@2.0.0.{secret};
+
+  /// Requires hold permission. The same secret and holder reuse one stand-in,
+  /// including after recovery. A stand-in carries no authority: each egress
+  /// operation checks the holder's current permission again.
+  disguise: async func(s: borrow<secret>) -> result<string, secret-error>;
+}

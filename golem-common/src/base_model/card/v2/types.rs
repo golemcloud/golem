@@ -50,11 +50,23 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceNetwork(pub ipnet::IpNet);
 
+/// A range inside `::ffff:0:0/96` becomes its IPv4 form, because a source address is compared in
+/// its canonical form.
 impl FromStr for SourceNetwork {
     type Err = ipnet::AddrParseError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.parse::<ipnet::IpNet>()
-            .map(|network| Self(network.trunc()))
+        text.parse::<ipnet::IpNet>().map(|network| {
+            let network = match network {
+                ipnet::IpNet::V6(v6) => v6
+                    .prefix_len()
+                    .checked_sub(96)
+                    .zip(v6.addr().to_ipv4_mapped())
+                    .and_then(|(length, v4)| ipnet::Ipv4Net::new(v4, length).ok())
+                    .map_or(network, ipnet::IpNet::V4),
+                ipnet::IpNet::V4(_) => network,
+            };
+            Self(network.trunc())
+        })
     }
 }
 

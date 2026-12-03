@@ -649,13 +649,13 @@ fn pinned_processor(grant: u128, marker: &[u8]) -> InstalledPlugin {
     InstalledPlugin {
         installation_id: Uuid::from_u128(grant).into(),
         installation_name: format!("processor-{grant}"),
-        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        environment_plugin_grant_id: Some(Uuid::from_u128(grant).into()),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([(
             "target".to_string(),
             String::from_utf8(marker.to_vec()).unwrap(),
         )]),
-        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_registration_id: Some(Uuid::from_u128(0x100).into()),
         plugin_name: "processor".to_string(),
         plugin_version: "1.0.0".to_string(),
         oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
@@ -1020,6 +1020,41 @@ fn an_external_payload_keeps_its_reference() {
     assert_eq!(received_id, &payload_id);
     assert_eq!(md5_hash, &vec![1, 2, 3]);
     assert!(cached.is_none(), "the in-memory copy with the claims goes");
+}
+
+#[test]
+fn a_secret_stand_in_reaches_a_processor_without_its_token() {
+    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use crate::schema::schema_value::SecretOwner;
+
+    let mapping = SecretStandInMapping {
+        holder_environment_id: EnvironmentId(Uuid::from_u128(1)),
+        holder: AgentId::from_parts(7, 4),
+        identity: SecretStandInIdentity {
+            environment_id: EnvironmentId(Uuid::from_u128(2)),
+            owner: SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            secret_id: Uuid::from_u128(3),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: format!("golem_secret_{}", "b7".repeat(32)),
+    };
+    let original = OplogEntry::SecretStandInCreated {
+        timestamp: Timestamp::from(0),
+        mapping: Box::new(mapping.clone()),
+    };
+    let mut expected = original.clone();
+    let OplogEntry::SecretStandInCreated { mapping, .. } = &mut expected else {
+        unreachable!()
+    };
+    mapping.stand_in = "‹secret service.token›".into();
+
+    let received = original.clone().for_oplog_processor().unwrap();
+
+    assert_eq!(received, expected);
+    assert_eq!(received.clone().for_oplog_processor().unwrap(), received);
+    assert_ne!(original, received);
 }
 
 #[test]

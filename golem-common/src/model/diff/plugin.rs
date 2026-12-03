@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::component::InstalledPlugin;
 use crate::model::diff::{DiffError, Diffable};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -24,34 +25,56 @@ pub struct PluginInstallation {
     pub priority: i32,
     pub name: String,
     pub version: String,
-    pub grant_id: Uuid,
+    /// The grant that made the plugin available. Absent for an installation from a component,
+    /// where `version` is the hash of the processor component revision.
+    pub grant_id: Option<Uuid>,
     pub parameters: BTreeMap<String, String>,
+}
+
+impl InstalledPlugin {
+    pub fn to_diff(&self) -> PluginInstallation {
+        PluginInstallation {
+            installation_name: self.installation_name.clone(),
+            priority: self.priority.0,
+            name: self.plugin_name.clone(),
+            version: self.plugin_version.clone(),
+            grant_id: self.environment_plugin_grant_id.as_ref().map(|id| id.0),
+            parameters: self.parameters.clone(),
+        }
+    }
 }
 
 impl Diffable for PluginInstallation {
     type DiffResult = PluginInstallationDiff;
 
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
-        let grant_changed = new.grant_id != current.grant_id;
+        let source_changed = new.grant_id != current.grant_id || new.name != current.name;
+        let version_changed = new.version != current.version;
         let priority_changed = new.priority != current.priority;
         let parameters_changed = new.parameters != current.parameters;
 
-        Ok(if grant_changed || priority_changed || parameters_changed {
-            Some(PluginInstallationDiff {
-                grant_changed,
-                priority_changed,
-                parameters_changed,
-            })
-        } else {
-            None
-        })
+        Ok(
+            if source_changed || version_changed || priority_changed || parameters_changed {
+                Some(PluginInstallationDiff {
+                    source_changed,
+                    version_changed,
+                    priority_changed,
+                    parameters_changed,
+                })
+            } else {
+                None
+            },
+        )
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallationDiff {
-    pub grant_changed: bool,
+    /// A different grant, or a different processor component.
+    pub source_changed: bool,
+    /// The same grant or processor component, with another build of the processor Wasm.
+    pub version_changed: bool,
     pub priority_changed: bool,
     pub parameters_changed: bool,
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::interruption::support::stop_when_idle;
 use test_r::test;
 
 #[test]
@@ -32,50 +33,30 @@ async fn completion_and_history(
     let method = if duplicate {
         "tcp_inputs_duplicate_poll_p2"
     } else {
-        "tcp_inputs_poll_p2"
+        METHOD
     };
     let count = if duplicate { 3 } else { 2 };
-    let policy = Resource::Memory.policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = Resource::Memory.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Memory)
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
         .await?;
+    let executor = &quota.executor;
+    let component = quota.store(host_api_tests).await?;
     let name = agent_key!("Networking", "p2-multi-poll-completion-history");
     let id = executor.start_agent(&component.id, name.clone()).await?;
-    wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
-    let worker = executor
-        .production_active_agent(&id.clone())
-        .await
-        .unwrap()
-        .primary();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !worker.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    wait_for_invocation_pair(executor, &id.agent_id, OplogIndex::INITIAL).await?;
+    let target = QuotaTarget {
+        worker: executor
+            .production_active_agent(&id)
+            .await
+            .unwrap()
+            .primary(),
+        owned: id.clone(),
+        id: id.agent_id,
+        mode: AgentMode::Durable,
+    };
+    let worker = &target.worker;
+    stop_when_idle(worker, "target idle teardown").await?;
     let listeners = listeners().await?;
     let first_port = listeners[0].local_addr()?.port();
     let second_port = listeners[1].local_addr()?.port();
@@ -103,40 +84,39 @@ async fn completion_and_history(
     let result = async {
         let mut effects = PeerEffects::default();
         let mut peers = accept_pair(&listeners, &mut effects).await?;
-        let start = wait_for_input_poll(&executor, &id.agent_id, &stored_key, count).await?;
+        let start = wait_for_input_poll(executor, &id.agent_id, &stored_key, count).await?;
         let (selected, release) = executor.gate_next_invocation_outcome_append(&id.agent_id).await;
         release_second(&mut peers, &mut effects).await?;
-        tokio::time::timeout(Duration::from_secs(10), selected).await??;
-        executor.commit_oplog(&id.agent_id).await?;
-        let completed_poll = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+        within(GATE_TIMEOUT, "the gated outcome append", selected).await??;
+        let completed_poll = executor.committed_oplog(&id).await?;
         let recorded = poll_result(&completed_poll, start)?;
         assert_indices(&recorded, duplicate)?;
         ensure!(input_poll(&completed_poll, &stored_key, count, Some(&recorded))? == start);
         assert_invocation(&completed_poll, &stored_key, 0)?;
         let mut raw = worker.raw_interrupt_for_test();
-        let mut exhausted = policy.clone();
-        exhausted.available_memory_gb_seconds = 0;
-        registry.set_policy(exhausted);
-        let refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.selected_owner_failure_for_test().await.is_none() {
-                tokio::task::yield_now().await;
-            }
-        }).await?;
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
+        let refresh = quota.exhaust().await?;
+        let owner = worker;
+        spin_until(GATE_TIMEOUT, "the selected owner failure", move || async move {
+            Ok(match owner.selected_owner_failure_for_test().await {
+                Some(_) => Ok(()),
+                None => Err("no owner failure selected".to_string()),
+            })
+        })
+        .await?;
+        within(GATE_TIMEOUT, "accepted stops", worker.join_accepted_stops_for_test()).await??;
         ensure!(!invocation.is_finished());
         release.send(false).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await???
+        let result = within(GATE_TIMEOUT, "the completed invocation", &mut invocation)
+            .await???
             .into_typed::<Result<(u32, Vec<u32>), String>>()?;
         ensure!(result == Ok((0, recorded.clone())));
-        ensure!(matches!(tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??, InterruptKind::Suspend(_)));
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        }).await.context("completion-first physical unload")?;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
+        ensure!(matches!(
+            within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??,
+            InterruptKind::Suspend(_)
+        ));
+        within(GATE_TIMEOUT, "accepted stops", worker.join_accepted_stops_for_test()).await??;
+        target.wait_unloaded("completion-first physical unload").await?;
+        within(GATE_TIMEOUT, "retained cleanup", worker.retained_cleanup_for_test()).await??;
         refresh.await?;
         ensure!(!worker.is_loaded().await);
         closed_pair(&mut peers, &mut effects).await?;
@@ -153,8 +133,7 @@ async fn completion_and_history(
         no_connections(&listeners).await?;
         ensure!(!worker.is_loaded().await);
 
-        registry.set_policy(policy);
-        applied_refresh(&limits, &registry, context.account_id).await?.await?;
+        quota.set_policy(quota.policy.clone()).await?.await?;
         // Physical reconstruction replays the completed connects, poll and reads from the
         // oplog: the historical peers get no connection.
         let fresh_key = IdempotencyKey::fresh();
@@ -170,7 +149,7 @@ async fn completion_and_history(
             closed_pair(&mut fresh_peers, &mut effects).await?;
             Ok::<_, anyhow::Error>(())
         };
-        let (fresh, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(fresh, peers) }).await??;
+        let (fresh, ()) = within(GATE_TIMEOUT, "fresh invocation", async { tokio::try_join!(fresh, peers) }).await??;
         let (losses, fresh_result) = fresh.into_typed::<Result<(u32, Vec<u32>), String>>()?.map_err(anyhow::Error::msg)?;
         ensure!(losses == 0);
         assert_indices(&fresh_result, duplicate)?;
@@ -190,23 +169,11 @@ async fn completion_and_history(
     }.await;
     drop(listeners);
     if result.is_err() {
-        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&id)).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await;
-        let _ =
-            tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await;
-        if !invocation.is_finished()
-            && tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-                .await
-                .is_err()
-        {
-            invocation.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await;
-        }
+        target.abandon(executor, &mut invocation).await;
+        abort_unfinished(&mut invocation).await;
     }
+    drop(target);
+    drop(quota);
     result
 }
 

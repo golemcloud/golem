@@ -8,14 +8,14 @@ declare module 'golem:secrets/types@0.1.0' {
   import * as golemCore200Types from 'golem:core/types@2.0.0';
   import * as wasiClocks030SystemClock from 'wasi:clocks/system-clock@0.3.0';
   /**
-   * Stable opaque identifier. Comparing equal across two `secret` handles
-   * means "same secret material, same version" — useful for caching and audit
-   * correlation. Safe to log, oplog, and emit in traces.
+   * Stable opaque identifier. Equal identifiers name the same secret identity,
+   * even after rotation; they do not imply equal material or revision.
+   * Safe to log, oplog, and emit in traces.
    */
   export function id(s: Secret): SecretId;
   /**
    * Immutable metadata captured at resolve-time. Includes the config-key
-   * path, the resolved version, and the resolution timestamp. No plaintext.
+   * path and resolution timestamp, but no selected revision or plaintext.
    */
   export function metadata(s: Secret): SecretMetadata;
   export type Datetime = wasiClocks030SystemClock.Instant;
@@ -52,9 +52,8 @@ declare module 'golem:secrets/types@0.1.0' {
      */
     configKey?: string[];
     /**
-     * Pinned version captured at resolve-time. `none` for
-     * dynamic-origin secrets (e.g. returned from a tool that
-     * didn't itself have a versioned source).
+     * `none` for current-revision handles. Each reveal or new stream
+     * selects its own revision without changing the handle's metadata.
      */
     version?: SecretVersion;
     /** Time of resolution. */
@@ -66,9 +65,18 @@ declare module 'golem:secrets/types@0.1.0' {
     category?: string;
   };
   /**
+   * Bounded, value-free causes of a refused secret egress operation.
+   */
+  export type EgressAuthError = "unsupported-invocation" | "unsupported-owner" | "invalid-handle" | "hold-denied" | "network-denied" | "unavailable" | "destination-rejected" | "stand-in-unavailable";
+  /**
    * Errors common to operations on secrets.
    */
   export type SecretError =
+  /** Secret egress failed without exposing a value or a stand-in. */
+  {
+    tag: 'egress-auth'
+    val: EgressAuthError
+  } |
   /**
    * The secret was bound but its current resolution failed
    * (e.g., the secret-store entry was deleted between binding
@@ -77,14 +85,6 @@ declare module 'golem:secrets/types@0.1.0' {
   {
     tag: 'unavailable'
     val: string
-  } |
-  /**
-   * The secret was version-pinned and the pinned version no
-   * longer exists (administratively destroyed).
-   */
-  {
-    tag: 'version-not-found'
-    val: SecretVersion
   } |
   /**
    * Internal runtime error (carries an opaque message; never
