@@ -217,3 +217,32 @@ async fn a_read_applies_the_initial_file_rule_of_a_start_to_its_path() {
         ]
     );
 }
+
+#[test]
+async fn a_record_that_a_start_cannot_use_is_a_failed_restore() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let valid = record(&[], serde_json::json!([]), serde_json::json!([]));
+    let undecodable = CaptureRestore::new(&[("a.txt", b"saved")], &valid, 1);
+    std::fs::write(
+        undecodable.capture.path().join("record.json"),
+        b"not a record",
+    )
+    .unwrap();
+    let missing = CaptureRestore::new(&[("a.txt", b"saved")], &valid, 1);
+    std::fs::remove_file(missing.capture.path().join("record.json")).unwrap();
+    let undeclared_left_out = CaptureRestore::new(
+        &[("a.txt", b"saved")],
+        &record(&[], serde_json::json!(["b.txt"]), serde_json::json!([])),
+        1,
+    );
+
+    for restore in [&undecodable, &missing, &undeclared_left_out] {
+        assert_eq!(
+            read(&store, &scratch, restore, &[], "/a.txt")
+                .await
+                .map(drop),
+            Err(SnapshotReadFailure::Restore)
+        );
+    }
+}
