@@ -73,6 +73,7 @@ pub async fn start_grpc_server(
                     services.deployment_service.clone(),
                     services.deployed_routes_service.clone(),
                     services.deployed_mcp_service.clone(),
+                    services.environment_service.clone(),
                     services.environment_state_service.clone(),
                     services.registry_change_notifier.clone(),
                     services.registry_change_repo.clone(),
@@ -80,6 +81,7 @@ pub async fn start_grpc_server(
                     services.mcp_oauth_service.clone(),
                     services.mcp_import_resolver.clone(),
                     services.golem_issuer.clone(),
+                    services.audit_sink.clone(),
                 ))
                 .send_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Gzip),

@@ -85,7 +85,13 @@ message OplogEntry {
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
+    SecretStandInCreatedParameters SecretStandInCreated = 76;
   }
+}
+
+message SecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  string secret = 2;
 }
 
 message AgentInvocationReturnedParameters {
@@ -835,6 +841,7 @@ message RevertParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start = 2;
   uint64 end = 3;
+  uint64 restored_revision = 4;
 }
 
 message CancelInvocationParameters {

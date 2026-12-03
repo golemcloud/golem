@@ -38,6 +38,7 @@ pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
 pub mod custom_durability_scala;
+mod custom_durability_support;
 pub mod durability;
 pub mod durability_effect;
 pub mod effect_permissions;
@@ -68,6 +69,7 @@ pub mod oplog_archive_schedule;
 pub mod oplog_blob_archive;
 pub mod oplog_metrics;
 pub mod oplog_processor;
+pub mod oplog_retained_start;
 pub mod oplog_sweep;
 pub mod oplog_unreadable;
 pub mod owner_tool_isolation;
@@ -508,6 +510,12 @@ test_component!(
     "agent_update_v1",
     "it_agent_update_v1_release",
     "it:agent-update"
+);
+test_component!(
+    snapshot_decline,
+    "snapshot_decline",
+    "snapshot_decline_release",
+    "snapshot:decline"
 );
 test_component!(
     agent_update_v2,

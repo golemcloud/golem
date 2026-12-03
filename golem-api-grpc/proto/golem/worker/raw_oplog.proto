@@ -85,7 +85,13 @@ message RawOplogEntry {
     RawSpanClosedParameters span_closed = 69;
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
     RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
+    RawSecretStandInCreatedParameters secret_stand_in_created = 75;
   }
+}
+
+message RawSecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  bytes mapping = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.
@@ -473,6 +479,7 @@ message RawDeactivatePluginParameters {
 
 message RawRevertParameters {
   RawOplogRegion dropped_region = 1;
+  uint64 restored_revision = 2;
 }
 
 message RawCancelPendingInvocationParameters {

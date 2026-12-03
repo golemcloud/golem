@@ -17,13 +17,14 @@
 //! error, and recorded statements replaying after a crash instead of running
 //! again. Mirrors `rdbms::rdbms_postgres_crud`.
 
+use super::go_agent;
 use crate::Tracing;
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, test_dep, timeout};
@@ -94,23 +95,19 @@ async fn transactions_queries_and_replay(
     agent_type: &str,
     address: String,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!(agent_type, "go-rdbms-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let db = go_agent(&test, agent_type, "go-rdbms-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
     let table = "go_sdk_users";
 
     executor
         .invoke_and_await_agent(
             &component,
-            &agent_id,
+            &db.key,
             "create",
             data_value!(address.clone(), table),
         )
@@ -119,52 +116,53 @@ async fn transactions_queries_and_replay(
     for (id, name) in [(1i64, "alice"), (2i64, "bob")] {
         affected.push(
             executor
-                .invoke_and_await_agent(
+                .invoke_and_await_typed::<u64>(
                     &component,
-                    &agent_id,
+                    &db.key,
                     "insert",
                     data_value!(address.clone(), table, id, name),
                 )
-                .await?
-                .into_typed::<u64>()?,
+                .await?,
         );
     }
     executor
         .invoke_and_await_agent(
             &component,
-            &agent_id,
+            &db.key,
             "insert_rolled_back",
             data_value!(address.clone(), table, 3i64, "carol"),
         )
         .await?;
     let names = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
-            &agent_id,
+            &db.key,
             "names",
             data_value!(address.clone(), table),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
     let error_kind = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &db.key,
             "failing_query",
             data_value!(address.clone(), table),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
 
     // Replaying the inserts against the database would violate the primary key.
-    executor.simulated_crash(&worker_id).await?;
+    executor.simulated_crash(&db.id).await?;
 
     let names_after_crash = executor
-        .invoke_and_await_agent(&component, &agent_id, "names", data_value!(address, table))
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &db.key,
+            "names",
+            data_value!(address, table),
+        )
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&db.id).await?;
     drop(executor);
 
     assert_eq!(affected, vec![1, 1]);

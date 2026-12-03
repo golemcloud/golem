@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::agentic::agent_definition_attributes::{
-    AgentDefinitionAttributes, AgentDefinitionKind, parse_agent_definition_attributes,
+    AgentDefinitionAttributes, AgentDefinitionKind, ParsedA2a, parse_agent_definition_attributes,
 };
 use crate::agentic::agent_definition_http_endpoint::{
     ParsedDurableStreamSlotSource, ParsedHttpEndpointDetails, extract_http_endpoints,
@@ -61,6 +61,7 @@ pub(crate) fn expand_agent_definition(
         snapshotting,
         snapshotting_enabled,
         serial,
+        a2a,
     } = match parse_agent_definition_attributes(attrs, definition_kind) {
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
@@ -76,6 +77,15 @@ pub(crate) fn expand_agent_definition(
     let type_name = name
         .map(|name| name.value())
         .unwrap_or_else(|| agent_definition_trait.ident.to_string());
+    if let Some(a2a) = &a2a
+        && let Err(error) = validate_a2a_handler(&agent_definition_trait, &type_name, a2a)
+    {
+        return error.to_compile_error();
+    }
+    let a2a = match &a2a {
+        Some(a2a) => a2a.to_tokens(),
+        None => quote! { None },
+    };
     if !agent_is_durable && snapshotting_enabled {
         return syn::Error::new_spanned(
             &agent_definition_trait.ident,
@@ -118,6 +128,7 @@ pub(crate) fn expand_agent_definition(
         http_mount,
         snapshotting,
         serial,
+        a2a,
         &type_parameters,
     ) {
         Ok(agent_type_with_remote_client) => {
@@ -328,6 +339,7 @@ fn get_agent_type_with_remote_client(
     http_options: Option<proc_macro2::TokenStream>,
     snapshotting_value: proc_macro2::TokenStream,
     serial: bool,
+    a2a_value: proc_macro2::TokenStream,
     type_parameters: &[String],
 ) -> Result<AgentTypeWithRemoteClient, TokenStream> {
     let mut constructor_methods = vec![];
@@ -812,12 +824,69 @@ fn get_agent_type_with_remote_client(
                 http_mount: #http_options,
                 snapshotting: #snapshotting_value,
                 config,
+                a2a: #a2a_value,
                 schema: __golem_schema.finish(root),
             }
             }
         },
         remote_client,
     })
+}
+
+/// Check what the definition shows of the A2A handler: it is a method of the
+/// agent, not the constructor, and it takes one `Multimodal` parameter. The
+/// host checks the rest of the handler's signature at deploy time.
+fn validate_a2a_handler(
+    agent_definition_trait: &ItemTrait,
+    type_name: &str,
+    a2a: &ParsedA2a,
+) -> Result<(), syn::Error> {
+    let handler = a2a.handler.value();
+    let method = agent_definition_trait
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::TraitItem::Fn(trait_fn) if trait_fn.sig.ident == handler => Some(trait_fn),
+            _ => None,
+        });
+    let Some(method) = method else {
+        return Err(syn::Error::new_spanned(
+            &a2a.handler,
+            format!("a2a handler `{handler}` is not a method of agent `{type_name}`"),
+        ));
+    };
+    if is_constructor_method(&method.sig, None) {
+        return Err(syn::Error::new_spanned(
+            &a2a.handler,
+            format!(
+                "a2a handler `{handler}` is the constructor of agent `{type_name}`; name a method"
+            ),
+        ));
+    }
+    let parameters = method
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            syn::FnArg::Typed(typed) => Some(&*typed.ty),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let takes_multimodal = matches!(
+        parameters.as_slice(),
+        [syn::Type::Path(path)]
+            if path.qself.is_none()
+                && path.path.segments.last().is_some_and(|segment| {
+                    segment.ident == "Multimodal" && segment.arguments.is_none()
+                })
+    );
+    if !takes_multimodal {
+        return Err(syn::Error::new_spanned(
+            &method.sig,
+            format!("a2a handler `{handler}` must take exactly one parameter of type `Multimodal`"),
+        ));
+    }
+    Ok(())
 }
 
 fn extract_description(attrs: &[syn::Attribute]) -> Option<String> {
@@ -870,6 +939,90 @@ mod tests {
             assert!(
                 expanded.contains("compile_error")
                     && expanded.contains("agent `CounterAgent` is ephemeral"),
+                "{attrs}: {expanded}"
+            );
+        }
+    }
+
+    fn expand_a2a(attrs: proc_macro2::TokenStream) -> String {
+        expand_agent_definition(
+            attrs,
+            quote! {
+                trait SupportAgent {
+                    fn new(id: String) -> Self;
+                    fn on_message(&mut self, message: golem_rust::agentic::Multimodal) -> Multimodal;
+                    fn two(&mut self, message: Multimodal, extra: String) -> Multimodal;
+                    fn list(&mut self, message: Vec<Multimodal>) -> Multimodal;
+                    fn text(&mut self, message: String) -> String;
+                }
+            },
+            AgentDefinitionKind::Regular,
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn a2a_handler_is_emitted_with_its_details() {
+        let expanded = expand_a2a(quote! {
+            a2a(
+                handler = "on_message",
+                accepts = ["text/plain"],
+                skills = [skill(id = "order-help", name = "Order help", tags = ["orders"])]
+            )
+        });
+        assert!(!expanded.contains("compile_error"), "{expanded}");
+        for expected in [
+            "A2aDetails { handler : \"on_message\" . to_string ()",
+            "accepts : vec ! [\"text/plain\" . to_string ()]",
+            "produces : vec ! []",
+            "id : \"order-help\" . to_string ()",
+            "description : None",
+        ] {
+            assert!(expanded.contains(expected), "{expected}: {expanded}");
+        }
+        assert!(expand(quote! {}).contains("a2a : None"));
+    }
+
+    #[test]
+    fn a2a_handler_must_be_a_method_taking_one_multimodal() {
+        for (attrs, message) in [
+            (
+                quote! { a2a(handler = "missing") },
+                "a2a handler `missing` is not a method of agent `SupportAgent`",
+            ),
+            (
+                quote! { a2a(handler = "new") },
+                "a2a handler `new` is the constructor",
+            ),
+            (
+                quote! { a2a(handler = "two") },
+                "a2a handler `two` must take exactly one parameter of type `Multimodal`",
+            ),
+            (
+                quote! { a2a(handler = "list") },
+                "a2a handler `list` must take exactly one parameter of type `Multimodal`",
+            ),
+            (
+                quote! { a2a(handler = "text") },
+                "a2a handler `text` must take exactly one parameter of type `Multimodal`",
+            ),
+            (quote! { a2a(accepts = []) }, "a2a requires a handler"),
+            (
+                quote! { a2a(handler = "on_message", mode = "x") },
+                "unknown a2a option `mode`",
+            ),
+            (
+                quote! { a2a(handler = "on_message", skills = [skill(id = "x")]) },
+                "skill requires `name`",
+            ),
+            (
+                quote! { a2a(handler = "on_message"), a2a(handler = "on_message") },
+                "duplicate agent option",
+            ),
+        ] {
+            let expanded = expand_a2a(attrs.clone());
+            assert!(
+                expanded.contains("compile_error") && expanded.contains(message),
                 "{attrs}: {expanded}"
             );
         }

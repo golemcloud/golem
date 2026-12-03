@@ -465,6 +465,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: declarations,
+            a2a: None,
         };
         validate_agent_config(&effective, &agent).unwrap();
         agent
@@ -511,6 +512,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -595,6 +597,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -695,6 +698,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(

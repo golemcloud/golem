@@ -83,6 +83,14 @@ impl RawSessionCache {
                 }
                 continue;
             }
+            if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
+            | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry
+            {
+                if let Some(status) = status.as_mut() {
+                    status.apply_invocation_result(index, *invocation_id);
+                }
+                continue;
+            }
             if let Some(record) =
                 record(index, entry).map_err(|error| UnreadableOplog::new(&id.agent_id, error))?
                 && (matches!(record.as_ref(), StreamSessionRecord::ForkCut(_))
@@ -128,6 +136,20 @@ impl RawSessionCache {
                         .unwrap()
                         .apply_pending_invocation(index, idempotency_key);
                 }
+            }
+            return;
+        }
+        // The persisted index and the agent status fold record the result of a session's
+        // invocation, so a cached status must too: replay compares it with the recorded result.
+        if let OplogEntry::AgentInvocationReturned { invocation_id, .. }
+        | OplogEntry::AgentInvocationFinished { invocation_id, .. } = entry
+        {
+            for status in self
+                .entries
+                .values_mut()
+                .filter_map(|(status, _)| status.as_mut())
+            {
+                status.apply_invocation_result(index, *invocation_id);
             }
             return;
         }
@@ -211,4 +233,54 @@ fn record(
             ));
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::component::ComponentRevision;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::{InvocationId, Timestamp};
+    use test_r::test;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_cached_session_status_records_its_invocation_result() {
+        let session: InvocationId = Uuid::from_u128(1).into();
+        let other: InvocationId = Uuid::from_u128(2).into();
+        let key = StreamInvocationId {
+            callee_environment_id: EnvironmentId::new(),
+            callee: AgentId::from_parts(7, 1),
+            callee_fingerprint: AgentFingerprint(Uuid::from_u128(3)),
+            idempotency_key: session,
+        };
+        let mut cache = RawSessionCache::default();
+        cache.insert(
+            key.clone(),
+            Some(DurableStreamSessionStatus {
+                session_key: Some(session),
+                ..Default::default()
+            }),
+        );
+        let returned = |invocation_id| OplogEntry::AgentInvocationReturned {
+            timestamp: Timestamp::from(1),
+            invocation_id,
+            result: OplogPayload::Inline(Box::new(golem_common::model::oplog::ReturnedValue {
+                value: Vec::new(),
+                stream_bindings: Vec::new(),
+            })),
+            method_name: Some("produce".into()),
+            component_revision: ComponentRevision::INITIAL,
+        };
+        cache.apply_entry(OplogIndex::from_u64(43), &returned(other));
+        cache.apply_entry(OplogIndex::from_u64(44), &returned(session));
+        cache.apply_entry(OplogIndex::from_u64(45), &returned(session));
+
+        let status = cache
+            .cached(&key.callee, &key)
+            .unwrap()
+            .flatten()
+            .expect("the session status stays cached");
+        assert_eq!(status.invocation_result, Some(OplogIndex::from_u64(44)));
+    }
 }
