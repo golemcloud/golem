@@ -214,10 +214,12 @@ struct SnapshotFallback {
 }
 
 /// Waits for the log event that says why a periodic save wrote no snapshot, and gives its message.
+/// The executor emits this message only for a failed save, which restarts the agent; a declined
+/// save emits no event and continues.
 pub(crate) async fn periodic_snapshot_save_failure(
     events: &mut UnboundedReceiver<LogEvent>,
 ) -> String {
-    within(SNAPSHOT_TIMEOUT, "the periodic save failure", async {
+    let message = within(SNAPSHOT_TIMEOUT, "the periodic save failure", async {
         while let Some(event) = events.recv().await {
             if let Ok(AgentEvent::Log {
                 context, message, ..
@@ -230,7 +232,12 @@ pub(crate) async fn periodic_snapshot_save_failure(
         panic!("Worker event stream ended before the periodic save failure");
     })
     .await
-    .expect("Timed out waiting for the periodic save failure")
+    .expect("Timed out waiting for the periodic save failure");
+    assert!(
+        message.starts_with("Periodic snapshot save function failed: "),
+        "the save must fail and restart the agent, not decline: {message}"
+    );
+    message
 }
 
 /// Expects the recovery to reject the snapshot at one index with `expected_error` and then to
