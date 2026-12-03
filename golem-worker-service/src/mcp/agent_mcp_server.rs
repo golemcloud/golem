@@ -414,9 +414,32 @@ mod tests {
         use test_r::test;
 
         #[derive(Default)]
+        enum LookupPhase {
+            #[default]
+            Empty,
+            Stale {
+                cached: Arc<McpDeployment>,
+                replacement: Arc<McpDeployment>,
+            },
+            Current(Arc<McpDeployment>),
+        }
+
+        impl LookupPhase {
+            fn transition(&self, invalidated_domain: &Domain) -> Option<Self> {
+                match self {
+                    Self::Stale { replacement, .. }
+                        if &replacement.compiled.domain == invalidated_domain =>
+                    {
+                        Some(Self::Current(replacement.clone()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        #[derive(Default)]
         struct Lookup {
-            cached: Mutex<Option<Arc<McpDeployment>>>,
-            replacement: Option<Arc<McpDeployment>>,
+            phase: Mutex<LookupPhase>,
         }
 
         #[async_trait::async_trait]
@@ -425,19 +448,22 @@ mod tests {
                 &self,
                 domain: &Domain,
             ) -> Result<Arc<McpDeployment>, McpCapabilitiesLookupError> {
-                self.cached
-                    .lock()
-                    .unwrap()
-                    .as_ref()
+                let phase = self.phase.lock().unwrap();
+                let deployment = match &*phase {
+                    LookupPhase::Empty => None,
+                    LookupPhase::Stale { cached, .. } | LookupPhase::Current(cached) => {
+                        Some(cached)
+                    }
+                };
+                deployment
                     .filter(|deployment| &deployment.compiled.domain == domain)
                     .cloned()
                     .ok_or_else(|| McpCapabilitiesLookupError::UnknownSite(domain.clone()))
             }
             async fn invalidate(&self, domain: &Domain) {
-                if let Some(replacement) = &self.replacement
-                    && &replacement.compiled.domain == domain
-                {
-                    *self.cached.lock().unwrap() = Some(replacement.clone());
+                let mut phase = self.phase.lock().unwrap();
+                if let Some(next) = phase.transition(domain) {
+                    *phase = next;
                 }
             }
             async fn invalidate_all(&self) {}
@@ -522,8 +548,10 @@ mod tests {
                 false,
             )));
             let lookup = Lookup {
-                cached: Mutex::new(Some(serving.0.clone())),
-                replacement: Some(replacement),
+                phase: Mutex::new(LookupPhase::Stale {
+                    cached: serving.0.clone(),
+                    replacement,
+                }),
             };
             let refused = messages(
                 &endpoint(&harness, lookup),

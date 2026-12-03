@@ -85,7 +85,7 @@ and [shared HTTP API and MCP ports](/next/operate/http-gateway#serving-http-apis
 
 The `/mcp` protocol endpoint keeps no MCP session. Any replica can authenticate and serve a protocol request using the deployment for the request's domain. See [Revisions](/next/invoke/mcp#revisions).
 
-OAuth sign-in is separate from `/mcp` protocol requests. If different replicas can handle the start of sign-in and its callback, the replicas must use the same gateway session store (`gateway_session_storage`).
+OAuth sign-in is separate from `/mcp` protocol requests. If the authorization request, its callback, and the client's token request can reach more than one replica, those replicas must use the same gateway session store (`gateway_session_storage`).
 
 A replica keeps a running tool call and its response stream in its own memory, on the connection of the request. The server issues no `Mcp-Session-Id`. `GET` and `DELETE` on `/mcp` get `405`. The server ignores `Last-Event-ID`. Because of this, a client cannot resume a cut response stream. `notifications/cancelled` cancels no call, so the call runs to its end on its replica.
 
