@@ -195,6 +195,8 @@ pub fn read_prepared(dir: &Path) -> Result<Prepared> {
 /// Fails before any application code runs when the entry modules are invalid.
 /// An exception that an entry module raises during import fails the build,
 /// and the error contains its traceback and the output of pre-initialization.
+/// The caller writes the component outside the source directories, which are
+/// inputs of the build.
 pub async fn build(prepared: &Prepared, app: &Application<'_>) -> Result<Vec<u8>> {
     ensure!(
         !app.entry_modules.is_empty(),
@@ -210,6 +212,7 @@ pub async fn build(prepared: &Prepared, app: &Application<'_>) -> Result<Vec<u8>
         app_name: BOOTSTRAP_MODULE,
         python_path: &python_path,
         stack_size: Some(STACK_SIZE),
+        output: None,
     }
     .assemble()?;
 
