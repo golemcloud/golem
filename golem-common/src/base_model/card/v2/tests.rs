@@ -182,6 +182,17 @@ fn malformed_and_removed_forms_have_named_errors() {
     ] {
         assert_eq!(text.parse::<Grant>().unwrap_err(), expected, "{text}");
     }
+    let path = |segments: usize| {
+        format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(segments - 1)
+        )
+    };
+    assert!(path(256).parse::<Grant>().is_ok());
+    assert_eq!(
+        path(257).parse::<Grant>().unwrap_err(),
+        ParseError::PathTooLong
+    );
     for text in [
         "agent(acme/shop/prod/component/Support(*)) @ * : invoke : *",
         "agent(/acme/-/shop/prod/component/Support(*)) @ * : invoke : *",
@@ -556,6 +567,18 @@ fn card_records_keep_metadata_outside_grant_text() {
             .to_string(),
         "192.0.2.0/24"
     );
+    for (text, printed) in [
+        ("::ffff:10.0.0.5/104", "10.0.0.0/8"),
+        ("::ffff:192.0.2.1/128", "192.0.2.1/32"),
+        ("::fffe:0:0/96", "::fffe:0:0/96"),
+        ("::/0", "::/0"),
+    ] {
+        assert_eq!(
+            text.parse::<SourceNetwork>().unwrap().to_string(),
+            printed,
+            "{text}"
+        );
+    }
     assert!("192.0.2.1/33".parse::<SourceNetwork>().is_err());
     assert!(serde_json::from_str::<Condition>(r#"{"unknown": []}"#).is_err());
 }
@@ -899,6 +922,25 @@ fn card_and_domain_resources_have_one_form_per_verb() {
     ] {
         let text = format!("account.domain-registration(/acme) @ * : create : {resource}");
         assert_eq!(text.trim_end().parse::<Grant>().is_ok(), ok, "{text}");
+    }
+    for prefix in [
+        "environment.domain-registration(/acme/**) @ * : create",
+        "domain(/acme/customer-1/**) @ * : publish",
+    ] {
+        for (resource, ok) in [
+            ("api.example.com", true),
+            ("*.shops.acme.com", true),
+            ("localhost:9006", true),
+            ("127.0.0.1", true),
+            ("*", true),
+            ("API.Example.com", false),
+            ("api.example.com.", false),
+            ("localhost:09006", false),
+            ("localhost:99999", false),
+        ] {
+            let text = format!("{prefix} : {resource}");
+            assert_eq!(text.parse::<Grant>().is_ok(), ok, "{text}");
+        }
     }
 }
 
