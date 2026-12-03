@@ -4988,6 +4988,55 @@ async fn without_filesystem_snapshots_a_skipped_periodic_snapshot_waits_a_period
     Ok(())
 }
 
+#[test]
+#[timeout("2m")]
+async fn a_skipped_invocation_snapshot_retries_after_the_next_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_without_filesystem_snapshots(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let agent = Agent::start(
+        &executor,
+        &context,
+        initial_file_system,
+        "retry-skipped-invocation-snapshot",
+        &[],
+    )
+    .await?;
+    agent
+        .apply_all(
+            &executor,
+            &[Operation::Write {
+                path: "data.txt",
+                content: "kept",
+            }],
+        )
+        .await?;
+    // Construction and the write reach N, but the changed tree cannot be saved.
+    captures_reach(&executor, "changed", 1).await?;
+    assert!(agent.records(&executor).await?.snapshots.is_empty());
+
+    agent
+        .apply_all(&executor, &[Operation::Remove { path: "data.txt" }])
+        .await?;
+    // The third completion restores the initial tree and retries, before another full N.
+    eventually(Duration::from_secs(30), || async {
+        let records = agent.records(&executor).await?;
+        Ok((!records.snapshots.is_empty()).then_some(records))
+    })
+    .await?;
+    assert_eq!(&*agent.records(&executor).await?.snapshots, &[None]);
+    Ok(())
+}
+
 /// The time between two snapshots of a test whose retention deletes names.
 const SNAPSHOT_SPACING: Duration = Duration::from_secs(10 * 60);
 

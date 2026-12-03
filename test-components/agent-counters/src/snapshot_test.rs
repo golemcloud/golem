@@ -3,6 +3,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::busy_loop;
 
+#[agent_definition(snapshotting = "enabled")]
+trait SnapshotRetryCounter {
+    fn new() -> Self;
+    fn increment(&mut self) -> u32;
+}
+
+struct SnapshotRetryCounterImpl {
+    count: u32,
+}
+
+#[agent_implementation]
+impl SnapshotRetryCounter for SnapshotRetryCounterImpl {
+    fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn increment(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if self.count < 2 {
+            println!("snapshot deliberately skipped");
+            Err("counter is not ready to save".into())
+        } else {
+            Ok(count_bytes(self.count))
+        }
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            count: count_of(bytes)?,
+        })
+    }
+}
+
 #[unsafe(export_name = "_initialize")]
 pub extern "C" fn initialize_snapshot_clock() {
     // The reactor initializer runs during core instantiation, before snapshot loading.
