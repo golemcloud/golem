@@ -719,3 +719,113 @@ async fn poem_sse_to_client_parser_preserves_both_bindings() {
         Err(stream::DecodeError::Envelope(_))
     ));
 }
+
+/// Every A2A part in the specification examples, including the parts of
+/// messages and artifacts.
+fn specification_parts() -> Vec<Part> {
+    fn collect(value: &Value, out: &mut Vec<Value>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(Value::Array(parts)) = object.get("parts") {
+                    out.extend(parts.iter().cloned());
+                }
+                object.values().for_each(|v| collect(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("../tests/fixtures/spec-v1.0.1-examples.json")).unwrap();
+    let mut values = Vec::new();
+    for fixture in &fixtures {
+        match fixture["kind"].as_str().unwrap() {
+            "Part" => values.push(fixture["value"].clone()),
+            "Illustration" => {}
+            _ => collect(&fixture["value"], &mut values),
+        }
+    }
+    values
+        .into_iter()
+        .filter_map(|value| wire::from_value::<Part>(value).ok())
+        .collect()
+}
+
+#[test]
+fn every_specification_part_round_trips_through_the_standard_multimodal() {
+    use crate::parts::{a2a_part_from_standard, standard_part_from_a2a};
+    use golem_schema::schema::multimodal::{
+        BinaryPartContent, StandardPart, standard_multimodal_from_value, standard_multimodal_value,
+    };
+
+    let mut parts = specification_parts();
+    // Fields that the examples do not exercise on every kind.
+    let mut annotated = Part::raw(vec![0, 159, 255]);
+    annotated.filename = Some("photo.png".into());
+    annotated.media_type = Some("image/png".into());
+    annotated.metadata = Some(
+        [
+            ("z".to_string(), json!({"nested": [1, null, "x"]})),
+            ("a".to_string(), json!(true)),
+        ]
+        .into(),
+    );
+    parts.push(annotated);
+    let mut url = Part::url("https://example.com/report.pdf");
+    url.filename = Some("report.pdf".into());
+    url.metadata = Some(Default::default());
+    parts.push(url);
+    parts.push(Part {
+        content: PartContent::Data(json!({"b": [1.5, null], "a": {"x": "y"}})),
+        filename: Some("order.json".into()),
+        media_type: Some("application/json".into()),
+        metadata: Some([("source".to_string(), json!("crm"))].into()),
+    });
+
+    let kinds = |p: &Part| match p.content {
+        PartContent::Text(_) => 0,
+        PartContent::Raw(_) => 1,
+        PartContent::Url(_) => 2,
+        PartContent::Data(_) => 3,
+    };
+    let from_examples: std::collections::BTreeSet<_> =
+        specification_parts().iter().map(kinds).collect();
+    assert_eq!(
+        from_examples,
+        [0, 2].into(),
+        "text and URL parts come from the examples"
+    );
+    let covered: std::collections::BTreeSet<_> = parts.iter().map(kinds).collect();
+    assert_eq!(covered, [0, 1, 2, 3].into());
+
+    let standard: Vec<StandardPart> = parts.iter().map(standard_part_from_a2a).collect();
+    // Raw bytes stay inline and URLs stay references.
+    for (part, standard) in parts.iter().zip(&standard) {
+        match (&part.content, standard) {
+            (PartContent::Text(_), StandardPart::Text { .. })
+            | (PartContent::Data(_), StandardPart::Data { .. })
+            | (
+                PartContent::Raw(_),
+                StandardPart::Binary {
+                    content: BinaryPartContent::Inline(_),
+                    ..
+                },
+            )
+            | (
+                PartContent::Url(_),
+                StandardPart::Binary {
+                    content: BinaryPartContent::Url(_),
+                    ..
+                },
+            ) => {}
+            other => panic!("asymmetric mapping: {other:?}"),
+        }
+    }
+    let value = standard_multimodal_value(&standard);
+    let back: Vec<Part> = standard_multimodal_from_value(&value)
+        .unwrap()
+        .iter()
+        .map(|p| a2a_part_from_standard(p).unwrap())
+        .collect();
+    assert_eq!(back, parts);
+}

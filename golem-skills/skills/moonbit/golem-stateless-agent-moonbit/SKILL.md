@@ -26,7 +26,7 @@ struct RequestHandler {
 }
 
 fn RequestHandler::new() -> RequestHandler {
-  {  }
+  RequestHandler::{ }
 }
 
 pub fn RequestHandler::handle(self: Self, input: String) -> String {

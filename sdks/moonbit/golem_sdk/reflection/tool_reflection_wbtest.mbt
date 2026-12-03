@@ -142,8 +142,8 @@ test "reflected trigger rejects each required output before RPC" {
     match tool.command(["run"]).trigger_value(input) {
       Err(
         @tool.ToolError::RemoteTool(
-          @tool.RemoteToolError::InvalidInput(message)
-        )
+          @tool.RemoteToolError::InvalidInput(message),
+        ),
       ) => assert_eq(message, expected)
       _ => fail("expected required output to be rejected before RPC")
     }
@@ -212,7 +212,7 @@ test "namespace-only commands expose metadata and reject invocation locally" {
   assert_eq(metadata.subcommands, ["run"])
   match metadata.start_value(@model.SchemaValue::Record([])) {
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
     ) => assert_true(message.contains("namespace"))
     _ => fail("expected namespace invocation to fail locally")
   }
@@ -638,7 +638,7 @@ fn expect_packed_json(
   match command.pack_json(input) {
     Ok(value) => value
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
     ) => fail("unexpected tool input rejection: " + message)
     Err(_) => fail("unexpected tool input failure")
   }
@@ -691,7 +691,7 @@ test "reflected tool JSON names a missing required argument and its path" {
   let command = bash_tool().command([])
   match command.pack_json({ "timeout": 30 }) {
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
     ) => assert_true(message.contains("missing field 'script'"))
     _ => fail("expected the missing script to be rejected")
   }

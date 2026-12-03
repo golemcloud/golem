@@ -76,7 +76,7 @@ struct FileReader {
 }
 
 fn FileReader::new(name : String) -> FileReader {
-  { name }
+  { name, }
 }
 
 pub async fn FileReader::read_text(self : Self, path : String) -> Result[String, String] {

@@ -174,7 +174,7 @@ emission changes, 64 KiB component byte-stream batching, and shared export ABI l
 for types used across exported interfaces.
 The SDK requires these Golem-specific generator changes, not the stock release.
 The installer pins a Git revision of that branch, including MoonBit-specific generator fixes.
-Use MoonBit 0.10.18 or newer. Current-task cancellation is a signal that bypasses
+Use MoonBit 1.0.0-rc1 or newer. Current-task cancellation is a signal that bypasses
 ordinary `catch` clauses; put resource cleanup in `defer` or `errdefer`. A waiter
 observes another task's cancellation as the ordinary `TaskCancelled` error.
 `protect_from_cancel` shields cleanup but does not deliver pending cancellation
@@ -347,6 +347,21 @@ list of `Variant(case_idx, Some(payload))`. Nesting a multimodal type inside
 `Option`/`Array`/`Result`/`Tuple`/derived fields is rejected by the code generator
 (`value_types.mbt` / `http_validation.mbt`).
 
+The same package holds the **standard multimodal value** `@multimodal.Standard` (an array of
+`Part`s: `Text`, `Binary` with `Inline(Bytes)` or `Url` content, and `Data(Json)`, each with
+`PartAnnotations` for the optional media type, filename and metadata) and `@multimodal.TaskUpdate`
+(`Progress` or `Artifact(id~, parts~, append~, last~)`). Their schema types are
+`@model.standard_multimodal_type()` and `@model.task_update_type()`, which match the host's
+`golem_schema::schema::multimodal`; `validate_graph` accepts the `standard-multimodal` and
+`task-update` roles only on a type with that shape, and reports them on a field, a case or a union
+branch as `MisplacedRole`. Unlike `Multimodal[T]`, both may be nested, for example in a stream.
+
+`#derive.a2a(handler="on_message", accepts("text/plain"), produces(...), skill(id="...",
+name="...", description="...", tags(...), examples(...)))` on an agent struct publishes the agent
+type's `a2a` details. Code generation fails when the handler is not a method or does not take
+exactly one `@multimodal.Standard` parameter; the host checks the rest of the handler's shape at
+deploy time.
+
 ### Unstructured text and binary (`schema/unstructured.mbt`)
 
 ```moonbit
@@ -438,8 +453,14 @@ creates; an unknown or wrong-type ID raises `RpcError::NotFound`), async
 `agent_id()`, `bind_self()` and the `scoped_upsert` / `scoped_get_by_id` / `scoped_create`
 helpers. `upsert` takes no overrides, and no client copies the caller's environment.
 
-Awaited RPC methods and scoped client helpers are generated as `async`; trigger and scheduling
-methods remain synchronous because they only enqueue work.
+Awaited RPC methods and scoped client helpers are generated as `async`. `trigger_<m>` and
+`schedule_<m>` are `async` too: they wait until the target has durably accepted the invocation and
+return an `@rpc.Invocation[T]` handle (`id`, `status`, `await_result`, `cancel`, `drop`), and
+`get_<m>_invocation(id)` rebuilds a handle from its ID. The ID only locates the invocation; the
+target authorizes every operation for the recorded starter or a manager. Dropping a handle only
+detaches, a running invocation cannot be cancelled (`RpcError::CannotCancelRunning`), and trigger
+and schedule never attach a scope card and are not generated for stream-bearing methods. A remote
+RPC failure raises the typed `@agentHost.RpcError`.
 
 **Source annotations recognized:**
 - `#derive.agent` on a struct — marks it as a Golem agent (`#derive.agent("ephemeral")` for
@@ -491,11 +512,12 @@ Custom data types used in method parameters/return types need `#derive.golem_sch
 
 ```moonbit
 #derive.golem_schema
+#derive(Eq)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 #derive.golem_schema
 pub(all) struct TaskInfo {
@@ -723,6 +745,6 @@ package imports in `moon.pkg`. Golem prepares sources with `moon tree --package 
 - **wasm-tools** — `component embed` (adds WIT type info) and `component new` (creates the Component
   Model WASM).
 - **moon** — MoonBit build tool.
-- **moonbitlang/parser** (0.4.6) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
-- **moonbitlang/lexer** (0.4.4) — lexer primitives used by the parser integration.
+- **moonbitlang/parser** (0.4.9) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
+- **moonbitlang/lexer** (0.4.5) — lexer primitives used by the parser integration.
 - **moonbitlang/x** (0.5.1) — filesystem + env args for `golem_sdk_tools`.

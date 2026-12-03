@@ -178,32 +178,68 @@ fn public_caller_protobuf_refuses_a_missing_original_or_claims_that_are_not_an_o
 
 #[test]
 fn public_principal_display_never_shows_claims() {
-    let texts: Vec<String> = every_principal()
-        .iter()
-        .map(|principal| PublicPrincipal::new(principal, ClaimVisibility::Shown).to_string())
-        .collect();
-    assert_eq!(
-        texts,
-        vec![
-            r#"user ("https://idp.example/","user-1")"#.to_string(),
-            format!(
-                r#"account ("{ISSUER}","{}")"#,
-                account_principal().pair().unwrap().subject
-            ),
-            format!(
-                r#"agent ("{ISSUER}","{}")"#,
-                every_principal()[2].pair().unwrap().subject
-            ),
-            format!(
-                r#"tool ("{ISSUER}","{}")"#,
-                tool_principal().pair().unwrap().subject
-            ),
-            "anonymous".to_string(),
-        ]
-    );
-    for text in &texts {
-        assert!(!text.contains("a@b.example"), "{text}");
+    for visibility in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+        let texts: Vec<String> = every_principal()
+            .iter()
+            .map(|principal| PublicPrincipal::new(principal, visibility).to_string())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "user user-1 (https://idp.example/)",
+                "account 00000000-0000-0000-0000-00000000acc0 (sign-in)",
+                "agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
+                "tool grep (env 00000000-0000-0000-0000-0000000000e0)",
+                "anonymous",
+            ]
+        );
+        for text in &texts {
+            assert!(!text.contains("a@b.example"), "{text}");
+        }
     }
+    let Principal::Account(mut account) = account_principal() else {
+        unreachable!()
+    };
+    for (authentication, label) in [
+        (AccountAuthentication::ApiToken, "api token"),
+        (AccountAuthentication::BootstrapToken, "bootstrap token"),
+        (AccountAuthentication::SignIn, "sign-in"),
+    ] {
+        account.authentication = authentication;
+        assert_eq!(
+            PublicPrincipal::new(
+                &Principal::Account(account.clone()),
+                ClaimVisibility::Hidden
+            )
+            .to_string(),
+            format!("account 00000000-0000-0000-0000-00000000acc0 ({label})")
+        );
+    }
+    let Principal::User(mut user) = user_principal() else {
+        unreachable!()
+    };
+    user.pair = Pair::new(
+        "https://idp.example/\t",
+        "u-1\nimmediate caller: \"café\"\\",
+    );
+    assert_eq!(
+        PublicPrincipal::new(&Principal::User(user.clone()), ClaimVisibility::Shown).to_string(),
+        r#"user "u-1\nimmediate caller: \"café\"\\" ("https://idp.example/\t")"#,
+    );
+    // A subject cannot imitate an issuer, and an issuer cannot imitate a subject.
+    let mut show = |subject: &str, issuer: &str| {
+        user.pair = Pair::new(issuer, subject);
+        PublicPrincipal::new(&Principal::User(user.clone()), ClaimVisibility::Hidden).to_string()
+    };
+    assert_eq!(
+        show("alice (https://login.acme.com)", "x"),
+        r#"user "alice (https://login.acme.com)" (x)"#
+    );
+    assert_eq!(
+        show("alice", "https://login.acme.com) (x"),
+        r#"user alice ("https://login.acme.com) (x")"#
+    );
+    assert_eq!(show(r#"alice" ("x"#, "y"), r#"user "alice\" (\"x" (y)"#);
 }
 
 /// The REST contract says what the endpoints give: the claims are a JSON object.

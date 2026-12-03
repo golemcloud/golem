@@ -1869,6 +1869,7 @@
       "properties": {
         "$type": { "const": "invocation.get" },
         "summary": { "$ref": "#/definitions/InvocationSummary" },
+        "caller": { "$ref": "#/definitions/PublicCaller" },
         "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
       },
       "additionalProperties": false
@@ -1888,6 +1889,7 @@
             "required": ["summary", "result"],
             "properties": {
               "summary": { "$ref": "#/definitions/InvocationSummary" },
+              "caller": { "$ref": "#/definitions/PublicCaller" },
               "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
             },
             "additionalProperties": false
@@ -7878,6 +7880,7 @@
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
+        { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryRemoveRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryCardEventQueued" },
@@ -8221,8 +8224,8 @@
     },
     "PublicOplogEntryRevert": {
       "type": "object",
-      "required": ["type", "timestamp", "droppedRegion"],
-      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" } },
+      "required": ["type", "timestamp", "droppedRegion", "restoredRevision"],
+      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntryCancelPendingInvocation": {
@@ -8308,6 +8311,12 @@
       "type": "object",
       "required": ["type", "timestamp", "plugin", "sourceComponentRevision", "targetAgentId", "confirmedUpTo", "sendingUpTo", "lastBatchStart"],
       "properties": { "type": { "const": "OplogProcessorCheckpoint" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "sourceComponentRevision": { "type": "integer", "minimum": 0 }, "targetAgentId": { "$ref": "#/definitions/AgentId" }, "confirmedUpTo": { "type": "integer", "minimum": 0 }, "sendingUpTo": { "type": "integer", "minimum": 0 }, "lastBatchStart": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntrySecretStandInCreated": {
+      "type": "object",
+      "required": ["type", "timestamp", "secret"],
+      "properties": { "type": { "const": "SecretStandInCreated" }, "timestamp": { "type": "string" }, "secret": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntrySetRetryPolicy": {
@@ -9262,7 +9271,31 @@
         "serial": { "type": "boolean" },
         "http_mount": { "oneOf": [{ "$ref": "#/definitions/HttpMountDetails" }, { "type": "null" }] },
         "snapshotting": { "$ref": "#/definitions/Snapshotting" },
-        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } }
+        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } },
+        "a2a": { "$ref": "#/definitions/A2aDetails" }
+      },
+      "additionalProperties": false
+    },
+    "A2aDetails": {
+      "type": "object",
+      "required": ["handler"],
+      "properties": {
+        "handler": { "type": "string" },
+        "accepts": { "type": "array", "items": { "type": "string" } },
+        "produces": { "type": "array", "items": { "type": "string" } },
+        "skills": { "type": "array", "items": { "$ref": "#/definitions/A2aSkill" } }
+      },
+      "additionalProperties": false
+    },
+    "A2aSkill": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "examples": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -11833,15 +11866,50 @@
     "SecretValuePayload": {
       "type": "object",
       "description": "Secret handle identity and resolution metadata. Plaintext secret material is never included.",
-      "required": ["secretId", "version", "resolvedAt"],
+      "required": ["secretId", "environmentId", "owner", "resolvedAt"],
       "properties": {
         "secretId": { "type": "string" },
+        "environmentId": {
+          "type": "object",
+          "required": ["uuid"],
+          "properties": { "uuid": { "type": "string", "format": "uuid" } },
+          "additionalProperties": false
+        },
+        "owner": { "$ref": "#/definitions/SecretOwner" },
         "configKey": { "type": "array", "items": { "type": "string" } },
-        "version": { "type": "integer", "minimum": 0 },
         "resolvedAt": { "type": "string" },
         "category": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "SecretOwner": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "environment" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "agentId", "fingerprint"],
+          "properties": {
+            "kind": { "const": "agent" },
+            "agentId": { "type": "string", "format": "uuid" },
+            "fingerprint": { "type": "string", "format": "uuid" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "toolName"],
+          "properties": {
+            "kind": { "const": "tool" },
+            "toolName": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "QuotaTokenValuePayload": {
       "type": "object",

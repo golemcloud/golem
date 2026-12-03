@@ -2320,7 +2320,7 @@ pub async fn invoke_streaming_agent(
     "Sec-WebSocket-Protocol": STREAM_SUBPROTOCOL,
   }
   let inputs = context.inputs
-  errdefer (for input in inputs {
+  errdefer @async.protect_from_cancel(() => for input in inputs {
     if !input.terminal {
       input.terminal = true
       release_input_replay(input)

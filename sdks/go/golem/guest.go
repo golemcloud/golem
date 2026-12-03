@@ -237,10 +237,9 @@ func init() {
 		return witTypes.Ok[[]common.AgentType, common.AgentError](types)
 	}
 
-	// save/load-snapshot serialize and restore the running instance's state. save
-	// has no error channel in the WIT, so a failure there is fatal (panic); load
-	// reports failures through its result.
-	saveExports.Exports.Save = func() apihost.Snapshot {
+	// save/load-snapshot serialize and restore the running instance's state.
+	// Successful saves return ok; existing save failures still trap.
+	saveExports.Exports.Save = func() witTypes.Result[apihost.Snapshot, string] {
 		if active == nil {
 			panic(fmt.Errorf("golem: save-snapshot before initialize"))
 		}
@@ -248,7 +247,7 @@ func init() {
 		if err != nil {
 			panic(fmt.Errorf("golem: snapshot save failed: %w", err))
 		}
-		return snap
+		return witTypes.Ok[apihost.Snapshot, string](snap)
 	}
 
 	loadExports.Exports.Load = func(snap apihost.Snapshot, constructor types.SchemaValueTree) witTypes.Result[witTypes.Unit, string] {

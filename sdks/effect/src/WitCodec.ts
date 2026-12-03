@@ -80,6 +80,14 @@ import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCard
 import { SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
 import { packJson, unpackJson, toCanonicalJson } from "./internal/reflection/schemaRender.js"
 import { parseJsonValue, stringifyJsonValue } from "./internal/schema-model/json.js"
+import {
+  standardMultimodalFromValue,
+  standardMultimodalToValue,
+  standardMultimodalType,
+  taskUpdateFromValue,
+  taskUpdateToValue,
+  taskUpdateType,
+} from "./internal/schema-model/multimodalShape.js"
 import { schemaValueConforms } from "./internal/reflection/schemaValidation.js"
 
 // Branded so `Durability.wrap` (and any other downstream consumer that uses
@@ -474,6 +482,21 @@ const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
     aliases: explicit.aliases ? [...explicit.aliases] : [],
     examples: [...(explicit.examples ?? [])],
   }
+}
+
+/**
+ * The metadata a field, case or branch declaration takes from its type. A
+ * shape role marks only the type, so the declaration does not repeat it.
+ */
+function declarationMetadata(metadata: MetadataEnvelope): MetadataEnvelope
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined {
+  const tag = metadata?.role?.tag
+  if (metadata === undefined || (tag !== "standard-multimodal" && tag !== "task-update")) {
+    return metadata
+  }
+  const { role: _role, ...rest } = metadata
+  return rest
 }
 
 const numericKindOf = (a: SchemaAST.AST): WitNumericKind | undefined =>
@@ -973,7 +996,9 @@ const walk = (
             fields.push({ name: ps.name, type: rawType, pair: rawPair, optional })
           }
         }
-        const type = t.record(fields.map((f) => field(f.name, f.type, f.type.metadata)))
+        const type = t.record(
+          fields.map((f) => field(f.name, f.type, declarationMetadata(f.type.metadata))),
+        )
         const pair: ValuePair = {
           toValue: (obj: Record<string, unknown>) =>
             v.record(fields.map((f) => f.pair.toValue(readDeclaredField(obj, f.name)))),
@@ -1162,6 +1187,19 @@ const walk = (
                 },
               }
             }
+            case "standard-multimodal":
+              return {
+                type: standardMultimodalType(),
+                pair: {
+                  toValue: standardMultimodalToValue,
+                  fromValue: standardMultimodalFromValue,
+                },
+              }
+            case "task-update":
+              return {
+                type: taskUpdateType(),
+                pair: { toValue: taskUpdateToValue, fromValue: taskUpdateFromValue },
+              }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }
             case "duration":
@@ -1261,7 +1299,7 @@ const walk = (
                     tag: branch.tag,
                     body: compiled.type,
                     discriminator: branch.discriminator,
-                    metadata: compiled.type.metadata,
+                    metadata: declarationMetadata(compiled.type.metadata),
                   },
                   pair: compiled.pair,
                 })
@@ -1594,7 +1632,9 @@ const walk = (
         const built = yield* buildNode(a)
         entry.active = false
         entry.pair = built.pair
-        const type = { ...built.type, metadata: metadataOf(a) }
+        const explicit = metadataOf(a)
+        const role = explicit.role ?? built.type.metadata.role
+        const type = { ...built.type, metadata: role ? { ...explicit, role } : explicit }
         entry.type = type
         const nativeExamples = annotationOf<readonly unknown[]>(a, "examples")
         if (
@@ -1707,7 +1747,7 @@ const walk = (
         }
         const tagToIdx = new Map(cases.map((c, i) => [c.tag, i] as const))
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.tag, c.payloadType, c.payloadType?.metadata),
+          variantCase(c.tag, c.payloadType, declarationMetadata(c.payloadType?.metadata)),
         )
         const isEnum = cases.every((c) => c.payloadPair === undefined)
         return {
@@ -1849,7 +1889,7 @@ const walk = (
         }
 
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.name, c.type, c.type?.metadata),
+          variantCase(c.name, c.type, declarationMetadata(c.type?.metadata)),
         )
         return {
           type: t.variant(variantCases),

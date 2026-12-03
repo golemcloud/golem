@@ -163,13 +163,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         check_wallet: bool,
     ) -> anyhow::Result<bool> {
         let is_secret_config = self.is_secret_config(path);
-        Ok(
-            match self.config_permission_targets(path, is_secret_config, check_wallet) {
-                Ok(targets) if targets.is_empty() => false,
-                Ok(targets) => self.authorize_live_permissions(&targets).await?.is_err(),
-                Err(()) => true,
-            },
-        )
+        let mut targets = match self.config_permission_targets(path, is_secret_config, check_wallet)
+        {
+            Ok(targets) => targets,
+            Err(()) => return Ok(true),
+        };
+        if is_secret_config && check_wallet {
+            let Some(owner) = self
+                .state
+                .environment_state_service
+                .get_environment_owner(self.owner_component_metadata().environment_id)
+                .await?
+            else {
+                return Ok(true);
+            };
+            targets.push(secret_hold_target_for_path(owner, path)?);
+        }
+        Ok(!targets.is_empty() && self.authorize_live_permissions(&targets).await?.is_err())
     }
 
     fn config_permission_targets(
@@ -200,13 +210,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         config_segments_target(agent_owner(self), path)
             .map_err(|_| ())
-            .and_then(|target| {
-                let mut targets = vec![target];
-                if is_secret_config {
-                    targets.push(secret_hold_target_for_path(self, path).map_err(|_| ())?);
-                }
-                Ok(targets)
-            })
+            .map(|target| vec![target])
     }
 
     fn is_secret_config(&self, path: &[String]) -> bool {
@@ -358,8 +362,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
                         let secret_value = SchemaValue::Secret(SecretValuePayload {
                             secret_id: secret.id.into(),
+                            environment_id: environment_id.0.into(),
+                            owner: crate::durable_host::secrets::types::snapshot_owner(
+                                &secret.owner,
+                            ),
                             config_key: Some(secret.path.0.clone()),
-                            version: secret.revision.get(),
                             resolved_at: jiff::Timestamp::now(),
                             category: expected_secret_spec.category.clone(),
                         });
@@ -895,19 +902,35 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
         path: &[String],
         check_wallet: bool,
     ) -> Result<bool, golem_service_base::error::worker_executor::WorkerExecutorError> {
-        let targets = self.with_ctx(|ctx| {
-            ctx.config_permission_targets(path, ctx.is_secret_config(path), check_wallet)
+        let (targets, is_secret_config, environment_id, environments) = self.with_ctx(|ctx| {
+            let is_secret_config = ctx.is_secret_config(path);
+            (
+                ctx.config_permission_targets(path, is_secret_config, check_wallet),
+                is_secret_config,
+                ctx.owner_component_metadata().environment_id,
+                ctx.state.environment_state_service.clone(),
+            )
         });
-        Ok(match targets {
-            Ok(targets) if targets.is_empty() => false,
-            Ok(targets) => authorize_live_permissions_at_serialized_access(
+        let mut targets = match targets {
+            Ok(targets) => targets,
+            Err(()) => return Ok(true),
+        };
+        if is_secret_config && check_wallet {
+            let Some(owner) = environments.get_environment_owner(environment_id).await? else {
+                return Ok(true);
+            };
+            targets.push(secret_hold_target_for_path(owner, path)?);
+        }
+        Ok(if targets.is_empty() {
+            false
+        } else {
+            authorize_live_permissions_at_serialized_access(
                 self,
                 |ctx| ctx.durable_ctx_mut(),
                 &targets,
             )
             .await?
-            .is_err(),
-            Err(()) => true,
+            .is_err()
         })
     }
 
@@ -987,8 +1010,9 @@ mod tests {
     fn secret_snapshot_value() -> SchemaValue {
         SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 1,
             resolved_at: jiff::Timestamp::now(),
             category: None,
         })

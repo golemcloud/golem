@@ -145,6 +145,12 @@ func (d *Engine) buildCodec(c *Codec) {
 		return
 	}
 
+	// The standard multimodal value is a slice and the task update an
+	// interface, both recognised before the kind switch would read them.
+	if d.standardContent(c) {
+		return
+	}
+
 	// A multimodal list is a slice, recognised before the kind switch would
 	// read it as a plain list.
 	if c.Typ.Kind() == reflect.Slice {

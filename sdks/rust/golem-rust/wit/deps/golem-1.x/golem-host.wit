@@ -264,8 +264,11 @@ interface host {
 interface save-snapshot {
     use host.{snapshot};
 
-    /// Saves the component's state into a user-defined snapshot
-    save: async func() -> snapshot;
+    /// Saves the component's state into a user-defined snapshot.
+    /// An error declines the snapshot. Automatic snapshotting skips a decline without restarting
+    /// the agent and tries again at the next due point. A manual snapshot-based update fails with
+    /// the message. A trap or host error is a failure, not a decline.
+    save: async func() -> result<snapshot, string>;
 }
 
 /// Interface providing user-defined snapshotting capability. This can be used to perform manual update of agents
