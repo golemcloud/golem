@@ -137,16 +137,51 @@ pub struct ManifestInitialCardBound {
     pub negative: Vec<String>,
 }
 
+/// A named oplog processor installation. It names either a plugin that the environment grants
+/// (`name` and `version`, with an optional `account`), or a processor component of the
+/// application (`component`), such as one that an installed package unpacked.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginInstallation {
     pub installation_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    pub name: String,
-    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<ComponentName>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub parameters: std::collections::HashMap<String, String>,
+}
+
+pub enum PluginSource<'a> {
+    Grant {
+        account: Option<&'a str>,
+        name: &'a str,
+        version: &'a str,
+    },
+    Component(&'a ComponentName),
+}
+
+impl PluginInstallation {
+    pub fn source(&self) -> anyhow::Result<PluginSource<'_>> {
+        match (&self.component, &self.name, &self.version) {
+            (Some(component), None, None) if self.account.is_none() => {
+                Ok(PluginSource::Component(component))
+            }
+            (None, Some(name), Some(version)) => Ok(PluginSource::Grant {
+                account: self.account.as_deref(),
+                name,
+                version,
+            }),
+            _ => bail!(
+                "Plugin installation {:?} must set either 'component', or both 'name' and 'version' (with an optional 'account')",
+                self.installation_name
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
