@@ -16,7 +16,8 @@ import { migrate, RegistryDatabase, type Workload } from "./registry.ts"
 import { dropSchema, queryPool, testConfig } from "./support.ts"
 
 /**
- * The tables of Better Auth, of the Polar subscriptions, orders and checkouts, of the overage
+ * The tables of Better Auth, of the Polar subscriptions, orders and checkouts, of the settlement
+ * checkouts, of the overage
  * settlements, of the usage push, of the cleanup, of the deletion holds, and of the usage
  * settlements and their history, in the order of their names.
  */
@@ -30,6 +31,7 @@ const appTables = [
   "polar_subscriptions",
   "polar_webhook_deliveries",
   "session",
+  "settlement_checkouts",
   "usage_events",
   "usage_settlement_history",
   "usage_settlements",

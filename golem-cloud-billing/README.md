@@ -49,8 +49,8 @@ is gone.
 
 The connections of the app set `search_path` to its schema (`billing` by default). The app keeps
 its tables there: the tables of Better Auth (`user`, `session`, `account` and `verification`),
-`polar_subscriptions`, `polar_orders`, `polar_checkouts`, `overage_settlements`,
-`polar_webhook_deliveries`, `usage_events`, `deleted_account_cleanups`, `deletion_holds`,
+`polar_subscriptions`, `polar_orders`, `polar_checkouts`, `settlement_checkouts`,
+`overage_settlements`, `polar_webhook_deliveries`, `usage_events`, `deleted_account_cleanups`, `deletion_holds`,
 `usage_settlements` and `usage_settlement_history`.
 
 `node main.mjs migrate` creates and changes these tables. It is the only DDL of the app. It runs
@@ -76,7 +76,7 @@ same grants.
 - `golem_cloud_billing` owns the schema `billing` and every table in it. Only `migrate` uses it. It
   has no privilege on the registry tables.
 - `golem_cloud_billing_web`, for the web app: SELECT, INSERT and UPDATE on `user`, `account`,
-  `polar_subscriptions`, `polar_orders` and `polar_checkouts`; SELECT, INSERT, UPDATE and DELETE
+  `polar_subscriptions`, `polar_orders`, `polar_checkouts` and `settlement_checkouts`; SELECT, INSERT, UPDATE and DELETE
   on `session` and `deletion_holds`; SELECT, INSERT and DELETE on `verification`; SELECT and
   INSERT on `overage_settlements` and `polar_webhook_deliveries`; SELECT on `usage_events` and
   `usage_settlements`; SELECT (`account_id`, `deleted_at`) on `public.accounts`.
@@ -86,8 +86,9 @@ same grants.
 - `golem_cloud_billing_cleanup`, for `cleanup-deleted-accounts`: SELECT (`golem_account_id`) and
   DELETE on `user`; SELECT, INSERT and UPDATE (`polar_customer_deleted_at`) on
   `deleted_account_cleanups`; SELECT and DELETE on `deletion_holds`; SELECT on
-  `polar_subscriptions`, `polar_orders`, `polar_checkouts`, `overage_settlements`, `usage_events`
-  and `usage_settlements`; SELECT (`account_id`, `deleted_at`) on `public.accounts`. The ON DELETE
+  `polar_subscriptions`, `polar_orders`, `polar_checkouts`, `settlement_checkouts`,
+  `overage_settlements`, `usage_events` and `usage_settlements`; SELECT (`account_id`, `deleted_at`)
+  on `public.accounts`. The ON DELETE
   CASCADE of `session` and `account` runs as the owner of those tables, so a delete of a user also
   deletes its sessions and GitHub accounts.
 
@@ -166,17 +167,25 @@ plan.
   redirects to the customer portal of Polar: payment method, invoices, cancellation.
 - **Settlement.** `POST /billing/settle` creates a checkout session of the settlement product for
   the paid overage of the orders that Polar no longer collects, and redirects to it (see
-  [Unpaid orders](#unpaid-orders)). After the payment Polar redirects to
-  `/?settlement_orders=...`, with the IDs of the orders that the settlement pays. While one of them
-  is unpaid, the page says that Golem records the payment. After the webhook, the page shows the
-  plan and any remaining debt.
+  [Unpaid orders](#unpaid-orders)). It works as the checkout of the paid product: under the lock of
+  the account, the route reads the plan and the orders, records the settlement checkout in
+  `settlement_checkouts` with the orders that it pays, and places the
+  [deletion hold](#deletion-hold) of the checkout before it redirects. While Polar has the payment
+  of a settlement checkout that pays an order that the account still owes, each click redirects to
+  `/?settlement_orders=...` and starts no new checkout. Else a click goes back to an open
+  settlement checkout that takes payments for more than an hour (`CHECKOUT_REUSE_MS`), also when
+  the account owes more orders now, so that two checkouts never take a payment for the same order.
+  After the payment Polar redirects to `/?settlement_orders=...`, with the IDs of the orders that
+  the settlement pays. While one of them is unpaid, the page says that Golem records the payment.
+  After the webhook, the page shows the plan and any remaining debt.
 - **Webhooks.** Polar delivers `subscription.*`, `order.created`, `order.updated` and `order.paid`
   events to `POST /api/auth/polar/webhooks`. A request without the Standard Webhooks headers gets
   403 before the app reads its body, and a body above 1 MiB gets 413. The handler verifies the
   Standard Webhooks signature with `POLAR_WEBHOOK_SECRET` (403 when it does not match), skips a
   `webhook-id` that it handled before, and stores the subscription in `polar_subscriptions` or the
   order in `polar_orders`. A subscription links the checkout that started it (`checkout_id`) in
-  `polar_checkouts`. A paid order of the settlement product records a settlement instead. A state
+  `polar_checkouts`. A paid order of the settlement product finishes the settlement checkout of its
+  orders in `settlement_checkouts`, and records a settlement instead. A state
   never replaces a state with a later `modified_at`, so a late delivery cannot undo a newer one.
   The app keeps `modified_at` as Polar sends it, with microseconds, and only PostgreSQL compares
   it: a JavaScript `Date` would make two changes within one millisecond equal. Then it sets the
@@ -403,9 +412,13 @@ these is true, and removes it when none is:
 | `unpaidOverage` | the account owes an unpaid order (see [Unpaid orders](#unpaid-orders)) |
 | `openCheckout` | a checkout of the paid product is `open`, and no subscription links it |
 | `paidCheckout` | Polar took the payment of a checkout (`confirmed` or `succeeded`), and no subscription links it |
+| `openSettlement` | a settlement checkout is `open` |
+| `paidSettlement` | Polar took the payment of a settlement checkout (`confirmed`), and the webhook of its settlement order has not come |
 
 A checkout is unfinished from its creation until a subscription webhook links it
-(`checkout_id`), or until Polar reports it `expired` or `failed`. Polar takes the payment of a
+(`checkout_id`), or until Polar reports it `expired` or `failed`. A settlement checkout is
+unfinished until the webhook of its settlement order comes, or until Polar reports it `expired` or
+`failed`; the sweep reads it after its expiry as it reads a checkout of the paid product. Polar takes the payment of a
 checkout for 24 hours, and has no API that closes a checkout earlier or makes it shorter. A
 failed payment makes a `confirmed` checkout `open` again. A job of Polar moves the `open`
 checkouts after their expiry to `expired`, every 15 minutes. Before the expiry, only the checkout

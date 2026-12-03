@@ -118,12 +118,14 @@ export interface OverageSettlement {
 export type CheckoutStatus = "open" | "expired" | "confirmed" | "succeeded" | "failed"
 
 /**
- * A checkout of the paid product that the checkout route created for the account, as the app
- * last saw it.
+ * A checkout that a route of the app created for the account, as the app last saw it: a checkout
+ * of the paid product, or a settlement checkout of the settlement route.
  */
 export interface Checkout {
   readonly checkoutId: string
   readonly accountId: string
+  /** The unpaid orders that a settlement checkout pays; none for a checkout of the paid product. */
+  readonly orderIds?: ReadonlyArray<string>
   /**
    * The status of the checkout at the last read from Polar. The app records `open` when it creates
    * the checkout. While the status is `open` or `confirmed`, the checkout route reads the checkout
@@ -239,10 +241,35 @@ export interface SubscriptionsShape {
     readonly accountId: string
     readonly expiresAt: Date
   }) => Effect.Effect<void, SubscriptionsError>
+  /** Records a settlement checkout of the orders that Polar created now, as `open`. */
+  readonly recordSettlementCheckout: (checkout: {
+    readonly checkoutId: string
+    readonly accountId: string
+    readonly orderIds: ReadonlyArray<string>
+    readonly expiresAt: Date
+  }) => Effect.Effect<void, SubscriptionsError>
   /**
-   * The unfinished checkouts of the account: Polar can still take their payment, or has taken it,
-   * and the app has not recorded the subscription that they started. A checkout is finished when a
-   * subscription webhook links it (`linkCheckout`), or when Polar reports it `expired` or `failed`.
+   * The settlement checkouts of the account that are `open` or `confirmed`, or `succeeded` within
+   * `succeededSince`, by expiry.
+   */
+  readonly settlementCheckouts: (
+    accountId: string,
+    succeededSince: Date
+  ) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
+  /**
+   * Records that Polar has the payment of the settlement checkouts of the account that pay exactly
+   * `orderIds`: the webhook of their settlement order came.
+   */
+  readonly finishSettlementCheckouts: (
+    accountId: string,
+    orderIds: ReadonlyArray<string>
+  ) => Effect.Effect<void, SubscriptionsError>
+  /**
+   * The unfinished checkouts of the account. A checkout of the paid product is unfinished while
+   * Polar can still take its payment, or has taken it and the app has not recorded the subscription
+   * that it started. It is finished when a subscription webhook links it (`linkCheckout`), or when
+   * Polar reports it `expired` or `failed`. A settlement checkout is unfinished while it is `open`
+   * or `confirmed`; the webhook of its settlement order finishes it (`finishSettlementCheckouts`).
    */
   readonly unfinishedCheckouts: (accountId: string) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
   /** Links the checkout of the account to the subscription that it started, which finishes it. */
@@ -257,7 +284,8 @@ export interface SubscriptionsShape {
    */
   readonly checkoutsToRead: (now: Date, readAfter: Date) => Effect.Effect<ReadonlyArray<Checkout>, SubscriptionsError>
   /**
-   * Records the status of the checkout that the app read from Polar at `readAt`; with no status,
+   * Records the status of the checkout, of the paid product or a settlement checkout, that the app
+   * read from Polar at `readAt`; with no status,
    * only the time of a read that failed. A final status (`CheckoutStatus`) stays: Polar answers a
    * read from a replica that can lag, so a later read can report an older status. The caller holds
    * the lock of the account (`withAccountLock`).
@@ -289,7 +317,7 @@ export class Subscriptions extends Context.Service<Subscriptions, SubscriptionsS
 
 /**
  * The tables of the app besides the tables of Better Auth: the subscriptions and their orders,
- * the checkouts of the paid product, the overage settlements that paid unpaid orders, the usage
+ * the checkouts of the paid product, the settlement checkouts, the overage settlements that paid unpaid orders, the usage
  * events of the usage push, the deleted accounts that the cleanup has finished, the deletion holds
  * that the app placed in the registry, and the usage settlements of operators with their history.
  * `Migrations.migrate` creates them; the web app, the usage push and the cleanup only check that
@@ -339,6 +367,16 @@ export const tables = `
   );
   CREATE INDEX IF NOT EXISTS polar_checkouts_unfinished ON polar_checkouts (account_id)
     WHERE subscription_id IS NULL AND status IN ('open', 'confirmed', 'succeeded');
+  CREATE TABLE IF NOT EXISTS settlement_checkouts (
+    checkout_id TEXT PRIMARY KEY,
+    account_id UUID NOT NULL,
+    order_ids TEXT[] NOT NULL,
+    status TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    read_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+  );
+  CREATE INDEX IF NOT EXISTS settlement_checkouts_account ON settlement_checkouts (account_id);
   CREATE TABLE IF NOT EXISTS overage_settlements (
     order_id TEXT PRIMARY KEY,
     account_id UUID NOT NULL,
@@ -396,6 +434,7 @@ export const tableNames: ReadonlyArray<string> = [
   "polar_subscriptions",
   "polar_orders",
   "polar_checkouts",
+  "settlement_checkouts",
   "overage_settlements",
   "polar_webhook_deliveries",
   "usage_events",
@@ -500,20 +539,26 @@ const failure = (error: unknown) =>
 const unfinished = (alias: string) =>
   `${alias}.subscription_id IS NULL AND ${alias}.status IN ('open', 'confirmed', 'succeeded')`
 
+/** The condition of an unfinished settlement checkout in `settlement_checkouts`. */
+const unfinishedSettlement = (alias: string) => `${alias}.status IN ('open', 'confirmed')`
+
 interface CheckoutRow {
   readonly checkout_id: string
   readonly account_id: string
   readonly status: CheckoutStatus
   readonly expires_at: Date
+  readonly order_ids: ReadonlyArray<string> | null
 }
 
-const checkoutColumns = "checkout_id, account_id::text AS account_id, status, expires_at"
+const checkoutColumns = "checkout_id, account_id::text AS account_id, status, expires_at, NULL::text[] AS order_ids"
+const settlementCheckoutColumns = "checkout_id, account_id::text AS account_id, status, expires_at, order_ids"
 
 const fromCheckoutRow = (row: CheckoutRow): Checkout => ({
   checkoutId: row.checkout_id,
   accountId: row.account_id,
   status: row.status,
-  expiresAt: row.expires_at
+  expiresAt: row.expires_at,
+  ...(row.order_ids === null ? {} : { orderIds: row.order_ids })
 })
 
 /** Checks that the tables and their required columns exist, and returns the queries. */
@@ -670,6 +715,11 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
           WHERE ${unfinished("c")}
             AND NOT EXISTS (SELECT 1 FROM deletion_holds h WHERE h.account_id = c.account_id)
          UNION
+         SELECT c.account_id::text AS account_id
+           FROM settlement_checkouts c
+          WHERE ${unfinishedSettlement("c")}
+            AND NOT EXISTS (SELECT 1 FROM deletion_holds h WHERE h.account_id = c.account_id)
+         UNION
          SELECT account_id::text AS account_id FROM deletion_holds WHERE updated_at < $4`,
         [productId, billableStatuses, since, recheckBefore]
       ).pipe(Effect.map((result) => result.rows.map((row) => row.account_id)))
@@ -731,10 +781,42 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
         checkout.expiresAt
       ]).pipe(Effect.asVoid)
 
+    const recordSettlementCheckout = (checkout: {
+      readonly checkoutId: string
+      readonly accountId: string
+      readonly orderIds: ReadonlyArray<string>
+      readonly expiresAt: Date
+    }) =>
+      query(
+        `INSERT INTO settlement_checkouts (checkout_id, account_id, order_ids, status, expires_at)
+         VALUES ($1, $2, $3, 'open', $4)`,
+        [checkout.checkoutId, checkout.accountId, checkout.orderIds, checkout.expiresAt]
+      ).pipe(Effect.asVoid)
+
+    const settlementCheckouts = (accountId: string, succeededSince: Date) =>
+      query<CheckoutRow>(
+        `SELECT ${settlementCheckoutColumns} FROM settlement_checkouts c
+          WHERE c.account_id = $1
+            AND (${unfinishedSettlement("c")} OR (c.status = 'succeeded' AND c.created_at >= $2))
+          ORDER BY c.expires_at`,
+        [accountId, succeededSince]
+      ).pipe(Effect.map((result) => result.rows.map(fromCheckoutRow)))
+
+    const finishSettlementCheckouts = (accountId: string, orderIds: ReadonlyArray<string>) =>
+      query(
+        `UPDATE settlement_checkouts SET status = 'succeeded'
+          WHERE account_id = $1 AND ${unfinishedSettlement("settlement_checkouts")}
+            AND order_ids @> $2 AND order_ids <@ $2`,
+        [accountId, orderIds]
+      ).pipe(Effect.asVoid)
+
     const unfinishedCheckouts = (accountId: string) =>
       query<CheckoutRow>(
         `SELECT ${checkoutColumns} FROM polar_checkouts c WHERE c.account_id = $1 AND ${unfinished("c")}
-          ORDER BY c.expires_at`,
+         UNION ALL
+         SELECT ${settlementCheckoutColumns} FROM settlement_checkouts c
+          WHERE c.account_id = $1 AND ${unfinishedSettlement("c")}
+          ORDER BY expires_at`,
         [accountId]
       ).pipe(Effect.map((result) => result.rows.map(fromCheckoutRow)))
 
@@ -750,16 +832,25 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
         `SELECT ${checkoutColumns} FROM polar_checkouts c
           WHERE ${unfinished("c")} AND c.status IN ('open', 'confirmed') AND c.expires_at <= $1
             AND (c.read_at IS NULL OR c.read_at <= $2)
-          ORDER BY c.expires_at`,
+         UNION ALL
+         SELECT ${settlementCheckoutColumns} FROM settlement_checkouts c
+          WHERE ${unfinishedSettlement("c")} AND c.expires_at <= $1
+            AND (c.read_at IS NULL OR c.read_at <= $2)
+          ORDER BY expires_at`,
         [now, readAfter]
       ).pipe(Effect.map((result) => result.rows.map(fromCheckoutRow)))
 
     const recordCheckoutStatus = (checkoutId: string, status: CheckoutStatus | undefined, readAt: Date) =>
-      query(
-        `UPDATE polar_checkouts SET status = COALESCE($2, status), read_at = $3
-          WHERE checkout_id = $1 AND status NOT IN ('succeeded', 'expired', 'failed')`,
-        [checkoutId, status, readAt]
-      ).pipe(Effect.asVoid)
+      Effect.forEach(
+        ["polar_checkouts", "settlement_checkouts"],
+        (table) =>
+          query(
+            `UPDATE ${table} SET status = COALESCE($2, status), read_at = $3
+              WHERE checkout_id = $1 AND status NOT IN ('succeeded', 'expired', 'failed')`,
+            [checkoutId, status, readAt]
+          ),
+        { discard: true }
+      )
 
     const isDelivered = (webhookId: string) =>
       query("SELECT 1 FROM polar_webhook_deliveries WHERE webhook_id = $1", [webhookId]).pipe(
@@ -824,6 +915,9 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
       pastDue,
       latest,
       recordCheckout,
+      recordSettlementCheckout,
+      settlementCheckouts,
+      finishSettlementCheckouts,
       unfinishedCheckouts,
       linkCheckout,
       checkoutsToRead,
