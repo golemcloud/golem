@@ -11578,6 +11578,7 @@ pub struct HeldCancelRpc {
     inner: Arc<dyn Rpc>,
     cancels: Arc<AtomicUsize>,
     released: Arc<tokio::sync::watch::Sender<bool>>,
+    lost_replies: Arc<AtomicUsize>,
 }
 
 /// The test's handle on a [`HeldCancelRpc`]: it counts the held cancels and releases them.
@@ -11585,6 +11586,7 @@ pub struct HeldCancelRpc {
 pub struct HeldCancels {
     cancels: Arc<AtomicUsize>,
     released: Arc<tokio::sync::watch::Sender<bool>>,
+    lost_replies: Arc<AtomicUsize>,
 }
 
 impl HeldCancels {
@@ -11594,6 +11596,7 @@ impl HeldCancels {
             inner,
             cancels: self.cancels.clone(),
             released: self.released.clone(),
+            lost_replies: self.lost_replies.clone(),
         })
     }
 
@@ -11605,6 +11608,11 @@ impl HeldCancels {
     /// Lets the held cancels, and every later one, through.
     pub fn release(&self) {
         self.released.send_replace(true);
+    }
+
+    /// Loses a successful proof-bearing cancellation reply after the target applied it.
+    pub fn lose_next_reply(&self) {
+        self.lost_replies.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -11624,19 +11632,35 @@ impl Rpc for HeldCancelRpc {
         golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
         WorkerExecutorError,
     > {
-        if matches!(
+        let cancellation = matches!(
             request.operation,
             Some(
                 golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Cancel(
                     _
                 )
             )
-        ) {
+        );
+        if cancellation {
             self.cancels.fetch_add(1, Ordering::SeqCst);
             let mut released = self.released.subscribe();
             let _ = released.wait_for(|released| *released).await;
         }
-        self.inner.relay_awaited_rpc(request).await
+        let result = self.inner.relay_awaited_rpc(request).await;
+        if cancellation
+            && result.is_ok()
+            && self
+                .lost_replies
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+        {
+            Err(WorkerExecutorError::runtime(
+                "Cancellation reply lost after target commit",
+            ))
+        } else {
+            result
+        }
     }
 
     async fn invocation_handle(

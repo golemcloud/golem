@@ -21,7 +21,9 @@ use anyhow::anyhow;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{AgentError, OplogEntry, OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{
+    AgentError, AwaitedRpcRecord, OplogEntry, OplogIndex, OplogPayload, PublicOplogEntry,
+};
 use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
@@ -29,7 +31,8 @@ use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor_test_utils::{
     HeldCancels, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, remove_cached_status_and_result_index,
+    start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -814,13 +817,11 @@ async fn a_replay_opening_dropped_before_session_construction_commits_its_intent
     Ok(())
 }
 
-/// The executor stops after the caller dropped its call and before the target received the
-/// cancel. The caller's invocation did not settle, so its replay sends the cancel again once it
-/// is live, and the target records one request and honours it.
+/// Caller settlement and repeated process loss do not end the outbound cancellation obligation.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn a_restart_before_the_target_got_the_cancel_of_a_dropped_call_sends_it_again(
+async fn a_settled_callers_drop_is_recovered_without_a_store_after_two_restarts(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
@@ -834,18 +835,45 @@ async fn a_restart_before_the_target_got_the_cancel_of_a_dropped_call_sends_it_a
         .await?;
     let dropped = drop_cooperative_call(&executor, &component, "idiom-restart", &held).await?;
     wait_for_cancelled_call(&executor, &dropped.caller).await?;
-    // The recorded terminal awaits settlement, so the replay drains the invocation at its tail.
-    wait_for_finished(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
     assert_eq!(
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
         0,
         "the held cancel never reached the target"
     );
 
-    drop(executor);
+    let fingerprint = executor.agent_fingerprint(&dropped.caller.agent_id).await?;
+    executor.release().await?;
+    remove_cached_status_and_result_index(deps, &context, &dropped.caller, fingerprint).await?;
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while held.count() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert!(!executor.worker_is_loaded(&dropped.caller).await);
+    assert_eq!(executor.instance_load_count(&dropped.caller.agent_id), 0);
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        0
+    );
+    executor.release().await?;
+    remove_cached_status_and_result_index(deps, &context, &dropped.caller, fingerprint).await?;
     let executor = start(deps, &context).await?;
-    // An invocation of the caller runs after its recovery, which settles the open invocation.
-    create_promise(&executor, &component, &dropped.caller_key).await?;
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert!(!executor.worker_is_loaded(&dropped.caller).await);
+    assert_eq!(executor.instance_load_count(&dropped.caller.agent_id), 0);
+    assert!(
+        executor
+            .attached_agent_status(&dropped.caller.agent_id)
+            .await?
+            .awaited_rpc
+            .pending_cancellations
+            .is_empty()
+    );
 
     assert_eq!(
         wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
@@ -868,6 +896,218 @@ async fn a_restart_before_the_target_got_the_cancel_of_a_dropped_call_sends_it_a
     )
     .assert_settled();
     Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn interrupting_a_source_does_not_strand_its_committed_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "idiom-interrupt", &held).await?;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    let blocker = agent_key!("RpcBlockingCounter", "idiom-interrupt-blocker");
+    executor.start_agent(&component.id, blocker.clone()).await?;
+    let promise = create_promise(&executor, &component, &blocker).await?;
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &dropped.caller_key,
+            &key,
+            "await_counter",
+            crate::raw_params(vec!["idiom-interrupt-blocker".to_value(), promise]),
+        )
+        .await?;
+    let blocked = executor
+        .external_invocation_key(&dropped.caller.agent_id, &key, "await_counter")
+        .await?;
+    wait_until_started(&executor, &dropped.caller, &blocked).await?;
+    let loads = executor.instance_load_count(&dropped.caller.agent_id);
+    executor.interrupt(&dropped.caller).await?;
+    assert!(!executor.worker_is_loaded(&dropped.caller).await);
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    assert!(!executor.worker_is_loaded(&dropped.caller).await);
+    assert_eq!(
+        executor.instance_load_count(&dropped.caller.agent_id),
+        loads
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_lost_target_reply_retries_without_duplicate_requests_or_execution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "idiom-lost-reply", &held).await?;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    held.lose_next_reply();
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert!(held.count() >= 2);
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    assert_eq!(
+        executor
+            .stored_oplog(&dropped.callee.agent_id)
+            .await
+            .iter()
+            .filter(
+                |entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. }
+            if invocation_id == &dropped.callee_invocation)
+            )
+            .count(),
+        1
+    );
+    assert_eq!(cancel_ack_count(&executor, &dropped.caller).await?, 1);
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn stalled_source_acknowledgements_do_not_starve_a_new_source_or_queue_repeated_jobs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let mut stalled = Vec::new();
+    for n in 0..4 {
+        let dropped =
+            drop_cooperative_call(&executor, &component, &format!("idiom-stalled-{n}"), &held)
+                .await?;
+        wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+        let gate = executor
+            .gate_after_next_append(&dropped.caller.agent_id, |entry| {
+                matches!(entry, OplogEntry::AwaitedRpc { record: OplogPayload::Inline(record), .. }
+                if matches!(record.as_ref(), AwaitedRpcRecord::Acknowledged { .. }))
+            })
+            .await;
+        let activity = crate::invocation_waits::cancellation_recovery(&dropped.caller.agent_id);
+        stalled.push((dropped, gate, activity));
+    }
+    held.release();
+    for (_, gate, _) in &mut stalled {
+        tokio::time::timeout(OUTCOME_TIMEOUT, gate.entered()).await?;
+    }
+    let baseline: Vec<_> = stalled
+        .iter()
+        .map(|(_, _, activity)| activity.counts())
+        .collect();
+    assert!(baseline.iter().all(|counts| counts[1] == 1));
+    let sent = held.count();
+
+    // The acknowledgements remain held beyond the I/O attempt budget and several rescans.
+    // Timing out their receipts and submitting replacement actor jobs is not safe recovery.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let healthy = drop_cooperative_call(&executor, &component, "idiom-healthy", &held).await?;
+    wait_for_cancel_ack(&executor, &healthy.caller).await?;
+    assert_eq!(
+        wait_for_outcome(&executor, &healthy.callee, healthy.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(held.count(), sent + 1);
+    for ((_, _, activity), expected) in stalled.iter().zip(&baseline) {
+        assert_eq!(
+            activity.counts(),
+            *expected,
+            "a pending actor receipt was resubmitted"
+        );
+    }
+    for (dropped, gate, _) in stalled {
+        gate.release();
+        assert!(
+            executor
+                .attached_agent_status(&dropped.caller.agent_id)
+                .await?
+                .awaited_rpc
+                .pending_cancellations
+                .is_empty()
+        );
+        assert_eq!(cancel_ack_count(&executor, &dropped.caller).await?, 1);
+        assert_eq!(
+            cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+            1
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_cancel_ack(
+    executor: &TestWorkerExecutor,
+    source: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while cancel_ack_count(executor, source).await? == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+async fn cancel_ack_count(
+    executor: &TestWorkerExecutor,
+    source: &OwnedAgentId,
+) -> anyhow::Result<usize> {
+    let mut count = 0;
+    for entry in executor.stored_oplog(&source.agent_id).await {
+        if let OplogEntry::AwaitedRpc { record, .. } = entry
+            && matches!(
+                executor.stored_payload(&source.agent_id, record).await?,
+                AwaitedRpcRecord::Acknowledged { .. }
+            )
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn holding_cancels(held: &HeldCancels) -> TestExecutorOverrides {
