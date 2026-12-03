@@ -32,6 +32,7 @@ use golem_common::model::{AgentFilter, OwnedAgentId, PromiseId, ScanCursor};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_worker_executor::model::public_oplog::LOG_PAGE_CURSOR_QUERY;
 use golem_worker_executor::services::golem_config::ScanBudget;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -652,6 +653,42 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     assert!(
         matches!(&searched, search_oplog_response::Result::Failure(failure) if is_past_end(failure)),
         "expected a stale cursor past the end, got {searched:?}"
+    );
+    Ok(())
+}
+
+/// No search has the query of the recorded-output cursors, so no search hands out a cursor that a
+/// recorded-output read accepts.
+#[test]
+#[timeout("4m")]
+async fn no_search_has_the_query_of_the_recorded_output_cursors(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
+    let worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("GolemHostApi", "log-cursor-query"),
+        )
+        .await?;
+
+    let searched = search_oplog(&executor, &worker_id, None, LOG_PAGE_CURSOR_QUERY, 1).await?;
+    assert!(
+        matches!(&searched, search_oplog_response::Result::Failure(_)),
+        "a search with the query of the recorded-output cursors must be refused, got {searched:?}"
     );
     Ok(())
 }
