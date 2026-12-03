@@ -51,7 +51,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::{assert_api_error, assert_api_status};
-use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
+use integration_tests::registry::{ManualDeployEnv, config_binding, config_entry, grpc_registry};
 use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -624,8 +624,8 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["var1"], json!("value11")),
-                        config_entry(&["var2"], json!("value2")),
+                        config_binding(&["var1"], json!("value11")),
+                        config_binding(&["var2"], json!("value2")),
                     ]),
                     ..Default::default()
                 },
@@ -1840,8 +1840,8 @@ async fn add_new_agent_config_entry_during_update(
             AgentTypeName("ConfigAgent".to_string()),
             AgentTypeProvisionConfigUpdate {
                 config: Some(vec![
-                    config_entry(&["foo"], json!(2)),
-                    config_entry(&["bar"], json!("value")),
+                    config_binding(&["foo"], json!(2)),
+                    config_binding(&["bar"], json!("value")),
                 ]),
                 ..Default::default()
             },
@@ -1877,8 +1877,8 @@ async fn updating_agent_with_invalid_config_entry_fails_with_409(
                 AgentTypeName("ConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        config_entry(&["foo"], json!(2)),
-                        config_entry(&["bar"], json!(1)),
+                        config_binding(&["foo"], json!(2)),
+                        config_binding(&["bar"], json!(1)),
                     ]),
                     ..Default::default()
                 },
