@@ -211,6 +211,11 @@ export interface SignedInPageOptions {
    * settlement of its orders yet.
    */
   readonly settlementPending: boolean
+  /**
+   * When Polar stops taking the payment of an earlier settlement checkout that pays other orders or
+   * another amount than the settlement offers now. Until then, the page offers no settlement.
+   */
+  readonly settlementOpenUntil?: Date | undefined
   readonly cliCommand: string
   /**
    * The monthly usage mode and the usage of an account on the paid, free or default plan;
@@ -270,6 +275,18 @@ const planHero = (options: SignedInPageOptions) => {
         return html`<span class="eyebrow">Your plan</span>
         <h1>Polar has your payment</h1>
         <p class="lead">Golem records the payment within one minute. Reload the page to see your plan.</p>`
+      }
+      if (
+        options.settlementOpenUntil !== undefined &&
+        options.settlement !== undefined &&
+        canSettle(options.plan, options.settlement)
+      ) {
+        return html`<span class="eyebrow">Your plan</span>
+        <h1>Suspended</h1>
+        <p class="alert" role="alert">An earlier checkout for paid overage is open until ${longDateTime.format(options.settlementOpenUntil)} UTC. It is for other invoices or another amount than you owe now, so do not pay it. After that time, settle ${minorUnits(options.settlement.currency, options.settlement.amount)} here.</p>
+        <div class="actions">
+          ${portalForm("Billing history")}
+        </div>`
       }
       if (options.settlement !== undefined && canSettle(options.plan, options.settlement)) {
         return html`<span class="eyebrow">Your plan</span>

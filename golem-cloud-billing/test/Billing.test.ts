@@ -2130,6 +2130,79 @@ describe("Polar billing", () => {
       expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
     })
 
+    it("sends a click in the last hour of the open settlement checkout back to it, and starts no second one", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      upstreams.checkouts.get("polar_c_1")!.expiresAt = new Date(Date.now() + 30 * MINUTE)
+
+      const second = await postSettle(jar)
+
+      expect(second.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_1"))
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+    })
+
+    it("sends no click to an open settlement checkout of orders that the account no longer owes, and starts no second one until Polar expires it", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      const expiresAt = upstreams.checkouts.get("polar_c_1")!.expiresAt
+
+      // Polar collects `order_1` itself, and the account owes `order_2` now.
+      await deliver("order.paid", order(accountId, { ...lastOrder, ...paidLater }))
+      await deliver("order.created", order(accountId, { ...lastOrder, id: "order_2" }))
+      expect(await page(jar)).toContain("Settle $3.45")
+
+      const response = await postSettle(jar)
+
+      const notice = `${baseUrl}/?settlement_open_until=${expiresAt.getTime()}`
+      expect(response.headers.get("location")).toBe(notice)
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+      const html = await page(jar, notice.slice(baseUrl.length))
+      expect(html).toContain(
+        `An earlier checkout for paid overage is open until ${longDateTime.format(expiresAt)} UTC. It is for other invoices or another amount than you owe now, so do not pay it. After that time, settle $3.45 here.`
+      )
+      expect(html).not.toContain(`action="/billing/settle"`)
+
+      upstreams.checkouts.get("polar_c_1")!.status = "expired"
+      const later = await postSettle(jar)
+      expect(later.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_2"))
+      const [, checkout] = upstreams.polarRequests("/v1/checkouts/")
+      expect(checkout!.body).toMatchObject({ metadata: { golem_settled_order_ids: "order_2" } })
+    })
+
+    it("sends no click to an open settlement checkout of another amount than the account owes now", async () => {
+      const { jar, accountId } = await signedIn()
+      await deliver("subscription.active", subscription(accountId))
+      await deliver("subscription.revoked", subscription(accountId, ended))
+      const withCredit = { ...taxedLastOrder(true), applied_balance_amount: -1000, due_amount: 1626 }
+      await deliver("order.created", order(accountId, withCredit))
+      expect(await page(jar)).toContain("Settle $2.39")
+      await postSettle(jar)
+      const expiresAt = upstreams.checkouts.get("polar_c_1")!.expiresAt
+
+      await deliver("order.updated", order(accountId, { ...withCredit, status: "void", modified_at: new Date().toISOString() }))
+      expect(await page(jar)).toContain("Settle $3.86")
+      const response = await postSettle(jar)
+
+      expect(response.headers.get("location")).toBe(`${baseUrl}/?settlement_open_until=${expiresAt.getTime()}`)
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(1)
+    })
+
+    it("starts a new settlement checkout after the webhook of a settlement order that settles nothing", async () => {
+      const { jar, accountId } = await signedIn()
+      await unpaidAfterEnd(accountId)
+      await postSettle(jar)
+      upstreams.checkouts.get("polar_c_1")!.status = "succeeded"
+      await deliver("order.paid", settlementOrder(accountId, { subtotal_amount: 344, net_amount: 344 }))
+      expect(await settledOrders()).toEqual([])
+
+      const response = await postSettle(jar)
+
+      expect(response.headers.get("location")).toBe(upstreams.checkoutUrl("polar_c_2"))
+      expect(upstreams.polarRequests("/v1/checkouts/")).toHaveLength(2)
+    })
+
     it("holds the account while the settlement checkout is open, also after Polar collects the order, until Polar expires it", async () => {
       const { jar, accountId } = await signedIn()
       await unpaidAfterEnd(accountId)
