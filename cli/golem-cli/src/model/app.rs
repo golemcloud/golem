@@ -1876,6 +1876,18 @@ impl Application {
         Path::new(TEMP_DIR)
     }
 
+    pub fn build_size_history(&self) -> PathBuf {
+        self.app_root_dir()
+            .join(self.temp_dir())
+            .join("build-sizes.json")
+    }
+
+    pub fn build_size_cache_dir(&self) -> PathBuf {
+        self.app_root_dir()
+            .join(self.temp_dir())
+            .join("build-size-cache")
+    }
+
     pub fn task_result_marker_dir(&self) -> PathBuf {
         self.temp_dir().join("task-results")
     }

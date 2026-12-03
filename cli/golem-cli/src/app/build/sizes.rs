@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::app::build::task_result_marker::{MeasureComponentSizeMarkerHash, TaskResultMarker};
+use crate::fs;
 use crate::log::log_warn_action;
 use crate::model::app::{Application, BuildComponentSize, BuildPreset, BuildResult};
 use anyhow::Context;
@@ -20,6 +22,7 @@ use golem_size_analysis::gzip::gzip_size;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +31,46 @@ struct StoredSize {
     component_name: ComponentName,
     preset: Vec<BuildPreset>,
     raw_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MeasuredSize {
+    raw_bytes: u64,
+    gzip_bytes: u64,
+}
+
+fn measure(path: &Path, cache_dir: &Path, marker_dir: &Path) -> anyhow::Result<MeasuredSize> {
+    let metadata = fs::metadata(path)?;
+    let marker = TaskResultMarker::new(
+        marker_dir,
+        MeasureComponentSizeMarkerHash {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        },
+    )?;
+    let cache = cache_dir.join(format!(
+        "{}.json",
+        blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex()
+    ));
+    if marker.is_up_to_date() && cache.exists() {
+        match serde_json::from_slice(&fs::read(&cache)?) {
+            Ok(size) => return Ok(size),
+            Err(error) => log_warn_action(
+                "Ignoring",
+                format!("Invalid build size cache at {}: {error}", cache.display()),
+            ),
+        }
+    }
+    marker.result((|| {
+        let bytes = fs::read(path)?;
+        let size = MeasuredSize {
+            raw_bytes: bytes.len() as u64,
+            gzip_bytes: gzip_size(&bytes),
+        };
+        fs::write(&cache, serde_json::to_vec(&size)?)?;
+        Ok(size)
+    })())
 }
 
 /// Records only the artifacts of a fully successful explicit build command.
@@ -53,10 +96,11 @@ pub async fn record(
             (name.clone(), preset, component.wasm())
         })
         .collect::<Vec<_>>();
-    let baseline = application
+    let baseline = application.build_size_history();
+    let cache_dir = application.build_size_cache_dir();
+    let marker_dir = application
         .app_root_dir()
-        .join(application.temp_dir())
-        .join("build-sizes.json");
+        .join(application.task_result_marker_dir());
     let environment = application.environment_name().to_string();
 
     tokio::task::spawn_blocking(move || {
@@ -82,10 +126,10 @@ pub async fn record(
         };
         let mut components = Vec::with_capacity(inputs.len());
         for (component_name, preset, path) in inputs {
-            let bytes = std::fs::read(&path).with_context(|| {
+            let size = measure(&path, &cache_dir, &marker_dir).with_context(|| {
                 format!("Failed to measure {component_name} at {}", path.display())
             })?;
-            let raw_bytes = bytes.len() as u64;
+            let raw_bytes = size.raw_bytes;
             let position = previous.iter().position(|entry| {
                 entry.environment == environment
                     && entry.component_name == component_name
@@ -103,7 +147,7 @@ pub async fn record(
                 component_name,
                 preset,
                 raw_bytes,
-                gzip_bytes: gzip_size(&bytes),
+                gzip_bytes: size.gzip_bytes,
                 delta_bytes,
             };
             let stored = StoredSize {
@@ -120,9 +164,8 @@ pub async fn record(
             components.push(row);
         }
 
-        let directory = baseline.parent().unwrap();
-        std::fs::create_dir_all(directory)
-            .with_context(|| format!("Failed to create {}", directory.display()))?;
+        let directory = fs::parent_or_err(&baseline)?;
+        fs::create_dir_all(directory)?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)
             .with_context(|| format!("Failed to prepare {}", baseline.display()))?;
         serde_json::to_writer(&mut temporary, &previous)
@@ -296,6 +339,90 @@ components:
     }
 
     #[test]
+    async fn build_sizes_cache_measurements_without_caching_deltas() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        manifest(root);
+        let path = root.join("final-optimized.wasm");
+        let original: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &original).unwrap();
+        let app = application(root, &[]);
+        let alpha = names(&["app:alpha"]);
+        let first = record(&app, &alpha).await.unwrap();
+        let cache = std::fs::read_dir(app.build_size_cache_dir())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        let cache_modified = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        let cached = record(&app, &alpha).await.unwrap();
+        assert_eq!(cached.components[0].raw_bytes, 4096);
+        assert_eq!(
+            cached.components[0].gzip_bytes,
+            first.components[0].gzip_bytes
+        );
+        assert_eq!(cached.components[0].delta_bytes, Some(0));
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().modified().unwrap(),
+            cache_modified
+        );
+
+        // A changed artifact of the same length must invalidate its gzip measurement,
+        // including when its modification time moves backwards.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, vec![42; 4096]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified - std::time::Duration::from_secs(60))
+            .unwrap();
+        let changed = record(&app, &alpha).await.unwrap();
+        assert_eq!(changed.components[0].raw_bytes, 4096);
+        assert_eq!(changed.components[0].gzip_bytes, gzip_size(&vec![42; 4096]));
+        assert_ne!(
+            changed.components[0].gzip_bytes,
+            first.components[0].gzip_bytes
+        );
+        assert_eq!(changed.components[0].delta_bytes, Some(0));
+
+        // Length also invalidates the measurement if the timestamp is preserved.
+        let modified = file.metadata().unwrap().modified().unwrap();
+        std::fs::write(&path, vec![42; 5096]).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(
+            record(&app, &alpha).await.unwrap().components[0].delta_bytes,
+            Some(1000)
+        );
+        assert_eq!(
+            record(&app, &alpha).await.unwrap().components[0].delta_bytes,
+            Some(0)
+        );
+        std::fs::remove_file(app.build_size_history()).unwrap();
+        assert_eq!(
+            record(&app, &alpha).await.unwrap().components[0].delta_bytes,
+            None
+        );
+        for invalid in [Some(b"invalid cache".as_slice()), None] {
+            match invalid {
+                Some(bytes) => std::fs::write(&cache, bytes).unwrap(),
+                None => std::fs::remove_file(&cache).unwrap(),
+            }
+            let recovered = record(&app, &alpha).await.unwrap();
+            assert_eq!(recovered.components[0].raw_bytes, 5096);
+            assert_eq!(
+                recovered.components[0].gzip_bytes,
+                gzip_size(&vec![42; 5096])
+            );
+            assert_eq!(recovered.components[0].delta_bytes, Some(0));
+        }
+    }
+
+    #[test]
     async fn build_sizes_failures_and_partial_steps_leave_history_untouched() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -311,7 +438,7 @@ components:
         let app = application(root, &[]);
         let all = names(&["app:alpha", "app:zeta"]);
         record(&app, &all).await.unwrap();
-        let baseline = root.join(app.temp_dir()).join("build-sizes.json");
+        let baseline = app.build_size_history();
         let original = std::fs::read(&baseline).unwrap();
         std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3, 4]).unwrap();
         std::fs::remove_file(root.join("zeta.wasm")).unwrap();
@@ -351,7 +478,7 @@ components:
         let app = application(root, &[]);
         let alpha = names(&["app:alpha"]);
         record(&app, &alpha).await.unwrap();
-        let baseline = root.join(app.temp_dir()).join("build-sizes.json");
+        let baseline = app.build_size_history();
         for invalid in ["invalid JSON", r#"[{"componentName":"app:alpha"}]"#] {
             std::fs::write(&baseline, invalid).unwrap();
             assert_eq!(
