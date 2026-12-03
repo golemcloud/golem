@@ -1403,7 +1403,6 @@ impl TestDsl for TestWorkerExecutor {
                     source = Some(
                         header
                             .source
-                            .clone()
                             .ok_or(FileReadError::InvalidResponse)
                             .and_then(FileReadSource::try_from)
                             .map_err(|error| anyhow!("Invalid file read source: {error}"))?,
