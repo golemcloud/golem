@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
@@ -23,6 +22,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor_test_utils::StoredOplogView;
+use golem_worker_executor_test_utils::{every_shard, every_shard_at};
 use pretty_assertions::assert_eq;
 use std::sync::Mutex;
 use test_r::{test, timeout};
@@ -899,10 +899,7 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
     let mut client = executor.client.clone();
     let assignment = client
         .assign_shards(AssignShardsRequest {
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 1,
-            }],
+            shard_epochs: every_shard_at(1),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -935,7 +932,7 @@ async fn an_await_ends_when_its_owner_loses_the_shard(
     .await;
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,

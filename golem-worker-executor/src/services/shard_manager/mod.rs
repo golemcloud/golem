@@ -838,8 +838,8 @@ impl ShardManagerService for GrpcShardManagerService {
     }
 }
 
-/// Single-shard implementation for local development. Returns a single shard
-/// assignment without contacting a real shard manager.
+/// Implementation for a cluster with one executor and no shard manager. The
+/// executor holds each of the `NUMBER_OF_SHARDS` shards.
 pub struct ShardManagerServiceSingleShard;
 
 #[async_trait]
@@ -851,7 +851,10 @@ impl ShardManagerService for ShardManagerServiceSingleShard {
         _pod_name: Option<String>,
     ) -> Result<ShardAssignment, ShardManagerError> {
         // This adapter has no shard manager to renew against, so its assignment never expires.
-        Ok(ShardAssignment::unexpiring(1, [ShardId::new(0)]))
+        Ok(ShardAssignment::unexpiring(
+            NUMBER_OF_SHARDS,
+            (0..NUMBER_OF_SHARDS as i64).map(ShardId::new),
+        ))
     }
 
     /// No lease to renew, and no expiry to poll against: the loop this service

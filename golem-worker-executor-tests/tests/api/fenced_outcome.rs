@@ -1,4 +1,4 @@
-use super::support::{assign_shard_zero, revoke_shard_zero};
+use super::support::{assign_every_shard, revoke_every_shard};
 use super::*;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::{InvocationRequestKey, ShardEpoch};
@@ -176,9 +176,9 @@ async fn selected_writer_fence(
         prefix
     );
 
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     take_agent_oplog_over_at_epoch(deps, &context, &owned, 2).await?;
-    assign_shard_zero(&executor, 2).await?;
+    assign_every_shard(&executor, 2).await?;
     if failure {
         // The assignment's recovery runs the uncommitted invocation, which traps and fails the
         // agent. Wait for that, so the retry always meets the recorded failure.

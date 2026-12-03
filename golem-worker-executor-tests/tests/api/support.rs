@@ -17,7 +17,6 @@
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, GetAgentWalletRequest, RevokeShardsRequest, assign_shards_response,
     get_agent_wallet_response, revoke_shards_response,
@@ -27,7 +26,7 @@ use golem_common::schema::{FromSchema, SchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::spin_until;
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
-use golem_worker_executor_test_utils::{TestWorkerExecutor, callers};
+use golem_worker_executor_test_utils::{TestWorkerExecutor, callers, every_shard, every_shard_at};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -248,14 +247,14 @@ pub(super) fn promise_id_from_value(value: &SchemaValue) -> PromiseId {
     PromiseId::from_value(value).expect("expected a promise ID returned by the guest")
 }
 
-/// The test executor runs `ShardManagerServiceSingleShard`, so every agent in
-/// these tests lives on shard 0. Moving that one shard moves all of them.
-pub(super) async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
+/// Revokes every shard. The test executor holds each shard, so one revoke takes
+/// every agent of these tests away.
+pub(super) async fn revoke_every_shard(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
     let revoked = executor
         .client
         .clone()
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -268,8 +267,8 @@ pub(super) async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::
     }
 }
 
-/// Hands shard 0 back at `epoch`, so the agents on it are this executor's again.
-pub(super) async fn assign_shard_zero(
+/// Hands every shard back at `epoch`, so every agent is this executor's again.
+pub(super) async fn assign_every_shard(
     executor: &TestWorkerExecutor,
     epoch: u64,
 ) -> anyhow::Result<()> {
@@ -278,10 +277,7 @@ pub(super) async fn assign_shard_zero(
         .clone()
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch,
-            }],
+            shard_epochs: every_shard_at(epoch),
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })

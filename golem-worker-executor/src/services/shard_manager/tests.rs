@@ -1943,3 +1943,19 @@ async fn failed_renewals_back_off_exponentially_and_reset_on_a_grant() {
     );
     assert_eq!(after_grant[5], after_grant[4], "where it stays");
 }
+
+#[test]
+async fn the_single_shard_manager_grants_every_shard_of_the_cluster() {
+    let assignment = ShardManagerServiceSingleShard
+        .register(ENDPOINT, None)
+        .await
+        .unwrap();
+
+    assert_eq!(assignment.number_of_shards, SHARDS);
+    assert_eq!(
+        assignment.shard_id_set(),
+        (0..SHARDS as i64).map(ShardId::new).collect::<HashSet<_>>(),
+        "the only executor holds each shard of the cluster"
+    );
+    assert!(assignment.expires_at.is_none());
+}

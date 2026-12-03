@@ -3415,6 +3415,30 @@ fn make_base_test_config(deps: &WorkerExecutorTestDependencies) -> GolemConfig {
     }
 }
 
+/// Each shard of the cluster. A test executor holds all of them, so a revoke of these shards
+/// takes every agent of the executor away.
+pub fn every_shard() -> Vec<golem_api_grpc::proto::golem::shardmanager::ShardId> {
+    (0..golem_common::model::NUMBER_OF_SHARDS as i64)
+        .map(|value| golem_api_grpc::proto::golem::shardmanager::ShardId { value })
+        .collect()
+}
+
+/// Each shard of the cluster at `epoch`. A push of these entries gives every agent back to the
+/// executor, because a push replaces the full set of shards.
+pub fn every_shard_at(
+    epoch: u64,
+) -> Vec<golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry> {
+    every_shard()
+        .into_iter()
+        .map(
+            |shard_id| golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry {
+                shard_id: Some(shard_id),
+                epoch,
+            },
+        )
+        .collect()
+}
+
 pub fn sqlite_storage_config(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
@@ -33,6 +32,7 @@ use golem_worker_executor_test_utils::{
     WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit_and_overrides,
     start_with_overrides,
 };
+use golem_worker_executor_test_utils::{every_shard, every_shard_at};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -389,10 +389,7 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 1,
-            }],
+            shard_epochs: every_shard_at(1),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -439,7 +436,7 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     assert!(!deletion.is_finished());
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -469,10 +466,7 @@ async fn abandoned_deletion_finishes_after_the_invocation_loop_exits(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 2,
-            }],
+            shard_epochs: every_shard_at(2),
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -511,10 +505,7 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 1,
-            }],
+            shard_epochs: every_shard_at(1),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -578,7 +569,7 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
             } else {
                 let response = retirement_client
                     .revoke_shards(RevokeShardsRequest {
-                        shard_ids: vec![ShardId { value: 0 }],
+                        shard_ids: every_shard(),
                         revision,
                         incarnation_id: TEST_SHARD_MANAGER.to_string(),
                         executor_count: 1,
@@ -633,10 +624,7 @@ async fn shard_retirement_removes_old_owner_without_removing_its_replacement(
         let response = client
             .assign_shards(AssignShardsRequest {
                 executor_count: 1,
-                shard_epochs: vec![ShardEpochEntry {
-                    shard_id: Some(ShardId { value: 0 }),
-                    epoch: cycle as u64 + 2,
-                }],
+                shard_epochs: every_shard_at(cycle as u64 + 2),
                 revision: revision + 1,
                 incarnation_id: TEST_SHARD_MANAGER.to_string(),
             })
@@ -770,16 +758,12 @@ async fn a_revoke_older_than_the_last_delivery_does_not_sweep_agents(
     let owned_agent_id = agent_id.clone();
     assert!(executor.worker_is_loaded(&owned_agent_id).await);
 
-    // The single-shard bootstrap owns shard 0, so this agent is on it.
-    let shard = ShardId { value: 0 };
+    // The bootstrap holds every shard, so a push or a revoke of every shard moves this agent.
     let mut client = executor.client.clone();
     let assigned = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(shard),
-                epoch: 0,
-            }],
+            shard_epochs: every_shard_at(0),
             revision: 5,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -794,7 +778,7 @@ async fn a_revoke_older_than_the_last_delivery_does_not_sweep_agents(
     // manager wants it - but it must change nothing.
     let stale = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![shard],
+            shard_ids: every_shard(),
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -815,7 +799,7 @@ async fn a_revoke_older_than_the_last_delivery_does_not_sweep_agents(
     // ...whereas one at the applied revision does take the shard, and the sweep runs.
     let current = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![shard],
+            shard_ids: every_shard(),
             revision: 5,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -869,15 +853,11 @@ async fn a_delivery_that_raises_a_kept_shards_epoch_gives_its_agents_up(
     let owned_agent_id = agent_id.clone();
     assert!(executor.worker_is_loaded(&owned_agent_id).await);
 
-    // The single-shard bootstrap holds shard 0 at epoch 0, so the agent's oplog asserts epoch 0.
-    let shard = ShardId { value: 0 };
+    // The bootstrap holds every shard at epoch 0, so the agent's oplog asserts epoch 0.
     let mut client = executor.client.clone();
     let push = |epoch: u64, revision: u64| AssignShardsRequest {
         executor_count: 1,
-        shard_epochs: vec![ShardEpochEntry {
-            shard_id: Some(shard),
-            epoch,
-        }],
+        shard_epochs: every_shard_at(epoch),
         revision,
         incarnation_id: TEST_SHARD_MANAGER.to_string(),
     };
@@ -1115,7 +1095,7 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     let mut client = executor.client.clone();
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -1206,7 +1186,7 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     let mut client = executor.client.clone();
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -1233,10 +1213,7 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     let assignment = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 2,
-            }],
+            shard_epochs: every_shard_at(2),
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })

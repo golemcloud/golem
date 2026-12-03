@@ -14,7 +14,6 @@
 
 use anyhow::anyhow;
 use axum::{Router, routing::get};
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, assign_shards_response,
 };
@@ -29,6 +28,7 @@ use golem_worker_executor::services::oplog::OplogError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use golem_worker_executor_test_utils::every_shard_at;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides, take_agent_oplog_over_at_epoch,
@@ -244,10 +244,7 @@ async fn stale_writer_takeover(
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: epoch.0,
-            }],
+            shard_epochs: every_shard_at(epoch.0),
             revision: 1,
             incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
             executor_count: 1,

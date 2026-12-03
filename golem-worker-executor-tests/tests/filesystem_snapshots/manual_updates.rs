@@ -15,11 +15,10 @@
 //! Manual updates of an agent with filesystem snapshots, also while an upload runs.
 
 use super::*;
-use golem_api_grpc::proto::golem::shardmanager::ShardId;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     RevokeShardsRequest, revoke_shards_response,
 };
-use golem_worker_executor_test_utils::Teardown;
+use golem_worker_executor_test_utils::{Teardown, every_shard};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -671,14 +670,13 @@ fn manual_update_target(entry: &OplogEntry) -> Option<ComponentRevision> {
 /// The incarnation of the shard manager that the test executors trust.
 const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
 
-/// Revokes shard 0, the only shard of a test executor. The executor retires its agents for a
-/// lost shard.
-async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
+/// Revokes every shard of a test executor. The executor retires its agents for a lost shard.
+async fn revoke_every_shard(executor: &TestWorkerExecutor) -> anyhow::Result<()> {
     let revoked = executor
         .client
         .clone()
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -738,7 +736,7 @@ async fn a_lost_shard_ends_a_manual_update_that_waits_for_an_upload_without_a_fa
             .await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        revoke_shard_zero(&executor).await?;
+        revoke_every_shard(&executor).await?;
         let owned = agent.owned(&context);
         poll_some(SNAPSHOT_TIMEOUT, "the agent to unload", || async {
             Ok((!executor.worker_is_loaded(&owned).await).then_some(()))
