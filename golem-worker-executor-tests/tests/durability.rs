@@ -2919,6 +2919,12 @@ async fn periodic_snapshot_save_refuses_write_http_and_rpc(
             1,
             "{mode}: the agent keeps its state"
         );
+        // The start loads the instance once; the restart after the refused save loads it again.
+        let loads = executor.instance_load_count(&worker_id.agent_id);
+        assert!(
+            loads >= 2,
+            "{mode}: the refused save restarts the agent before `get`, but it loaded {loads} times"
+        );
         let snapshots = executor
             .get_oplog(&worker_id, OplogIndex::INITIAL)
             .await?

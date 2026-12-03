@@ -461,6 +461,21 @@ async fn snapshot_save_hook_refuses_attachment_constructors(
             0,
             "{mode}: the refused constructor appends no Start record"
         );
+        // The start loads the instance once; the restart after the refused save loads it again.
+        poll_until(
+            SETTLE_TIMEOUT,
+            SNAPSHOT_POLL_INTERVAL,
+            "the restart after the refused save",
+            || async {
+                let now = executor.instance_load_count(&worker.agent_id);
+                Ok(if now >= 2 {
+                    Ok(())
+                } else {
+                    Err(format!("{mode}: {now} instance loads"))
+                })
+            },
+        )
+        .await?;
         executor.delete_worker(&worker).await?;
     }
     Ok(())
