@@ -6,6 +6,7 @@ import {
   Database,
   LockConnection,
   requireColumns,
+  requireReadable,
   requireTables,
   type SchemaError
 } from "./Database.ts"
@@ -605,6 +606,9 @@ const make: Effect.Effect<SubscriptionsShape, SchemaError, Database | Scope.Scop
   Effect.gen(function* () {
     yield* requireTables(tableNames)
     yield* requireColumns(requiredColumns)
+    // The web app and the cleanup read both checkout tables in each query of the unfinished
+    // checkouts of an account.
+    yield* requireReadable(["polar_checkouts", "settlement_checkouts"])
     const { pool } = yield* Database
     // A queue for each account with a caller of `withAccountLock`. A caller that waited for the
     // advisory lock on a connection would hold that connection, and enough callers of one account
