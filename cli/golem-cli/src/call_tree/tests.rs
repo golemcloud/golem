@@ -38,8 +38,9 @@ use golem_common::model::oplog::public_oplog_entry::{
     StartParams,
 };
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, DurableInvocationId, HostRequest, HostRequestGolemRpcInvoke,
-    HostResponse, HostResponseGolemRpcInvocationAccepted, OplogScan, PublicDurableFunctionType,
+    AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
+    HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
+    OplogScan, PublicDurableFunctionType,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -154,26 +155,40 @@ impl Oplog {
     }
 
     fn started(&mut self, invocation_id: Uuid, method_name: &str) -> u64 {
+        self.started_invocation(PublicAgentInvocation::AgentMethodInvocation(
+            AgentMethodInvocationParameters {
+                invocation_id: InvocationId(invocation_id),
+                method_name: method_name.to_string(),
+                function_input: empty_input(),
+                trace_id: TraceId::generate(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: anonymous(),
+            },
+        ))
+    }
+
+    /// The start of an invocation of the tool `tool_name` that a client made on the agent.
+    fn started_external_tool(&mut self, invocation_id: Uuid, tool_name: &str) -> u64 {
+        self.started_invocation(PublicAgentInvocation::ExternalTool(
+            ExternalToolInvocationParameters {
+                invocation_id: InvocationId(invocation_id),
+                tool_name: tool_name.to_string(),
+                command_path: vec![],
+                input: empty_input(),
+                trace_id: TraceId::generate(),
+                trace_states: vec![],
+                invocation_context: vec![],
+                caller: anonymous(),
+            },
+        ))
+    }
+
+    fn started_invocation(&mut self, invocation: PublicAgentInvocation) -> u64 {
         self.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
-                invocation: PublicAgentInvocation::AgentMethodInvocation(
-                    AgentMethodInvocationParameters {
-                        invocation_id: InvocationId(invocation_id),
-                        method_name: method_name.to_string(),
-                        function_input: SchemaValue::Tuple { elements: vec![] }
-                            .into_typed_schema_value()
-                            .unwrap(),
-                        trace_id: TraceId::generate(),
-                        trace_states: vec![],
-                        invocation_context: vec![],
-                        caller: PublicCaller {
-                            original: PublicPrincipal::Anonymous(Empty {}),
-                            immediate: PublicPrincipal::Anonymous(Empty {}),
-                            tokens: vec![],
-                        },
-                    },
-                ),
+                invocation,
                 wallet_pin: PublicInvocationWalletPin {
                     wallet_token: WalletVersionToken {
                         wallet_id_hash: [0; 32],
@@ -196,16 +211,18 @@ impl Oplog {
     }
 
     fn start(&mut self, function_name: &str, owner: Owner, request: TypedSchemaValue) -> u64 {
-        let (invocation_id, observational_owner) = match owner {
+        let (invocation_id, observational_owner, parent_start_index) = match owner {
             Owner::Anchor(anchor) => (
                 Some(DurableInvocationId::new(OplogIndex::from_u64(anchor), 0)),
                 None,
+                None,
             ),
-            Owner::Observed(owner) => (None, Some(OplogIndex::from_u64(owner))),
+            Owner::Observed(owner) => (None, Some(OplogIndex::from_u64(owner)), None),
+            Owner::Scope(parent) => (None, None, Some(OplogIndex::from_u64(parent))),
         };
         self.push(PublicOplogEntry::Start(StartParams {
             timestamp: Timestamp::from(0),
-            parent_start_index: None,
+            parent_start_index,
             function_name: function_name.to_string(),
             invocation_id,
             observational_owner,
@@ -289,6 +306,23 @@ enum Owner {
     Anchor(u64),
     /// The `Start` is a physical call of the custom durable operation that started at this index.
     Observed(u64),
+    /// A host task wrote the `Start` without an invocation ID, in the scope that started at this
+    /// index, as the host does for the tool body of an external tool invocation.
+    Scope(u64),
+}
+
+fn empty_input() -> TypedSchemaValue {
+    SchemaValue::Tuple { elements: vec![] }
+        .into_typed_schema_value()
+        .unwrap()
+}
+
+fn anonymous() -> PublicCaller {
+    PublicCaller {
+        original: PublicPrincipal::Anonymous(Empty {}),
+        immediate: PublicPrincipal::Anonymous(Empty {}),
+        tokens: vec![],
+    }
 }
 
 fn request_key(key: u128) -> InvocationRequestKey {
@@ -1017,4 +1051,60 @@ async fn an_agent_created_again_during_its_step_is_opaque() {
     assert_eq!(tree.root.start_index, None);
     assert_eq!(tree.root.state, CallTreeNodeState::Opaque);
     assert!(tree.root.children.is_empty());
+}
+
+#[test]
+async fn the_calls_of_the_tool_body_of_an_external_tool_invocation_are_in_the_tree() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started_external_tool(invocation, "checkout");
+    let body = oplog.start(
+        GolemEntityInvoke::FQFN,
+        Owner::Scope(started),
+        "tool".to_string().into_typed_schema_value().unwrap(),
+    );
+    oplog.awaited_call(Owner::Anchor(body), billing, "charge", 0x20);
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert!(tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        tree.root.operation,
+        Some(InvocationOperation::tool_operation(&"checkout", &[]))
+    );
+    let [tool] = tree.root.children.as_slice() else {
+        panic!("expected the tool body, got {:?}", tree.root.children);
+    };
+    assert_eq!(
+        (tool.call, tool.start_index, tool.state),
+        (
+            Some(CallTreeCall::Tool),
+            Some(body),
+            CallTreeNodeState::Read
+        )
+    );
+    let children: Vec<_> = tool
+        .children
+        .iter()
+        .map(|child| (child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![(
+            Some(awaited_id(billing, "charge", 0x20).to_string()),
+            CallTreeNodeState::Read
+        )]
+    );
 }

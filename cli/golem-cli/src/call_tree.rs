@@ -358,11 +358,14 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 match &entry.entry {
                     PublicOplogEntry::Start(start) => {
                         // A physical call of a custom durable operation has no invocation ID; its
-                        // observational owner is the `Start` of the operation.
+                        // observational owner is the `Start` of the operation. A call that a host
+                        // task makes, such as the tool body of an external tool invocation, has
+                        // neither; its `parent_start_index` names the scope that it runs in.
                         let Some(parent) = start
                             .invocation_id
                             .map(|id| id.anchor)
                             .or(start.observational_owner)
+                            .or(start.parent_start_index)
                             .and_then(|owner| anchors.get(&owner.as_u64()).copied())
                         else {
                             continue;
