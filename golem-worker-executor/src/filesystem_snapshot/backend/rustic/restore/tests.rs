@@ -46,6 +46,55 @@ use tokio_util::task::AbortOnDropHandle;
 
 use golem_service_base::storage::blob::BlobStorage;
 
+#[cfg(windows)]
+#[test]
+#[timeout("60s")]
+async fn an_empty_unsupported_windows_root_fails_restore_permanently() {
+    use super::destination::ClearHook;
+
+    #[derive(Default)]
+    struct UnsupportedRoot(AtomicBool);
+
+    impl ClearHook for UnsupportedRoot {
+        fn final_root_path(&self, root: &cap_std::fs::Dir) -> Option<Vec<u16>> {
+            assert!(root.entries().unwrap().next().is_none());
+            self.0.store(true, Ordering::SeqCst);
+            Some(r"\\?\UNC\server\share\empty".encode_utf16().collect())
+        }
+    }
+
+    let hook = Arc::new(UnsupportedRoot::default());
+    let into = Scratch::new();
+    let run = super::RestoreRun {
+        backend: crate::filesystem_snapshot::backend::rustic::test_support::backend_of(
+            Arc::new(InMemoryBlobStorage::new()),
+            &new_scope(),
+            STORAGE_CALL_DEADLINE,
+        ),
+        key: key(),
+        name: name("missing"),
+        into: into.path().into(),
+        options: super::restore_options(NonZeroUsize::new(1).unwrap()),
+        hook: hook.clone(),
+    };
+    let failure = run
+        .run()
+        .err()
+        .expect("the root must be refused before loading a repository");
+    assert!(hook.0.load(Ordering::SeqCst));
+    assert_eq!(failure.end, super::RunEnd::Permanent);
+    assert_eq!(
+        failure
+            .failure
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert!(format!("{:#}", failure.failure).contains("only local paths"));
+    assert!(std::fs::read_dir(into.path()).unwrap().next().is_none());
+}
+
 #[test]
 #[timeout("60s")]
 async fn a_shutdown_during_a_restore_gives_stopped_and_clears_nothing() {

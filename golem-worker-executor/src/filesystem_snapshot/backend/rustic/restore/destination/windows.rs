@@ -44,7 +44,7 @@ impl Level {
 pub(super) fn walk(into: &Path, hooks: Hooks<'_>) -> std::io::Result<()> {
     let root = Dir::open_ambient_dir(into, cap_std::ambient_authority())?;
     #[cfg(windows)]
-    require_local_root(&root, into)?;
+    require_local_root(&root, into, hooks)?;
     let device = root.dir_metadata()?.dev();
     let stack = vec![Level::new(root, into.to_path_buf())?];
     match std::iter::repeat(()).try_fold(stack, |stack, ()| step(stack, device, hooks)) {
@@ -137,11 +137,18 @@ pub(super) fn require_local_path(path: &[u16], into: &Path) -> std::io::Result<(
 }
 
 #[cfg(windows)]
-pub(super) fn require_local_root(root: &Dir, into: &Path) -> std::io::Result<()> {
+pub(super) fn require_local_root(root: &Dir, into: &Path, hooks: Hooks<'_>) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
     };
+
+    #[cfg(test)]
+    if let Some(path) = hooks.hook.final_root_path(root) {
+        return require_local_path(&path, into);
+    }
+    #[cfg(not(test))]
+    let _ = hooks;
 
     let mut path = vec![0u16; 32768];
     // SAFETY: root stays open and the buffer holds the supplied number of UTF-16 code units.

@@ -39,6 +39,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 use url::Url;
 use uuid::Uuid;
@@ -104,6 +105,7 @@ pub struct AgentConnection {
     active_target_idempotency_key: Arc<Mutex<Option<IdempotencyKey>>>,
     goal_reached: Arc<AtomicBool>,
     ping_interval: Duration,
+    stop: CancellationToken,
 }
 
 impl AgentConnection {
@@ -139,14 +141,38 @@ impl AgentConnection {
             active_target_idempotency_key,
             goal_reached,
             ping_interval,
+            stop: CancellationToken::new(),
         })
+    }
+
+    pub(super) fn stop_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
+    pub(super) async fn finish_listener(
+        mut handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+        stop: &CancellationToken,
+    ) {
+        if time::timeout(Duration::from_secs(3), &mut handle)
+            .await
+            .is_err()
+        {
+            stop.cancel();
+            if time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 
     /// Creates a new worker connection and every time the connection is dropped tries to
     /// reconnect. If there was an idempotency_key goal, and it has been reached, the loop
     /// exits.
     pub async fn run_forever(self) -> anyhow::Result<()> {
-        while !self.goal_reached.load(Ordering::Acquire) {
+        while !self.stop.is_cancelled() && !self.goal_reached.load(Ordering::Acquire) {
             if let Err(error) = self.run().await
                 && error
                     .downcast_ref::<crate::error::service::ServiceError>()
@@ -185,6 +211,7 @@ impl AgentConnection {
         // Poll both halves in this task, so neither can outlive the connection or keep sending
         // pings after the invocation finishes.
         let result = tokio::select! {
+            () = self.stop.cancelled() => Ok(()),
             error = Self::ping_loop(&mut write, self.ping_interval) => Err(error),
             () = Self::read_loop(
                 &mut read, self.output.clone(), self.active_target_idempotency_key.clone(),
@@ -195,7 +222,8 @@ impl AgentConnection {
         let _ = time::timeout(Duration::from_secs(1), async {
             write.close().await?;
             while let Some(message) = read.next().await {
-                if matches!(message?, Message::Close(_)) {
+                if let message @ Message::Close(_) = message? {
+                    let _ = Self::parse_websocket_message(message);
                     break;
                 }
             }
@@ -514,6 +542,51 @@ mod tests {
     use test_r::test;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[test]
+    async fn trigger_stream_timeout_sends_a_close_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let connection = AgentConnection::new(
+            url,
+            TokenSecret::new(),
+            &ComponentId(Uuid::new_v4()),
+            "test-agent".into(),
+            AgentLogStreamOptions {
+                colors: false,
+                show_timestamp: false,
+                show_level: false,
+                logs_only: false,
+            },
+            false,
+            Format::Json,
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+        .unwrap();
+        let stop = connection.stop_token();
+        let run = tokio::spawn(connection.run_forever());
+        time::timeout(Duration::from_secs(6), async {
+            tokio::join!(AgentConnection::finish_listener(run, &stop), async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(socket).await.unwrap();
+                loop {
+                    match websocket.next().await {
+                        Some(Ok(Message::Close(_))) => break,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        other => {
+                            panic!("expected the trigger listener close handshake, got {other:?}")
+                        }
+                    }
+                }
+                websocket.flush().await.unwrap();
+            });
+        })
+        .await
+        .expect("the trigger timeout must close the socket and finish the listener");
+        assert!(stop.is_cancelled());
+    }
 
     #[test]
     async fn peer_initiated_close_is_acknowledged() {

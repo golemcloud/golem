@@ -72,6 +72,12 @@ pub(super) fn clear_entry(directory: bool, same_device: bool) -> ClearEntry {
 pub(in crate::filesystem_snapshot::backend::rustic) trait ClearHook:
     Send + Sync
 {
+    /// Substitutes the final path of an opened Windows root for validation.
+    #[cfg(windows)]
+    fn final_root_path(&self, _root: &cap_std::fs::Dir) -> Option<Vec<u16>> {
+        None
+    }
+
     /// Runs after the clear removed an entry. An error ends the clear with that error.
     fn after_entry(&self) -> std::io::Result<()> {
         Ok(())
@@ -397,7 +403,16 @@ pub(in crate::filesystem_snapshot::backend::rustic) fn destination_is_valid(
                 }
             },
         )?;
-        windows::require_local_root(&root, into)?;
+        windows::require_local_root(
+            &root,
+            into,
+            Hooks {
+                #[cfg(test)]
+                hook: &NoHook,
+                #[cfg(not(test))]
+                _none: std::marker::PhantomData,
+            },
+        )?;
         root.entries()?.next().transpose()?
     };
     #[cfg(not(windows))]

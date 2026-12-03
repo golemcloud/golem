@@ -483,10 +483,7 @@ async fn execute_write<Adapter: SandboxFilesystemAdapter>(
         };
         let evidence = NonZeroU64::new(completed)
             .map_or(EffectEvidence::NoEffect, EffectEvidence::CompletedPrefix);
-        match decide_write_effect(&generation, &error, evidence, budget)
-            .await
-            .unwrap_or(EffectDecision::Invalidate)
-        {
+        match decide_write_effect(&generation, &error, evidence, budget).await {
             EffectDecision::RetryAfterProvenNoEffect | EffectDecision::RetryUnwrittenSuffix
                 if budget.consume() =>
             {

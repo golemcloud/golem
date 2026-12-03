@@ -141,6 +141,7 @@ mod capabilities {
         super::super::windows::require_local_root(
             &root,
             std::path::Path::new(r"\\server\share\diagnostic-path"),
+            Hooks { hook: &NoHook },
         )
         .unwrap();
     }

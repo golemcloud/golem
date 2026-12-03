@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::effects::{SeedDecision, decide_seed_failure};
 use super::*;
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::host_directories::HostPath;
@@ -534,41 +535,20 @@ pub(super) async fn seed_with_retry<Adapter: SandboxFilesystemAdapter>(
         let mut budget = budget?;
         let outcome = match sandbox.seed(Box::new([entry.clone()])).await {
             Ok(()) => Some(Ok(())),
-            Err(error) => {
-                match decide_write_effect(generation, &error, EffectEvidence::NoEffect, budget)
-                    .await
-                {
-                    Err(source) => Some(Err(classify_startup_error(generation, source))),
-                    Ok(EffectDecision::RetryAfterProvenNoEffect) if budget.consume() => {
-                        match prepare_retry(sandbox, preparation).await {
-                            Ok(()) => None,
-                            Err(failure) => {
-                                tracing::warn!(
-                                    error = %failure,
-                                    "Failed to prepare the retry of an initial-file seed"
-                                );
-                                generation.invalidate();
-                                Some(Err(Error::Sandbox(error.with_cleanup_failure(failure))))
-                            }
-                        }
-                    }
-                    Ok(EffectDecision::ReturnFailure(cause)) => {
-                        Some(Err(classified_error(cause, error)))
-                    }
-                    Ok(EffectDecision::ReclaimCapacityThenRetry) => {
-                        Some(Err(Error::PhysicalCapacity(error)))
-                    }
-                    Ok(
-                        EffectDecision::Invalidate
-                        | EffectDecision::RetryAfterProvenNoEffect
-                        | EffectDecision::RetryUnwrittenSuffix
-                        | EffectDecision::Succeed,
-                    ) => {
+            Err(error) => match decide_seed_failure(generation, error, &mut budget).await {
+                SeedDecision::Retry(error) => match prepare_retry(sandbox, preparation).await {
+                    Ok(()) => None,
+                    Err(failure) => {
+                        tracing::warn!(
+                            error = %failure,
+                            "Failed to prepare the retry of an initial-file seed"
+                        );
                         generation.invalidate();
-                        Some(Err(Error::Sandbox(error)))
+                        Some(Err(Error::Sandbox(error.with_cleanup_failure(failure))))
                     }
-                }
-            }
+                },
+                SeedDecision::Fail(error) => Some(Err(error)),
+            },
         };
         let next = outcome.is_none().then_some(budget);
         Some((outcome, next))

@@ -107,7 +107,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use terminal_size::terminal_size;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -587,7 +587,11 @@ impl AgentCommandHandler {
                     Some(idempotency_key.clone()),
                 )
                 .await?;
-                Some(tokio::spawn(async move { connection.run_forever().await }))
+                let stop = connection.stop_token();
+                Some((
+                    tokio::spawn(async move { connection.run_forever().await }),
+                    stop,
+                ))
             } else {
                 None
             };
@@ -611,10 +615,8 @@ impl AgentCommandHandler {
             )
             .await;
 
-            if let Some(mut handle) = connect_handle.take()
-                && timeout(Duration::from_secs(3), &mut handle).await.is_err()
-            {
-                handle.abort();
+            if let Some((handle, stop)) = connect_handle.take() {
+                AgentConnection::finish_listener(handle, &stop).await;
             }
             return result;
         }
@@ -644,8 +646,10 @@ impl AgentCommandHandler {
                 },
             )
             .await?;
-            Some(tokio::task::spawn(
-                async move { connection.run_forever().await },
+            let stop = connection.stop_token();
+            Some((
+                tokio::task::spawn(async move { connection.run_forever().await }),
+                stop,
             ))
         } else {
             None
@@ -681,8 +685,8 @@ impl AgentCommandHandler {
                 self.with_previous_invocation_failed_hint(error.into(), &agent_id_match)
             })?;
 
-        if let Some(handle) = connect_handle.take() {
-            let _ = timeout(Duration::from_secs(3), handle).await;
+        if let Some((handle, stop)) = connect_handle.take() {
+            AgentConnection::finish_listener(handle, &stop).await;
         }
 
         if trigger {
