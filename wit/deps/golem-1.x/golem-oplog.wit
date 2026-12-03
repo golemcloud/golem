@@ -269,6 +269,12 @@ interface oplog {
         invocation-id: uuid,
     }
 
+    record awaited-rpc-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        record-kind: string,
+    }
+
     /// Parameters of an `invocation-cancel-delivered` entry: the cancel request of the
     /// invocation `invocation-id` was delivered to the agent at this point in the recorded
     /// execution.
@@ -1057,6 +1063,7 @@ interface oplog {
         start-index: oplog-index,
         partial: option<oplog-payload>,
         span-finished: option<span-finished>,
+        awaited-rpc-binding: option<oplog-index>,
     }
 
     record raw-completion-discarded-parameters {
@@ -1079,6 +1086,11 @@ interface oplog {
         timestamp: datetime,
         invocation-id: uuid,
         entity-parent-start-index: option<oplog-index>,
+    }
+
+    record raw-awaited-rpc-parameters {
+        timestamp: datetime,
+        %record: oplog-payload,
     }
 
     /// Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -1476,7 +1488,8 @@ interface oplog {
         /// A request to cancel a running invocation was recorded
         invocation-cancel-requested(invocation-cancel-requested-parameters),
         /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
-        invocation-cancel-delivered(raw-invocation-cancel-delivered-parameters)
+        invocation-cancel-delivered(raw-invocation-cancel-delivered-parameters),
+        awaited-rpc(raw-awaited-rpc-parameters)
     }
 
     variant public-oplog-entry {
@@ -1599,7 +1612,8 @@ interface oplog {
         /// A request to cancel a running invocation was recorded
         invocation-cancel-requested(invocation-cancel-requested-parameters),
         /// The cancel request of an invocation was delivered to the agent at this point in the recorded execution
-        invocation-cancel-delivered(invocation-cancel-delivered-parameters)
+        invocation-cancel-delivered(invocation-cancel-delivered-parameters),
+        awaited-rpc(awaited-rpc-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

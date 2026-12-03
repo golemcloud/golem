@@ -1,0 +1,913 @@
+use super::*;
+use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
+use golem_common::model::oplog::{
+    AwaitedRpcBinding, AwaitedRpcSource, DroppedRpcCancelDisposition,
+};
+use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationRequestKey};
+use test_r::{test, timeout};
+
+struct Fixture {
+    actor: WorkerStateActor<Context>,
+    deps: All<Context>,
+    account: AccountId,
+    lifecycle: Arc<Mutex<WorkerLifecycle>>,
+    oplog: Arc<dyn Oplog>,
+    shutdown: crate::services::shutdown::Shutdown,
+    _tasks: tokio::task::JoinSet<anyhow::Result<()>>,
+    binding: Box<AwaitedRpcBinding>,
+    invocation: AgentInvocation,
+    mode: AgentMode,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_mode(AgentMode::Durable).await
+    }
+
+    async fn with_mode(mode: AgentMode) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let service = Arc::new(
+            PrimaryOplogService::new(
+                Arc::new(ReadCountingIndexedStorage::new()),
+                Arc::new(ReadCountingBlobStorage::new()),
+                0,
+                0,
+                1024,
+                0,
+                RetryConfig::default(),
+            )
+            .await,
+        );
+        let mut config = GolemConfig {
+            key_value_storage: KeyValueStorageConfig::InMemory(KeyValueStorageInMemoryConfig {}),
+            indexed_storage: IndexedStorageConfig::InMemory(IndexedStorageInMemoryConfig {}),
+            scheduler_storage: SchedulerStorageConfig::InMemory(SchedulerStorageInMemoryConfig {}),
+            blob_storage: BlobStorageConfig::InMemory(InMemoryBlobStorageConfig {}),
+            resource_limits: ResourceLimitsConfig::Disabled(ResourceLimitsDisabledConfig {}),
+            ..Default::default()
+        };
+        config.filesystem_storage.mode = FilesystemStorageMode::Temporary;
+        config.engine.enable_fs_cache = false;
+        config.oplog.sweep.enabled = false;
+        config.invocation_results.recent_capacity = 1;
+        config.invocation_results.bloom_bits = 64;
+        config.set_golem_issuer(TEST_ISSUER.parse().unwrap());
+        let shutdown = crate::services::shutdown::Shutdown::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        let bootstrap = ReportBootstrap(service.clone(), Default::default());
+        let (deps, _, _) = crate::create_worker_executor_impl::<Context, _>(
+            config,
+            &bootstrap,
+            tokio::runtime::Handle::current(),
+            &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
+            shutdown.clone(),
+            &mut tasks,
+            golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
+        )
+        .await
+        .unwrap();
+        crate::services::HasShardService::shard_service(&deps).install_unexpiring(
+            1,
+            &HashMap::from([(
+                golem_common::model::ShardId::new(0),
+                golem_common::model::ShardEpoch(0),
+            )]),
+        );
+        let id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(71, 9));
+        let account = AccountId::new();
+        let mut metadata = make_agent_metadata(id.agent_id, account, id.environment_id);
+        metadata.agent_mode = mode;
+        let fingerprint = metadata.fingerprint;
+        let oplog = service
+            .create_fresh(
+                &mut service.lock_lifecycle(&id.agent_id).await,
+                &id,
+                mode,
+                create_test_entry(
+                    id.agent_id,
+                    mode,
+                    ComponentRevision::INITIAL,
+                    id.environment_id,
+                    account,
+                    fingerprint.0,
+                ),
+                metadata,
+                default_last_known_status(),
+                default_execution_status(mode),
+                None,
+            )
+            .await
+            .unwrap();
+        let initial = calculate_last_known_status_for_existing_worker(&deps, &id, mode, None)
+            .await
+            .unwrap();
+        let current = Arc::new(ArcSwap::from_pointee(initial.clone()));
+        let detached = Arc::new(AtomicBool::new(false));
+        let lifecycle = Arc::new(Mutex::new(WorkerLifecycle::unresolved()));
+        let flusher = AgentStatusFlusher::new(
+            id.clone(),
+            fingerprint,
+            false,
+            true,
+            deps.worker_service(),
+            deps.active_agents().status_flush_queue(),
+            Some(initial),
+            current.clone(),
+            detached.clone(),
+            tokio::sync::watch::channel(None).1,
+        );
+        let actor = WorkerStateActor::new(
+            deps.clone(),
+            id.clone(),
+            fingerprint,
+            mode,
+            account,
+            None,
+            oplog.clone(),
+            current,
+            detached,
+            Arc::new(WorkerStatusMetric::new(AgentStatus::Idle)),
+            flusher,
+            Arc::new(AtomicU64::new(0)),
+            lifecycle.clone(),
+        );
+        let request_key = InvocationRequestKey::Internal(IdempotencyKey::fresh());
+        let invocation = AgentInvocation::AgentMethod {
+            idempotency_key: request_key.finalize(id.agent_id, fingerprint, "read").id(),
+            method_name: "read".into(),
+            allow_streams: false,
+            input: SchemaValue::Tuple {
+                elements: vec![SchemaValue::U32(17)],
+            }
+            .try_into()
+            .unwrap(),
+            invocation_context: InvocationContextStack::fresh_rounded(),
+            caller: golem_common::model::caller::Caller::anonymous(),
+            scope_card: None,
+        };
+        let binding = Box::new(AwaitedRpcBinding {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(id.environment_id, &AgentId::from_parts(72, 3)),
+                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+                start_index: OplogIndex::from_u64(5),
+            },
+            target: id,
+            target_fingerprint: fingerprint,
+            request_key,
+            method_name: "read".into(),
+            payload: invocation.clone().into_parts().1.into_stored().1,
+            source_request_digest: [31; 32],
+            logical_streaming_origin: None,
+        });
+        Self {
+            actor,
+            deps,
+            account,
+            lifecycle,
+            oplog,
+            shutdown,
+            _tasks: tasks,
+            binding,
+            invocation,
+            mode,
+        }
+    }
+
+    async fn reserve(&self) -> Result<OplogIndex, WorkerExecutorError> {
+        self.actor
+            .reserve_awaited_rpc(
+                self.binding.clone(),
+                self.lifecycle.clone().lock_owned().await,
+            )
+            .await
+    }
+
+    async fn admit(
+        &self,
+        index: OplogIndex,
+    ) -> Result<Arc<InvocationAdmission>, WorkerExecutorError> {
+        assert_eq!(
+            self.actor.status().await.awaited_rpc.reservations[&self.binding.invocation_id()].index,
+            index
+        );
+        self.actor
+            .begin_invocation_admission(
+                &self.invocation,
+                Some(VerifiedAwaitedRpc {
+                    binding: self.binding.clone(),
+                }),
+            )
+            .await
+    }
+
+    async fn restart(&mut self) {
+        self.actor.stop_handle().stop_and_wait().await.unwrap();
+        let status = calculate_last_known_status_for_existing_worker(
+            &self.deps,
+            &self.binding.target,
+            self.mode,
+            None,
+        )
+        .await
+        .unwrap();
+        let current = Arc::new(ArcSwap::from_pointee(status.clone()));
+        let detached = Arc::new(AtomicBool::new(false));
+        self.lifecycle = Arc::new(Mutex::new(WorkerLifecycle::unresolved()));
+        let flusher = AgentStatusFlusher::new(
+            self.binding.target.clone(),
+            self.binding.target_fingerprint,
+            false,
+            true,
+            self.deps.worker_service(),
+            self.deps.active_agents().status_flush_queue(),
+            Some(status),
+            current.clone(),
+            detached.clone(),
+            tokio::sync::watch::channel(None).1,
+        );
+        self.actor = WorkerStateActor::new(
+            self.deps.clone(),
+            self.binding.target.clone(),
+            self.binding.target_fingerprint,
+            self.mode,
+            self.account,
+            None,
+            self.oplog.clone(),
+            current,
+            detached,
+            Arc::new(WorkerStatusMetric::new(AgentStatus::Idle)),
+            flusher,
+            Arc::new(AtomicU64::new(0)),
+            self.lifecycle.clone(),
+        );
+    }
+
+    async fn close(self) {
+        self.actor.stop_handle().stop_and_wait().await.unwrap();
+        self.oplog.stop_and_wait().await.unwrap();
+        self.shutdown
+            .cancel_and_wait_for_tracked(Duration::from_secs(5))
+            .await;
+    }
+
+    async fn cancel(&self, index: OplogIndex) -> DroppedRpcCancelDisposition {
+        assert_eq!(
+            self.actor.status().await.awaited_rpc.reservations[&self.binding.invocation_id()].index,
+            index
+        );
+        self.actor
+            .cancel_awaited_rpc(
+                VerifiedDroppedRpc {
+                    binding: self.binding.clone(),
+                },
+                self.lifecycle.clone().lock_owned().await,
+            )
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn start(&self, invocation_id: InvocationId) {
+        let (operation, payload) = self
+            .oplog
+            .upload_request(self.invocation.clone().into_parts().1)
+            .await
+            .unwrap();
+        let context = InvocationContextStack::fresh_rounded();
+        self.oplog
+            .add(OplogEntry::AgentInvocationStarted {
+                timestamp: Timestamp::now_utc(),
+                invocation_id,
+                operation: Box::new(operation),
+                payload,
+                trace_id: context.trace_id.clone(),
+                trace_states: context.trace_states.clone(),
+                invocation_context: context.to_oplog_data(),
+                wallet_pin: Box::new(InvocationWalletPin {
+                    wallet_token: WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 0,
+                    },
+                    pinned_card_ids: Vec::new(),
+                    scope_card_id: None,
+                }),
+            })
+            .await
+            .unwrap();
+        self.actor
+            .commit_and_update_state(CommitLevel::Always)
+            .await
+            .unwrap();
+    }
+
+    async fn finish(&self, invocation_id: InvocationId, value: u32, awaits_settlement: bool) {
+        self.start(invocation_id).await;
+        self.oplog
+            .add(OplogEntry::AgentInvocationFinished {
+                timestamp: Timestamp::now_utc(),
+                invocation_id,
+                result: golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                    Box::new(AgentInvocationResult::AgentMethod {
+                        output: SchemaValue::U32(value),
+                    }),
+                )),
+                method_name: Some("read".into()),
+                consumed_fuel: 17,
+                component_revision: ComponentRevision::INITIAL,
+                awaits_settlement,
+            })
+            .await
+            .unwrap();
+        self.actor
+            .commit_and_update_state(CommitLevel::Always)
+            .await
+            .unwrap();
+    }
+
+    async fn append(
+        &self,
+        admission: Arc<InvocationAdmission>,
+    ) -> Result<InvocationAppendOutcome, WorkerExecutorError> {
+        let (operation, payload) = self
+            .oplog
+            .upload_request(self.invocation.clone().into_parts().1)
+            .await
+            .unwrap();
+        let context = InvocationContextStack::fresh_rounded();
+        let entry = OplogEntry::pending_agent_invocation(
+            None,
+            self.binding.invocation_id(),
+            Box::new(operation),
+            payload,
+            context.trace_id.clone(),
+            context.trace_states.clone(),
+            context.to_oplog_data(),
+        );
+        let status = self.actor.repaired_status().await.unwrap();
+        self.actor
+            .append_invocation_if_version(
+                entry,
+                Some(admission),
+                None,
+                self.binding.invocation_id(),
+                status.invocation_results.change_generation(),
+                status.invocation_results.revert_generation(),
+                self.lifecycle.clone().lock_owned().await,
+            )
+            .await
+    }
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_cancellation_before_reservation_survives_reconstruction() {
+    let mut fixture = Fixture::new().await;
+    let before = fixture.oplog.current_oplog_index().await;
+    let (disposition, withdrawn) = fixture
+        .actor
+        .cancel_awaited_rpc(
+            VerifiedDroppedRpc {
+                binding: fixture.binding.clone(),
+            },
+            fixture.lifecycle.clone().lock_owned().await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(disposition, DroppedRpcCancelDisposition::Fenced);
+    assert!(withdrawn.is_empty());
+    let fenced = fixture.oplog.current_oplog_index().await;
+    assert_eq!(fenced, before.next());
+    for restart in [false, true] {
+        if restart {
+            fixture.restart().await;
+        }
+        let reserved = fixture.reserve().await.unwrap();
+        assert_eq!(
+            reserved, fenced,
+            "delayed reserve retains the original fence"
+        );
+        assert_eq!(
+            fixture.cancel(reserved).await,
+            DroppedRpcCancelDisposition::Fenced
+        );
+        assert!(fixture.admit(reserved).await.is_err());
+        assert!(
+            fixture
+                .actor
+                .begin_invocation_admission(&fixture.invocation, None)
+                .await
+                .is_err()
+        );
+        let status = fixture.actor.repaired_status().await.unwrap();
+        assert!(status.pending_invocations.is_empty());
+        assert!(status.running.is_empty());
+        assert!(status.cancel_requests.is_empty());
+        assert_eq!(fixture.oplog.current_oplog_index().await, fenced);
+    }
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_cancellation_cannot_adopt_a_generic_admission() {
+    let fixture = Fixture::new().await;
+    let admission = fixture
+        .actor
+        .begin_invocation_admission(&fixture.invocation, None)
+        .await
+        .unwrap();
+    for pending in [false, true] {
+        if pending {
+            assert!(matches!(
+                fixture.append(admission.clone()).await,
+                Ok(InvocationAppendOutcome::Appended(_))
+            ));
+        }
+        let before = fixture.oplog.current_oplog_index().await;
+        assert!(
+            fixture
+                .actor
+                .cancel_awaited_rpc(
+                    VerifiedDroppedRpc {
+                        binding: fixture.binding.clone()
+                    },
+                    fixture.lifecycle.clone().lock_owned().await,
+                )
+                .await
+                .is_err()
+        );
+        assert!(fixture.reserve().await.is_err());
+        assert_eq!(fixture.oplog.current_oplog_index().await, before);
+        assert!(
+            fixture
+                .actor
+                .status()
+                .await
+                .awaited_rpc
+                .reservations
+                .is_empty()
+        );
+    }
+    drop(admission);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_reservation_waits_for_every_generic_admission_owner() {
+    let fixture = Fixture::new().await;
+    let first = fixture
+        .actor
+        .begin_invocation_admission(&fixture.invocation, None)
+        .await
+        .unwrap();
+    let detached = first.clone();
+    let second = fixture
+        .actor
+        .begin_invocation_admission(&fixture.invocation, None)
+        .await
+        .unwrap();
+    let before = fixture.oplog.current_oplog_index().await;
+    drop(first);
+    assert!(fixture.reserve().await.is_err());
+    drop(second);
+    assert!(
+        fixture.reserve().await.is_err(),
+        "a detached owner can still admit work"
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, before);
+    drop(detached);
+    let reserved = fixture.reserve().await.unwrap();
+    assert_eq!(
+        fixture.reserve().await.unwrap(),
+        reserved,
+        "retry must not append another reservation"
+    );
+    assert!(
+        fixture
+            .actor
+            .begin_invocation_admission(&fixture.invocation, None)
+            .await
+            .is_err()
+    );
+    assert!(fixture.admit(reserved).await.is_ok());
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_observer_retries_keep_the_first_durable_outcome() {
+    let mut fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let admission = fixture.admit(reserved).await.unwrap();
+    let output = AgentInvocationOutput {
+        result: AgentInvocationResult::AgentMethod {
+            output: SchemaValue::U32(47),
+        },
+        consumed_fuel: None,
+        invocation_status: None,
+        component_revision: None,
+        agent_id: None,
+        idempotency_key: None,
+        oplog_index: None,
+        agent_fingerprint: None,
+        background_failure: None,
+    };
+    let observed = fixture
+        .actor
+        .observe_invocation(admission, output.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        observed,
+        InvocationObservation::Observed(Box::new(output.clone()))
+    );
+    let retained = fixture.oplog.current_oplog_index().await;
+    assert_eq!(
+        fixture.cancel(reserved).await,
+        DroppedRpcCancelDisposition::ObserverDetached
+    );
+    let detached = fixture.oplog.current_oplog_index().await;
+    assert!(detached > retained);
+    fixture.restart().await;
+    let mut conflicting = output.clone();
+    conflicting.result = AgentInvocationResult::AgentMethod {
+        output: SchemaValue::U32(91),
+    };
+    let retry = fixture.admit(reserved).await.unwrap();
+    assert_eq!(
+        fixture
+            .actor
+            .observe_invocation(retry, conflicting)
+            .await
+            .unwrap(),
+        InvocationObservation::Observed(Box::new(output.clone()))
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, detached);
+    let status = fixture.actor.repaired_status().await.unwrap();
+    assert_eq!(
+        status.awaited_rpc.reservations[&fixture.binding.invocation_id()]
+            .observation
+            .as_deref(),
+        Some(&output)
+    );
+    assert!(
+        status.pending_invocations.is_empty(),
+        "an observer must not become an invocation"
+    );
+    let cold = calculate_last_known_status_for_existing_worker(
+        &fixture.deps,
+        &fixture.binding.target,
+        AgentMode::Durable,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cold.awaited_rpc, status.awaited_rpc);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_fence_invalidates_previously_verified_admission() {
+    let fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let delayed = fixture.admit(reserved).await.unwrap();
+    fixture
+        .actor
+        .validate_invocation_admission(delayed.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.cancel(reserved).await,
+        DroppedRpcCancelDisposition::Fenced
+    );
+    let fenced = fixture.oplog.current_oplog_index().await;
+    assert!(
+        fixture
+            .actor
+            .validate_invocation_admission(delayed.clone())
+            .await
+            .is_err()
+    );
+    assert!(fixture.append(delayed).await.is_err());
+    assert!(fixture.admit(reserved).await.is_err());
+    assert_eq!(fixture.reserve().await.unwrap(), reserved);
+    assert_eq!(
+        fixture.cancel(reserved).await,
+        DroppedRpcCancelDisposition::Fenced
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, fenced);
+    let status = fixture.actor.repaired_status().await.unwrap();
+    assert!(status.pending_invocations.is_empty());
+    assert!(
+        !status
+            .invocation_results
+            .might_contain(&fixture.binding.invocation_id())
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_admission_before_cancel_is_withdrawn_once() {
+    let fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let admission = fixture.admit(reserved).await.unwrap();
+    assert!(matches!(
+        fixture.append(admission).await,
+        Ok(InvocationAppendOutcome::Appended(_))
+    ));
+    assert_eq!(
+        fixture.cancel(reserved).await,
+        DroppedRpcCancelDisposition::Withdrawn
+    );
+    let withdrawn = fixture.oplog.current_oplog_index().await;
+    assert_eq!(
+        fixture.cancel(reserved).await,
+        DroppedRpcCancelDisposition::Withdrawn
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, withdrawn);
+    assert!(fixture.admit(reserved).await.is_err());
+    assert!(
+        fixture
+            .actor
+            .repaired_status()
+            .await
+            .unwrap()
+            .pending_invocations
+            .is_empty()
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_ephemeral_withdrawal_includes_the_unstarted_constructor() {
+    use crate::worker::invocation_loop::{EphemeralStart, ephemeral_start_decision};
+
+    for started in [false, true] {
+        let mut fixture = Fixture::with_mode(AgentMode::Ephemeral).await;
+        let constructor = InvocationId::constructor(fixture.binding.target_fingerprint);
+        let invocation = AgentInvocation::AgentInitialization {
+            idempotency_key: constructor,
+            input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
+            invocation_context: InvocationContextStack::fresh_rounded(),
+            caller: golem_common::model::caller::Caller::anonymous(),
+        };
+        let (operation, payload) = fixture
+            .oplog
+            .upload_request(invocation.into_parts().1)
+            .await
+            .unwrap();
+        let context = InvocationContextStack::fresh_rounded();
+        fixture
+            .oplog
+            .add(OplogEntry::pending_agent_invocation(
+                None,
+                constructor,
+                Box::new(operation),
+                payload,
+                context.trace_id.clone(),
+                context.trace_states.clone(),
+                context.to_oplog_data(),
+            ))
+            .await
+            .unwrap();
+        let reserved = fixture.reserve().await.unwrap();
+        let admission = fixture.admit(reserved).await.unwrap();
+        assert!(matches!(
+            fixture.append(admission).await,
+            Ok(InvocationAppendOutcome::Appended(_))
+        ));
+        if started {
+            fixture.oplog.add(OplogEntry::restart()).await.unwrap();
+            fixture
+                .actor
+                .commit_and_update_state(CommitLevel::Always)
+                .await
+                .unwrap();
+        }
+        let (disposition, withdrawn) = fixture
+            .actor
+            .cancel_awaited_rpc(
+                VerifiedDroppedRpc {
+                    binding: fixture.binding.clone(),
+                },
+                fixture.lifecycle.clone().lock_owned().await,
+            )
+            .await
+            .unwrap();
+        let expected = if started {
+            DroppedRpcCancelDisposition::Requested
+        } else {
+            DroppedRpcCancelDisposition::Withdrawn
+        };
+        assert_eq!(disposition, expected);
+        let status = fixture.actor.repaired_status().await.unwrap();
+        if started {
+            assert!(withdrawn.is_empty());
+            assert_eq!(status.pending_invocations.len(), 2);
+            assert!(
+                status
+                    .cancel_requests
+                    .contains_key(&fixture.binding.invocation_id())
+            );
+        } else {
+            assert_eq!(
+                withdrawn,
+                vec![constructor, fixture.binding.invocation_id()]
+            );
+            assert!(status.pending_invocations.is_empty());
+            assert_eq!(
+                ephemeral_start_decision(&status, &constructor, Timestamp::now_utc()),
+                EphemeralStart::Withdrawn
+            );
+        }
+        let committed = fixture.oplog.current_oplog_index().await;
+        fixture.restart().await;
+        assert_eq!(fixture.cancel(reserved).await, expected);
+        assert_eq!(fixture.oplog.current_oplog_index().await, committed);
+        if !started {
+            let status = fixture.actor.repaired_status().await.unwrap();
+            assert!(status.pending_invocations.is_empty());
+            assert_eq!(
+                ephemeral_start_decision(&status, &constructor, Timestamp::now_utc()),
+                EphemeralStart::Withdrawn
+            );
+        }
+        fixture.close().await;
+    }
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_admission_is_not_reusable_across_actor_reconstruction() {
+    let mut fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let old = fixture.admit(reserved).await.unwrap();
+    fixture.restart().await;
+    let current = fixture.admit(reserved).await.unwrap();
+    assert!(fixture.append(old.clone()).await.is_err());
+    drop(old);
+    assert!(matches!(
+        fixture.append(current).await,
+        Ok(InvocationAppendOutcome::Appended(_))
+    ));
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_observation_defers_to_a_concurrently_admitted_invocation() {
+    let fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let observer = fixture.admit(reserved).await.unwrap();
+    let owner = fixture.admit(reserved).await.unwrap();
+    assert!(matches!(
+        fixture.append(owner).await,
+        Ok(InvocationAppendOutcome::Appended(_))
+    ));
+    let before = fixture.oplog.current_oplog_index().await;
+    let output = AgentInvocationOutput {
+        result: AgentInvocationResult::AgentMethod {
+            output: SchemaValue::U32(999),
+        },
+        consumed_fuel: None,
+        invocation_status: None,
+        component_revision: None,
+        agent_id: None,
+        idempotency_key: None,
+        oplog_index: None,
+        agent_fingerprint: None,
+        background_failure: None,
+    };
+    assert_eq!(
+        fixture
+            .actor
+            .observe_invocation(observer, output)
+            .await
+            .unwrap(),
+        InvocationObservation::UseOwnInvocation
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, before);
+    assert!(
+        fixture
+            .actor
+            .repaired_status()
+            .await
+            .unwrap()
+            .awaited_rpc
+            .reservations[&fixture.binding.invocation_id()]
+            .observation
+            .is_none()
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_observation_defers_to_an_evicted_invocation_result() {
+    let fixture = Fixture::new().await;
+    let reserved = fixture.reserve().await.unwrap();
+    let observer = fixture.admit(reserved).await.unwrap();
+    let owner = fixture.admit(reserved).await.unwrap();
+    assert!(matches!(
+        fixture.append(owner).await,
+        Ok(InvocationAppendOutcome::Appended(_))
+    ));
+    let id = fixture.binding.invocation_id();
+    fixture.finish(id, 47, false).await;
+    for value in [19, 83, 5] {
+        fixture
+            .finish(InvocationId(uuid::Uuid::new_v4()), value, false)
+            .await;
+    }
+    let status = fixture.actor.repaired_status().await.unwrap();
+    assert!(!status.invocation_results.contains_key(&id));
+    assert!(status.invocation_results.might_contain(&id));
+    let before = fixture.oplog.current_oplog_index().await;
+    let output = AgentInvocationOutput {
+        result: AgentInvocationResult::AgentMethod {
+            output: SchemaValue::U32(999),
+        },
+        consumed_fuel: None,
+        invocation_status: None,
+        component_revision: None,
+        agent_id: None,
+        idempotency_key: None,
+        oplog_index: None,
+        agent_fingerprint: None,
+        background_failure: None,
+    };
+    assert_eq!(
+        fixture
+            .actor
+            .observe_invocation(observer, output)
+            .await
+            .unwrap(),
+        InvocationObservation::UseOwnInvocation
+    );
+    assert_eq!(fixture.oplog.current_oplog_index().await, before);
+    assert!(
+        fixture
+            .actor
+            .repaired_status()
+            .await
+            .unwrap()
+            .awaited_rpc
+            .reservations[&id]
+            .observation
+            .is_none()
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_cancellation_distinguishes_running_settling_and_final_work() {
+    for (terminal, expected) in [
+        (None, DroppedRpcCancelDisposition::Requested),
+        (Some(true), DroppedRpcCancelDisposition::Requested),
+        (Some(false), DroppedRpcCancelDisposition::Finished),
+    ] {
+        let mut fixture = Fixture::new().await;
+        let reserved = fixture.reserve().await.unwrap();
+        let admission = fixture.admit(reserved).await.unwrap();
+        assert!(matches!(
+            fixture.append(admission).await,
+            Ok(InvocationAppendOutcome::Appended(_))
+        ));
+        let id = fixture.binding.invocation_id();
+        if let Some(awaits_settlement) = terminal {
+            fixture.finish(id, 47, awaits_settlement).await;
+            for value in [19, 83, 5] {
+                fixture
+                    .finish(InvocationId(uuid::Uuid::new_v4()), value, false)
+                    .await;
+            }
+            assert!(
+                !fixture
+                    .actor
+                    .repaired_status()
+                    .await
+                    .unwrap()
+                    .invocation_results
+                    .contains_key(&id)
+            );
+        } else {
+            fixture.start(id).await;
+        }
+        assert_eq!(fixture.cancel(reserved).await, expected);
+        let committed = fixture.oplog.current_oplog_index().await;
+        let status = fixture.actor.repaired_status().await.unwrap();
+        assert_eq!(
+            status.cancel_requests.contains_key(&id),
+            expected == DroppedRpcCancelDisposition::Requested
+        );
+        fixture.restart().await;
+        assert_eq!(fixture.cancel(reserved).await, expected);
+        assert_eq!(fixture.oplog.current_oplog_index().await, committed);
+        fixture.close().await;
+    }
+}

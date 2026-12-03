@@ -127,6 +127,14 @@ fn launch_target(
 
 #[async_trait]
 pub trait WorkerProxy: Send + Sync {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerProxyError,
+    >;
+
     async fn invocation_handle(
         &self,
         request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -429,6 +437,34 @@ impl RemoteWorkerProxy {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl WorkerProxy for RemoteWorkerProxy {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerProxyError,
+    > {
+        use golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result as RelayResult;
+        let response = self
+            .worker_service_client
+            .call("relay_awaited_rpc", move |client| {
+                Box::pin(client.relay_awaited_rpc(request))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            Some(RelayResult::Failure(error)) => Err(WorkerProxyError::InternalError(
+                error
+                    .try_into()
+                    .unwrap_or_else(WorkerExecutorError::unknown),
+            )),
+            Some(result) => Ok(result),
+            None => Err(WorkerProxyError::InternalError(
+                WorkerExecutorError::unknown("Empty awaited RPC relay response"),
+            )),
+        }
+    }
+
     async fn invocation_handle(
         &self,
         request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -1486,6 +1522,12 @@ mod tests {
         type InvokeAgentSessionStream =
             Pin<Box<dyn Stream<Item = Result<InvocationResponse, Status>> + Send + 'static>>;
 
+        unimplemented_rpc!(
+            relay_awaited_rpc,
+            golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+            golem_api_grpc::proto::golem::worker::AwaitedRpcRelayResponse
+        );
+
         async fn launch_new_worker(
             &self,
             request: Request<LaunchNewWorkerRequest>,
@@ -1616,22 +1658,33 @@ mod tests {
                                 agent_id: start_agent_id(&start),
                                 idempotency_key: Some(accepted_invocation_id().into()),
                                 component_revision: Some(0),
-                                attachment_id: (!self.joined_origin_observer)
+                                attachment_id: (start.allow_streams
+                                    && !self.joined_origin_observer)
                                     .then(|| uuid::Uuid::from_u128(17).into()),
-                                attempt_id: (!self.joined_origin_observer)
+                                attempt_id: (start.allow_streams && !self.joined_origin_observer)
                                     .then_some(start.attempt_id)
                                     .flatten(),
-                                epoch: if self.joined_origin_observer { 0 } else { 7 },
+                                epoch: if !start.allow_streams || self.joined_origin_observer {
+                                    0
+                                } else {
+                                    7
+                                },
                                 stream_mappings: start.durable_input_mappings.clone(),
-                                environment_id: start.environment_id,
-                                callee_fingerprint: start.expected_callee_fingerprint,
+                                environment_id: start
+                                    .allow_streams
+                                    .then_some(start.environment_id)
+                                    .flatten(),
+                                callee_fingerprint: start
+                                    .allow_streams
+                                    .then_some(start.expected_callee_fingerprint)
+                                    .flatten(),
                                 method_name: start.method_name.clone(),
                                 joined_origin_observer: self.joined_origin_observer,
                                 ..Default::default()
                             },
                         )),
                     };
-                    if self.joined_origin_observer {
+                    if !start.allow_streams || self.joined_origin_observer {
                         let result = InvocationResponse {
                             response: Some(invocation_response::Response::Result(
                                 InvocationSessionResult {
@@ -2522,6 +2575,7 @@ mod tests {
             vec![],
             &AuthCtx::System,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2530,6 +2584,114 @@ mod tests {
             *expected_callee_fingerprints.lock().unwrap(),
             vec![Some(fingerprint.0.into()); 3]
         );
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn proof_scalar_transport_loss_returns_to_retry_without_losing_the_binding() {
+        use golem_common::model::oplog::{AwaitedRpcProof, AwaitedRpcSource, OplogIndex};
+        let service = FlakyWorkerService::default();
+        let requests = service.streaming_requests.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    WorkerServiceServer::new(service)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Gzip),
+                )
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let rpc = RemoteInvocationRpc::new(
+            Arc::new(RemoteWorkerProxy::new(&WorkerServiceGrpcConfig {
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            })),
+            Arc::new(ShardServiceDefault::new()),
+        );
+        let caller = AgentId::from_parts(7, 5);
+        let target = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 6));
+        let fingerprint = AgentFingerprint::new();
+        let key = IdempotencyKey::fresh();
+        let proof = AwaitedRpcProof {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(target.environment_id, &caller),
+                fingerprint: AgentFingerprint::new(),
+                start_index: OplogIndex::from_u64(12),
+            },
+            binding_index: OplogIndex::from_u64(19),
+            source_epoch: golem_common::model::ShardEpoch(0),
+        };
+        let stack = InvocationContextStack::fresh();
+        for attempt in 0..3 {
+            let result = rpc
+                .invoke_and_await(
+                    ResolvedTarget::existing(target.clone()),
+                    Some(key.clone()),
+                    InvocationFreshnessDisposition::MayExist,
+                    (attempt != 2).then_some(fingerprint),
+                    "run".into(),
+                    SchemaValue::Tuple {
+                        elements: vec![SchemaValue::U64(73)],
+                    },
+                    AccountId::new(),
+                    &caller,
+                    &[],
+                    stack.clone(),
+                    &Caller::anonymous(),
+                    vec![],
+                    &AuthCtx::System,
+                    None,
+                    Some(proof.clone()),
+                )
+                .await;
+            match attempt {
+                0 => assert!(
+                    matches!(
+                        result,
+                        Err(crate::services::rpc::RpcError::RemoteInternalError { .. })
+                    ),
+                    "{result:?}"
+                ),
+                1 => assert_eq!(result.unwrap(), SchemaValue::U64(42)),
+                _ => assert!(
+                    matches!(
+                        result,
+                        Err(crate::services::rpc::RpcError::ProtocolError { .. })
+                    ),
+                    "{result:?}"
+                ),
+            }
+            assert_eq!(requests.lock().unwrap().len(), (attempt + 1).min(2));
+        }
+        let recorded = requests.lock().unwrap().clone();
+        assert_eq!(
+            recorded[0], recorded[1],
+            "repair retains the complete bound Start"
+        );
+        let Some(invocation_request::Request::Start(start)) = &recorded[1].request else {
+            panic!("expected Start")
+        };
+        assert_eq!(start.awaited_rpc_proof, Some(proof.into()));
+        assert_eq!(
+            start.expected_callee_fingerprint,
+            Some(fingerprint.0.into())
+        );
+        assert!(!start.allow_streams);
+        assert!(
+            start.attempt_id.is_none()
+                && start.origin_invocation.is_none()
+                && start.constructor.is_none()
+        );
+        let _ = shutdown.send(());
+        server.await.unwrap();
     }
 
     #[test]
@@ -2653,6 +2815,7 @@ mod tests {
                 &golem_common::model::caller::Caller::anonymous(),
                 Vec::new(),
                 &AuthCtx::System,
+                None,
                 None,
             )
             .await;

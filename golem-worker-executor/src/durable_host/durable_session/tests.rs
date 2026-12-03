@@ -3545,6 +3545,16 @@ impl Rpc for AttachedProducerRpc {
         Ok(())
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        unreachable!("test RPC only serves attached stream segments")
+    }
+
     async fn invocation_handle(
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
@@ -3680,6 +3690,7 @@ impl Rpc for AttachedProducerRpc {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<golem_common::base_model::card::ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         unreachable!("test RPC only serves attached stream segments")
     }

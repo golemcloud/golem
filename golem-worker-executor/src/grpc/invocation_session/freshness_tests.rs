@@ -63,6 +63,8 @@ use std::collections::BTreeMap;
 use std::task::Poll;
 use test_r::test;
 
+mod awaited_origin_race;
+
 mod retained_admission {
     use super::*;
     use crate::Bootstrap;
@@ -98,7 +100,7 @@ mod retained_admission {
     use std::sync::Arc;
     use test_r::test;
 
-    struct RetainedStartBootstrap(Component);
+    pub(super) struct RetainedStartBootstrap(pub(super) Component);
 
     impl Bootstrap<Context> for RetainedStartBootstrap {
         fn create_additional_deps(&self, _: Arc<dyn RegistryService>) -> NoAdditionalDeps {
@@ -1125,6 +1127,20 @@ fn same_origin_stream_join_preserves_execution_and_authority_checks() {
     assert_eq!(
         same_origin_stream_invocation(&original, &original),
         Ok(true)
+    );
+    let mut proof_retry = fork.clone();
+    proof_retry.awaited_rpc_proof = Some(golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
+        source_environment_id: request.environment_id,
+        source_agent_id: super::request::start_agent_id(&request),
+        source_fingerprint: Some(uuid::Uuid::from_u128(91).into()),
+        start_index: 7,
+        binding_index: 13,
+        source_epoch: 29,
+    });
+    assert_eq!(
+        same_origin_stream_invocation(&original, &build(&proof_retry)),
+        Ok(true),
+        "evidence pointers do not change the retained execution configuration"
     );
     let mut unreadable = original.clone();
     unreadable.invocation.execution_config = vec![99];

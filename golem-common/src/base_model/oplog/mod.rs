@@ -50,7 +50,7 @@ mod raw_imports {
     pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
-    pub use crate::model::oplog::payload;
+    pub use crate::model::oplog::{AwaitedRpcRecord, payload};
 
     pub use crate::model::oplog::raw_types::*;
     pub use crate::model::retry_policy::{NamedRetryPolicy, RetryPolicyState};
@@ -185,6 +185,7 @@ oplog_entry! {
             start_index: OplogIndex,
             partial: Option<payload::OplogPayload<payload::HostResponse>>,
             span_finished: Option<SpanFinished>,
+            awaited_rpc_binding: Option<OplogIndex>,
         }
         public {
             start_index: OplogIndex,
@@ -1139,6 +1140,20 @@ oplog_entry! {
         }
         public {
             invocation_id: InvocationId,
+        }
+    },
+    /// Internal preparation and protection of an awaited RPC. Public rendering omits the proof
+    /// and the bound authority and input; the raw record remains available to recovery.
+    AwaitedRpc {
+        hint: true
+        wit_raw_type: "raw-awaited-rpc-parameters"
+        wit_public_type: "awaited-rpc-parameters"
+        raw {
+            record: payload::OplogPayload<AwaitedRpcRecord>,
+        }
+        public {
+            invocation_id: InvocationId,
+            record_kind: String,
         }
     },
     /// Marks where the cancel request of the invocation `invocation_id` was delivered to the

@@ -228,6 +228,7 @@ impl DroppedCall {
             start_index: self.start_idx,
             partial,
             span_finished,
+            awaited_rpc_binding: None,
         };
         self.notify_span_closed();
         oplog.add(cancelled).await?;
@@ -988,6 +989,7 @@ pub(super) mod tests {
                     start_index: send_index,
                     partial: None,
                     span_finished: Some(close.clone()),
+                    awaited_rpc_binding: None,
                 }
             } else {
                 OplogEntry::End {

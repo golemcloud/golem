@@ -25,9 +25,10 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
    transport retry, individual call repair) share one idempotency key derived from the caller's
    invocation key and the durable call's own `Start` index (`derive_idempotency_key`);
    the target persists one invocation and one
-   result. Attempts are not executions. This persistence rule applies to RPCs that execute: a
-   settled read-only cache hit or coalesced follower returns the shared cached result without a
-   separate target invocation, result, or alias. A trigger admits with `requires_own_record`
+   result. Attempts are not executions. A proof-bearing awaited read-only cache hit or coalesced
+   follower records an `AwaitedRpcRecord::Observed` receipt with its exact output, not a separate
+   invocation. Other observations return the shared cached result without a separate target
+   invocation, result, or alias. A trigger admits with `requires_own_record`
    and skips the cache hit: its handle observes the target invocation by its ID, so the target
    must record it.
 

@@ -77,6 +77,11 @@ pub struct RecoveryTicket(u64);
 
 #[async_trait]
 pub trait ShardManagerService: Send + Sync {
+    async fn get_live_shard_epoch(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError>;
+
     /// Registers this executor and returns the shard assignment the manager
     /// granted it.
     async fn register(
@@ -758,6 +763,13 @@ fn renewal_interval_for(expires_at: Option<Instant>, now: Instant) -> RenewalDel
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl ShardManagerService for GrpcShardManagerService {
+    async fn get_live_shard_epoch(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        self.client.get_live_shard_epoch(shard_id).await
+    }
+
     fn check_registration(&self) -> Result<(), ShardManagerError> {
         match self.registration_failure.borrow().as_ref() {
             Some(error) => Err(error.clone()),
@@ -860,6 +872,13 @@ pub struct ShardManagerServiceSingleShard;
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl ShardManagerService for ShardManagerServiceSingleShard {
+    async fn get_live_shard_epoch(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        Ok((shard_id == ShardId::new(0)).then_some(ShardEpoch(0)))
+    }
+
     async fn register(
         &self,
         _endpoint: ExecutorEndpoint,

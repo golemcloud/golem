@@ -336,6 +336,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::Revert { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SecretStandInCreated { .. }

@@ -246,6 +246,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     expected_callee_fingerprint: Option<AgentFingerprint>,
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
+    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
 ) -> RpcTask {
     let first_dispatch = Arc::new(std::sync::atomic::AtomicBool::new(
         initial_freshness_disposition == InvocationFreshnessDisposition::KnownFresh,
@@ -287,6 +288,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
         let target_activation = target_activation.clone();
         let config = config.clone();
         let scope_card = scope_card.clone();
+        let awaited_rpc_proof = awaited_rpc_proof.clone();
         let remote = remote.clone();
         let freshness_disposition = take_dispatch_freshness(&first_dispatch);
         async move {
@@ -329,6 +331,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 config,
                 &auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             );
             let result = match &remote {
                 Some(remote) => remote.remote_wait(invocation).await,
@@ -422,6 +425,8 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    caller: Caller,
+    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -457,7 +462,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         input,
         ctx.created_by(),
         *ctx.agent_id(),
-        ctx.outgoing_caller(),
+        caller,
         env,
         config,
         ctx.clone_as_inherited_stack(span_id),
@@ -467,6 +472,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         expected_callee_fingerprint,
         initial_freshness_disposition,
         scope_card,
+        awaited_rpc_proof,
     )
 }
 
@@ -541,11 +547,12 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    caller: Caller,
+    awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
     let agent_id = *ctx.agent_id();
-    let caller = ctx.outgoing_caller();
     let stack = ctx.clone_as_inherited_stack(span_id);
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(
@@ -607,6 +614,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                         config,
                         &auth_ctx,
                         scope_card,
+                        awaited_rpc_proof,
                     ),
                 )
                 .await

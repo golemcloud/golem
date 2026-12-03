@@ -61,6 +61,7 @@ service WorkerExecutor {
   rpc ResolveRevertLastInvocations(ResolveRevertLastInvocationsRequest) returns (ResolveRevertLastInvocationsResponse);
   rpc RevertWorker(RevertWorkerRequest) returns (RevertWorkerResponse);
   rpc CancelInvocation(CancelInvocationRequest) returns (CancelInvocationResponse);
+  rpc RelayAwaitedRpc(golem.worker.AwaitedRpcRelayRequest) returns (golem.worker.AwaitedRpcRelayResponse);
   rpc GetInvocation(GetInvocationRequest) returns (GetInvocationResponse);
   rpc ListInvocations(ListInvocationsRequest) returns (ListInvocationsResponse);
   rpc LookupInvocations(LookupInvocationsRequest) returns (LookupInvocationsResponse);

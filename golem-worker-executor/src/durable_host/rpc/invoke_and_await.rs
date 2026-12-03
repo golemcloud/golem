@@ -23,10 +23,11 @@
 use super::{
     AwaitedRpc, CallResolution, CallerStreamsContext, CompletedReplay, DurableStreamingTaskParams,
     PreparedRpcInvocation, RpcCall, RpcCallKind, RpcCallOpening, RpcTask, WasmRpcEntry,
-    admit_rpc_result_secret_holds, caller_durable_rpc_streams, deliver_rpc_result,
-    invocation_metadata, invoke_and_await_response_to_wire, open_rpc_call, retry_after_backoff,
-    rpc_input_root, rpc_output_root, rpc_span_finished, rpc_wait_target,
-    spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task, suspendable,
+    admit_rpc_result_secret_holds, caller_durable_rpc_streams, claim_completed_preparation,
+    deliver_rpc_result, invocation_metadata, invoke_and_await_response_to_wire, open_rpc_call,
+    preparation_request, retry_after_backoff, rpc_input_root, rpc_output_root, rpc_span_finished,
+    rpc_wait_target, spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task,
+    suspendable,
 };
 use crate::durable_host::concurrent::{
     Cancellable, CompletionDelivery, DurableCallSession, TeardownProbe,
@@ -37,8 +38,12 @@ use crate::durable_host::replay_state::ReplayState;
 use crate::durable_host::with_import_access;
 use crate::durable_host::{DurableWorkerCtx, StoreReplayState};
 use crate::preview2::golem::agent::host::{InvocationResultWithMetadata, RpcError};
+use crate::services::HasWorker;
 use crate::services::rpc::{Rpc, RpcError as InternalRpcError};
 use crate::workerctx::WorkerCtx;
+use golem_api_grpc::proto::golem::worker::{
+    AwaitedRpcRelayRequest, awaited_rpc_relay_request, awaited_rpc_relay_response,
+};
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -51,7 +56,11 @@ use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitRes
 use golem_common::model::oplog::payload::denied;
 use golem_common::model::oplog::payload::types::RecordedRpcResult;
 use golem_common::model::oplog::types::SerializableRpcError;
-use golem_common::model::{AgentFingerprint, OwnedAgentId, OwnedInvocationId};
+use golem_common::model::oplog::{AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcSource};
+use golem_common::model::{
+    AgentFingerprint, InvocationRequestKey, OwnedAgentId, OwnedInvocationId, ShardId,
+    StoredAgentInvocationPayload,
+};
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::wire as core_wire;
@@ -98,7 +107,7 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
             call,
             replayed,
         } => {
-            let outcome = resolve(accessor, handle, call, replayed, &this).await?;
+            let outcome = resolve(accessor, handle, call, replayed).await?;
             deliver(accessor, outcome).await
         }
     }
@@ -140,7 +149,6 @@ async fn resolve<U: Send + 'static, Ctx: WorkerCtx>(
     mut handle: InvokeAndAwaitCall,
     call: RpcCall,
     mut replayed_withdrawal: Option<PendingWithdrawal>,
-    this: &Resource<WasmRpcEntry>,
 ) -> anyhow::Result<CallOutcome> {
     let (scope_card, streaming_origin) = call.lending(accessor, &mut handle).await?;
     let resolution = call.replay_deferred(accessor, handle).await?;
@@ -160,7 +168,7 @@ async fn resolve<U: Send + 'static, Ctx: WorkerCtx>(
             .await
         }
         CallResolution::Live(handle) => {
-            invoke_live(accessor, handle, call, this, scope_card, streaming_origin).await
+            invoke_live(accessor, handle, call, scope_card, streaming_origin).await
         }
     }
 }
@@ -212,22 +220,80 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     mut handle: InvokeAndAwaitCall,
     call: RpcCall,
-    this: &Resource<WasmRpcEntry>,
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
 ) -> anyhow::Result<CallOutcome> {
-    let (result, final_id, streams) = match call.target_fingerprint(accessor, &mut handle).await? {
+    let worker = with_import_access(accessor, |mut access| access.get().public_state.worker());
+    let existing = worker
+        .get_repaired_status()
+        .await
+        .map_err(|error| handle.trap(error))?
+        .awaited_rpc
+        .bindings
+        .get(&handle.start_index())
+        .cloned();
+    let request = handle
+        .recorded_request_access(accessor, accessor.getter())
+        .await
+        .map_err(|error| handle.trap(error))?;
+    let request_digest = AwaitedRpcBinding::request_digest(&request.into())
+        .map_err(|error| handle.trap(anyhow::anyhow!(error)))?;
+    if let Some((_, binding)) = &existing {
+        if binding.source.owner != *worker.owned_agent_id()
+            || binding.source.fingerprint != worker.get_initial_worker_metadata().fingerprint
+            || binding.source.start_index != handle.start_index()
+            || binding.source_request_digest != request_digest
+            || binding.target != *call.remote_agent_id()
+            || binding.request_key != InvocationRequestKey::Internal(call.idempotency_key().clone())
+            || binding.method_name != call.prepared().method_name
+            || binding.logical_streaming_origin != streaming_origin
+        {
+            return Err(handle.trap(anyhow::anyhow!(
+                "awaited RPC repair differs from its committed binding"
+            )));
+        }
+    }
+    // A committed binding takes precedence over preparation, which may otherwise create an
+    // ephemeral target. Repair must never replace that exact incarnation.
+    let fingerprint = match &existing {
+        Some((_, binding)) => {
+            if call.prepared().is_ephemeral() {
+                let prepared = claim_completed_preparation(
+                    accessor,
+                    handle.host_internal_owner(),
+                    preparation_request(
+                        handle.start_index(),
+                        call.prepared(),
+                        call.remote_agent_id(),
+                        call.idempotency_key(),
+                    ),
+                )
+                .await
+                .map_err(|error| handle.trap(error))?;
+                if !matches!(prepared.result, Ok(fingerprint) if fingerprint == binding.target_fingerprint)
+                {
+                    return Err(handle.trap(anyhow::anyhow!(
+                        "awaited RPC binding differs from its recorded preparation"
+                    )));
+                }
+            }
+            Ok(binding.target_fingerprint)
+        }
+        None => call.target_fingerprint(accessor, &mut handle).await?,
+    };
+    let (result, final_id, streams) = match fingerprint {
         Ok(fingerprint) => {
             let final_id = call.final_id(fingerprint);
             let (result, streams) = dispatch(
                 accessor,
                 &mut handle,
                 &call,
-                this,
                 fingerprint,
                 &final_id,
                 scope_card,
                 streaming_origin,
+                existing,
+                request_digest,
             )
             .await?;
             (result, Some(final_id), streams)
@@ -266,23 +332,13 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut InvokeAndAwaitCall,
     call: &RpcCall,
-    this: &Resource<WasmRpcEntry>,
     fingerprint: AgentFingerprint,
     final_id: &OwnedInvocationId,
     scope_card: Option<ScopeCard>,
     streaming_origin: Option<StreamInvocationId>,
+    existing: Option<(OplogIndex, Box<AwaitedRpcBinding>)>,
+    request_digest: [u8; 32],
 ) -> anyhow::Result<(Result<SchemaValue, InternalRpcError>, Option<StreamSession>)> {
-    // A client reconstructed after a restart activates its recorded incarnation inside each
-    // dispatch task, as before the restart, and creates nothing.
-    let (deferred_activation, expected_callee_fingerprint) =
-        with_import_access(accessor, |mut access| {
-            let activation = &access.get().table().get(this)?.payload.target_activation;
-            anyhow::Ok((
-                activation.deferred_activation(),
-                activation.target_fingerprint(),
-            ))
-        })
-        .map_err(|error| handle.trap(error))?;
     let auth_ctx = handle.agent_auth_ctx().clone();
     let streaming = streaming_task_params(
         accessor,
@@ -290,13 +346,125 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         call,
         fingerprint,
         final_id,
-        streaming_origin,
+        streaming_origin.clone(),
         &auth_ctx,
     )
     .await?;
 
     let prepared = call.prepared();
-    let remote_target = call.dispatch_target();
+    let (worker, rpc, source, caller, shard_service, source_mode) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            let worker = ctx.public_state.worker();
+            let source = AwaitedRpcSource {
+                owner: ctx.owned_agent_id().clone(),
+                fingerprint: worker.get_initial_worker_metadata().fingerprint,
+                start_index: handle.start_index(),
+            };
+            (
+                worker,
+                ctx.rpc(),
+                source,
+                ctx.outgoing_caller(),
+                ctx.state.shard_service.clone(),
+                ctx.agent_mode(),
+            )
+        });
+    let (caller, scope_card) = match &existing {
+        Some((_, binding)) => match &binding.payload {
+            StoredAgentInvocationPayload::AgentMethod {
+                caller, scope_card, ..
+            } => (caller.clone(), scope_card.clone()),
+            _ => {
+                return Err(
+                    handle.trap(anyhow::anyhow!("awaited RPC binding has no method payload"))
+                );
+            }
+        },
+        None => (caller, scope_card),
+    };
+    // Ephemeral sources have no retained durable authority. Their calls still use ordinary
+    // authorization and exact-target pinning; a durable source never falls back to this path.
+    let proof = if source_mode == AgentMode::Durable {
+        let input = match &streaming {
+            Some(params) => crate::grpc::capture_method_input(
+                &golem_api_grpc::proto::golem::worker::InvocationStart {
+                    input: Some(params.input.clone()),
+                    durable_input_mappings: params.input_mappings.clone(),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| handle.trap(error))?,
+            None => prepared
+                .input_value
+                .clone()
+                .try_into()
+                .map_err(|error: String| handle.trap(anyhow::anyhow!(error)))?,
+        };
+        let binding = Box::new(AwaitedRpcBinding {
+            source: source.clone(),
+            target: call.remote_agent_id().clone(),
+            target_fingerprint: fingerprint,
+            request_key: InvocationRequestKey::Internal(call.idempotency_key().clone()),
+            method_name: prepared.method_name.clone(),
+            payload: StoredAgentInvocationPayload::AgentMethod {
+                input,
+                allow_streams: streaming.is_some(),
+                caller: caller.clone(),
+                scope_card: scope_card.clone(),
+            },
+            source_request_digest: request_digest,
+            logical_streaming_origin: streaming_origin,
+        });
+        if existing
+            .as_ref()
+            .is_some_and(|(_, recorded)| recorded != &binding)
+        {
+            return Err(handle.trap(anyhow::anyhow!(
+                "awaited RPC dispatch differs from its committed binding"
+            )));
+        }
+        let binding_index = worker
+            .bind_awaited_rpc(binding)
+            .await
+            .map_err(|error| handle.trap(error))?;
+        shard_service
+            .check_admission(&source.owner.agent_id)
+            .map_err(|error| handle.trap(error))?;
+        let assignment = shard_service
+            .current_assignment()
+            .map_err(|error| handle.trap(error))?;
+        let shard = ShardId::from_agent_id(&source.owner.agent_id, assignment.number_of_shards);
+        let source_epoch = *assignment
+            .shard_epochs
+            .get(&shard)
+            .ok_or_else(|| handle.trap(anyhow::anyhow!("awaited RPC source lost its shard")))?;
+        let proof = AwaitedRpcProof {
+            source,
+            binding_index,
+            source_epoch,
+        };
+        let reserved = rpc
+            .relay_awaited_rpc(AwaitedRpcRelayRequest {
+                agent_id: Some(call.remote_agent_id().agent_id.into()),
+                environment_id: Some(call.remote_agent_id().environment_id.into()),
+                operation: Some(awaited_rpc_relay_request::Operation::Reserve(
+                    proof.clone().into(),
+                )),
+            })
+            .await
+            .map_err(|error| handle.trap(anyhow::anyhow!(error)))?;
+        if !matches!(reserved, awaited_rpc_relay_response::Result::Reserved(_)) {
+            return Err(handle.trap(anyhow::anyhow!(
+                "awaited RPC reservation returned no durable receipt"
+            )));
+        }
+        Some(proof)
+    } else {
+        None
+    };
+    let remote_target =
+        crate::worker::target::ResolvedTarget::existing(call.remote_agent_id().clone());
     let retry_properties = call.retry_properties();
     let spawn = |handle: &InvokeAndAwaitCall| {
         with_import_access(accessor, |mut access| {
@@ -313,11 +481,13 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     params.clone(),
                     prepared.env.clone(),
                     prepared.config.clone(),
-                    deferred_activation.clone(),
+                    None,
                     call.span_id(),
                     scope_card.clone(),
                     auth_ctx.clone(),
                     wake_target,
+                    caller.clone(),
+                    proof.clone(),
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -327,8 +497,8 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     prepared.input_value.clone(),
                     prepared.env.clone(),
                     prepared.config.clone(),
-                    deferred_activation.clone(),
-                    expected_callee_fingerprint,
+                    None,
+                    Some(fingerprint),
                     retry_properties.clone(),
                     call.span_id(),
                     handle.trap_context().retry_from,
@@ -337,6 +507,8 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     scope_card.clone(),
                     auth_ctx.clone(),
                     wake_target,
+                    caller.clone(),
+                    proof.clone(),
                 ),
             }
         })

@@ -422,7 +422,9 @@ pub fn constructor_parameter_record(agent_type: &AgentTypeSchema) -> SchemaType 
 }
 
 /// Status of an idempotency key lookup on a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum, BinaryCodec,
+)]
 #[serde(rename_all = "camelCase")]
 #[oai(rename_all = "camelCase")]
 pub enum InvocationStatus {

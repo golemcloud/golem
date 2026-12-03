@@ -169,6 +169,33 @@ async fn inline_and_absent_payloads_do_not_touch_blob_storage() {
 }
 
 #[test]
+async fn a_fork_keeps_the_cancelled_terminal_without_outbound_authority() {
+    let mut entry = OplogEntry::Cancelled {
+        timestamp: golem_common::model::Timestamp::now_utc(),
+        start_index: OplogIndex::from_u64(7),
+        partial: None,
+        span_finished: None,
+        awaited_rpc_binding: Some(OplogIndex::from_u64(8)),
+    };
+    copy_entry_payloads(
+        &mut entry,
+        OplogIndex::from_u64(9),
+        &Reader(None),
+        |_, _| -> std::future::Ready<Result<RawOplogPayload, String>> {
+            panic!("absent partial payload must not be copied")
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(entry, OplogEntry::Cancelled {
+        start_index,
+        awaited_rpc_binding: None,
+        partial: None,
+        ..
+    } if start_index == OplogIndex::from_u64(7)));
+}
+
+#[test]
 async fn a_fork_downloads_an_external_finished_payload_only_to_copy_it() {
     let source_id = PayloadId::new();
     let source_hash = vec![3; 16];

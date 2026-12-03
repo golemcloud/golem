@@ -108,6 +108,18 @@ impl ForwardingOplog {
                             }
                             let _ = done.send(result);
                         }
+                        ForwardingJob::AddAtomicBatch { entries, done } => {
+                            let cache_entries = state.cache_is_required();
+                            let result = state.inner.add_atomic_batch(entries).await;
+                            if let Ok(entries) = &result {
+                                if cache_entries {
+                                    state.record_cached(entries.iter().cloned());
+                                } else {
+                                    state.record_uncached(entries.iter().map(|(idx, _)| *idx));
+                                }
+                            }
+                            let _ = done.send(result);
+                        }
                         ForwardingJob::AddDurableStreamBatch { make_batch, done } => {
                             let cache_entries = state.cache_is_required();
                             let result = state.inner.add_durable_stream_batch(make_batch).await;
@@ -459,6 +471,14 @@ impl Oplog for ForwardingOplog {
                 panic!("Forwarding oplog actor dropped an add request without replying")
             })
         })
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.run_job(|done| ForwardingJob::AddAtomicBatch { entries, done })
+            .await
     }
 
     async fn add_durable_stream_batch(

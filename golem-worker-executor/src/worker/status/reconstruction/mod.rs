@@ -630,6 +630,21 @@ where
                 })?;
             *record = OplogPayload::Inline(Box::new(decoded));
         }
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            let decoded = this
+                .oplog_service()
+                .download_payload(owned_agent_id, agent_mode, record.clone())
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::of_payload(
+                        &owned_agent_id.agent_id,
+                        "awaited RPC payload",
+                        *index,
+                        error,
+                    )
+                })?;
+            *record = OplogPayload::Inline(Box::new(decoded));
+        }
     }
     Ok(())
 }
@@ -809,6 +824,71 @@ pub(crate) async fn skipped_regions_at(
         .await?
         .ok_or("Missing fork source history")?;
     Ok(skipped_regions(&entries))
+}
+
+/// Reads selected entries from one committed prefix of an exact durable incarnation.
+/// `None` means the prefix does not prove retention; unreadable storage is an error.
+pub async fn read_retained_oplog_evidence(
+    this: &(impl HasOplogService + Sync),
+    owner: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    indexes: &[OplogIndex],
+) -> Result<Option<BTreeMap<OplogIndex, OplogEntry>>, StatusError> {
+    let service = this.oplog_service();
+    let mode = AgentMode::Durable;
+    let initial = OplogIndex::INITIAL;
+    let matches_create = |entries: &BTreeMap<OplogIndex, OplogEntry>| {
+        matches!(entries.get(&initial), Some(OplogEntry::Create { parameters, .. })
+            if parameters.agent_id == owner.agent_id
+                && parameters.environment_id == owner.environment_id
+                && parameters.instance_id == fingerprint.0
+                && parameters.agent_mode == mode)
+    };
+
+    if !matches_create(&service.read_exact(owner, mode, initial, 1).await?) {
+        return Ok(None);
+    }
+    let retention = service.retention(owner, mode).await?;
+    let horizon = service.try_get_last_index(owner, mode).await?;
+    if indexes
+        .iter()
+        .any(|index| !retention.retains(*index) || *index > horizon)
+    {
+        return Ok(None);
+    }
+
+    let reader = StatusOplogReader::new(this, owner, mode, None, horizon);
+    // A revert only drops entries before itself, so an expired revert cannot drop retained
+    // evidence. Create remains separately readable for identity, even below this boundary.
+    let regions = read_region_entries(&reader, retention.start(), 1024, false)
+        .await?
+        .ok_or("Missing retained oplog history")?;
+    let deleted = deleted_regions(DeletedRegions::new(), &regions);
+    if indexes
+        .iter()
+        .any(|index| deleted.is_in_deleted_region(*index))
+    {
+        return Ok(None);
+    }
+
+    let mut evidence = BTreeMap::new();
+    for &index in indexes {
+        let mut entries = reader.read_exact(index, 1).await?;
+        let entry = entries
+            .remove(&index)
+            .ok_or("Missing retained oplog evidence")?;
+        evidence.insert(index, entry);
+    }
+    // A delete and recreate can reuse indexes without changing the shard assignment.
+    if !matches_create(&service.read_exact(owner, mode, initial, 1).await?) {
+        return Ok(None);
+    }
+    // In particular, a read of Create alone bypasses the retention layer's expiry check.
+    let retention = service.retention(owner, mode).await?;
+    if indexes.iter().any(|index| !retention.retains(*index)) {
+        return Ok(None);
+    }
+    Ok(Some(evidence))
 }
 
 /// The retained entries from `first` to the horizon of `reader` that the region fold reads: the

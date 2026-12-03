@@ -120,6 +120,26 @@ impl ShardManagerService for FakeLeader {
         }))
     }
 
+    async fn get_live_shard_epoch(
+        &self,
+        request: Request<golem_api_grpc::proto::golem::shardmanager::v1::GetLiveShardEpochRequest>,
+    ) -> Result<
+        Response<golem_api_grpc::proto::golem::shardmanager::v1::GetLiveShardEpochResponse>,
+        Status,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let shard: golem_common::model::ShardId = request
+            .into_inner()
+            .shard_id
+            .ok_or_else(|| Status::invalid_argument("missing shard"))?
+            .into();
+        Ok(Response::new(
+            golem_api_grpc::proto::golem::shardmanager::v1::GetLiveShardEpochResponse {
+                epoch: (shard == golem_common::model::ShardId::new(0)).then_some(0),
+            },
+        ))
+    }
+
     async fn deregister(
         &self,
         _: Request<DeregisterRequest>,
@@ -658,6 +678,28 @@ async fn a_call_through_a_standby_reaches_the_leader_and_stays_there() {
         1,
         "only the first call needs the standby"
     );
+    leader.stop().await;
+    standby.stop().await;
+}
+
+#[test]
+async fn live_epoch_lookup_follows_the_leader_and_distinguishes_zero_from_absence() {
+    use golem_common::model::{ShardEpoch, ShardId};
+
+    let leader = run_replica(Mode::Leader).await;
+    let standby = run_replica(Mode::Standby(Some(leader.address()))).await;
+    let client = client_for(&standby);
+
+    assert_eq!(
+        client.get_live_shard_epoch(ShardId::new(0)).await.unwrap(),
+        Some(ShardEpoch(0))
+    );
+    assert_eq!(
+        client.get_live_shard_epoch(ShardId::new(1)).await.unwrap(),
+        None
+    );
+    assert_eq!(leader.calls(), 2);
+    assert_eq!(standby.refusals(), 1);
     leader.stop().await;
     standby.stop().await;
 }

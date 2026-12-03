@@ -316,6 +316,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             start_index: call.start_idx,
             partial,
             span_finished: call.span_finished.clone(),
+            awaited_rpc_binding: None,
         };
         call.notify_span_closed();
         // Reserve in oplog order before spawning the waiter; the guard retains the permit.

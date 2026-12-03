@@ -67,6 +67,19 @@ impl std::fmt::Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     fn task_owner(&self) -> Option<&crate::worker::tasks::WorkerTasks> {
         Some(&self.tasks)
     }
@@ -11165,6 +11178,7 @@ fn cancelled_for(start_index: u64) -> OplogEntry {
         start_index: OplogIndex::from_u64(start_index),
         partial: None,
         span_finished: None,
+        awaited_rpc_binding: None,
     }
 }
 
@@ -11172,6 +11186,7 @@ fn cancelled_with_partial_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::Cancelled {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
+        awaited_rpc_binding: None,
         partial: Some(OplogPayload::Inline(Box::new(
             HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp { nanos }),
         ))),

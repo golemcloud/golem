@@ -515,6 +515,14 @@ struct RecordingWorkerClient {
 
 #[async_trait]
 impl WorkerClient for RecordingWorkerClient {
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+    {
+        unreachable!("this test does not relay awaited RPCs")
+    }
+
     async fn invocation_handle(
         &self,
         _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,

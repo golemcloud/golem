@@ -56,6 +56,8 @@ use test_r::{test, timeout};
 
 type SharedKeyValueStorage = Arc<dyn crate::storage::keyvalue::KeyValueStorage + Send + Sync>;
 
+mod awaited_rpc_tests;
+
 struct ReportBootstrap(
     Arc<dyn OplogService>,
     std::sync::OnceLock<SharedKeyValueStorage>,
@@ -240,6 +242,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     actor
                         .append_invocation_if_version(
                             entry.clone(),
+                            None,
                             None,
                             key,
                             result_generation,

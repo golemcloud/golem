@@ -23,6 +23,7 @@ use golem_common::model::oplog::payload::types::{
     SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
+use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
 use golem_common::schema::FromSchema;
 use prost::Message;
 
@@ -461,6 +462,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 start_index,
                 partial,
                 span_finished,
+                awaited_rpc_binding: _,
             } => {
                 let partial_value = if let Some(partial_payload) = partial {
                     let host_response: HostResponse = oplog_service
@@ -1355,6 +1357,19 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     record: record
                         .into_typed_schema_value()
                         .map_err(|e| e.to_string())?,
+                }))
+            }
+            OplogEntry::AwaitedRpc { timestamp, record } => {
+                let record = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, record)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+                    timestamp,
+                    invocation_id: record.invocation_id(),
+                    record_kind: record.kind().to_string(),
                 }))
             }
             OplogEntry::CardEventQueued {

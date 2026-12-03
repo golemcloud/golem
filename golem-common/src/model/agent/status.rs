@@ -1012,6 +1012,7 @@ pub struct AgentStatusRecord {
     /// raw-socket connects as in the run that recorded the lookups.
     pub resolved_names: super::ResolvedNameIndex,
     pub durable_stream_sessions: DurableStreamSessionIndex,
+    pub awaited_rpc: crate::model::oplog::AwaitedRpcState,
     pub export_fork_admissions: ExportForkAdmissions,
     pub has_durable_stream_history: bool,
     /// Set by the first `Restart` entry. An ephemeral agent appends and commits `Restart` before
@@ -1117,6 +1118,7 @@ impl Default for AgentStatusRecord {
             entity_replay_progress: EntityReplayProgress::default(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
+            awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),
             export_fork_admissions: ExportForkAdmissions::default(),
             has_durable_stream_history: false,
             ephemeral_execution_begun: false,

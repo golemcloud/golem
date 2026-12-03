@@ -50,7 +50,7 @@ pub struct CompressedOplogArchiveService {
 }
 
 impl CompressedOplogArchiveService {
-    const MAX_CHUNK_SIZE: usize = 4096;
+    const MAX_CHUNK_SIZE: usize = super::MAX_ATOMIC_OPLOG_BATCH_SIZE;
     const CACHE_SIZE: usize = 2048;
     const ZSTD_LEVEL: i32 = 0;
 

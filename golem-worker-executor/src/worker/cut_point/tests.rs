@@ -556,7 +556,7 @@ async fn clean_cut_is_accepted() {
 #[test]
 async fn durable_call_cuts_use_the_retained_prefix_not_future_completion() {
     for entries in [
-        HashMap::from([(5, OplogEntry::cancelled(idx(2), None, None))]),
+        HashMap::from([(5, OplogEntry::cancelled(idx(2), None, None, None))]),
         HashMap::from([(5, OplogEntry::end(idx(2), None, false, None, None))]),
         HashMap::from([
             (5, OplogEntry::end(idx(2), None, false, None, None)),

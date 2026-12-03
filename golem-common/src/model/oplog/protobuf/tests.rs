@@ -304,6 +304,7 @@ mod observational_start_proto_tests {
             timestamp: Timestamp::now_utc(),
             start_index: OplogIndex::from_u64(1),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(2)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc(),

@@ -1958,7 +1958,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         async move {
             let (committed, notified) = tokio::sync::oneshot::channel();
             let accepted = worker
-                .accept_queued_method(invocation, acceptance, attempt, committed)
+                .accept_queued_method(invocation, acceptance, attempt, committed, None)
                 .await;
             (accepted, notified.await.is_ok())
         }

@@ -18,8 +18,8 @@ use crate::model::quota_lease::{PendingReservation, QuotaLease};
 use async_trait::async_trait;
 use golem_api_grpc::proto::golem::shardmanager::v1::{
     AcquireQuotaLeaseRequest, BatchRenewQuotaLeasesRequest, DeregisterRequest,
-    ExecutorEndpoint as GrpcExecutorEndpoint, GetRoutingTableRequest, RegisterRequest,
-    ReleaseQuotaLeaseRequest, RenewQuotaLeaseRequest, RenewShardLeaseRequest,
+    ExecutorEndpoint as GrpcExecutorEndpoint, GetLiveShardEpochRequest, GetRoutingTableRequest,
+    RegisterRequest, ReleaseQuotaLeaseRequest, RenewQuotaLeaseRequest, RenewShardLeaseRequest,
     acquire_quota_lease_response, deregister_response, get_routing_table_response,
     register_response, release_quota_lease_response, renew_quota_lease_response,
     renew_quota_lease_result, renew_shard_lease_response,
@@ -53,6 +53,12 @@ use uuid::Uuid;
 pub trait ShardManager: Send + Sync {
     /// Fetches the current routing table (shard-to-pod mapping).
     async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError>;
+
+    /// Reads the epoch from the serving leader instead of consulting the cached routing table.
+    async fn get_live_shard_epoch(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError>;
 
     /// Registers this executor pod with the shard manager, identified by the
     /// UUID it generated at startup. Idempotent: the same `executor_id` at the
@@ -319,6 +325,21 @@ impl GrpcShardManager {
 
 #[async_trait]
 impl ShardManager for GrpcShardManager {
+    async fn get_live_shard_epoch(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        let response = self
+            .router
+            .call("get_live_shard_epoch", Attempts::Retried, move |client| {
+                Box::pin(client.get_live_shard_epoch(GetLiveShardEpochRequest {
+                    shard_id: Some(shard_id.into()),
+                }))
+            })
+            .await?;
+        Ok(response.into_inner().epoch.map(ShardEpoch))
+    }
+
     async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
         let response = self
             .router

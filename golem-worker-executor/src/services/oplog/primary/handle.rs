@@ -460,6 +460,24 @@ impl Oplog for PrimaryOplog {
         })
     }
 
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        if entries.len() > super::super::MAX_ATOMIC_OPLOG_BATCH_SIZE {
+            return Err(OplogError::Payload(
+                "atomic oplog batch is too large".into(),
+            ));
+        }
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(super::super::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     async fn add_durable_stream_batch(
         &self,
         make_batch: DurableStreamBatchBuilder,

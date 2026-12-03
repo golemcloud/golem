@@ -55,7 +55,7 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
 
 3. **Durable agent RPC is exactly-once at the logical callee-invocation level.** Dispatch attempts
    (replay, transport retry, incomplete-call repair) share a durable key. An executing target persists one
-   invocation and result; read-only cache hits/followers persist neither, except that a trigger
+   invocation and result. A proof-bearing awaited read-only cache hit or follower records an `AwaitedRpcRecord::Observed` receipt with its exact output, not a separate invocation. Other observations persist neither. A trigger
    (`requires_own_record`) skips the cache hit because its handle observes the invocation by ID. Attempts are not executions. Owner:
    `durable_host/rpc/mod.rs`
    (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
@@ -3378,6 +3378,10 @@ lent_scope_card_handles_are_refused_after_the_callee_export_return_live_and_afte
 `tests/invocation_context.rs::background_work_after_the_method_returns_reads_its_invocation_live_and_after_restart`.
 
 ## Durable RPC exactly-once
+
+Durable-source awaited dispatch commits an immutable `AwaitedRpcRecord::Bound` after authorized target preparation and before sending. The binding fixes both incarnations, the scoped key, method, input, starter principals and streaming origin. Repair must reuse that exact preparation; a missing or mismatched preparation refuses without creating another target. Ephemeral sources keep ordinary authorized, exact-pinned dispatch because their history is not durable proof.
+
+The target's internal awaited-RPC relay verifies committed retained source evidence between two fresh live shard-epoch reads. Dispatch requires the typed `Start` and binding; cancellation additionally requires its matching intent-bearing `Cancelled`. The relay derives target authority from those records, not asserted wire principals or a trusted connection. A reservation is inert protection, not invocation acceptance. The target state actor serializes reservations, admission, observation and cancellation; a fence invalidates even an already verified but uncommitted admission. Read-only followers and cache hits retain their own exact observation receipt, so retry after cache loss returns the original output and cancelling the observer never cancels its shared execution owner. A streaming attachment must retain the same binding and origin. Missing or recreated targets refuse without creation or a definitive cancellation acknowledgement.
 
 `wasm-rpc.get-by-id` binds the existing agent's recorded component revision and schema together with its fingerprint. Live binding authorizes against that recorded owner; method validation and stream classification must not use the type's current implementer. The durable result records the schema, type ID, environment and fingerprint. Completed replay reconstructs that binding without current-deployment resolution. A missing or wrong-type ID returns not-found without creation.
 

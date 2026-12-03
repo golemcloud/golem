@@ -1359,6 +1359,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .append_invocation_if_version(
                     entry,
                     None,
+                    None,
                     idempotency_key,
                     status.invocation_results.change_generation(),
                     status.invocation_results.revert_generation(),

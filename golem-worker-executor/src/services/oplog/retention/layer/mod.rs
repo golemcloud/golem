@@ -124,6 +124,13 @@ impl Oplog for RetentionOplog {
         self.inner.enqueue_add(entry)
     }
 
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.inner.add_atomic_batch(entries).await
+    }
+
     async fn add_durable_stream_batch(
         &self,
         make_batch: DurableStreamBatchBuilder,

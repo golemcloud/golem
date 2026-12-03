@@ -232,6 +232,7 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::ToolAttachmentControl { .. } => {}
             OplogEntry::ToolAttachmentRead { .. } => {}
             OplogEntry::AgentInvocationReturned { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::StreamRegistered { .. }
             | OplogEntry::StreamItems { .. }
             | OplogEntry::StreamTerminal { .. }

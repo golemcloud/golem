@@ -485,6 +485,13 @@ impl Oplog for MultiLayerOplog {
         self.primary.enqueue_add(entry)
     }
 
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.primary.add_atomic_batch(entries).await
+    }
+
     async fn add_durable_stream_batch(
         &self,
         make_batch: DurableStreamBatchBuilder,

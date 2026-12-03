@@ -61,6 +61,55 @@ message InvocationStart {
   // Set by a call that returns an invocation handle: a new key is admitted with its own durable
   // record even when the read-only cache holds a matching result, so its ID can be looked up.
   bool requires_own_record = 26;
+  // Committed source evidence for an executor-authored awaited dispatch. A receiver validates
+  // the evidence against retained storage; this pointer does not grant invocation authority.
+  AwaitedRpcProof awaited_rpc_proof = 28;
+}
+
+message AwaitedRpcProof {
+  golem.common.EnvironmentId source_environment_id = 1;
+  golem.worker.AgentId source_agent_id = 2;
+  golem.common.UUID source_fingerprint = 3;
+  uint64 start_index = 4;
+  uint64 binding_index = 5;
+  uint64 source_epoch = 6;
+}
+
+message DroppedRpcCancelProof {
+  golem.common.EnvironmentId source_environment_id = 1;
+  golem.worker.AgentId source_agent_id = 2;
+  golem.common.UUID source_fingerprint = 3;
+  uint64 start_index = 4;
+  uint64 cancelled_index = 5;
+  uint64 source_epoch = 6;
+}
+
+// The target is a routing envelope only. The receiver derives authority and the exact
+// target from retained source evidence and compares the envelope before acquisition.
+message AwaitedRpcRelayRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  golem.worker.AgentId agent_id = 2;
+  oneof operation {
+    AwaitedRpcProof reserve = 3;
+    DroppedRpcCancelProof cancel = 4;
+  }
+}
+
+enum DroppedRpcCancelDisposition {
+  DROPPED_RPC_CANCEL_DISPOSITION_UNSPECIFIED = 0;
+  DROPPED_RPC_CANCEL_DISPOSITION_FENCED = 1;
+  DROPPED_RPC_CANCEL_DISPOSITION_WITHDRAWN = 2;
+  DROPPED_RPC_CANCEL_DISPOSITION_REQUESTED = 3;
+  DROPPED_RPC_CANCEL_DISPOSITION_FINISHED = 4;
+  DROPPED_RPC_CANCEL_DISPOSITION_OBSERVER_DETACHED = 5;
+}
+
+message AwaitedRpcRelayResponse {
+  oneof result {
+    golem.common.Empty reserved = 1;
+    DroppedRpcCancelDisposition cancelled = 2;
+    golem.worker.v1.WorkerExecutionError failure = 3;
+  }
 }
 
 message ExternalToolInvocation {

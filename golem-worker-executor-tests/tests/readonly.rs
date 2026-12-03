@@ -28,8 +28,8 @@ use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
-use golem_common::schema::TypedSchemaValue;
 use golem_common::schema::validation::value::validate_value;
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{
     CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, count_agent_invocation_pair_since,
@@ -38,8 +38,8 @@ use golem_test_framework::dsl::{
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, callers,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, callers, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::future::Future;
@@ -2266,6 +2266,377 @@ async fn read_only_trigger_on_a_warm_cache_records_its_own_invocation(
 
     assert_triggered_read_is_reachable_after_a_restart(executor, &component, &caller_agent_id, &id)
         .await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_observation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::{
+        AwaitedRpcRelayRequest, DroppedRpcCancelDisposition, awaited_rpc_relay_request::Operation,
+        awaited_rpc_relay_response::Result as RelayResult,
+    };
+    use golem_common::model::agent::InvocationFreshnessDisposition;
+    use golem_common::model::invocation_context::InvocationContextStack;
+    use golem_common::model::oplog::payload::host_functions::HostFunctionName;
+    use golem_common::model::oplog::{
+        AwaitedRpcBinding, AwaitedRpcProof, AwaitedRpcRecord, AwaitedRpcSource,
+        DroppedRpcCancelProof, DurableFunctionType, HostRequest, HostRequestGolemRpcInvoke,
+        OplogEntry, OplogPayload,
+    };
+    use golem_common::model::{
+        IdempotencyKey, InvocationRequestKey, StoredAgentInvocationPayload, Timestamp,
+    };
+    use golem_service_base::model::auth::AuthCtx;
+    use golem_worker_executor::services::{HasOplog, rpc::Rpc};
+    use golem_worker_executor::worker::target::ResolvedTarget;
+    use std::sync::OnceLock;
+
+    for (cancel_first, cached) in [(true, false), (false, false), (true, true), (false, true)] {
+        let context = TestContext::new(last_unique_id);
+        let captured = Arc::new(OnceLock::<Arc<dyn Rpc>>::new());
+        let overrides = TestExecutorOverrides {
+            wrap_rpc: Some(Arc::new({
+                let captured = captured.clone();
+                move |rpc| {
+                    assert!(captured.set(rpc.clone()).is_ok());
+                    rpc
+                }
+            })),
+            ..Default::default()
+        };
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let target_key = agent_key!(
+            AGENT_TYPE,
+            format!("observer-target-{}-{cancel_first}", context.redis_prefix())
+        );
+        let source_key = agent_key!(
+            CALLER_TYPE,
+            format!("observer-source-{}-{cancel_first}", context.redis_prefix())
+        );
+        let target = executor
+            .start_agent(&component.id, target_key.clone())
+            .await?;
+        let source = executor.start_agent(&component.id, source_key).await?;
+        wait_oplog_settled(&executor, &target).await?;
+        wait_oplog_settled(&executor, &source).await?;
+        executor
+            .invoke_and_await_agent(&component, &target_key, "increment", data_value!())
+            .await?;
+        let target_fingerprint = executor
+            .active_agent(&target)
+            .await
+            .unwrap()
+            .primary()
+            .get_initial_worker_metadata()
+            .fingerprint;
+        let source_worker = executor.active_agent(&source).await.unwrap().primary();
+        let source_fingerprint = source_worker.get_initial_worker_metadata().fingerprint;
+        let source_epoch = source_worker.oplog().shard_epoch().unwrap();
+        drop(source_worker);
+        let rpc = captured.get().unwrap().clone();
+        let input = SchemaValue::Record { fields: vec![] };
+        let method = "get_count";
+        let caller = callers::anonymous();
+        let stack = InvocationContextStack::fresh_rounded();
+        let key = IdempotencyKey::fresh();
+        let request_key = InvocationRequestKey::Internal(key.clone());
+        // Only the receiver is under test here; sender reconstruction is covered by RPC tests.
+        let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+            remote_agent_id: target.agent_id,
+            request_key: request_key.clone(),
+            method_name: method.into(),
+            input: input.clone(),
+            logical_streaming_origin: None,
+            remote_agent_type: None,
+            remote_agent_parameters: None,
+            scope_card: None,
+        });
+        let start_index = executor
+            .add_and_commit_oplog_entry(
+                &source.agent_id,
+                OplogEntry::Start {
+                    timestamp: Timestamp::now_utc(),
+                    parent_start_index: None,
+                    function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                    invocation_id: None,
+                    observational_owner: None,
+                    request: Some(OplogPayload::Inline(Box::new(request.clone()))),
+                    durable_function_type: DurableFunctionType::WriteRemote,
+                    span_started: None,
+                    denial: None,
+                },
+            )
+            .await?;
+        let binding = Box::new(AwaitedRpcBinding {
+            source: AwaitedRpcSource {
+                owner: source.clone(),
+                fingerprint: source_fingerprint,
+                start_index,
+            },
+            target: target.clone(),
+            target_fingerprint,
+            request_key,
+            method_name: method.into(),
+            payload: StoredAgentInvocationPayload::AgentMethod {
+                input: input.clone().try_into().unwrap(),
+                allow_streams: false,
+                caller: caller.clone(),
+                scope_card: None,
+            },
+            source_request_digest: AwaitedRpcBinding::request_digest(&request).unwrap(),
+            logical_streaming_origin: None,
+        });
+        let binding_index = executor
+            .add_and_commit_oplog_entry(
+                &source.agent_id,
+                OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(AwaitedRpcRecord::Bound {
+                    binding: binding.clone(),
+                }))),
+            )
+            .await?;
+        let proof = AwaitedRpcProof {
+            source: binding.source.clone(),
+            binding_index,
+            source_epoch,
+        };
+        let reserve = rpc
+            .relay_awaited_rpc(AwaitedRpcRelayRequest {
+                environment_id: Some(target.environment_id.into()),
+                agent_id: Some(target.agent_id.into()),
+                operation: Some(Operation::Reserve(proof.clone().into())),
+            })
+            .await?;
+        assert!(matches!(reserve, RelayResult::Reserved(_)));
+        let invoke = |key: IdempotencyKey, proof: Option<AwaitedRpcProof>| {
+            let rpc = rpc.clone();
+            let target = target.clone();
+            let caller = caller.clone();
+            let stack = stack.clone();
+            let input = input.clone();
+            let account = context.account_id;
+            let source_id = source.agent_id;
+            async move {
+                rpc.invoke_and_await(
+                    ResolvedTarget::existing(target),
+                    Some(key),
+                    InvocationFreshnessDisposition::MayExist,
+                    Some(target_fingerprint),
+                    method.into(),
+                    input,
+                    account,
+                    &source_id,
+                    &[],
+                    stack,
+                    &caller,
+                    vec![],
+                    &AuthCtx::System,
+                    None,
+                    proof,
+                )
+                .await
+            }
+        };
+        let mut success =
+            (!cached).then(|| executor.gate_next_agent_function_success(&target.agent_id, method));
+        let owner_key = IdempotencyKey::fresh();
+        let owner_id = InvocationRequestKey::Internal(owner_key.clone())
+            .finalize(target.agent_id, target_fingerprint, method)
+            .id();
+        let owner = if let Some(success) = &mut success {
+            let mut owner = tokio::spawn(invoke(owner_key, None));
+            tokio::select! {
+                entered = tokio::time::timeout(Duration::from_secs(30), success.entered()) => entered?,
+                result = &mut owner => anyhow::bail!("owner returned before the success gate: {result:?}"),
+            }
+            Some(owner)
+        } else {
+            assert_eq!(invoke(owner_key, None).await?, SchemaValue::U64(1));
+            None
+        };
+        let follower = if !cached {
+            let mut joined =
+                crate::invocation_waits::read_only_join(&target.agent_id, &binding.invocation_id());
+            let mut follower = tokio::spawn(invoke(key.clone(), Some(proof.clone())));
+            tokio::select! {
+                entered = tokio::time::timeout(Duration::from_secs(30), joined.entered()) => entered??,
+                result = &mut follower => anyhow::bail!("follower returned before joining the shared owner: {result:?}"),
+            }
+            Some(follower)
+        } else {
+            None
+        };
+        let cancelled_index = executor
+            .add_and_commit_oplog_entry(
+                &source.agent_id,
+                OplogEntry::cancelled(start_index, None, None, Some(binding_index)),
+            )
+            .await?;
+        let cancellation = AwaitedRpcRelayRequest {
+            environment_id: Some(target.environment_id.into()),
+            agent_id: Some(target.agent_id.into()),
+            operation: Some(Operation::Cancel(
+                DroppedRpcCancelProof {
+                    source: binding.source.clone(),
+                    cancelled_index,
+                    source_epoch,
+                }
+                .into(),
+            )),
+        };
+        if cancel_first {
+            assert!(matches!(rpc.relay_awaited_rpc(cancellation.clone()).await?,
+                RelayResult::Cancelled(value) if value == DroppedRpcCancelDisposition::Fenced as i32));
+            if let Some(success) = &mut success {
+                success.release();
+            }
+            let result = match follower {
+                Some(follower) => follower.await?,
+                None => invoke(key.clone(), Some(proof.clone())).await,
+            };
+            assert!(
+                result.is_err(),
+                "a fence invalidates the follower's previously acquired admission"
+            );
+        } else {
+            if let Some(success) = &mut success {
+                success.release();
+            }
+            let result = match follower {
+                Some(follower) => follower.await?,
+                None => invoke(key.clone(), Some(proof.clone())).await,
+            };
+            assert_eq!(result?, SchemaValue::U64(1));
+            assert!(matches!(rpc.relay_awaited_rpc(cancellation.clone()).await?,
+                RelayResult::Cancelled(value) if value == DroppedRpcCancelDisposition::ObserverDetached as i32));
+            assert_eq!(
+                invoke(key.clone(), Some(proof.clone())).await?,
+                SchemaValue::U64(1)
+            );
+        }
+        if let Some(owner) = owner {
+            assert_eq!(
+                owner.await??,
+                SchemaValue::U64(1),
+                "observer cancellation must not cancel the shared owner"
+            );
+        }
+        let golem_worker_executor::model::LookupResult::Complete(Ok(owner_output)) = executor
+            .active_agent(&target)
+            .await
+            .unwrap()
+            .primary()
+            .lookup_invocation_result(&owner_id)
+            .await?
+        else {
+            anyhow::bail!("the shared execution owner must retain its result");
+        };
+        let records = executor.stored_oplog(&target.agent_id).await;
+        let mut observed = 0;
+        let mut reservation = None;
+        for (position, entry) in records.iter().enumerate() {
+            if let OplogEntry::AwaitedRpc { record, .. } = entry {
+                match executor
+                    .stored_payload(&target.agent_id, record.clone())
+                    .await?
+                {
+                    AwaitedRpcRecord::Reserved {
+                        binding: recorded, ..
+                    } if recorded == binding => {
+                        reservation = Some(OplogIndex::from_u64(position as u64 + 1));
+                    }
+                    AwaitedRpcRecord::Observed {
+                        invocation_id,
+                        reservation_index,
+                        output,
+                    } if invocation_id == binding.invocation_id() => {
+                        assert_eq!(Some(reservation_index), reservation);
+                        assert_eq!(*output, owner_output);
+                        observed += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(observed, usize::from(!cancel_first));
+        assert!(!records.iter().any(|entry| matches!(entry,
+            OplogEntry::PendingAgentInvocation { invocation_id, .. } if *invocation_id == binding.invocation_id())),
+            "a follower must never be admitted as an independent execution");
+        assert!(
+            !records
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::InvocationCancelRequested { .. })),
+            "the unrelated owner must receive no cancellation"
+        );
+        drop(rpc);
+        drop(captured);
+        drop(executor);
+        let captured = Arc::new(OnceLock::<Arc<dyn Rpc>>::new());
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_rpc: Some(Arc::new({
+                    let captured = captured.clone();
+                    move |rpc| {
+                        assert!(captured.set(rpc.clone()).is_ok());
+                        rpc
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &target_key, "increment", data_value!())
+                .await?
+                .into_typed::<u64>()?,
+            2
+        );
+        let result = captured
+            .get()
+            .unwrap()
+            .invoke_and_await(
+                ResolvedTarget::existing(target.clone()),
+                Some(key),
+                InvocationFreshnessDisposition::MayExist,
+                Some(target_fingerprint),
+                method.into(),
+                input,
+                context.account_id,
+                &source.agent_id,
+                &[],
+                stack,
+                &caller,
+                vec![],
+                &AuthCtx::System,
+                None,
+                Some(proof),
+            )
+            .await;
+        if cancel_first {
+            assert!(
+                result.is_err(),
+                "a restart must not reopen a fenced follower"
+            );
+        } else {
+            assert_eq!(
+                result?,
+                SchemaValue::U64(1),
+                "the retained observer answer survives cache loss and a later write"
+            );
+        }
+    }
     Ok(())
 }
 

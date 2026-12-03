@@ -61,6 +61,16 @@ impl WorkerProxy for ScheduleSession {
         Ok(())
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerProxyError,
+    > {
+        unimplemented!()
+    }
+
     async fn invocation_handle(
         &self,
         _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,

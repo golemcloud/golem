@@ -378,6 +378,21 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        let target = super::awaited_rpc::relay_target(&request)?;
+        if self.shard_service().check_worker(&target.agent_id).is_err() {
+            self.remote_rpc.relay_awaited_rpc(request).await
+        } else {
+            super::awaited_rpc::relay(self, request).await
+        }
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -694,6 +709,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
 
@@ -758,8 +774,13 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 scope_card,
             };
 
+            let admission = worker
+                .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), None)
+                .await?;
             let output = worker
-                .invoke_and_await_pinned(invocation, expected_callee_fingerprint, || Ok(()))
+                .invoke_and_await_pinned(invocation, expected_callee_fingerprint, admission, || {
+                    Ok(())
+                })
                 .await?;
 
             match output.result {
@@ -787,6 +808,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await
         }
@@ -811,6 +833,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         if self
@@ -838,6 +861,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await;
         }
@@ -871,6 +895,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         let start = InvocationStart {
             requires_own_record: false,
+            awaited_rpc_proof: awaited_rpc_proof.clone().map(Into::into),
             target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
                 target: Some(
                     golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
@@ -928,6 +953,10 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             caller,
             scope_card,
         };
+        let origin = crate::grpc::capture_rpc_origin(&start)?;
+        let admission = worker
+            .begin_invocation_admission(&invocation, awaited_rpc_proof.as_ref(), origin.as_ref())
+            .await?;
         let (acceptance_committed, accepted) = tokio::sync::oneshot::channel();
         let descriptor = crate::grpc::capture_session_acceptance(
             &start,
@@ -942,6 +971,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 descriptor,
                 golem_common::model::durable_stream::AttemptId(attempt_id),
                 acceptance_committed,
+                Some(admission),
             )
             .await;
         let (_, replayed) = worker

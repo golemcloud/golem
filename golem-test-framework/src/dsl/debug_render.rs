@@ -748,6 +748,12 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 typed_schema_value_to_string(&params.record)
             );
         }
+        PublicOplogEntry::AwaitedRpc(params) => {
+            let _ = writeln!(result, "AWAITED RPC");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation:        {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}record kind:       {}", params.record_kind);
+        }
         PublicOplogEntry::StreamSession(params) => {
             let _ = writeln!(result, "STREAM SESSION");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

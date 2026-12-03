@@ -1646,6 +1646,326 @@ async fn append_memory_hint(oplog: &dyn Oplog) -> OplogIndex {
 }
 
 #[test]
+async fn retained_evidence_rejects_uncommitted_reverted_and_wrong_incarnation_entries() {
+    use crate::worker::status::read_retained_oplog_evidence;
+    use golem_common::model::regions::OplogRegion;
+
+    let (service, _, oplog_service) = service_with_oplog().await;
+    let owner = owned_agent("proof-source");
+    let fingerprint = test_fingerprint();
+    let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
+    let retained = append_memory_hint(oplog.as_ref()).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let dropped = append_memory_hint(oplog.as_ref()).await;
+    assert_eq!(
+        oplog_service
+            .try_get_last_index(&owner, AgentMode::Durable)
+            .await
+            .unwrap(),
+        retained
+    );
+    assert!(
+        read_retained_oplog_evidence(&service, &owner, fingerprint, &[dropped])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(
+        read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained, dropped])
+            .await
+            .unwrap()
+            .is_some_and(|evidence| evidence.len() == 2)
+    );
+
+    oplog
+        .add(OplogEntry::revert(
+            OplogRegion {
+                start: dropped,
+                end: dropped,
+            },
+            golem_common::model::component::ComponentRevision::INITIAL,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(
+        read_retained_oplog_evidence(&service, &owner, fingerprint, &[dropped])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        read_retained_oplog_evidence(
+            &service,
+            &owner,
+            AgentFingerprint(uuid::Uuid::new_v4()),
+            &[retained]
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+async fn retained_evidence_rejects_expired_entries_but_reads_the_retained_suffix() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::worker::status::read_retained_oplog_evidence;
+    use golem_common::model::regions::OplogRegion;
+
+    let (_, kv, primary) = service_with_oplog().await;
+    let oplog_service: Arc<dyn OplogService> =
+        Arc::new(RetentionOplogService::new(primary, kv.clone()));
+    let service = DefaultWorkerService::new(
+        kv.clone(),
+        Arc::new(ShardServiceDefault::new()),
+        oplog_service.clone(),
+        Arc::new(UnusedComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let mode = AgentMode::Durable;
+    let fingerprint = test_fingerprint();
+    let owner = owned_agent("retained-proof-source");
+    let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
+    let retained = append_memory_hint(oplog.as_ref()).await;
+    let dropped = append_memory_hint(oplog.as_ref()).await;
+    oplog
+        .add(OplogEntry::revert(
+            OplogRegion {
+                start: dropped,
+                end: dropped,
+            },
+            golem_common::model::component::ComponentRevision::INITIAL,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    advance_oplog_retention(kv.as_ref(), oplog_service.as_ref(), &owner, mode, retained)
+        .await
+        .unwrap();
+
+    let evidence = read_retained_oplog_evidence(&service, &owner, fingerprint, &[retained])
+        .await
+        .unwrap()
+        .expect("the selected entry and its later revert markers are retained");
+    assert!(matches!(
+        evidence.get(&retained),
+        Some(OplogEntry::GrowMemory { .. })
+    ));
+    for index in [OplogIndex::INITIAL, dropped] {
+        assert!(
+            read_retained_oplog_evidence(&service, &owner, fingerprint, &[index])
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let create_only = owned_agent("expired-proof-create");
+    let _oplog = create_oplog(oplog_service.as_ref(), &create_only).await;
+    advance_oplog_retention(
+        kv.as_ref(),
+        oplog_service.as_ref(),
+        &create_only,
+        mode,
+        OplogIndex::INITIAL.next(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        read_retained_oplog_evidence(&service, &create_only, fingerprint, &[OplogIndex::INITIAL])
+            .await
+            .unwrap()
+            .is_none(),
+        "a readable Create below the boundary is identity, not retained evidence"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn retained_evidence_rejects_retention_advance_during_region_scan() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::services::oplog::tests::ReadCountingIndexedStorage;
+    use crate::worker::status::{StatusError, read_retained_oplog_evidence};
+
+    for pause_at in [1, 1025] {
+        let storage = Arc::new(ReadCountingIndexedStorage::new());
+        let kv = Arc::new(InMemoryKeyValueStorage::new());
+        let primary = Arc::new(
+            PrimaryOplogService::new(
+                storage.clone(),
+                Arc::new(InMemoryBlobStorage::new()),
+                10000,
+                10000,
+                100,
+                32,
+                RetryConfig::default(),
+            )
+            .await,
+        );
+        let oplog_service: Arc<dyn OplogService> =
+            Arc::new(RetentionOplogService::new(primary, kv.clone()));
+        let service = DefaultWorkerService::new(
+            kv.clone(),
+            Arc::new(ShardServiceDefault::new()),
+            oplog_service.clone(),
+            Arc::new(UnusedComponentService),
+            Arc::new(GolemConfig::default()),
+        );
+        let owner = owned_agent("retention-race-proof");
+        let oplog = create_oplog(oplog_service.as_ref(), &owner).await;
+        for _ in 0..1025 {
+            append_memory_hint(oplog.as_ref()).await;
+        }
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let (reached, release) = storage.pause_read_at(pause_at);
+        let read_owner = owner.clone();
+        let reader = tokio::spawn(async move {
+            read_retained_oplog_evidence(
+                &service,
+                &read_owner,
+                test_fingerprint(),
+                &[OplogIndex::INITIAL],
+            )
+            .await
+        });
+        reached.await.unwrap();
+        advance_oplog_retention(
+            kv.as_ref(),
+            oplog_service.as_ref(),
+            &owner,
+            AgentMode::Durable,
+            OplogIndex::INITIAL.next(),
+        )
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        match reader.await.unwrap() {
+            Ok(None) => {}
+            Err(StatusError::Unreadable(error))
+                if matches!(
+                    error.error,
+                    crate::services::oplog::OplogReadError::Expired { .. }
+                ) => {}
+            result => panic!("expired evidence after the read at {pause_at}: {result:?}"),
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn retained_evidence_rejects_recreation_but_keeps_its_captured_horizon() {
+    use crate::services::oplog::tests::ReadCountingIndexedStorage;
+    use crate::worker::status::read_retained_oplog_evidence;
+    use golem_common::model::regions::OplogRegion;
+
+    for recreate in [false, true] {
+        let storage = Arc::new(ReadCountingIndexedStorage::new());
+        let primary = Arc::new(
+            PrimaryOplogService::new(
+                storage.clone(),
+                Arc::new(InMemoryBlobStorage::new()),
+                10000,
+                10000,
+                100,
+                32,
+                RetryConfig::default(),
+            )
+            .await,
+        );
+        let service = DefaultWorkerService::new(
+            Arc::new(InMemoryKeyValueStorage::new()),
+            Arc::new(ShardServiceDefault::new()),
+            primary.clone(),
+            Arc::new(UnusedComponentService),
+            Arc::new(GolemConfig::default()),
+        );
+        let owner = owned_agent("concurrent-proof-source");
+        let oplog = create_oplog(primary.as_ref(), &owner).await;
+        let selected = append_memory_hint(oplog.as_ref()).await;
+        for _ in 0..1024 {
+            append_memory_hint(oplog.as_ref()).await;
+        }
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let (reached, release) = storage.pause_read_at(1025);
+        let read_owner = owner.clone();
+        let reader = tokio::spawn(async move {
+            let evidence = read_retained_oplog_evidence(
+                &service,
+                &read_owner,
+                test_fingerprint(),
+                &[selected],
+            )
+            .await;
+            (service, evidence)
+        });
+        reached.await.unwrap();
+        if recreate {
+            primary
+                .delete(
+                    &mut primary.lock_lifecycle(&owner.agent_id).await,
+                    &owner,
+                    AgentMode::Durable,
+                    None,
+                )
+                .await
+                .unwrap();
+            drop(oplog);
+            let replacement_service = PrimaryOplogService::new(
+                storage.clone(),
+                Arc::new(InMemoryBlobStorage::new()),
+                10000,
+                10000,
+                100,
+                32,
+                RetryConfig::default(),
+            )
+            .await;
+            let replacement = create_oplog_with_fingerprint(
+                &replacement_service,
+                &owner,
+                AgentFingerprint(Uuid::new_v4()),
+            )
+            .await;
+            assert_eq!(append_memory_hint(replacement.as_ref()).await, selected);
+            replacement.commit(CommitLevel::Always).await.unwrap();
+        } else {
+            let tail = primary
+                .try_get_last_index(&owner, AgentMode::Durable)
+                .await
+                .unwrap();
+            oplog
+                .add(OplogEntry::revert(
+                    OplogRegion {
+                        start: selected,
+                        end: tail,
+                    },
+                    golem_common::model::component::ComponentRevision::INITIAL,
+                ))
+                .await
+                .unwrap();
+            oplog.commit(CommitLevel::Always).await.unwrap();
+        }
+        release.send(()).unwrap();
+        let (service, evidence) = reader.await.unwrap();
+        assert_eq!(evidence.unwrap().is_none(), recreate);
+        assert!(
+            read_retained_oplog_evidence(&service, &owner, test_fingerprint(), &[selected])
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 #[test_r::timeout("60s")]
 async fn quiescent_recovery_caches_only_read_new_committed_suffixes() {
     use crate::services::oplog::tests::ReadCountingIndexedStorage;

@@ -2036,6 +2036,7 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
                 start_index: call_a,
                 partial: None,
                 span_finished: None,
+                awaited_rpc_binding: None,
             },
         ),
     ]);

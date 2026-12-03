@@ -1215,6 +1215,47 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         }
     }
+    pub(crate) async fn cancel_awaited_rpc(
+        self: &Arc<Self>,
+        evidence: crate::services::rpc::awaited_rpc::VerifiedDroppedRpc,
+    ) -> Result<golem_common::model::oplog::DroppedRpcCancelDisposition, WorkerExecutorError> {
+        use golem_common::model::oplog::DroppedRpcCancelDisposition;
+        let worker = self.clone();
+        self.tasks
+            .finish_on_drop(tokio::spawn(async move {
+                let key = evidence.binding.invocation_id();
+                let guard = worker.lock_non_stopping_worker_owned().await;
+                guard.ensure_not_deleting().map_err(|_| {
+                    WorkerExecutorError::invalid_request(
+                        "Cannot cancel an awaited RPC on a deleting worker",
+                    )
+                })?;
+                let (disposition, withdrawn) = worker
+                    .state_actor
+                    .cancel_awaited_rpc(evidence, guard)
+                    .await?;
+                match disposition {
+                    DroppedRpcCancelDisposition::Requested => {
+                        worker.cancel_requests.request(key);
+                        let status = worker.get_repaired_status().await?;
+                        worker
+                            .cancel_requests
+                            .retain(|key| status.cancel_requests.contains_key(key));
+                        worker.resume_for_cancel_delivery(&status);
+                    }
+                    DroppedRpcCancelDisposition::Withdrawn => {
+                        worker.publish_cancelled(&withdrawn).await
+                    }
+                    DroppedRpcCancelDisposition::Fenced
+                    | DroppedRpcCancelDisposition::Finished
+                    | DroppedRpcCancelDisposition::ObserverDetached => {}
+                }
+                Ok(disposition)
+            }))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+    }
+
     /// Withdraws an invocation that has not started, or records the cancel request of one that
     /// started and whose code can still react to it. The decision is taken under the instance
     /// lock, so a start that wins the race records a request instead of a withdrawal. Waiters of

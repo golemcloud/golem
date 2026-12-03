@@ -895,7 +895,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let expiry_deadline_millis = admission.expiry_deadline_millis;
         let (committed, _) = tokio::sync::oneshot::channel();
         let (_, replayed) = self
-            .accept_queued_method(invocation, acceptance, attempt_id, committed)
+            .accept_queued_method(invocation, acceptance, attempt_id, committed, None)
             .await?;
         let component_revision = self
             .prepared_stream_session(&invocation_key)

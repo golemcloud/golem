@@ -233,6 +233,7 @@ fn end_and_cancelled_desert_roundtrip_with_spans() {
             timestamp: Timestamp::now_utc().rounded(),
             start_index: OplogIndex::from_u64(8),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(9)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc().rounded(),

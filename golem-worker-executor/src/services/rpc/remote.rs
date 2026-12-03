@@ -21,12 +21,239 @@ impl RemoteInvocationRpc {
             _shard_service: shard_service,
         }
     }
+
+    async fn invoke_session(
+        &self,
+        start: InvocationStart,
+        mut accepted_inputs: Option<tokio::sync::oneshot::Sender<InvocationAccepted>>,
+        auth_ctx: &AuthCtx,
+        caller: &Caller,
+    ) -> Result<DurableRpcInvocationResult, RpcError> {
+        let streaming = start.allow_streams;
+        let mut request = InvocationRequest {
+            request: Some(invocation_request::Request::Start(start)),
+        };
+        let mut retry_delay = std::time::Duration::from_millis(25);
+        let mut attachment_state_retries = 0;
+        loop {
+            let state = Arc::new(tokio::sync::Mutex::new(InvocationSessionState::default()));
+            state
+                .lock()
+                .await
+                .validate_trusted_request(&request)
+                .map_err(|details| RpcError::ProtocolError { details })?;
+            let (requests, receiver) = mpsc::channel(2);
+            if requests.send(request.clone()).await.is_err() {
+                return Err(RpcError::RemoteInternalError {
+                    details: "local invocation request stream closed".into(),
+                });
+            }
+            let mut inbound = match self
+                .worker_proxy
+                .invoke_agent_session(Box::pin(ReceiverStream::new(receiver)))
+                .await
+            {
+                Ok(inbound) => inbound,
+                Err(error) if !streaming => return Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(%error, "retrying durable RPC attachment request after transport establishment failed");
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let _requests = requests;
+            let mut retry_reason = None;
+            while let Some(response) = inbound.next().await {
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) if !streaming => return Err(session_transport_failure(error)),
+                    Err(error) => {
+                        retry_reason = Some(error.to_string());
+                        break;
+                    }
+                };
+                state
+                    .lock()
+                    .await
+                    .validate_response(&response)
+                    .map_err(|details| RpcError::ProtocolError { details })?;
+                match response.response {
+                    Some(invocation_response::Response::Accepted(accepted))
+                    | Some(invocation_response::Response::Ready(accepted)) => {
+                        attachment_state_retries = 0;
+                        if !streaming
+                            && (accepted.attachment_id.is_some()
+                                || !accepted.stream_mappings.is_empty())
+                        {
+                            return Err(RpcError::ProtocolError {
+                                details: "scalar RPC accepted a stream attachment".into(),
+                            });
+                        }
+                        if accepted.component_revision.is_some()
+                            && let Some(sender) = accepted_inputs.take()
+                        {
+                            let _ = sender.send(accepted.clone());
+                        }
+                        if accepted.attachment_id.is_some() {
+                            // Keep this exact attempt on ambiguous loss; only a new acceptance
+                            // supplies the epoch for the next resume attempt.
+                            request = InvocationRequest {
+                                request: Some(invocation_request::Request::ResumeAttach(
+                                    ResumeAttach {
+                                        idempotency_key: accepted.idempotency_key,
+                                        agent_id: accepted.agent_id,
+                                        environment_id: accepted.environment_id,
+                                        attachment_id: accepted.attachment_id,
+                                        expected_callee_fingerprint: accepted.callee_fingerprint,
+                                        expected_epoch: accepted.epoch,
+                                        attempt_id: Some(uuid::Uuid::new_v4().into()),
+                                        operation: ResumeOperation::Resume as i32,
+                                        cursors: Vec::new(),
+                                        auth_ctx: Some(auth_ctx.clone().into()),
+                                        caller: Some(caller.clone().into()),
+                                    },
+                                )),
+                            };
+                        }
+                    }
+                    Some(invocation_response::Response::Rejected(rejected)) => {
+                        confirm_terminal_response_is_last(&mut inbound, &state).await?;
+                        if let Some(invocation_request::Request::ResumeAttach(resume)) =
+                            &mut request.request
+                            && attachment_state_retries < 2
+                            && InvocationRejectionReason::try_from(rejected.reason)
+                                == Ok(InvocationRejectionReason::InvalidAttachmentState)
+                        {
+                            resume.operation = if resume.operation == ResumeOperation::Resume as i32
+                            {
+                                ResumeOperation::Takeover as i32
+                            } else {
+                                ResumeOperation::Resume as i32
+                            };
+                            resume.attempt_id = Some(uuid::Uuid::new_v4().into());
+                            attachment_state_retries += 1;
+                            retry_reason = Some("attachment state changed".to_string());
+                            break;
+                        }
+                        return Err(rpc_error_from_rejection(rejected));
+                    }
+                    Some(invocation_response::Response::Result(invocation_result)) => {
+                        let value = match invocation_result.result {
+                            Some(invocation_session_result::Result::MethodResult(output)) => output,
+                            Some(invocation_session_result::Result::NoResult(_)) | None => {
+                                return Err(RpcError::ProtocolError {
+                                    details: "durable invocation returned no method result".into(),
+                                });
+                            }
+                            Some(invocation_session_result::Result::ToolResult(_)) => {
+                                return Err(RpcError::ProtocolError {
+                                    details: "agent RPC returned an external-tool result".into(),
+                                });
+                            }
+                        };
+                        if !streaming && (!invocation_result.new_stream_mappings.is_empty()
+                            || !golem_common::schema::streaming::proto_method_input_stream_references(&value)
+                                .map_err(|details| RpcError::ProtocolError { details })?.is_empty()) {
+                            return Err(RpcError::ProtocolError { details: "scalar RPC returned streams".into() });
+                        }
+                        let result = DurableRpcInvocationResult {
+                            value,
+                            output_mappings: invocation_result.new_stream_mappings,
+                        };
+                        let drain_state = state.clone();
+                        wasmtime_wasi::runtime::spawn(async move {
+                            while let Some(response) = inbound.next().await {
+                                match response {
+                                    Ok(response) => {
+                                        if let Err(details) =
+                                            drain_state.lock().await.validate_response(&response)
+                                        {
+                                            tracing::warn!(%details, "invalid response while draining durable RPC completion");
+                                            break;
+                                        }
+                                        if matches!(
+                                            response.response,
+                                            Some(invocation_response::Response::Finished(_))
+                                                | Some(invocation_response::Response::Rejected(_))
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "durable RPC completion drain failed");
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        return Ok(result);
+                    }
+                    Some(invocation_response::Response::Finished(finished)) => {
+                        confirm_terminal_response_is_last(&mut inbound, &state).await?;
+                        return Err(match finished.outcome {
+                            Some(invocation_session_completion::Outcome::Success(_)) => {
+                                RpcError::ProtocolError {
+                                    details: "durable invocation completed without a result".into(),
+                                }
+                            }
+                            _ => rpc_error_from_invocation_finished(finished),
+                        });
+                    }
+                    Some(invocation_response::Response::AttachmentRevoked(_)) if streaming => {
+                        retry_reason = Some("attachment revoked".to_string());
+                        break;
+                    }
+                    Some(invocation_response::Response::OutputItem(_))
+                    | Some(invocation_response::Response::StreamEnd(_))
+                    | Some(invocation_response::Response::InputAck(_))
+                        if streaming => {}
+                    Some(_) => {
+                        return Err(RpcError::ProtocolError {
+                            details: "scalar RPC received a stream frame".into(),
+                        });
+                    }
+                    None => unreachable!("response state validation rejects empty frames"),
+                }
+            }
+            let reason = retry_reason
+                .as_deref()
+                .unwrap_or("durable invocation response ended before publishing a result");
+            if !streaming {
+                return Err(RpcError::RemoteInternalError {
+                    details: reason.into(),
+                });
+            }
+            tracing::warn!(
+                reason,
+                "retrying durable RPC attachment after ambiguous response loss"
+            );
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(1));
+        }
+    }
 }
 
 /// Rpc implementation simply calling the public Golem Worker API for invocation
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for RemoteInvocationRpc {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        self.worker_proxy
+            .relay_awaited_rpc(request)
+            .await
+            .map_err(|error| match error {
+                WorkerProxyError::InternalError(error) => error,
+                other => WorkerExecutorError::runtime(other.to_string()),
+            })
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -242,8 +469,66 @@ impl Rpc for RemoteInvocationRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
+        if let Some(proof) = awaited_rpc_proof {
+            let fingerprint =
+                expected_callee_fingerprint.ok_or_else(|| RpcError::ProtocolError {
+                    details: "an awaited RPC proof requires an exact target incarnation".into(),
+                })?;
+            let key = idempotency_key.ok_or_else(|| RpcError::ProtocolError {
+                details: "an awaited RPC proof requires an internal dispatch key".into(),
+            })?;
+            let start = InvocationStart {
+                target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
+                    target: Some(
+                        golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
+                            owned_agent_id.agent_id.into(),
+                        ),
+                    ),
+                }),
+                method_name: Some(method_name),
+                input: Some(
+                    method_parameters
+                        .try_into()
+                        .map_err(|details| RpcError::ProtocolError { details })?,
+                ),
+                request_key: Some(InvocationRequestKey::Internal(key.clone()).into()),
+                idempotency_key: Some(key.into()),
+                expected_callee_fingerprint: Some(fingerprint.0.into()),
+                awaited_rpc_proof: Some(proof.into()),
+                context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
+                    parent: Some((*self_agent_id).into()),
+                    env: HashMap::from_iter(self_env.to_vec()),
+                    tracing: Some(self_stack.into()),
+                }),
+                auth_ctx: Some(auth_ctx.clone().into()),
+                caller: Some(caller.clone().into()),
+                environment_id: Some(owned_agent_id.environment_id.into()),
+                config: config.into_iter().map(Into::into).collect(),
+                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+                freshness_disposition:
+                    golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                        as i32,
+                scope_card: scope_card
+                    .as_ref()
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(|details| RpcError::ProtocolError { details })?,
+                ..Default::default()
+            };
+            let result = self.invoke_session(start, None, auth_ctx, caller).await?;
+            if !result.output_mappings.is_empty() {
+                return Err(RpcError::ProtocolError {
+                    details: "scalar RPC returned stream mappings".into(),
+                });
+            }
+            return result
+                .value
+                .try_into()
+                .map_err(|details| RpcError::ProtocolError { details });
+        }
         let caller = caller.clone();
         let output = self
             .worker_proxy
@@ -297,12 +582,14 @@ impl Rpc for RemoteInvocationRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         let owned_agent_id = &target.owned_agent_id;
         let proto_target = target.to_proto()?;
         let start = InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
                 requires_own_record: false,
+                awaited_rpc_proof: awaited_rpc_proof.map(Into::into),
                 target: Some(proto_target.target),
                 constructor: proto_target.constructor,
                 component_id: proto_target.component_id,
@@ -339,189 +626,11 @@ impl Rpc for RemoteInvocationRpc {
                 external_tool: None,
             })),
         };
-        let mut accepted_inputs = Some(accepted_inputs);
-        let mut retry_delay = std::time::Duration::from_millis(25);
-        let mut request = start;
-        let mut attachment_state_retries = 0;
-        loop {
-            let state = Arc::new(tokio::sync::Mutex::new(InvocationSessionState::default()));
-            state
-                .lock()
-                .await
-                .validate_trusted_request(&request)
-                .map_err(|details| RpcError::ProtocolError { details })?;
-            let (requests, receiver) = mpsc::channel(2);
-            if requests.send(request.clone()).await.is_err() {
-                tracing::warn!(
-                    "retrying durable RPC attachment request after the local request stream closed"
-                );
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(1));
-                continue;
-            }
-            let mut inbound = match self
-                .worker_proxy
-                .invoke_agent_session(Box::pin(ReceiverStream::new(receiver)))
-                .await
-            {
-                Ok(inbound) => inbound,
-                Err(error) => {
-                    tracing::warn!(%error, "retrying durable RPC attachment request after transport establishment failed");
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(1));
-                    continue;
-                }
-            };
-            let _requests = requests;
-            let mut retry_reason = None;
-
-            while let Some(response) = inbound.next().await {
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        retry_reason = Some(error.to_string());
-                        break;
-                    }
-                };
-                state
-                    .lock()
-                    .await
-                    .validate_response(&response)
-                    .map_err(|details| RpcError::ProtocolError { details })?;
-                match response.response {
-                    Some(invocation_response::Response::Accepted(accepted))
-                    | Some(invocation_response::Response::Ready(accepted)) => {
-                        attachment_state_retries = 0;
-                        if accepted.component_revision.is_some()
-                            && let Some(sender) = accepted_inputs.take()
-                        {
-                            let _ = sender.send(accepted.clone());
-                        }
-                        if accepted.attachment_id.is_some() {
-                            // Keep this exact attempt on ambiguous loss; only a new acceptance
-                            // supplies the epoch for the next resume attempt.
-                            request = InvocationRequest {
-                                request: Some(invocation_request::Request::ResumeAttach(
-                                    ResumeAttach {
-                                        idempotency_key: accepted.idempotency_key,
-                                        agent_id: accepted.agent_id,
-                                        environment_id: accepted.environment_id,
-                                        attachment_id: accepted.attachment_id,
-                                        expected_callee_fingerprint: accepted.callee_fingerprint,
-                                        expected_epoch: accepted.epoch,
-                                        attempt_id: Some(uuid::Uuid::new_v4().into()),
-                                        operation: ResumeOperation::Resume as i32,
-                                        cursors: Vec::new(),
-                                        auth_ctx: Some(auth_ctx.clone().into()),
-                                        caller: Some(caller.clone().into()),
-                                    },
-                                )),
-                            };
-                        }
-                    }
-                    Some(invocation_response::Response::Rejected(rejected)) => {
-                        confirm_terminal_response_is_last(&mut inbound, &state).await?;
-                        if let Some(invocation_request::Request::ResumeAttach(resume)) =
-                            &mut request.request
-                            && attachment_state_retries < 2
-                            && InvocationRejectionReason::try_from(rejected.reason)
-                                == Ok(InvocationRejectionReason::InvalidAttachmentState)
-                        {
-                            // At one epoch an attached transport can detach once; reattachment
-                            // advances the epoch and is rejected separately as stale.
-                            resume.operation = if resume.operation == ResumeOperation::Resume as i32
-                            {
-                                ResumeOperation::Takeover as i32
-                            } else {
-                                ResumeOperation::Resume as i32
-                            };
-                            resume.attempt_id = Some(uuid::Uuid::new_v4().into());
-                            attachment_state_retries += 1;
-                            retry_reason = Some("attachment state changed".to_string());
-                            break;
-                        }
-                        return Err(rpc_error_from_rejection(rejected));
-                    }
-                    Some(invocation_response::Response::Result(invocation_result)) => {
-                        let value = match invocation_result.result {
-                            Some(invocation_session_result::Result::MethodResult(output)) => output,
-                            Some(invocation_session_result::Result::NoResult(_)) | None => {
-                                return Err(RpcError::ProtocolError {
-                                    details:
-                                        "durable streaming invocation returned no method result"
-                                            .to_string(),
-                                });
-                            }
-                            Some(invocation_session_result::Result::ToolResult(_)) => {
-                                return Err(RpcError::ProtocolError {
-                                    details: "agent RPC returned an external-tool result"
-                                        .to_string(),
-                                });
-                            }
-                        };
-                        let result = DurableRpcInvocationResult {
-                            value,
-                            output_mappings: invocation_result.new_stream_mappings,
-                        };
-                        let drain_state = state.clone();
-                        wasmtime_wasi::runtime::spawn(async move {
-                            while let Some(response) = inbound.next().await {
-                                match response {
-                                    Ok(response) => {
-                                        if let Err(details) =
-                                            drain_state.lock().await.validate_response(&response)
-                                        {
-                                            tracing::warn!(%details, "invalid response while draining durable RPC completion");
-                                            break;
-                                        }
-                                        if matches!(
-                                            response.response,
-                                            Some(invocation_response::Response::Finished(_))
-                                                | Some(invocation_response::Response::Rejected(_))
-                                        ) {
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(%error, "durable RPC completion drain failed");
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        return Ok(result);
-                    }
-                    Some(invocation_response::Response::Finished(finished)) => {
-                        confirm_terminal_response_is_last(&mut inbound, &state).await?;
-                        return Err(match finished.outcome {
-                            Some(invocation_session_completion::Outcome::Success(_)) => {
-                                RpcError::ProtocolError {
-                                    details: "durable invocation completed without a result"
-                                        .to_string(),
-                                }
-                            }
-                            _ => rpc_error_from_invocation_finished(finished),
-                        });
-                    }
-                    Some(invocation_response::Response::AttachmentRevoked(_)) => {
-                        retry_reason = Some("attachment revoked".to_string());
-                        break;
-                    }
-                    Some(invocation_response::Response::OutputItem(_))
-                    | Some(invocation_response::Response::StreamEnd(_))
-                    | Some(invocation_response::Response::InputAck(_)) => {}
-                    None => unreachable!("response state validation rejects empty frames"),
-                }
-            }
-            tracing::warn!(
-                reason = retry_reason
-                    .as_deref()
-                    .unwrap_or("durable invocation response ended before publishing a result"),
-                "retrying durable RPC attachment after ambiguous response loss"
-            );
-            tokio::time::sleep(retry_delay).await;
-            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(1));
-        }
+        let Some(invocation_request::Request::Start(start)) = start.request else {
+            unreachable!()
+        };
+        self.invoke_session(start, Some(accepted_inputs), auth_ctx, caller)
+            .await
     }
 
     async fn control_durable_stream_attachment(
@@ -693,6 +802,7 @@ pub(super) fn scheduled_invocation_start(
     };
     let start = InvocationStart {
         requires_own_record: false,
+        awaited_rpc_proof: None,
         target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
             target: Some(
                 golem_api_grpc::proto::golem::worker::agent_target::Target::Id(

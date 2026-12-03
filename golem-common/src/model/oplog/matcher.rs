@@ -273,6 +273,21 @@ impl PublicOplogEntry {
                         })
                         .unwrap_or(false)
             }
+            PublicOplogEntry::AwaitedRpc(params) => {
+                Self::string_match("awaited-rpc", &[], query_path, query)
+                    || Self::string_match(
+                        &params.record_kind,
+                        &["record-kind".into()],
+                        query_path,
+                        query,
+                    )
+                    || Self::string_match(
+                        &params.invocation_id.to_string(),
+                        &["invocation-id".into()],
+                        query_path,
+                        query,
+                    )
+            }
             PublicOplogEntry::Cancelled(params) => {
                 Self::string_match("Cancelled", &[], query_path, query)
                     || Self::string_match("cancelled", &[], query_path, query)

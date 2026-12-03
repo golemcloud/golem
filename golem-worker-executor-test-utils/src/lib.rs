@@ -72,6 +72,7 @@ use crate::component_service::ComponentServiceLocalFileSystem;
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
 
+use golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
@@ -6297,6 +6298,7 @@ impl TestOplog {
             {
                 Some(RpcCheckpoint::End)
             }
+            OplogEntry::AwaitedRpc { .. } => Some(RpcCheckpoint::AwaitedBinding),
             OplogEntry::StreamSession { record, .. }
                 if self
                     .additional_test_deps
@@ -6801,6 +6803,14 @@ impl Oplog for TestOplog {
         Ok(index)
     }
 
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, golem_worker_executor::services::oplog::OplogError>
+    {
+        self.oplog.add_atomic_batch(entries).await
+    }
+
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
         self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
@@ -6911,9 +6921,11 @@ impl Oplog for TestOplog {
             OplogEntry::Start { function_name, .. } => Some(function_name.clone()),
             _ => None,
         };
-        let rpc_checkpoint_entry =
-            matches!(&entry, OplogEntry::Start { .. } | OplogEntry::End { .. })
-                .then(|| entry.clone());
+        let rpc_checkpoint_entry = matches!(
+            &entry,
+            OplogEntry::Start { .. } | OplogEntry::End { .. } | OplogEntry::AwaitedRpc { .. }
+        )
+        .then(|| entry.clone());
         let pending = self.oplog.enqueue_add(entry);
         // Delivery hands its receipt to the drain queue and resumes the guest immediately.
         // Arm at enqueue time so the guest's next memory growth cannot race receipt polling.
@@ -9308,6 +9320,7 @@ impl Drop for ConsumeBodyScopeEndGateHandle {
 pub enum RpcCheckpoint {
     Start,
     StartSpan,
+    AwaitedBinding,
     ResultJournal,
     End,
 }
@@ -10202,6 +10215,7 @@ impl RpcDecorator for FailingRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         if self
             .remaining_failures
@@ -10228,6 +10242,7 @@ impl RpcDecorator for FailingRpc {
                     config,
                     auth_ctx,
                     scope_card,
+                    awaited_rpc_proof,
                 )
                 .await
         }
@@ -10240,6 +10255,7 @@ pub struct RecordingRpc {
     method_name: String,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     call_count: Arc<AtomicUsize>,
+    reservation_error: Option<(WorkerExecutorError, Arc<AtomicUsize>)>,
 }
 
 impl RecordingRpc {
@@ -10251,7 +10267,17 @@ impl RecordingRpc {
             method_name: method_name.into(),
             attempts,
             call_count: Arc::default(),
+            reservation_error: None,
         }
+    }
+
+    pub fn with_reservation_error(
+        mut self,
+        error: WorkerExecutorError,
+        refusals: Arc<AtomicUsize>,
+    ) -> Self {
+        self.reservation_error = Some((error, refusals));
+        self
     }
 
     pub fn call_count(&self) -> Arc<AtomicUsize> {
@@ -10265,6 +10291,81 @@ impl RecordingRpc {
 
 #[async_trait]
 impl RpcDecorator for RecordingRpc {
+    async fn invoke_and_await_streaming(
+        &self,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
+        idempotency_key: IdempotencyKey,
+        method_name: String,
+        method_parameters: golem_schema::proto::golem::schema::SchemaValue,
+        input_mappings: Vec<golem_api_grpc::proto::golem::worker::DurableStreamMapping>,
+        expected_callee_fingerprint: golem_common::model::AgentFingerprint,
+        attempt_id: uuid::Uuid,
+        origin_invocation: golem_api_grpc::proto::golem::worker::StreamInvocationIdentity,
+        accepted_inputs: tokio::sync::oneshot::Sender<
+            golem_api_grpc::proto::golem::worker::InvocationAccepted,
+        >,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
+    ) -> Result<golem_worker_executor::services::rpc::DurableRpcInvocationResult, ServiceRpcError>
+    {
+        self.count();
+        if method_name == self.method_name {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(Some(idempotency_key.clone()));
+        }
+        inner
+            .invoke_and_await_streaming(
+                target,
+                idempotency_key,
+                method_name,
+                method_parameters,
+                input_mappings,
+                expected_callee_fingerprint,
+                attempt_id,
+                origin_invocation,
+                accepted_inputs,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                config,
+                auth_ctx,
+                scope_card,
+                awaited_rpc_proof,
+            )
+            .await
+    }
+
+    async fn relay_awaited_rpc(
+        &self,
+        inner: &dyn Rpc,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        if matches!(
+            request.operation,
+            Some(awaited_rpc_relay_request::Operation::Reserve(_))
+        ) && let Some((error, refusals)) = &self.reservation_error
+        {
+            refusals.fetch_add(1, Ordering::SeqCst);
+            return Err(error.clone());
+        }
+        inner.relay_awaited_rpc(request).await
+    }
+
     async fn schedule_invocation(
         &self,
         inner: &dyn Rpc,
@@ -10373,6 +10474,7 @@ impl RpcDecorator for RecordingRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         self.count();
         if method_name == self.method_name {
@@ -10394,6 +10496,7 @@ impl RpcDecorator for RecordingRpc {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             )
             .await
     }
@@ -10551,6 +10654,16 @@ impl Rpc for HeldCancelRpc {
         self.inner.wake_waiter(waiter).await
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        self.inner.relay_awaited_rpc(request).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -10674,6 +10787,7 @@ impl Rpc for HeldCancelRpc {
         config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         self.inner
             .invoke_and_await(
@@ -10691,6 +10805,7 @@ impl Rpc for HeldCancelRpc {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             )
             .await
     }

@@ -399,6 +399,18 @@ impl Debug for RecordingOplog {
 
 #[async_trait]
 impl Oplog for RecordingOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.record(format!("add_atomic_batch({})", entries.len()));
+        Ok(entries
+            .into_iter()
+            .enumerate()
+            .map(|(offset, entry)| (idx(21 + offset as u64), entry))
+            .collect())
+    }
+
     fn retire(&self) {
         self.record("retire".to_string());
         self.retired.store(true, Ordering::SeqCst);

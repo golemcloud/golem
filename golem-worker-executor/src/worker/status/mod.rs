@@ -63,6 +63,7 @@ pub(super) use reconstruction::fold_committed_status;
 use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
+pub use reconstruction::read_retained_oplog_evidence;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
 #[cfg(test)]
@@ -342,6 +343,18 @@ fn update_status_with_precomputed_regions(
         deleted_regions,
         &new_entries,
     )?;
+    let mut awaited_rpc = last_known.awaited_rpc;
+    for (index, entry) in &new_entries {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
+        }
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            let OplogPayload::Inline(record) = record else {
+                return Err(format!("awaited RPC payload at {index} was not hydrated").into());
+            };
+            awaited_rpc.apply(*index, record)?;
+        }
+    }
     let export_fork_admissions = calculate_export_fork_admissions(
         last_known.export_fork_admissions,
         deleted_regions,
@@ -500,6 +513,7 @@ fn update_status_with_precomputed_regions(
         entity_replay_progress,
         resolved_names,
         durable_stream_sessions,
+        awaited_rpc,
         export_fork_admissions,
         has_durable_stream_history,
         ephemeral_execution_begun,

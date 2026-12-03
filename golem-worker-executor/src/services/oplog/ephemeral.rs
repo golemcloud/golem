@@ -96,6 +96,10 @@ enum EphemeralJob {
         make_batch: DurableStreamBatchBuilder,
         done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
     },
+    AddAtomicBatch {
+        entries: Vec<OplogEntry>,
+        done: tokio::sync::oneshot::Sender<Result<Vec<(OplogIndex, OplogEntry)>, OplogError>>,
+    },
     AddPair {
         start: OplogEntry,
         make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send>,
@@ -379,6 +383,26 @@ impl EphemeralOplog {
                     }
                     EphemeralJob::Add { entry, done } => {
                         let result = state.add(entry).await;
+                        let _ = done.send(result);
+                    }
+                    EphemeralJob::AddAtomicBatch { entries, done } => {
+                        let result = async {
+                            if entries.len() > super::MAX_ATOMIC_OPLOG_BATCH_SIZE {
+                                return Err(OplogError::Payload(
+                                    "atomic oplog batch is too large".into(),
+                                ));
+                            }
+                            // Isolate the batch inside the writer job. A caller-side commit
+                            // leaves room for guest writes to fill the next archive chunk.
+                            state.flush(true).await?;
+                            let result = entries
+                                .into_iter()
+                                .map(|entry| (state.push(entry.clone()), entry))
+                                .collect();
+                            state.flush(true).await?;
+                            Ok(result)
+                        }
+                        .await;
                         let _ = done.send(result);
                     }
                     EphemeralJob::AddDurableStreamBatch { make_batch, done } => {
@@ -1069,6 +1093,14 @@ impl Oplog for EphemeralOplog {
                 )
             })
         })
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.run_job(|done| EphemeralJob::AddAtomicBatch { entries, done })
+            .await
     }
 
     async fn add_durable_stream_batch(

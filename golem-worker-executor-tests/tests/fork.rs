@@ -255,6 +255,19 @@ impl Rpc for StreamingRemoteRpc {
         self.inner.wake_waiter(waiter).await
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        match &self.remote {
+            Some(remote) => remote.relay_awaited_rpc(request).await,
+            None => self.inner.relay_awaited_rpc(request).await,
+        }
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -371,25 +384,30 @@ impl Rpc for StreamingRemoteRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
-        self.inner
-            .invoke_and_await(
-                agent,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-                card,
-            )
-            .await
+        let rpc: &dyn Rpc = match &self.remote {
+            Some(remote) if awaited_rpc_proof.is_some() => remote,
+            _ => self.inner.as_ref(),
+        };
+        rpc.invoke_and_await(
+            agent,
+            key,
+            freshness,
+            expected_callee_fingerprint,
+            method,
+            input,
+            created_by,
+            caller,
+            env,
+            stack,
+            callee_caller,
+            config,
+            auth,
+            card,
+            awaited_rpc_proof,
+        )
+        .await
     }
 
     async fn invoke_and_await_streaming(
@@ -411,6 +429,7 @@ impl Rpc for StreamingRemoteRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         let Some(remote) = &self.remote else {
             return self
@@ -433,6 +452,7 @@ impl Rpc for StreamingRemoteRpc {
                     config,
                     auth,
                     card,
+                    awaited_rpc_proof,
                 )
                 .await;
         };
@@ -455,6 +475,7 @@ impl Rpc for StreamingRemoteRpc {
                 config,
                 auth,
                 card,
+                awaited_rpc_proof,
             )
             .await
     }

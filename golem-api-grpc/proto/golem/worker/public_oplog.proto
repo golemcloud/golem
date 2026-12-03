@@ -90,7 +90,14 @@ message OplogEntry {
     RpcWaitersWokenParameters RpcWaitersWoken = 78;
     InvocationCancelRequestedParameters InvocationCancelRequested = 79;
     InvocationCancelDeliveredParameters InvocationCancelDelivered = 80;
+    AwaitedRpcParameters AwaitedRpc = 81;
   }
+}
+
+message AwaitedRpcParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  string record_kind = 3;
 }
 
 message SecretStandInCreatedParameters {

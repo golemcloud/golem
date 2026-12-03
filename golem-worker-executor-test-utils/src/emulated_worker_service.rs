@@ -58,7 +58,8 @@ use golem_api_grpc::proto::golem::worker::v1::{
     resume_worker_response,
 };
 use golem_api_grpc::proto::golem::worker::{
-    InvocationRequest, InvocationResponse, invocation_request, invocation_response,
+    AwaitedRpcRelayRequest, AwaitedRpcRelayResponse, InvocationRequest, InvocationResponse,
+    awaited_rpc_relay_response, invocation_request, invocation_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1 as executor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
@@ -112,6 +113,8 @@ pub struct RemoteRpcEvidence {
     pub joined_observer_acceptances: AtomicUsize,
     /// The `ResumeAttach` requests.
     pub resume_attach_requests: AtomicUsize,
+    /// The awaited RPC relays that the executor answered with `Cancelled`.
+    pub cancellation_replies: AtomicUsize,
 }
 
 /// What an [`EmulatedWorkerService`] does with the calls it gets.
@@ -713,6 +716,30 @@ impl WorkerService for Handler {
                 }
             });
         Ok(Response::new(responses.boxed()))
+    }
+
+    /// Forwards an awaited RPC relay to the executor, and counts its `Cancelled` answers in
+    /// [`RemoteRpcEvidence`].
+    async fn relay_awaited_rpc(
+        &self,
+        request: Request<AwaitedRpcRelayRequest>,
+    ) -> Result<Response<AwaitedRpcRelayResponse>, Status> {
+        let mut client = match self.executor().await {
+            Ok(executor) => executor.client,
+            Err(_) => {
+                return Err(Status::internal(
+                    "emulated worker service: no executor started",
+                ));
+            }
+        };
+        let response = client.relay_awaited_rpc(request.into_inner()).await?;
+        if let Some(awaited_rpc_relay_response::Result::Cancelled(_)) = &response.get_ref().result {
+            self.0
+                .evidence
+                .cancellation_replies
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(response)
     }
 
     async fn cancel_invocation(

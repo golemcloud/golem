@@ -633,7 +633,7 @@ pub enum AgentInvocationResult {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AgentInvocationOutput {
     pub result: AgentInvocationResult,
     pub consumed_fuel: Option<u64>,
@@ -662,7 +662,7 @@ pub struct AgentInvocationOutput {
 
 /// How the agent gave up during the background work of an invocation whose result it had
 /// recorded.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub enum BackgroundFailure {
     /// The background work trapped and the retry policy gave up.
     Trapped {

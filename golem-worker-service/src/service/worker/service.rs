@@ -3006,6 +3006,14 @@ impl WorkerService {
             .await
     }
 
+    pub async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+    {
+        self.worker_client.relay_awaited_rpc(request).await
+    }
+
     /// The target, not the routing service, authorizes the persisted starter or manager.
     pub async fn invocation_handle(
         &self,
@@ -3980,6 +3988,7 @@ impl WorkerService {
         };
         let component_revision = invocation_component.revision;
         let mut trusted_start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -4325,6 +4334,7 @@ impl WorkerService {
         validate_identity(&identity)?;
         let caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
         let mut trusted_start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -5052,6 +5062,7 @@ impl WorkerService {
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         let mut start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -6509,6 +6520,14 @@ mod tests {
 
     #[async_trait]
     impl WorkerClient for RecordingWorkerClient {
+        async fn relay_awaited_rpc(
+            &self,
+            _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+        ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+        {
+            unreachable!("this test does not relay awaited RPCs")
+        }
+
         async fn invocation_handle(
             &self,
             _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,

@@ -1122,6 +1122,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                             start_index,
                             partial: None,
                             span_finished: None,
+                            awaited_rpc_binding: None,
                         })
                         .await?;
                     Ok(Some(start_index))

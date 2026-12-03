@@ -146,6 +146,9 @@ pub fn validate_snapshot_update_boundaries(
 /// A paired durable construct whose two halves lie on opposite sides of a cut point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpanningConstruct {
+    AwaitedRpcProtection {
+        index: OplogIndex,
+    },
     /// A remote transaction begun at or before the cut with a pre-commit/pre-rollback,
     /// committed/rolled-back, or retried-begin entry after it.
     RemoteTransaction {
@@ -157,6 +160,9 @@ pub enum SpanningConstruct {
 impl Display for SpanningConstruct {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            SpanningConstruct::AwaitedRpcProtection { index } => {
+                write!(f, "awaited RPC protection at oplog index {index}")
+            }
             SpanningConstruct::RemoteTransaction {
                 begin_index,
                 reference_index,
@@ -232,6 +238,9 @@ where
         }
         let entry = read(idx).await?;
         let spanning = match &entry {
+            OplogEntry::AwaitedRpc { .. } => {
+                return Ok(Some(SpanningConstruct::AwaitedRpcProtection { index: idx }));
+            }
             OplogEntry::PreCommitRemoteTransaction { begin_index, .. }
             | OplogEntry::PreRollbackRemoteTransaction { begin_index, .. }
             | OplogEntry::CommittedRemoteTransaction { begin_index, .. }
