@@ -142,7 +142,6 @@ async fn decode_file_read_response(
         Some(Frame::Header(head)) => {
             let source = head
                 .source
-                .clone()
                 .ok_or(FileReadError::InvalidResponse)
                 .and_then(FileReadSource::try_from)
                 .map_err(WorkerServiceError::FileRead)?;
