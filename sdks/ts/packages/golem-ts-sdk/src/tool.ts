@@ -63,7 +63,6 @@ import {
   type ToolHelpProjection,
   ExtendedToolType,
   codecValue,
-  compileToolSchema,
   emptyDoc,
   emptyGlobals,
   emptyPositionals,
@@ -71,6 +70,7 @@ import {
   listCodec,
   normalizeExtendedTool,
   parseSourceValue,
+  schemaErrorCode,
   schemaValueConforms,
   toolBuildError,
   validateToolIdentifier,
@@ -92,6 +92,7 @@ import {
   ToolMiddlewareRegistry,
 } from './internal/registry/toolMiddlewareRegistry';
 import { closeAsyncIterable, isAsyncIterable } from './internal/tool/asyncIterable';
+import { compileSchema, SchemaCompilationError } from './schema/adapter';
 import {
   directSchemaValueFromWit,
   relinquishSchemaValueCapabilities,
@@ -3110,6 +3111,18 @@ function isStandardSchema(value: unknown): value is StandardSchemaV1 {
     value !== null &&
     '~standard' in value
   );
+}
+
+function compileToolSchema(schema: unknown, position: string): SchemaCodec {
+  try {
+    return compileSchema(schema);
+  } catch (error) {
+    if (error instanceof SchemaCompilationError) {
+      const first = error.errors[0];
+      toolBuildError(schemaErrorCode(first), `schema at ${position}: ${first.message}`);
+    }
+    throw error;
+  }
 }
 
 function hasOwn(value: object | undefined, key: PropertyKey): boolean {
