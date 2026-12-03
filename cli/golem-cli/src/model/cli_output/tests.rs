@@ -1242,8 +1242,9 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
                 mode,
                 vec![crate::model::app_raw::PluginInstallation {
                     account: None,
-                    name: "plugin".into(),
-                    version: "1.0.0".into(),
+                    name: Some("plugin".into()),
+                    version: Some("1.0.0".into()),
+                    component: None,
                     installation_name: "plugin".into(),
                     parameters: std::collections::HashMap::from([(
                         "token".into(),
