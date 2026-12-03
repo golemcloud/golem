@@ -154,13 +154,16 @@ export const sourceInputs = Effect.fn("fixtureCache.sourceInputs")(function*(roo
       "openapi",
       ".cargo",
       ".github/actions",
+      // Generate the untracked Go SDK bindings that Go fixtures compile.
+      "dev-tools/go-bindgen",
+      "dev-tools/go-bindgen-fixup",
       component,
       ...[...manifests].map((p) => relative(root, dirname(p)))
     ]
     const paths = tracked.filter((p) =>
-      ["Cargo.toml", "Cargo.lock"].includes(p) || p.startsWith("Makefile") || roots.some((r) =>
-        p.startsWith(`${r}/`)
-      ) || (p.startsWith("test-components/") && p.split("/").length === 2)
+      ["Cargo.toml", "Cargo.lock", "dev-tools/Cargo.toml", "dev-tools/Cargo.lock"].includes(p) ||
+      p.startsWith("Makefile") || roots.some((r) => p.startsWith(`${r}/`)) ||
+      (p.startsWith("test-components/") && p.split("/").length === 2)
     )
     const files: Record<string, Sources[string]> = {}
     while (paths.length) {

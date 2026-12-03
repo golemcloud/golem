@@ -16,11 +16,13 @@ use super::*;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentConfigSource;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::{IdempotencyKey, PromiseId};
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::dsl::{GATE_TIMEOUT, stdout_event_matching, within};
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, ReplayAdmissionStage};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
@@ -103,7 +105,19 @@ async fn retain_cancelled_accessor_preparation(
 ) -> anyhow::Result<RetainedPreparation> {
     let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let overrides = TestExecutorOverrides::default().with_component_service_outage(&outage);
+    // The secret hold check of the target's config read resolves the environment owner.
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    environments.set_environment_owner(
+        context.default_environment_id,
+        EnvironmentOwnerPattern::Environment {
+            account: "test@golem".into(),
+            application: "test-app".try_into().unwrap(),
+            environment: "test-env".try_into().unwrap(),
+        },
+    );
+    let overrides = TestExecutorOverrides::default()
+        .with_component_service_outage(&outage)
+        .with_environment_state(&environments);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
