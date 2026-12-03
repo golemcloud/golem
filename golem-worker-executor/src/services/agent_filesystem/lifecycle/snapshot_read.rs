@@ -30,13 +30,17 @@ use golem_service_base::model::FileReadResponse;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Writes one regular file of the saved capture directory into an empty host directory, as
 /// [`crate::filesystem_snapshot::FilesystemSnapshotStore::restore_file`] does. The path is
 /// relative to the capture directory, which holds `tree/` and `record.json`.
 pub(crate) trait RestoreFile: Send + Sync {
+    /// Takes a slot of the reads of one file for one read, or gives `None` when every slot is
+    /// taken. The read holds the slot until its body ends or drops.
+    fn try_read_slot(&self) -> Option<OwnedSemaphorePermit>;
+
     fn restore_file(
         &self,
         path: &Path,
@@ -50,9 +54,11 @@ pub(crate) trait RestoreFile: Send + Sync {
 /// A start restores `tree/` and then adds what the record names: the other names of each file with
 /// more than one name, and each read-only declared file that the tree leaves out, from the
 /// initial-file cache. The read finds the file in the same way, so it gives the content that a
-/// start gives at the path. A left-out file has no saved modification time. The read writes into a
-/// new directory below `scratch`, which goes away when the body ends or drops. A failure of the
-/// store or of the cache gives `Storage`.
+/// start gives at the path. A left-out file has no saved modification time.
+///
+/// The read takes a slot of the reads first, and gives `Busy` when every slot is taken. The read
+/// writes into a new directory below `scratch`. The slot and the directory go away when the body
+/// ends or drops. A failure of the store or of the cache gives `Storage`.
 pub(crate) async fn read_snapshot_file(
     scratch: &HostPath,
     loader: &FileLoader,
@@ -64,6 +70,7 @@ pub(crate) async fn read_snapshot_file(
 ) -> Result<FileReadResponse, FileReadError> {
     validate_file_read_path(path)?;
     selection.validate()?;
+    let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
     let relative = PathBuf::from(&path[1..]);
     let directory = ScratchDirectory(Some(
         HostDirectory::create_in(scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
@@ -105,7 +112,15 @@ pub(crate) async fn read_snapshot_file(
     Ok(FileReadResponse {
         head: FileReadHead::File(head),
         source,
-        body: body(file, offset, length, directory),
+        body: body(
+            file,
+            offset,
+            length,
+            ReadHold {
+                _directory: directory,
+                _slot: slot,
+            },
+        ),
     })
 }
 
@@ -220,47 +235,45 @@ async fn read_record(
         .map_err(|error| storage("decode the record of a filesystem snapshot", error))
 }
 
-/// The body of a read of `length` bytes from `offset` of `file`. The directory of the read goes
-/// away when the body ends or drops.
+/// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold
+/// removes the directory and gives the slot back.
+struct ReadHold {
+    _directory: ScratchDirectory,
+    _slot: OwnedSemaphorePermit,
+}
+
+/// The body of a read of `length` bytes from `offset` of `file`. The body holds `hold` until it
+/// ends or drops.
 fn body(
     file: tokio::fs::File,
     offset: u64,
     length: u64,
-    directory: ScratchDirectory,
+    hold: ReadHold,
 ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, FileReadError>> + Send>> {
-    let directory = Arc::new(directory);
-    futures::stream::unfold(
-        Some((file, offset, length, directory)),
-        |state| async move {
-            let (mut file, offset, remaining, directory) = state?;
-            if remaining == 0 {
-                return None;
-            }
-            let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
-            let read = async {
-                file.seek(std::io::SeekFrom::Start(offset)).await?;
-                let mut bytes = vec![0; chunk];
-                file.read_exact(&mut bytes).await?;
-                std::io::Result::Ok(bytes)
-            }
-            .await;
-            match read {
-                Ok(bytes) => Some((
-                    Ok(Bytes::from(bytes)),
-                    Some((
-                        file,
-                        offset + chunk as u64,
-                        remaining - chunk as u64,
-                        directory,
-                    )),
-                )),
-                Err(error) => Some((
-                    Err(storage("read the file of a snapshot read", error)),
-                    None,
-                )),
-            }
-        },
-    )
+    futures::stream::unfold(Some((file, offset, length, hold)), |state| async move {
+        let (mut file, offset, remaining, hold) = state?;
+        if remaining == 0 {
+            return None;
+        }
+        let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
+        let read = async {
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut bytes = vec![0; chunk];
+            file.read_exact(&mut bytes).await?;
+            std::io::Result::Ok(bytes)
+        }
+        .await;
+        match read {
+            Ok(bytes) => Some((
+                Ok(Bytes::from(bytes)),
+                Some((file, offset + chunk as u64, remaining - chunk as u64, hold)),
+            )),
+            Err(error) => Some((
+                Err(storage("read the file of a snapshot read", error)),
+                None,
+            )),
+        }
+    })
     .boxed()
 }
 
