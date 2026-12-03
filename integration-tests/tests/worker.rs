@@ -587,7 +587,11 @@ pub(crate) async fn counter_resource_test_1(
         )
         .fetch_all(&sessions)
         .await?;
-        assert_eq!(tables, vec!["mcp_session", "oidc_session"]);
+        assert_eq!(
+            tables,
+            vec!["oidc_session"],
+            "the SQLite gateway store must retain oidc_session and must not create mcp_session"
+        );
         sessions.close().await;
     }
 
