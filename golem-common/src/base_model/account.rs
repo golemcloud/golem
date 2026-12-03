@@ -21,6 +21,7 @@ use crate::schema::schema_type::{NamedFieldType, SchemaType};
 use crate::schema::schema_value::SchemaValue;
 use crate::{declare_revision, declare_structs, newtype_uuid};
 use derive_more::Display;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::uuid;
 
@@ -235,5 +236,26 @@ declare_structs! {
     pub struct AccountSetPlan {
         pub current_revision: AccountRevision,
         pub plan: PlanId
+    }
+
+    pub struct AccountDeletionHoldCreation {
+        pub reason: String,
+    }
+}
+
+crate::declare_datetime_struct! {
+    crate::base_model::account::AccountDeletionHold,
+    [
+        /// A deletion hold: while an account has one, the registry refuses to delete it. The
+        /// holder is the account that placed the hold. Only the holder removes it, or an
+        /// administrator with the `override-deletion-hold` permission.
+    ],
+    [],
+    [],
+    pub struct AccountDeletionHold {
+        pub account_id: AccountId,
+        pub holder_account_id: AccountId,
+        pub reason: String,
+        pub created_at: Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
     }
 }

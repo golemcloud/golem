@@ -357,6 +357,9 @@
     {
       "$ref": "#/definitions/retry-policy.update"
     },
+    { "$ref": "#/definitions/volume.entry" },
+    { "$ref": "#/definitions/volume.list" },
+    { "$ref": "#/definitions/volume.delete" },
     {
       "$ref": "#/definitions/secret.create"
     },
@@ -11079,6 +11082,78 @@
       },
       "additionalProperties": false
     },
+    "VolumeConfig": {
+      "type": "object",
+      "required": ["kind", "endpoint", "bucket", "prefix", "region", "auth"],
+      "properties": {
+        "kind": { "const": "s3" },
+        "endpoint": { "type": ["string", "null"] },
+        "bucket": { "type": "string" },
+        "prefix": { "type": "string" },
+        "region": { "type": "string" },
+        "auth": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Exact environment secret path as submitted, not its value.",
+          "examples": [["aws", "corpus-reader"]]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Volume": {
+      "type": "object",
+      "required": ["id", "environmentId", "name", "revision", "config"],
+      "properties": {
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "name": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "config": { "$ref": "#/definitions/VolumeConfig" }
+      },
+      "additionalProperties": false
+    },
+    "volume.entry": {
+      "type": "object",
+      "description": "Volume entry registered or updated in the environment catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume create",
+      "x-golem-commands": ["volume create", "volume update"],
+      "required": ["$type", "id", "environmentId", "name", "revision", "config"],
+      "properties": {
+        "$type": { "const": "volume.entry" },
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "name": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "config": { "$ref": "#/definitions/VolumeConfig" }
+      },
+      "additionalProperties": false
+    },
+    "volume.list": {
+      "type": "object",
+      "description": "Active entries in the volume catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume list",
+      "required": ["$type", "volumes"],
+      "properties": {
+        "$type": { "const": "volume.list" },
+        "volumes": { "type": "array", "items": { "$ref": "#/definitions/Volume" } }
+      },
+      "additionalProperties": false
+    },
+    "volume.delete": {
+      "type": "object",
+      "description": "Name retired from the volume catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume delete",
+      "required": ["$type", "name"],
+      "properties": {
+        "$type": { "const": "volume.delete" },
+        "name": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
     "RetryPolicy": {
       "type": "object",
       "required": ["id", "environmentId", "name", "revision", "priority", "predicate", "policy"],
@@ -12603,6 +12678,9 @@
       "type": "retry-policy.update",
       "rustType": "RetryPolicyUpdateView"
     },
+    { "type": "volume.entry", "rustType": "VolumeEntryView" },
+    { "type": "volume.list", "rustType": "VolumeListView" },
+    { "type": "volume.delete", "rustType": "VolumeDeleteView" },
     {
       "type": "secret.create",
       "rustType": "SecretCreateView"

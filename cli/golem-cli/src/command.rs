@@ -35,6 +35,7 @@ use crate::command::shared_args::{
     BuildArgs, ForceBuildArg, OptionalComponentName, OptionalComponentNames, PostDeployArgs,
 };
 use crate::command::tool::ToolSubcommand;
+use crate::command::volume::VolumeSubcommand;
 use crate::command::worker::AgentSubcommand;
 use crate::config::ProfileName;
 use crate::error::ShowClapHelpTarget;
@@ -1022,6 +1023,15 @@ pub enum GolemCliSubcommand {
     RetryPolicy {
         #[clap(subcommand)]
         subcommand: RetryPolicySubcommand,
+    },
+    /// Manage the environment's volume catalog
+    ///
+    /// With a manifest environment, volume commands can create a missing application or
+    /// environment without a deployment. Qualified environment references only look up
+    /// existing records.
+    Volume {
+        #[clap(subcommand)]
+        subcommand: VolumeSubcommand,
     },
     /// Manage quota resource definitions
     Resource {
@@ -2867,6 +2877,57 @@ pub mod invocation {
         Method,
         Constructor,
         Tool,
+    }
+}
+
+pub mod volume {
+    #[derive(Debug, Clone, clap::Subcommand)]
+    pub enum VolumeSubcommand {
+        /// Register an S3 volume
+        Create {
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
+        Update {
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Retire the name without deleting files or entry revisions
+        Delete { name: String },
+        /// List active catalog entries
+        List,
+    }
+
+    #[derive(Clone, clap::Args)]
+    pub struct VolumeTargetArgs {
+        /// S3 bucket name
+        #[clap(long)]
+        pub bucket: String,
+        /// Empty for the bucket root, or a relative directory path ending in '/' (at most 1024 bytes)
+        #[clap(long, default_value = "")]
+        pub prefix: String,
+        /// AWS signing region
+        #[clap(long)]
+        pub region: String,
+        /// S3-compatible endpoint, if different from AWS
+        #[clap(long)]
+        pub endpoint: Option<String>,
+        /// Exact dot-separated environment secret path, for example aws.corpus-reader
+        #[clap(long, allow_hyphen_values = true)]
+        pub auth: String,
+    }
+
+    impl std::fmt::Debug for VolumeTargetArgs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VolumeTargetArgs")
+                .field("bucket", &self.bucket)
+                .field("prefix", &self.prefix)
+                .field("region", &self.region)
+                .finish_non_exhaustive()
+        }
     }
 }
 

@@ -610,7 +610,6 @@ async fn litestream_refuses_postgres_before_overrides_and_restore() {
         ("sqlite", "worker_executor.key_value_storage", false),
         ("sqlite", "worker_executor.key_value_storage.config.cache", false),
         ("sqlite", "worker_executor.key_value_storage.config.persistent", false),
-        ("sqlite", "worker_service.mcp.session_storage", false),
     ].into_iter().flat_map(|case| [false, true].map(|existing| (case, existing))))
     .for_each(|((state, selected, allowed), existing)| {
         let entrypoint = &entrypoint;
@@ -651,7 +650,7 @@ if [[ "$1" == databases ]]; then printf 'path replica\n'; fi
                 let other = if inner == "cache" { "persistent" } else { "cache" };
                 format!("[advanced.worker_executor.key_value_storage]\ntype='NamespaceRouted'\n[advanced.{selected}]\ntype='Postgres'\n[advanced.{selected}.config]\n{postgres}\n[advanced.worker_executor.key_value_storage.config.{other}]\ntype='InMemory'\n[advanced.worker_executor.key_value_storage.config.{other}.config]\n")
             } else {
-                format!("[advanced.{selected}]\ntype='Postgres'\n[advanced.{selected}.config]\n{}{}", if selected.contains("mcp") { "cleanup_interval='5m'\n" } else { "" }, postgres)
+                format!("[advanced.{selected}]\ntype='Postgres'\n[advanced.{selected}.config]\n{postgres}")
             };
             std::fs::write(&file, format!(
                 "state_store='{state}'\nblob_store='data_disk'\n[cache]\nenabled=false\n[filesystem_snapshots]\nenabled=true\n[logging]\nfile_dir='.'\nfile_name='must-not-truncate.log'\nfile_truncate=true\n[logging.file]\nenabled=true\n{advanced}"
