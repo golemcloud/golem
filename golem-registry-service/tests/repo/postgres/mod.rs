@@ -83,13 +83,15 @@ inherit_test_dep!(Tracing);
 
 define_matrix_dimension!(postgres_variant: Deps -> "postgres", "postgres_tls");
 
+mod tests;
+
 #[test]
 async fn package_version_repository(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::package_version_repository_contract(deps).await;
 }
 
-const SERVER_CERT_PEM: &[u8] = include_bytes!("tls/server.crt");
-const SERVER_KEY_PEM: &[u8] = include_bytes!("tls/server.key");
+const SERVER_CERT_PEM: &[u8] = include_bytes!("../tls/server.crt");
+const SERVER_KEY_PEM: &[u8] = include_bytes!("../tls/server.key");
 
 const SSL_INIT_SCRIPT: &str = r#"#!/bin/bash
 set -euo pipefail
@@ -123,7 +125,7 @@ pub struct PostgresTlsDb {
 }
 
 async fn start_plain_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) {
-    let container = tryhard::retry_fn(|| Postgres::default().with_tag("14.7-alpine").start())
+    let container = tryhard::retry_fn(|| Postgres::default().with_tag("17.7").start())
         .retries(5)
         .exponential_backoff(Duration::from_millis(10))
         .max_delay(Duration::from_secs(10))
@@ -150,7 +152,7 @@ async fn start_plain_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) 
 async fn start_tls_postgres() -> (DbPostgresConfig, ContainerAsync<Postgres>) {
     let container = tryhard::retry_fn(|| {
         Postgres::default()
-            .with_tag("14.7-alpine")
+            .with_tag("17.7")
             .with_copy_to("/tmp/golem_test_server.crt", SERVER_CERT_PEM.to_vec())
             .with_copy_to("/tmp/golem_test_server.key", SERVER_KEY_PEM.to_vec())
             .with_copy_to(

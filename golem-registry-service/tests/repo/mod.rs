@@ -95,6 +95,7 @@ pub mod plan_storage;
 pub mod postgres;
 pub mod resource_usage_reload;
 pub mod sqlite;
+mod volumes;
 
 inherit_test_dep!(Tracing);
 
