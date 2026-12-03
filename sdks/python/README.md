@@ -63,6 +63,8 @@ cause, when:
   path or Git entry or a uv index. The SDK always comes from the wheel that
   `GOLEM_PYTHON_SDK_WHEEL` names. The error names the setting but not its
   value, because a source URL can contain credentials;
+- `into` is inside the source directory, where the component would become an
+  input of the next build;
 - an entry module or a module that it imports raises, with the original
   traceback;
 - a declaration is invalid, with the file and line of each one;

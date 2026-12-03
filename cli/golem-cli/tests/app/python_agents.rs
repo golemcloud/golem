@@ -457,3 +457,78 @@ async fn test_python_build_follows_entry_module_switches() {
     assert!(skipped_assembly(&unchanged), "{unchanged}");
     assert_eq!(std::fs::read(&wasm).unwrap(), a);
 }
+
+/// An output inside the source directory would be an input of the next build,
+/// so the build rejects it. With the output outside, an unchanged build skips
+/// the assembly and an edited module assembles again.
+#[test]
+#[timeout("10 minutes")]
+async fn test_python_build_rejects_an_output_inside_the_sources() {
+    let mut ctx = TestContext::new();
+    assert!(
+        ctx.cli([
+            flag::DEV_MODE,
+            flag::YES,
+            cmd::NEW,
+            "py-entries",
+            flag::TEMPLATE,
+            "python"
+        ])
+        .await
+        .success_or_dump()
+    );
+    ctx.cd("py-entries");
+    let component = component_dir(&ctx);
+    let src = component.join("src");
+    let component_dir = component
+        .strip_prefix(ctx.cwd_path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let default_into =
+        r#"into: "{{ golemTempDir }}/agents/{{ component_name | to_snake_case }}.wasm""#;
+    let configure = |into: &str| {
+        std::fs::write(
+            ctx.cwd_path_join("golem.yaml"),
+            ENTRY_MODULE_MANIFEST
+                .replace("MANIFEST_VERSION", golem_cli::versions::sdk::MANIFEST)
+                .replace("ENTRY_MODULE", "main")
+                .replace("COMPONENT_DIR", &component_dir)
+                .replacen(default_into, into, 1),
+        )
+        .unwrap();
+    };
+
+    configure(r#"into: "{{ componentDir }}/src/out/main.wasm""#);
+    let rejected = ctx.cli([flag::DEV_MODE, flag::YES, cmd::BUILD]).await;
+    let text = format!("{}\n{}", rejected.stdout_text(), rejected.stderr_text());
+    assert!(!rejected.success(), "{text}");
+    assert!(text.contains("is inside the source directory"), "{text}");
+    assert!(!ran_assembly(&text), "{text}");
+    assert!(
+        !src.join("out").exists(),
+        "the rejected build wrote into the sources"
+    );
+
+    configure(default_into);
+    let built = build(&ctx).await;
+    assert!(ran_assembly(&built), "{built}");
+    let wasm = component_wasm(&ctx);
+    let valid = std::fs::read(&wasm).unwrap();
+    for _ in 0..2 {
+        let unchanged = build(&ctx).await;
+        assert!(skipped_assembly(&unchanged), "{unchanged}");
+        assert_eq!(std::fs::read(&wasm).unwrap(), valid);
+    }
+
+    let main = src.join("main.py");
+    let source = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, format!("{source}\nEDITED = True\n")).unwrap();
+    let edited = build(&ctx).await;
+    assert!(ran_assembly(&edited), "{edited}");
+    assert_ne!(
+        std::fs::read(&wasm).unwrap(),
+        valid,
+        "the edited module is in the new component"
+    );
+}

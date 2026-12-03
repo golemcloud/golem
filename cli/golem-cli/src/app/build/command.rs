@@ -86,6 +86,14 @@ async fn execute_assemble_python(
     let source_dir = base_build_dir.join(&command.assemble_python);
     let pyproject = base_build_dir.join(&command.pyproject);
     let output = base_build_dir.join(&command.into);
+    // An output inside the source directory would become one of the inputs
+    // of the next build.
+    if fs::path_starts_with_normalized(output.as_std_path(), source_dir.as_std_path()) {
+        bail!(
+            "the `assemblePython` output {output} is inside the source directory {source_dir}; \
+             set `into` to a path outside it, such as one in the golem-temp directory"
+        );
+    }
     let wheel = python_sdk_wheel()?;
     let wheel_bytes = fs::read(&wheel).with_context(|| {
         format!(
