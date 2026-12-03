@@ -103,7 +103,7 @@ pub(super) fn plan_go_mod_fix_steps(
 /// from an older WIT or generator can still compile and give a component a wrong memory
 /// layout. `dev-tools/go-bindgen` writes the record in `internal/wit/.wit-inputs` as the last
 /// step of a generation. Its `wit/` lines must equal the current `wit/` files; every other line
-/// names a generator source, relative to the SDK, whose hash must still match.
+/// names a generator source or generated file, relative to the SDK, whose hash must still match.
 pub(super) fn check_go_sdk_bindings(sdk_path: &Path) -> anyhow::Result<()> {
     const HINT: &str = "Run `cargo make generate-sdk-go-bindings` in the Golem repository";
     if !sdk_path.join("wit").is_dir() {
@@ -125,14 +125,16 @@ pub(super) fn check_go_sdk_bindings(sdk_path: &Path) -> anyhow::Result<()> {
     };
     let mut files = Vec::new();
     collect_wit(sdk_path, "wit", &mut files)?;
+    let mut has_bindings = false;
     for line in recorded.lines() {
         let path = line.split_once("  ").map_or(line, |(_, path)| path);
+        has_bindings |= path.starts_with("internal/wit/");
         if !path.starts_with("wit/") {
-            // A missing generator source also means the bindings cannot be trusted.
-            files.push((
-                path.to_string(),
-                std::fs::read(sdk_path.join(path)).unwrap_or_default(),
-            ));
+            // Omitting a missing file makes the comparison fail even when its hash is for
+            // empty contents, as can occur with generated assembly files.
+            if let Ok(contents) = std::fs::read(sdk_path.join(path)) {
+                files.push((path.to_string(), contents));
+            }
         }
     }
     files.sort();
@@ -140,7 +142,7 @@ pub(super) fn check_go_sdk_bindings(sdk_path: &Path) -> anyhow::Result<()> {
         .into_iter()
         .map(|(path, contents)| format!("{:x}  {path}\n", Sha256::digest(contents)))
         .collect();
-    if current != recorded {
+    if !has_bindings || current != recorded {
         bail!(
             "The generated WIT bindings of the Go SDK at {} are stale\nHint: {HINT}",
             sdk_path.display()
@@ -220,10 +222,16 @@ mod tests {
                  {g}  ../../../dev-tools/go-bindgen/Cargo.lock\n\
                  {g}  ../../../dev-tools/go-bindgen/Cargo.toml\n\
                  {g}  ../../../dev-tools/go-bindgen/src/main.rs\n\
+                 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  internal/wit/package/empty.s\n\
+                 {g}  internal/wit/package/wit_bindings.go\n\
                  2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  wit/deps/b/x.wit\n\
                  62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a  wit/main.wit\n"
             ),
         );
+        let stamp_only = check().unwrap_err();
+        assert!(stamp_only.contains("are stale"), "{stamp_only}");
+        write("sdks/go/golem/internal/wit/package/wit_bindings.go", "g");
+        write("sdks/go/golem/internal/wit/package/empty.s", "");
         check().unwrap();
 
         let stale = |change: &dyn Fn()| {
@@ -231,6 +239,18 @@ mod tests {
             let error = check().unwrap_err();
             assert!(error.contains("are stale"), "{error}");
         };
+        stale(&|| {
+            write(
+                "sdks/go/golem/internal/wit/package/wit_bindings.go",
+                "changed",
+            )
+        });
+        write("sdks/go/golem/internal/wit/package/wit_bindings.go", "g");
+        stale(&|| std::fs::remove_file(sdk.join("internal/wit/package/wit_bindings.go")).unwrap());
+        write("sdks/go/golem/internal/wit/package/wit_bindings.go", "g");
+        stale(&|| std::fs::remove_file(sdk.join("internal/wit/package/empty.s")).unwrap());
+        write("sdks/go/golem/internal/wit/package/empty.s", "");
+        check().unwrap();
         stale(&|| write("sdks/go/golem/wit/deps/b/y.wit", "y"));
         std::fs::remove_file(sdk.join("wit/deps/b/y.wit")).unwrap();
         check().unwrap();

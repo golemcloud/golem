@@ -118,10 +118,11 @@ cargo make generate-sdk-go-bindings
 ```
 
 The last step of the task writes `internal/wit/.wit-inputs`: the SHA-256 of each `.wit`
-file under `wit/` and of each generator source in `dev-tools`, in the `sha256sum` format
+file under `wit/`, each generator source in `dev-tools`, and each generated file, in the `sha256sum` format
 (`shasum -a 256 -c internal/wit/.wit-inputs` checks it from `sdks/go/golem`). The task
 skips the generation when `go-bindgen check` finds that record current, so it needs Go only
-when the inputs changed. It generates into `internal/.wit-staging` and replaces
+when the inputs changed or generated files are missing or modified. Both go-bindgen and
+the CLI require the recorded generated files to exist and match their hashes. It generates into `internal/.wit-staging` and replaces
 `internal/wit` only after the fixups succeed. A failure before the swap keeps the previous
 bindings and their record. A wasm build failure after the swap leaves the new bindings
 without a record, which the CLI refuses. When

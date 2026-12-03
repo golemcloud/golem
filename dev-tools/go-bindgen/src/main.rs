@@ -25,14 +25,18 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [command, sdk, output] if command == "stamp" => fs::write(
             Path::new(output).join(".wit-inputs"),
-            binding_inputs(Path::new(sdk))?,
+            binding_inputs(Path::new(sdk), Path::new(output))?,
         )
         .context("writing the binding inputs record"),
         // Stale bindings are an expected status for the generation task, not an error:
         // exit 1 without anyhow's "Error:" prefix so a successful regeneration is not misleading.
         [command, sdk, output] if command == "check" => {
-            let recorded = fs::read_to_string(Path::new(output).join(".wit-inputs"));
-            if recorded.ok() != Some(binding_inputs(Path::new(sdk))?) {
+            let recorded = fs::read_to_string(Path::new(output).join(".wit-inputs")).ok();
+            let has_bindings = recorded
+                .as_ref()
+                .is_some_and(|record| record.lines().any(|line| line.contains("  internal/wit/")));
+            if !has_bindings || recorded != Some(binding_inputs(Path::new(sdk), Path::new(output))?)
+            {
                 eprintln!(
                     "The bindings in {} are missing or stale",
                     Path::new(output).display()
@@ -87,16 +91,21 @@ const GENERATOR_INPUTS: [(&str, &str); 6] = [
     ("../../../dev-tools/go-bindgen-fixup/src", ".rs"),
 ];
 
-/// Records what the bindings were generated from: the SHA-256 of every `.wit` file under the
-/// SDK's `wit/` directory and of every generator source, in the `sha256sum` format, sorted by
-/// the `/`-separated path relative to the SDK module directory. `shasum -a 256 -c` in that
-/// directory checks it. golem-cli recomputes the `wit/` lines and checks the other listed
-/// files to refuse stale bindings, so its walk of `wit/` must stay the same as this one.
-fn binding_inputs(sdk: &Path) -> Result<String> {
+/// Records the SHA-256 of the WIT, generator sources, and generated files in `sha256sum`
+/// format, sorted by SDK-relative path. Outputs always use `internal/wit/` paths so a
+/// generation into another directory produces the same record. The record itself is excluded.
+/// golem-cli recomputes the `wit/` lines and checks the other listed files.
+fn binding_inputs(sdk: &Path, output: &Path) -> Result<String> {
     let mut files = Vec::new();
     for (path, suffix) in [("wit", ".wit")].into_iter().chain(GENERATOR_INPUTS) {
         collect(sdk, path, suffix, &mut files)?;
     }
+    let mut generated = Vec::new();
+    collect(output, ".", "", &mut generated)?;
+    files.extend(generated.into_iter().filter_map(|(path, contents)| {
+        let path = path.strip_prefix("./")?;
+        (path != ".wit-inputs").then(|| (format!("internal/wit/{path}"), contents))
+    }));
     files.sort();
     Ok(files
         .into_iter()
@@ -160,6 +169,9 @@ mod tests {
             ("sdks/go/golem/wit/main.wit", "m"),
             ("sdks/go/golem/wit/deps/b/x.wit", "x"),
             ("sdks/go/golem/wit/deps.toml", "ignored"),
+            ("output/package/wit_bindings.go", "g"),
+            ("output/package/empty.s", "x"),
+            ("output/.wit-inputs", "ignored"),
             ("dev-tools/Cargo.lock", "g"),
             ("dev-tools/go-bindgen/Cargo.lock", "g"),
             ("dev-tools/go-bindgen/Cargo.toml", "g"),
@@ -175,7 +187,7 @@ mod tests {
         }
         let g = "cd0aa9856147b6c5b4ff2b7dfee5da20aa38253099ef1b4a64aced233c9afe29";
         assert_eq!(
-            binding_inputs(&sdk).unwrap(),
+            binding_inputs(&sdk, &root.join("output")).unwrap(),
             format!(
                 "{g}  ../../../dev-tools/Cargo.lock\n\
                  {g}  ../../../dev-tools/go-bindgen-fixup/Cargo.toml\n\
@@ -183,6 +195,8 @@ mod tests {
                  {g}  ../../../dev-tools/go-bindgen/Cargo.lock\n\
                  {g}  ../../../dev-tools/go-bindgen/Cargo.toml\n\
                  {g}  ../../../dev-tools/go-bindgen/src/main.rs\n\
+                 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  internal/wit/package/empty.s\n\
+                 {g}  internal/wit/package/wit_bindings.go\n\
                  2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881  wit/deps/b/x.wit\n\
                  62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a  wit/main.wit\n"
             )
