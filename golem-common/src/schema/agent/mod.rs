@@ -615,7 +615,7 @@ impl AgentTypeSchema {
                 .join("; ")
         })?;
         validate_schema_definitions(&self.type_name, None, &self.schema, &self.methods)?;
-        validate_roles(
+        validate_metadata(
             &self.type_name,
             None,
             &self.schema,
@@ -629,7 +629,7 @@ impl AgentTypeSchema {
                 &dependency.schema,
                 &dependency.methods,
             )?;
-            validate_roles(
+            validate_metadata(
                 &self.type_name,
                 Some(&dependency.type_name),
                 &dependency.schema,
@@ -653,11 +653,10 @@ impl AgentTypeSchema {
     }
 }
 
-/// Rejects a shape role (`StandardMultimodal` or `TaskUpdate`) that is on a
-/// field or case instead of a type, or whose type does not have the standard
-/// shape. Hosts decode values by these roles, so a role on a wrong shape must
+/// Rejects malformed JSON examples and misplaced or invalid shape roles.
+/// Hosts render examples and decode values by roles, so invalid metadata must
 /// not deploy.
-fn validate_roles(
+fn validate_metadata(
     agent: &AgentTypeName,
     dependency: Option<&str>,
     graph: &SchemaGraph,
@@ -703,11 +702,20 @@ fn validate_roles(
         if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &field_metadata.role {
             errors.push(SchemaError::MisplacedRole(role.clone()));
         }
+        for example in &field_metadata.examples {
+            if let Err(error) = serde_json::from_str::<serde_json::Value>(example) {
+                errors.push(SchemaError::InvalidExample {
+                    message: error.to_string(),
+                });
+            }
+        }
         if let Err(found) = validate_root_type(graph, ty) {
             errors.extend(found.into_iter().filter(|error| {
                 matches!(
                     error,
-                    SchemaError::MisplacedRole(_) | SchemaError::RoleShapeMismatch { .. }
+                    SchemaError::MisplacedRole(_)
+                        | SchemaError::RoleShapeMismatch { .. }
+                        | SchemaError::InvalidExample { .. }
                 )
             }));
         }
