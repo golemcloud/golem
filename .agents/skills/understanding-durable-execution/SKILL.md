@@ -4885,7 +4885,9 @@ batch checks the grant for its own window. Completed calls replay their recorded
 `get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
 attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
 outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
-refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+refuses the call with `permission-denied` without reading the owner. `enrich-oplog-entries`
+neither checks nor reads the divergence index of a `FailedUpdate` below the retained start; the
+expected request stays unknown. When a `FailedUpdate` in a guest batch has
 its divergence index outside the window, the batch also checks the grant for that index, as
 `enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
 it. A failed batch, such as a refused one, leaves the resource as it was, also its component

@@ -94,8 +94,8 @@ use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironment
 use golem_worker_executor_test_utils::{
     AgentInitializationEnqueueGateHandle, LastUniqueId, PrecompiledComponent, Teardown,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    assert_worker_error, initial_card, registry_test_card, start_with_overrides,
-    take_agent_oplog_over_at_epoch,
+    assert_worker_error, force_oplog_retained_start, initial_card, registry_test_card,
+    start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7029,6 +7029,95 @@ async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
             "divergence index {divergence_index:?}: {enriched:?}"
         );
     }
+    Ok(())
+}
+
+/// `enrich-oplog-entries` does not read the recorded `Start` at a divergence index below the
+/// retained start of the oplog, so the grant need not cover that index. The oplog of the target
+/// starts at its last index. A forged failed update at that index, whose divergence names the
+/// index before it, enriches with a grant for the index of the failed update alone. A divergence
+/// at or after the retained start still needs the grant.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_needs_no_grant_for_a_divergence_below_the_retained_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let ScopeCardTest {
+        authority,
+        executor,
+        ..
+    } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+        overrides.with_agent_sockets()
+    })
+    .await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_agent = agent_key!("GolemHostApi", "expired-divergence-target");
+    configure_scope_card_root(&authority, &target_component, &target_agent)?;
+    let target = executor
+        .start_agent(&target_component.id, target_agent)
+        .await?;
+    let retained_start = executor.get_oplog_last_index(&target).await?;
+    assert!(retained_start > 2);
+    executor.release().await?;
+    force_oplog_retained_start(
+        deps,
+        &context,
+        &target,
+        OplogIndex::from_u64(retained_start),
+    )
+    .await?;
+
+    let ScopeCardTest {
+        authority,
+        executor,
+        ..
+    } = ScopeCardTest::start_with(deps, context.clone(), |overrides| {
+        overrides.with_agent_sockets()
+    })
+    .await?;
+    let reader = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .name("expired-divergence-reader")
+        .without_default_host_permissions("GolemHostApi")
+        .grant(
+            "GolemHostApi",
+            parse_grants(&[
+                "agent(?agent) @ * : view : *",
+                &format!(
+                    "oplog(?env/*/*) @ * : read : start={retained_start}:end={retained_start}"
+                ),
+            ]),
+        )
+        .store()
+        .await?;
+    let reader_agent = agent_key!("GolemHostApi", "expired-divergence-reader");
+    start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
+
+    let mut results = Vec::new();
+    for divergence_index in [retained_start - 1, retained_start + 1] {
+        results.push(
+            executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &reader,
+                    &reader_agent,
+                    "enrich_forged_failed_update_of",
+                    data_value!(target.agent_id(), retained_start, divergence_index),
+                )
+                .await?,
+        );
+    }
+    assert_eq!(
+        results,
+        vec![Ok(()), Err("agent operation permission denied".to_string())]
+    );
     Ok(())
 }
 
